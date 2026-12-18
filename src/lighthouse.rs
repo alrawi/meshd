@@ -62,6 +62,12 @@ pub struct Timing {
     /// (Relayed handshakes cost the receiving node a Diffie-Hellman, so the
     /// per-IP limit on HS1s sent to the lighthouse itself is not enough.)
     pub relay_handshake_per_node: Limit,
+    /// REGISTERs honoured per session; more are dropped unanswered. A node
+    /// sends one every 10 s.
+    pub register_per_session: Limit,
+    /// Least time between PEER pushes about one node. Changes that arrive
+    /// sooner are coalesced into the next push.
+    pub peer_push_gap: Duration,
 }
 
 impl Default for Timing {
@@ -88,6 +94,11 @@ impl Default for Timing {
                 burst: 32.0,
                 per_sec: 8.0,
             },
+            register_per_session: Limit {
+                burst: 3.0,
+                per_sec: 1.0,
+            },
+            peer_push_gap: Duration::from_secs(1),
         }
     }
 }
@@ -126,6 +137,8 @@ struct Counters {
     handshakes_rejected: AtomicU64,
     handshakes_limited: AtomicU64,
     registers: AtomicU64,
+    registers_limited: AtomicU64,
+    peer_pushes: AtomicU64,
     relayed: AtomicU64,
     relayed_data: AtomicU64,
     relayed_handshake: AtomicU64,
@@ -152,7 +165,12 @@ pub struct Stats {
     /// wrong kind, ...).
     pub handshakes_rejected: u64,
     pub handshakes_limited: u64,
+    /// REGISTERs honoured / dropped by the per-session limit.
     pub registers: u64,
+    pub registers_limited: u64,
+    /// PEER messages pushed to other nodes because a node's endpoints (or
+    /// the node itself) appeared or changed.
+    pub peer_pushes: u64,
     /// RELAY messages accepted for forwarding (counted just before the send),
     /// and how many carried a DATA packet or a handshake packet.
     pub relayed: u64,
@@ -190,6 +208,8 @@ impl LighthouseHandle {
             handshakes_rejected: get(&c.handshakes_rejected),
             handshakes_limited: get(&c.handshakes_limited),
             registers: get(&c.registers),
+            registers_limited: get(&c.registers_limited),
+            peer_pushes: get(&c.peer_pushes),
             relayed: get(&c.relayed),
             relayed_data: get(&c.relayed_data),
             relayed_handshake: get(&c.relayed_handshake),
@@ -242,6 +262,8 @@ struct LhSess {
     last_rx: Instant,
     heard: bool,
     last_dup_ping: Option<Instant>,
+    /// REGISTER budget of this session.
+    reg: TokenBucket,
     /// Where the node's authenticated HS3 came from: the only path a
     /// repeated HS3 may be answered on.
     hs_src: SocketAddrV4,
@@ -254,8 +276,11 @@ struct NodeRec {
     current: u32,
     observed: SocketAddrV4,
     reported: Vec<SocketAddrV4>,
-    /// Endpoint list last announced to the other nodes.
-    advertised: Vec<SocketAddrV4>,
+    /// Endpoint list last pushed to the other nodes (`None`: never pushed).
+    advertised: Option<Vec<SocketAddrV4>>,
+    /// The node's endpoints changed since the last push.
+    push_pending: bool,
+    pushed_at: Option<Instant>,
     last_seen: Instant,
 }
 
@@ -392,6 +417,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
 
 fn run(mut core: Core, sock: Arc<UdpSocket>, stop: Arc<AtomicBool>) {
     let mut buf = vec![0u8; 4096];
+    let mut next_housekeeping = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(src))) => core.handle(Instant::now(), src, &buf[..n]),
@@ -405,7 +431,12 @@ fn run(mut core: Core, sock: Arc<UdpSocket>, stop: Arc<AtomicBool>) {
                 _ => thread::sleep(Duration::from_millis(10)),
             },
         }
-        core.housekeeping(Instant::now());
+        // once per tick, not once per datagram: it scans every session
+        let now = Instant::now();
+        if now >= next_housekeeping {
+            next_housekeeping = now + core.timing.tick;
+            core.housekeeping(now);
+        }
     }
     // `core` drops here, closing the enrollment channel and so ending the
     // worker; the socket closes once both threads let go of it.
@@ -634,6 +665,7 @@ impl Core {
                 last_rx: now,
                 heard: false,
                 last_dup_ping: None,
+                reg: TokenBucket::new(self.timing.register_per_session, now),
                 hs_src: src,
             },
         );
@@ -656,14 +688,16 @@ impl Core {
                         current: idx,
                         observed: src,
                         reported: Vec::new(),
-                        advertised: Vec::new(),
+                        advertised: None,
+                        push_pending: false,
+                        pushed_at: None,
                         last_seen: now,
                     },
                 );
             }
         }
         self.trim_sessions(ip);
-        self.update_online();
+        self.update_online(now);
         // Confirms the session to the initiator (which resends HS3 until it
         // hears from us).
         self.send_on(idx, src, &Message::Ping);
@@ -771,6 +805,15 @@ impl Core {
         src: SocketAddrV4,
         endpoints: Vec<SocketAddrV4>,
     ) {
+        let limit = self.timing.register_per_session;
+        let allowed = self
+            .sessions
+            .get_mut(&idx)
+            .is_some_and(|s| s.reg.allow(limit, now));
+        if !allowed {
+            bump(&self.ctr.registers_limited);
+            return;
+        }
         bump(&self.ctr.registers);
         let mut reported: Vec<SocketAddrV4> = Vec::new();
         for e in endpoints {
@@ -783,18 +826,15 @@ impl Core {
             return;
         };
         rec.reported = reported;
-        let eps = match self.nodes.get(&ip) {
-            Some(rec) => self.endpoints_of(rec),
-            None => return,
-        };
-        let changed = match self.nodes.get_mut(&ip) {
-            Some(rec) => {
-                let changed = eps != rec.advertised;
-                rec.advertised = eps;
-                changed
-            }
-            None => return,
-        };
+        // Other nodes hear about a change by a push (below, or from
+        // housekeeping), at most once per `peer_push_gap` per node.
+        let changed = self
+            .nodes
+            .get(&ip)
+            .is_some_and(|rec| Some(self.endpoints_of(rec)) != rec.advertised);
+        if let Some(rec) = self.nodes.get_mut(&ip) {
+            rec.push_pending = changed;
+        }
         // Reply: one PEER per other node seen recently, the CRL if there is
         // one, and a PONG so a node with no peers and no CRL still hears us.
         let mut replies: Vec<Message> = self
@@ -810,12 +850,39 @@ impl Core {
         for m in &replies {
             self.send_on(idx, src, m);
         }
-        if changed {
-            // Tell everyone else about the newcomer (or its new addresses)
-            // now instead of at their next REGISTER.
-            let Some(msg) = self.nodes.get(&ip).map(|r| self.peer_message(r)) else {
-                return;
+        self.flush_pushes(now);
+    }
+
+    /// Push PEER for every node whose endpoints changed, unless it was
+    /// pushed less than `peer_push_gap` ago (then it waits for the next
+    /// call). A node that changed and changed back has nothing to say.
+    fn flush_pushes(&mut self, now: Instant) {
+        let gap = self.timing.peer_push_gap;
+        let due: Vec<Ipv4Addr> = self
+            .nodes
+            .iter()
+            .filter(|(_, r)| {
+                r.push_pending
+                    && r.pushed_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= gap)
+            })
+            .map(|(ip, _)| *ip)
+            .collect();
+        for ip in due {
+            let Some(rec) = self.nodes.get(&ip) else {
+                continue;
             };
+            let eps = self.endpoints_of(rec);
+            let unchanged = rec.advertised.as_ref() == Some(&eps);
+            let msg = self.peer_message(rec);
+            if let Some(rec) = self.nodes.get_mut(&ip) {
+                rec.push_pending = false;
+                if unchanged {
+                    continue;
+                }
+                rec.advertised = Some(eps);
+                rec.pushed_at = Some(now);
+            }
             let others: Vec<Ipv4Addr> = self
                 .nodes
                 .iter()
@@ -823,7 +890,9 @@ impl Core {
                 .map(|(o, _)| *o)
                 .collect();
             for o in others {
-                self.send_msg(o, &msg);
+                if self.send_msg(o, &msg) {
+                    bump(&self.ctr.peer_pushes);
+                }
             }
         }
     }
@@ -864,10 +933,14 @@ impl Core {
 
     // ---------- housekeeping ----------
 
-    fn update_online(&self) {
-        self.ctr
-            .nodes_online
-            .store(self.nodes.len(), Ordering::Relaxed);
+    /// Nodes with a live session that were heard from recently.
+    fn update_online(&self, now: Instant) {
+        let n = self
+            .nodes
+            .values()
+            .filter(|r| self.is_fresh(r, now))
+            .count();
+        self.ctr.nodes_online.store(n, Ordering::Relaxed);
     }
 
     fn remove_session(&mut self, idx: u32) {
@@ -909,7 +982,8 @@ impl Core {
             self.remove_session(i);
         }
         self.check_crl(now);
-        self.update_online();
+        self.flush_pushes(now);
+        self.update_online(now);
     }
 
     fn check_crl(&mut self, now: Instant) {
@@ -938,7 +1012,7 @@ impl Core {
                 bump(&self.ctr.crl_reloads);
                 self.crl = Some(crl);
                 self.crl_msg = Some(bytes.clone());
-                self.drop_revoked();
+                self.drop_revoked(now);
                 let all: Vec<Ipv4Addr> = self.nodes.keys().copied().collect();
                 for ip in all {
                     self.send_msg(ip, &Message::Crl(bytes.clone()));
@@ -951,7 +1025,7 @@ impl Core {
     }
 
     /// Forget every node and session whose certificate is revoked.
-    fn drop_revoked(&mut self) {
+    fn drop_revoked(&mut self, now: Instant) {
         let Some(crl) = self.crl.clone() else {
             return;
         };
@@ -974,6 +1048,6 @@ impl Core {
             self.sessions.retain(|_, s| s.ip != ip);
             self.nodes.remove(&ip);
         }
-        self.update_online();
+        self.update_online(now);
     }
 }

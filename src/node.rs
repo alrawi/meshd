@@ -22,7 +22,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -95,6 +95,10 @@ pub struct Timing {
     /// HS1s accepted through the lighthouse from one peer (by the mesh IP the
     /// lighthouse names), in their own budget and half-open pool.
     pub hs1_relayed_per_peer: Limit,
+    /// Hook events are held back this long and coalesced: if a value changes
+    /// and changes back within the window, the platform layer never hears of
+    /// it, and a burst of changes produces one call per kind.
+    pub hook_debounce: Duration,
 }
 
 impl Default for Timing {
@@ -123,12 +127,15 @@ impl Default for Timing {
                 burst: 8.0,
                 per_sec: 2.0,
             },
+            hook_debounce: Duration::from_millis(500),
         }
     }
 }
 
-/// Callbacks for the platform layer. They run on a dedicated thread, in the
-/// order the changes happened, and only when the value actually changed.
+/// Callbacks for the platform layer. They run on a dedicated thread, only when
+/// the value actually changed, and debounced ([`Timing::hook_debounce`]): a
+/// burst of changes is delivered as the final value, routes first, then the
+/// exit node, then endpoints.
 pub trait Hooks: Send + Sync {
     /// The set of accepted subnet routes changed.
     fn on_routes_changed(&self, _routes: &[RouteEntry]) {}
@@ -1448,13 +1455,17 @@ impl Engine {
         let Ok(cert) = Cert::decode(cert_bytes) else {
             return;
         };
+        // A certificate we already hold and verified needs no second
+        // Ed25519 check (revocations remove peers when the CRL arrives).
+        let known = self.peers.get(&cert.ip).is_some_and(|p| p.cert == cert);
         let ok = cert.kind == Kind::Node
             && cert.ip != self.policy.ip
             && net_contains(self.policy.ip, self.policy.prefix, cert.ip)
             && cert.serial != self.own_serial
-            && cert
-                .verify(&self.ca_pub, now_unix(), self.crl.as_ref())
-                .is_ok();
+            && (known
+                || cert
+                    .verify(&self.ca_pub, now_unix(), self.crl.as_ref())
+                    .is_ok());
         if !ok {
             return;
         }
@@ -2122,12 +2133,51 @@ fn timer_loop(sh: Arc<Shared>) {
     }
 }
 
-fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>) {
-    for ev in rx {
-        match ev {
-            HookEvent::Routes(r) => hooks.on_routes_changed(&r),
-            HookEvent::Exit(e) => hooks.on_exit_changed(e.as_ref()),
-            HookEvent::Endpoints(v) => hooks.on_endpoints_changed(&v),
+/// Delivers hook events to `hooks`. Events are held for `debounce` after the
+/// first one and coalesced per kind; a value equal to the last delivered one
+/// is not delivered again.
+fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>, debounce: Duration) {
+    let mut routes: Vec<RouteEntry> = Vec::new();
+    let mut exit: Option<ExitInfo> = None;
+    let mut endpoints: Vec<Ipv4Addr> = Vec::new();
+    let mut open = true;
+    while open {
+        let Ok(first) = rx.recv() else {
+            break;
+        };
+        let mut batch = vec![first];
+        let deadline = Instant::now() + debounce;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(ev) => batch.push(ev),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    open = false;
+                    break;
+                }
+            }
+        }
+        // the last value of each kind wins
+        let (mut r, mut x, mut e) = (None, None, None);
+        for ev in batch {
+            match ev {
+                HookEvent::Routes(v) => r = Some(v),
+                HookEvent::Exit(v) => x = Some(v),
+                HookEvent::Endpoints(v) => e = Some(v),
+            }
+        }
+        if let Some(v) = r.filter(|v| *v != routes) {
+            hooks.on_routes_changed(&v);
+            routes = v;
+        }
+        if let Some(v) = x.filter(|v| *v != exit) {
+            hooks.on_exit_changed(v.as_ref());
+            exit = v;
+        }
+        if let Some(v) = e.filter(|v| *v != endpoints) {
+            hooks.on_endpoints_changed(&v);
+            endpoints = v;
         }
     }
 }
@@ -2245,7 +2295,11 @@ impl Node {
         threads.push(spawn("meshd-device", Box::new(move || device_loop(s)))?);
         let s = shared.clone();
         threads.push(spawn("meshd-timer", Box::new(move || timer_loop(s)))?);
-        let hook_thread = spawn("meshd-hooks", Box::new(move || hook_loop(rx, hooks)))?;
+        let debounce = shared.timing.hook_debounce;
+        let hook_thread = spawn(
+            "meshd-hooks",
+            Box::new(move || hook_loop(rx, hooks, debounce)),
+        )?;
         Ok(NodeHandle {
             shared,
             addr,
@@ -2308,5 +2362,63 @@ impl NodeHandle {
 impl Drop for NodeHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Rec {
+        routes: Mutex<Vec<Vec<RouteEntry>>>,
+        endpoints: Mutex<Vec<Vec<Ipv4Addr>>>,
+    }
+
+    impl Hooks for Rec {
+        fn on_routes_changed(&self, r: &[RouteEntry]) {
+            self.routes.lock().unwrap().push(r.to_vec());
+        }
+        fn on_endpoints_changed(&self, e: &[Ipv4Addr]) {
+            self.endpoints.lock().unwrap().push(e.to_vec());
+        }
+    }
+
+    fn ip(d: u8) -> Ipv4Addr {
+        Ipv4Addr::new(203, 0, 113, d)
+    }
+
+    #[test]
+    fn hook_events_are_coalesced_and_unchanged_values_are_not_repeated() {
+        let (tx, rx) = channel();
+        let rec = Arc::new(Rec::default());
+        let hooks: Arc<dyn Hooks> = rec.clone();
+        let t = thread::spawn(move || hook_loop(rx, hooks, Duration::from_millis(150)));
+        // a burst of 200 different values: one call, with the last
+        for i in 0..200u8 {
+            tx.send(HookEvent::Endpoints(vec![ip(i)])).unwrap();
+        }
+        // a value that changes and changes back inside the window: no call
+        tx.send(HookEvent::Routes(vec![RouteEntry {
+            net: ip(0),
+            prefix: 24,
+            via: ip(9),
+            peer: "r".into(),
+        }]))
+        .unwrap();
+        tx.send(HookEvent::Routes(vec![])).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(*rec.endpoints.lock().unwrap(), vec![vec![ip(199)]]);
+        assert!(rec.routes.lock().unwrap().is_empty());
+        // the same value again is not a change
+        tx.send(HookEvent::Endpoints(vec![ip(199)])).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(rec.endpoints.lock().unwrap().len(), 1);
+        // events still queued when the sender goes away are delivered
+        tx.send(HookEvent::Endpoints(vec![ip(7)])).unwrap();
+        drop(tx);
+        t.join().unwrap();
+        assert_eq!(rec.endpoints.lock().unwrap().len(), 2);
+        assert_eq!(rec.endpoints.lock().unwrap()[1], vec![ip(7)]);
     }
 }

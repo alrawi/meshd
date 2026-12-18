@@ -1020,3 +1020,71 @@ fn relayed_hs1_flood_from_a_mesh_node_does_not_lock_a_node_out() {
         "the lighthouse limited relayed HS1s: {limited}"
     );
 }
+
+/// S1 (the reviewer's R3): a hostile node flips its REGISTER endpoints as
+/// fast as it can. The lighthouse honours a few REGISTERs per second, pushes
+/// PEER updates about the node at most about once a second, and the other
+/// nodes' endpoint hook does not fire per packet.
+#[test]
+fn register_churn_is_limited_and_does_not_fan_out() {
+    let mesh = Mesh::new();
+    let hooks = Arc::new(RecordingHooks::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            hooks: Some(hooks.clone()),
+            ..NodeCfg::default()
+        },
+    );
+    mesh.wait_peers(&[&a]);
+    let (ycert, ykey) = issue(&mesh.ca_dir, "y", &[], false);
+    let mut y = Raw::connect(mesh.lh_addr, &ycert, &ykey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    y.send(&Message::Register { endpoints: vec![] });
+    let (mcert, mkey) = issue(&mesh.ca_dir, "m", &[], false);
+    let mut m = Raw::connect(mesh.lh_addr, &mcert, &mkey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    m.send(&Message::Register { endpoints: vec![] });
+    wait_until("A to learn m", WAIT, || a.status().peer("m").is_some());
+    thread::sleep(Duration::from_millis(300));
+    y.recv_all(Duration::from_millis(200)); // what happened so far
+    let before = mesh.lh().stats();
+    let hook_calls = hooks.endpoints.lock().unwrap().len();
+
+    let n = 800u32;
+    let t0 = Instant::now();
+    for i in 0..n {
+        let e = SocketAddrV4::new(Ipv4Addr::from(0x0101_0000u32 + i), 1);
+        m.send(&Message::Register { endpoints: vec![e] });
+        thread::sleep(Duration::from_millis(3));
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    thread::sleep(Duration::from_millis(1200)); // the last coalesced push
+    let s = mesh.lh().stats();
+    let honoured = s.registers - before.registers;
+    let pushes = s.peer_pushes - before.peer_pushes;
+    eprintln!("{n} REGISTERs in {secs:.1}s: honoured {honoured}, PEER pushes {pushes}");
+    // m gets its burst of 3, then one REGISTER a second; everything else is
+    // dropped (A's own REGISTERs, one per 150 ms here, are within limits)
+    let limited = s.registers_limited - before.registers_limited;
+    assert!(
+        limited as f64 >= f64::from(n) - (4.0 + secs),
+        "limited {limited} of {n}: {s:?}"
+    );
+    // at most one push per node per second (to each of the two others)
+    assert!(
+        pushes as f64 <= 2.0 * (secs + 3.0),
+        "{pushes} pushes in {secs:.1}s"
+    );
+    let seen_by_y = y
+        .recv_all(Duration::from_millis(300))
+        .iter()
+        .filter(|m| matches!(m, Message::Peer { cert, .. } if cert == &mcert.encode().unwrap()))
+        .count();
+    assert!(
+        seen_by_y as f64 <= secs + 3.0,
+        "y saw {seen_by_y} PEERs for m in {secs:.1}s"
+    );
+    // and A's endpoint hook did not follow every flip (it only reports
+    // proven endpoints, so nothing new at all)
+    let after = hooks.endpoints.lock().unwrap().len();
+    assert!(after - hook_calls <= 2, "{} hook calls", after - hook_calls);
+}

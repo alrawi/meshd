@@ -86,6 +86,7 @@ pub fn fast_timing() -> Timing {
         peer_prune_after: Duration::from_secs(300),
         status_interval: Duration::from_millis(100),
         tick: Duration::from_millis(20),
+        hook_debounce: Duration::from_millis(30),
         ..Timing::default()
     }
 }

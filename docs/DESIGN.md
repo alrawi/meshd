@@ -199,8 +199,15 @@ DATA plaintext, first byte is the message type:
   last 60 s, the CRL if there is one, and always a final PONG, so a node with
   no peers and no CRL still hears from it (that is what the node's 35 s
   silence timer listens for). It also pushes a node's PEER to the others when
-  the node first registers or its endpoints change, and pushes the CRL to
-  everyone when the file changes, so neither waits for the next REGISTER.
+  the node first registers or its endpoints really change, and pushes the CRL
+  to everyone when the file changes, so neither waits for the next REGISTER.
+- REGISTER churn is bounded: the lighthouse honours REGISTERs per session at
+  a burst of 3 and then one a second, dropping the rest unanswered (a node
+  sends one every 10 s); PEER pushes about one node are sent at most once a
+  second, and changes that arrive sooner are coalesced into the next push (a
+  change that is undone before it is sent is never sent). A node does not
+  re-verify a PEER certificate it already holds, and delivers hook events
+  debounced (default 500 ms, coalesced per kind, unchanged values dropped).
 - The `ip` in a RELAY *from* the lighthouse is taken from the sender's
   authenticated session, never from anything the sender wrote. Inner packets
   over 1500 bytes, relays to a node that is not online, and relays to oneself
