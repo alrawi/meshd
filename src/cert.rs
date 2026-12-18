@@ -90,7 +90,7 @@ fn check_route(ip: Ipv4Addr, prefix: u8) -> Result<()> {
 
 /// The all-zero X25519 public key is a low-order point: the DH result with it
 /// is a constant, so a certificate for it would be usable by anyone.
-fn check_pubkey(key: &[u8; 32]) -> Result<()> {
+pub(crate) fn check_pubkey(key: &[u8; 32]) -> Result<()> {
     if key.iter().all(|&b| b == 0) {
         return Err(Error::invalid("all-zero public key"));
     }
@@ -382,19 +382,46 @@ pub fn nets_overlap(a: Ipv4Addr, pa: u8, b: Ipv4Addr, pb: u8) -> bool {
     u32::from(a) & m == u32::from(b) & m
 }
 
-/// First four bytes of SHA-256(name || pubkey), printed `XXXX-XXXX`.
+/// First eight bytes of SHA-256(name || pubkey), printed `XXXX-XXXX-XXXX-XXXX`.
+///
+/// 64 bits keep an on-path attacker who sees the cleartext enrollment request
+/// from grinding a different key to the same code.
 pub fn verification_code(name: &str, pubkey: &[u8; 32]) -> String {
     let mut h = Sha256::new();
     h.update(name.as_bytes());
     h.update(pubkey);
     let d = h.finalize();
-    format!(
-        "{:02X}{:02X}-{:02X}{:02X}",
-        d.first().copied().unwrap_or(0),
-        d.get(1).copied().unwrap_or(0),
-        d.get(2).copied().unwrap_or(0),
-        d.get(3).copied().unwrap_or(0)
-    )
+    let mut out = String::with_capacity(19);
+    for (i, b) in d.iter().take(8).enumerate() {
+        if i > 0 && i % 2 == 0 {
+            out.push('-');
+        }
+        out.push_str(&format!("{b:02X}"));
+    }
+    out
+}
+
+/// Canonicalise a user-typed verification code: case-insensitive, dashes
+/// optional (and ignored wherever they appear). Returns the
+/// `XXXX-XXXX-XXXX-XXXX` form, or an error if it is not 16 hex digits.
+pub fn normalize_code(input: &str) -> Result<String> {
+    let digits: String = input
+        .trim()
+        .chars()
+        .filter(|&c| c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if digits.len() != 16 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::invalid(
+            "verification code must be 16 hex digits, like 1A2B-3C4D-5E6F-7A8B",
+        ));
+    }
+    Ok(digits
+        .as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join("-"))
 }
 
 /// `YYYY-MM-DD` (UTC) for a Unix timestamp.
@@ -726,22 +753,45 @@ mod tests {
     #[test]
     fn code_format() {
         let c = verification_code("studio", &[1; 32]);
-        assert_eq!(c.len(), 9);
-        assert_eq!(c.as_bytes()[4], b'-');
+        assert_eq!(c.len(), 19);
+        for i in [4, 9, 14] {
+            assert_eq!(c.as_bytes()[i], b'-');
+        }
         assert!(c
             .chars()
             .all(|ch| ch == '-' || ch.is_ascii_digit() || ('A'..='F').contains(&ch)));
         assert_eq!(c, verification_code("studio", &[1; 32]));
         assert_ne!(c, verification_code("studio2", &[1; 32]));
-        // known vector: sha256("abc" || 32 zero bytes) prefix computed independently
+        // known vector: first 8 bytes of sha256("abc" || 32 zero bytes)
         let mut h = Sha256::new();
         h.update(b"abc");
         h.update([0u8; 32]);
         let d = h.finalize();
         assert_eq!(
             verification_code("abc", &[0; 32]),
-            format!("{:02X}{:02X}-{:02X}{:02X}", d[0], d[1], d[2], d[3])
+            format!(
+                "{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}",
+                d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+            )
         );
+    }
+
+    #[test]
+    fn code_normalisation() {
+        let c = verification_code("studio", &[1; 32]);
+        assert_eq!(normalize_code(&c).unwrap(), c);
+        assert_eq!(normalize_code(&c.to_lowercase()).unwrap(), c);
+        assert_eq!(normalize_code(&c.replace('-', "")).unwrap(), c);
+        assert_eq!(normalize_code(&format!("  {c}\n")).unwrap(), c);
+        for bad in [
+            "",
+            "ABCD-EF01",
+            "ABCD-EF01-2345-6789-0",
+            "GGGG-GGGG-GGGG-GGGG",
+            "ABCD-EF01-2345-678",
+        ] {
+            assert!(normalize_code(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

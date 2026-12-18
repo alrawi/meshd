@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use meshd::ca::{self, ApproveOpts, DEFAULT_DAYS, DEFAULT_DIR};
-use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, Cert};
+use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, verification_code, Cert};
 use meshd::{Error, Result};
 
 const DEFAULT_NODE_DIR: &str = "/etc/meshd";
@@ -59,6 +59,10 @@ enum Command {
         /// Certificate lifetime in days
         #[arg(long, default_value_t = DEFAULT_DAYS)]
         days: u64,
+        /// Verification code shown on the machine (XXXX-XXXX-XXXX-XXXX);
+        /// refuse to sign if the pending key's code differs
+        #[arg(long)]
+        code: Option<String>,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -182,6 +186,7 @@ fn run(cli: Cli) -> Result<()> {
             routes,
             exit,
             days,
+            code,
             dir,
         } => {
             let cert = ca::approve(
@@ -192,9 +197,14 @@ fn run(cli: Cli) -> Result<()> {
                     routes,
                     exit,
                     days,
+                    expect_code: code,
                 },
             )?;
             println!("Issued: {}", describe(&cert));
+            println!(
+                "Signed the key with verification code {}",
+                verification_code(&cert.name, &cert.pubkey)
+            );
             Ok(())
         }
         Command::Deny { name, dir } => {
