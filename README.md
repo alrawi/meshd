@@ -41,7 +41,7 @@ cargo check --target aarch64-apple-darwin
 ```sh
 meshd lighthouse init --dir ./state --network 10.77.0.0/24 --endpoint vps.example.com:4242
 meshd pending --dir ./state
-meshd approve studio --dir ./state --exit
+meshd approve studio --dir ./state --exit --code 1A2B-3C4D-5E6F-7A8B   # code shown on the machine
 meshd list --dir ./state
 meshd revoke studio --dir ./state
 ```
