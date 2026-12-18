@@ -20,7 +20,8 @@ Targets: macOS (arm64, x86_64) and Ubuntu Linux (x86_64, arm64). Language: Rust.
 - Email-link approval (deferred).
 - IPv6, in the overlay or the underlay.
 - Windows.
-- Automatic certificate renewal (re-run `join` and approve again).
+- Automatic certificate renewal (after a certificate expires, re-run `join` and
+  `approve` again; no `revoke` is needed, see Enrollment).
 - DNS management.
 
 ## Anti-goals
@@ -59,8 +60,13 @@ routes (u8 count, each [4] + prefix u8) | signature [64]
 
   Signature covers `"meshd-cert-v1" || all preceding bytes`. Integers big-endian.
 - Revocation list: `version u64 | count u32 | serials u64... | signature [64]`,
-  signature over `"meshd-crl-v1" || preceding bytes`. Nodes keep the highest
-  version they have seen and persist it.
+  signature over `"meshd-crl-v1" || preceding bytes`. Serials are strictly
+  ascending (no duplicates); decoders reject anything else. Nodes keep the
+  highest version they have seen and persist it.
+- Certificate constraints enforced on both encode and decode: name
+  `[a-z0-9-]{1,32}`, prefix <= 32, at most 32 routes, route prefix <= 32 with no
+  host bits set, and a public key that is not all zero. Encoders return an error
+  rather than clamp an oversized length.
 - A certificate is accepted only if: signature valid, now within validity,
   serial not revoked, and its pubkey equals the Noise remote static key.
 
@@ -71,19 +77,47 @@ routes (u8 count, each [4] + prefix u8) | signature [64]
 2. New machine: `sudo meshd join <join-string> --name studio` generates a key,
    then sends an unauthenticated request every 3 s:
    `0x10 | pubkey [32] | name (u8 len + bytes)`. It prints a verification code:
-   the first 4 bytes of SHA-256(name || pubkey) as `XXXX-XXXX`.
+   the first 8 bytes of SHA-256(name || pubkey) as `XXXX-XXXX-XXXX-XXXX`. The
+   request is cleartext, so an on-path attacker can see the real code and try to
+   grind a different key to the same one; 64 bits makes that infeasible where
+   32 would not be.
 3. Lighthouse stores `pending/<name>.req` (first request for a name wins; at
    most 64 pending; names are `[a-z0-9-]{1,32}`) and answers `0x11` (pending),
    `0x12 | cert` (issued, pubkey matches) or `0x13` (name taken by another key).
 4. VPS: `meshd pending` lists name, source address and verification code.
-   `meshd approve <name> [--ip A] [--routes CIDR,...] [--exit] [--days N]`
+   `meshd approve <name> [--code C] [--ip A] [--routes CIDR,...] [--exit] [--days N]`
    signs and writes `issued/<name>.cert`. `meshd deny <name>` discards.
+   `--code` is the code shown on the machine (case-insensitive, dashes
+   optional); `approve` refuses if the pending key's code differs, which closes
+   the window where a request is denied and re-filed with another key between
+   `pending` and `approve`. `approve` always prints the code of the key it
+   signed so it can be compared afterwards.
    Default IP: lowest free host address (`.1` is the lighthouse). Default 730 days.
+   An address is "free" only if no unexpired certificate, issued *or revoked*,
+   holds it: a peer that has not yet received the newest CRL still accepts a
+   revoked certificate until it expires, so its address is not reused before
+   then (an explicit `--ip` is held to the same rule).
 5. The node verifies the certificate against the CA key from the join string and
    writes `node.key`, `node.cert`, `config.toml`.
 
-`meshd revoke <name>` appends the serial to the signed revocation list; the
-lighthouse reloads it, drops that node, and distributes the list.
+`meshd revoke <name>` publishes a new signed revocation list holding the old
+list's serials, every serial in `revoked/`, and the new one; the lighthouse
+reloads it, drops that node, and distributes the list. The list's version is
+above the old list's, above a floor kept in `crl.version`, and above the number
+of revocations on record, so losing or rolling back `crl` can neither un-revoke
+a serial nor make a version number repeat.
+
+An issued certificate past its `not_after` counts as absent: `join` with a new
+key gets "pending" rather than "name taken", and `approve` accepts it. On
+approval the expired certificate moves to `expired/<name>.<serial>.cert`; it is
+not added to the revocation list because it can no longer validate. Serials are
+never reused: the next one exceeds every serial in `issued/`, `revoked/`,
+`expired/`, the lighthouse certificate and the CRL.
+
+All CA mutations (`init`, enrollment writes, `deny`, `approve`, `revoke`) hold an
+exclusive lock on `ca.lock` in the state directory, so concurrent commands
+cannot issue the same serial or address or overwrite each other's CRL. Files and
+their parent directories are fsynced after every write or rename.
 
 ## Wire protocol (UDP)
 
@@ -98,6 +132,11 @@ First byte is the packet type.
 ```
 
 - Handshake: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"meshd-v1"`.
+- The session API takes a required trust anchor (CA key, current CRL, time) and
+  verifies the peer's certificate itself: static-key binding, then CA signature,
+  validity and revocation, then the caller's own check. There is no way to obtain
+  a `Session` without CA verification. A failed handshake step consumes the
+  handshake object; start over with a new one.
 - Initiator checks the responder is who it expected (lighthouse kind, or the
   expected mesh IP) before sending HS3.
 - Transport: stateless mode with the explicit counter as nonce and a 128-packet
@@ -164,8 +203,9 @@ meshd join | up | status                                                 (nodes)
 ```
 
 - VPS state dir (default `/var/lib/meshd`): `ca.key` (0600), `ca.pub`,
-  `lighthouse.key`, `lighthouse.cert`, `mesh.toml`, `pending/`, `issued/`,
-  `revoked/`, `crl`.
+  `lighthouse.key` (0600), `lighthouse.cert`, `mesh.toml`, `pending/`, `issued/`,
+  `revoked/`, `expired/`, `crl`, `crl.version`, `ca.lock`. Loading `ca.key` or
+  `lighthouse.key` fails if the file has any group or other permission bit set.
 - Node dir (default `/etc/meshd`): `node.key` (0600), `node.cert`, `config.toml`, `crl`.
 - `meshd status` prints a status file the daemon rewrites every few seconds:
   each peer, direct or relayed, last seen, routes in use.
@@ -188,3 +228,15 @@ meshd join | up | status                                                 (nodes)
 - Linux end-to-end where the environment allows: network namespaces and real TUN.
 - macOS: `cargo check --target aarch64-apple-darwin` in CI plus a macOS CI build;
   first real-hardware run is the owner's.
+
+## Open questions
+
+- **File ownership and the unprivileged lighthouse daemon.** The daemon is meant
+  to run without access to `ca.key`, but today `init` creates every file owned by
+  whoever ran it (normally root), with `lighthouse.key` at 0600 and `pending/`,
+  `ca.lock` and the rest using the default umask. An unprivileged daemon could
+  therefore neither read its own key nor write `pending/` or take `ca.lock`.
+  Only the permission check on key files is done so far. The ownership model
+  (for example `ca.key` root:root 0600 with `lighthouse.key`, `pending/` and the
+  lock under a `meshd` group, or a separate directory for the CA) is deferred to
+  the daemon change, where it can be settled together with the service units.

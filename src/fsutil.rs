@@ -1,0 +1,181 @@
+//! Atomic file helpers. Files are always created with their final mode, so a
+//! private key is never readable by others, not even briefly.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+/// Mode for private key material.
+pub const MODE_PRIVATE: u32 = 0o600;
+/// Mode for ordinary state files.
+pub const MODE_PUBLIC: u32 = 0o644;
+
+fn write_temp(path: &Path, data: &[u8], mode: u32) -> io::Result<PathBuf> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for _ in 0..16 {
+        let tmp = dir.join(format!(".{fname}.tmp{:016x}", rand::random::<u64>()));
+        let mut f = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let res = f.write_all(data).and_then(|_| f.sync_all());
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return Ok(tmp);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a temporary file",
+    ))
+}
+
+/// fsync a directory so that renames, links and unlinks inside it survive a
+/// power loss.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => sync_dir(d),
+        _ => sync_dir(Path::new(".")),
+    }
+}
+
+/// Rename `from` to `to` and make the change durable in both directories.
+pub fn rename_durable(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
+    sync_parent(to)?;
+    if from.parent() != to.parent() {
+        sync_parent(from)?;
+    }
+    Ok(())
+}
+
+/// Remove a file and make the removal durable. A missing file is an error,
+/// as with `fs::remove_file`.
+pub fn remove_durable(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)?;
+    sync_parent(path)
+}
+
+/// Write `data` to `path` atomically (temp file + rename + directory fsync),
+/// replacing any existing file.
+pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    let tmp = write_temp(path, data, mode)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    sync_parent(path)
+}
+
+/// Atomically create `path` with `data`; fails with `AlreadyExists` if the
+/// file is already there (first writer wins, even across processes).
+pub fn write_new(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    let tmp = write_temp(path, data, mode)?;
+    let res = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    res?;
+    sync_parent(path)
+}
+
+/// An exclusive advisory lock on a file, released when dropped (or when the
+/// process exits, however it exits). Each `lock_exclusive` call opens its own
+/// file description, so it also excludes other threads in this process.
+#[derive(Debug)]
+pub struct FileLock {
+    _file: File,
+}
+
+/// Create (if needed) and exclusively lock `path`, blocking until the lock is
+/// free.
+pub fn lock_exclusive(path: &Path) -> io::Result<FileLock> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(MODE_PRIVATE)
+        .open(path)?;
+    file.lock()?;
+    Ok(FileLock { _file: file })
+}
+
+/// Create a directory (and parents) if missing.
+pub fn ensure_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("meshd-fs-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn atomic_and_exclusive_writes() {
+        let d = tmp();
+        let f = d.join("a");
+        atomic_write(&f, b"one", MODE_PRIVATE).unwrap();
+        atomic_write(&f, b"two", MODE_PRIVATE).unwrap();
+        assert_eq!(fs::read(&f).unwrap(), b"two");
+        assert_eq!(
+            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let g = d.join("b");
+        write_new(&g, b"first", MODE_PUBLIC).unwrap();
+        let err = write_new(&g, b"second", MODE_PUBLIC).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&g).unwrap(), b"first");
+        let h = d.join("c");
+        rename_durable(&g, &h).unwrap();
+        assert!(!g.exists() && h.is_file());
+        remove_durable(&h).unwrap();
+        assert!(remove_durable(&h).is_err());
+        // no temp files left behind
+        let names: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(sync_dir(&d).is_ok());
+    }
+
+    #[test]
+    fn lock_excludes_until_dropped() {
+        let d = tmp();
+        let path = d.join("x.lock");
+        let first = lock_exclusive(&path).unwrap();
+        let p2 = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let _second = lock_exclusive(&p2).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
+        drop(first);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        t.join().unwrap();
+    }
+}

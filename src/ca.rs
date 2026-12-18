@@ -1,0 +1,1691 @@
+//! File-backed certificate authority living on the lighthouse host.
+//!
+//! Layout of the state directory:
+//!
+//! ```text
+//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.toml  crl  crl.version  ca.lock
+//! pending/<name>.req   issued/<name>.cert
+//! revoked/<name>.<serial>.cert   expired/<name>.<serial>.cert
+//! ```
+//!
+//! Every function takes the state directory explicitly. All writes are
+//! atomic and fsynced (file and parent directory); private keys are created
+//! with mode 0600 from the start.
+//!
+//! # Concurrency
+//!
+//! Every operation that mutates CA state (`init`, `write_pending`, `deny`,
+//! `approve`, `revoke`) holds an exclusive lock on `<dir>/ca.lock` for its
+//! whole duration, so concurrent processes or threads cannot hand out the
+//! same serial or IP, or lose each other's revocations. Read-only functions
+//! take no lock.
+//!
+//! # Serials, expiry and revocation
+//!
+//! A serial is never reused: the next one is above every serial found in
+//! `issued/`, `revoked/`, `expired/`, the lighthouse certificate and the CRL.
+//! A certificate past `not_after` counts as absent for enrollment and
+//! `approve`; re-approving moves it to `expired/` (it is *not* put on the
+//! CRL; it cannot validate anyway). Revoking unions the old CRL with every
+//! serial in `revoked/`, and the CRL version never goes backwards because a
+//! floor is kept in `crl.version`.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+
+use crate::cert::{
+    check_pubkey, format_cidr, format_date, net_contains, nets_overlap, normalize_code, now_unix,
+    parse_cidr, validate_name, verification_code, Cert, Crl, Kind, CERT_VERSION, MAX_ROUTES,
+};
+use crate::error::{Error, Result};
+use crate::fsutil::{
+    atomic_write, ensure_dir, lock_exclusive, remove_durable, rename_durable, sync_dir, write_new,
+    FileLock, MODE_PRIVATE, MODE_PUBLIC,
+};
+use crate::session::generate_static_keypair;
+
+pub const DEFAULT_DIR: &str = "/var/lib/meshd";
+pub const MAX_PENDING: usize = 64;
+pub const DEFAULT_DAYS: u64 = 730;
+pub const MAX_DAYS: u64 = 3650;
+/// Reserved certificate name of the lighthouse itself.
+pub const LIGHTHOUSE_NAME: &str = "lighthouse";
+/// `not_before` is set this far in the past to tolerate clock skew.
+const BACKDATE_SECS: u64 = 300;
+const SECS_PER_DAY: u64 = 86_400;
+
+fn p(dir: &Path, name: &str) -> PathBuf {
+    dir.join(name)
+}
+
+fn req_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join("pending").join(format!("{name}.req"))
+}
+
+fn issued_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join("issued").join(format!("{name}.cert"))
+}
+
+fn is_exists(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::AlreadyExists
+}
+
+fn is_missing(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound
+}
+
+// ---------- mesh.toml and join strings ----------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshConfig {
+    pub network: String,
+    pub endpoint: String,
+}
+
+impl MeshConfig {
+    pub fn net(&self) -> Result<(Ipv4Addr, u8)> {
+        parse_cidr(&self.network)
+    }
+}
+
+pub fn load_mesh(dir: &Path) -> Result<MeshConfig> {
+    let s = fs::read_to_string(p(dir, "mesh.toml"))?;
+    toml::from_str(&s).map_err(|e| Error::state(format!("bad mesh.toml: {e}")))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinInfo {
+    pub endpoint: String,
+    pub ca_pub: [u8; 32],
+}
+
+fn validate_endpoint(ep: &str) -> Result<()> {
+    let (host, port) = ep
+        .rsplit_once(':')
+        .ok_or_else(|| Error::invalid("endpoint must look like host:port"))?;
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !host_ok {
+        return Err(Error::invalid("endpoint host has invalid characters"));
+    }
+    match port.parse::<u16>() {
+        Ok(n) if n != 0 => Ok(()),
+        _ => Err(Error::invalid("endpoint port must be 1-65535")),
+    }
+}
+
+pub fn make_join_string(endpoint: &str, ca_pub: &[u8; 32]) -> String {
+    format!("meshd://{endpoint}/{}", URL_SAFE_NO_PAD.encode(ca_pub))
+}
+
+/// Parse `meshd://host:port/<base64url CA public key>`.
+pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
+    let rest = s
+        .strip_prefix("meshd://")
+        .ok_or_else(|| Error::invalid("join string must start with meshd://"))?;
+    let (endpoint, key) = rest
+        .split_once('/')
+        .ok_or_else(|| Error::invalid("join string is missing the CA key"))?;
+    validate_endpoint(endpoint)?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(key)
+        .map_err(|_| Error::invalid("CA key in join string is not valid base64url"))?;
+    let ca_pub: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| Error::invalid("CA key in join string has the wrong length"))?;
+    Ok(JoinInfo {
+        endpoint: endpoint.to_owned(),
+        ca_pub,
+    })
+}
+
+// ---------- errors that name their file ----------
+
+fn io_ctx(path: &Path, e: io::Error) -> Error {
+    Error::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Prefix an error with the file that caused it. I/O errors keep their kind.
+fn file_ctx(path: &Path, e: Error) -> Error {
+    match e {
+        Error::Io(e) => io_ctx(path, e),
+        Error::State(m) => Error::State(format!("{}: {m}", path.display())),
+        other => Error::State(format!("{}: {other}", path.display())),
+    }
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(|e| io_ctx(path, e))
+}
+
+// ---------- locking ----------
+
+/// Exclusive lock on `<dir>/ca.lock`, held until the guard is dropped.
+fn lock_ca(dir: &Path) -> Result<FileLock> {
+    let path = p(dir, "ca.lock");
+    lock_exclusive(&path).map_err(|e| io_ctx(&path, e))
+}
+
+// ---------- key files ----------
+
+fn parse_key32(text: &str) -> Result<[u8; 32]> {
+    let raw = STANDARD
+        .decode(text.trim())
+        .map_err(|_| Error::state("not valid base64"))?;
+    raw.try_into()
+        .map_err(|_| Error::state("has the wrong length"))
+}
+
+fn read_key32(path: &Path) -> Result<[u8; 32]> {
+    let s = fs::read_to_string(path).map_err(|e| io_ctx(path, e))?;
+    parse_key32(&s).map_err(|e| file_ctx(path, e))
+}
+
+/// Read a private key file, refusing it if group or others have any access.
+/// The mode is taken from the opened file, so it cannot change between the
+/// check and the read.
+fn read_private_key32(path: &Path) -> Result<[u8; 32]> {
+    let mut f = File::open(path).map_err(|e| io_ctx(path, e))?;
+    let meta = f.metadata().map_err(|e| io_ctx(path, e))?;
+    if !meta.is_file() {
+        return Err(Error::state(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(Error::state(format!(
+            "{} has mode {mode:04o}, but it holds a private key and must not be \
+             accessible to group or others (try: chmod 600 {})",
+            path.display(),
+            path.display()
+        )));
+    }
+    let mut s = String::new();
+    f.read_to_string(&mut s).map_err(|e| io_ctx(path, e))?;
+    parse_key32(&s).map_err(|e| file_ctx(path, e))
+}
+
+fn key_text(key: &[u8; 32]) -> Vec<u8> {
+    format!("{}\n", STANDARD.encode(key)).into_bytes()
+}
+
+/// Load the CA signing key (only `approve` and `revoke` need this). Refuses a
+/// key file that group or others can access.
+pub fn load_ca_key(dir: &Path) -> Result<SigningKey> {
+    Ok(SigningKey::from_bytes(&read_private_key32(&p(
+        dir, "ca.key",
+    ))?))
+}
+
+/// Load the lighthouse's X25519 private key. Refuses a key file that group or
+/// others can access.
+pub fn load_lighthouse_key(dir: &Path) -> Result<[u8; 32]> {
+    read_private_key32(&p(dir, "lighthouse.key"))
+}
+
+pub fn load_ca_pub(dir: &Path) -> Result<[u8; 32]> {
+    read_key32(&p(dir, "ca.pub"))
+}
+
+pub fn load_lighthouse_cert(dir: &Path) -> Result<Cert> {
+    let path = p(dir, "lighthouse.cert");
+    Cert::decode(&read_file(&path)?).map_err(|e| file_ctx(&path, e))
+}
+
+// ---------- init ----------
+
+/// Create a new CA in `dir`. Returns the join string. Refuses to touch an
+/// existing CA.
+///
+/// Everything is first built in a private staging directory inside `dir` and
+/// moved into place, with `ca.key` last: it is the commit point. A failure at
+/// any earlier step cleans up after itself, so `init` can simply be re-run.
+pub fn init(dir: &Path, network_cidr: &str, endpoint: &str) -> Result<String> {
+    let (net, prefix) = parse_cidr(network_cidr)?;
+    if !(8..=30).contains(&prefix) {
+        return Err(Error::invalid("network prefix must be between /8 and /30"));
+    }
+    validate_endpoint(endpoint)?;
+
+    ensure_dir(dir)?;
+    let _lock = lock_ca(dir)?;
+    if fs::symlink_metadata(p(dir, "ca.key")).is_ok() {
+        return Err(Error::state(format!(
+            "a CA already exists in {}; refusing to overwrite",
+            dir.display()
+        )));
+    }
+    let stage = dir.join(format!(".init-{:016x}", rand::random::<u64>()));
+    fs::DirBuilder::new().mode(0o700).create(&stage)?;
+    let mut moved: Vec<PathBuf> = Vec::new();
+    let res = init_staged(dir, &stage, &mut moved, net, prefix, endpoint);
+    if res.is_err() {
+        for path in moved.iter().rev() {
+            let _ = if path.is_dir() {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            };
+        }
+    }
+    let _ = fs::remove_dir_all(&stage);
+    let join = res?;
+    sync_dir(dir)?;
+    Ok(join)
+}
+
+fn init_staged(
+    dir: &Path,
+    stage: &Path,
+    moved: &mut Vec<PathBuf>,
+    net: Ipv4Addr,
+    prefix: u8,
+    endpoint: &str,
+) -> Result<String> {
+    let lh_ip = Ipv4Addr::from(u32::from(net) + 1);
+    let seed = SigningKey::generate(&mut OsRng);
+    let ca_pub = seed.verifying_key().to_bytes();
+    atomic_write(
+        &stage.join("ca.key"),
+        &key_text(&seed.to_bytes()),
+        MODE_PRIVATE,
+    )?;
+    atomic_write(&stage.join("ca.pub"), &key_text(&ca_pub), MODE_PUBLIC)?;
+
+    let kp = generate_static_keypair()?;
+    atomic_write(
+        &stage.join("lighthouse.key"),
+        &key_text(&kp.private),
+        MODE_PRIVATE,
+    )?;
+    let now = now_unix();
+    let mut cert = Cert {
+        version: CERT_VERSION,
+        kind: Kind::Lighthouse,
+        serial: 1,
+        name: LIGHTHOUSE_NAME.into(),
+        ip: lh_ip,
+        prefix,
+        pubkey: kp.public,
+        exit: false,
+        not_before: now.saturating_sub(BACKDATE_SECS),
+        not_after: now.saturating_add(MAX_DAYS * SECS_PER_DAY),
+        routes: vec![],
+        signature: [0; 64],
+    };
+    cert.sign(&seed)?;
+    atomic_write(&stage.join("lighthouse.cert"), &cert.encode()?, MODE_PUBLIC)?;
+
+    let cfg = MeshConfig {
+        network: format_cidr(net, prefix),
+        endpoint: endpoint.to_owned(),
+    };
+    let text = toml::to_string(&cfg).map_err(|e| Error::state(e.to_string()))?;
+    atomic_write(&stage.join("mesh.toml"), text.as_bytes(), MODE_PUBLIC)?;
+    for sub in ["pending", "issued", "revoked", "expired"] {
+        ensure_dir(&stage.join(sub))?;
+    }
+
+    for name in [
+        "ca.pub",
+        "lighthouse.key",
+        "lighthouse.cert",
+        "mesh.toml",
+        "pending",
+        "issued",
+        "revoked",
+        "expired",
+    ] {
+        let to = p(dir, name);
+        fs::rename(stage.join(name), &to).map_err(|e| io_ctx(&to, e))?;
+        moved.push(to);
+    }
+    sync_dir(dir)?;
+    // Commit point: a hard link cannot replace an existing ca.key.
+    let to = p(dir, "ca.key");
+    match fs::hard_link(stage.join("ca.key"), &to) {
+        Ok(()) => {}
+        Err(e) if is_exists(&e) => {
+            return Err(Error::state(format!(
+                "a CA already exists in {}; refusing to overwrite",
+                dir.display()
+            )))
+        }
+        Err(e) => return Err(io_ctx(&to, e)),
+    }
+    Ok(make_join_string(endpoint, &ca_pub))
+}
+
+// ---------- pending requests ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRequest {
+    pub name: String,
+    pub pubkey: [u8; 32],
+    pub source: String,
+    pub requested_at: u64,
+}
+
+impl PendingRequest {
+    pub fn code(&self) -> String {
+        verification_code(&self.name, &self.pubkey)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingFile {
+    pubkey: String,
+    source: String,
+    requested_at: u64,
+}
+
+fn read_pending(dir: &Path, name: &str) -> Result<Option<PendingRequest>> {
+    let path = req_path(dir, name);
+    let s = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if is_missing(&e) => return Ok(None),
+        Err(e) => return Err(io_ctx(&path, e)),
+    };
+    let f: PendingFile = toml::from_str(&s)
+        .map_err(|e| Error::state(format!("{}: bad pending file: {e}", path.display())))?;
+    let pubkey = STANDARD
+        .decode(&f.pubkey)
+        .ok()
+        .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+        .ok_or_else(|| Error::state(format!("{}: bad key in pending file", path.display())))?;
+    Ok(Some(PendingRequest {
+        name: name.to_owned(),
+        pubkey,
+        source: f.source,
+        requested_at: f.requested_at,
+    }))
+}
+
+/// Outcome of an enrollment request, mirroring wire answers 0x11/0x12/0x13.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnrollStatus {
+    Pending,
+    Issued(Cert),
+    NameTaken,
+}
+
+fn check_enroll_name(name: &str) -> Result<()> {
+    validate_name(name)?;
+    if name == LIGHTHOUSE_NAME {
+        return Err(Error::invalid("the name \"lighthouse\" is reserved"));
+    }
+    Ok(())
+}
+
+fn pending_names(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let rd = match fs::read_dir(dir.join("pending")) {
+        Ok(rd) => rd,
+        Err(e) if is_missing(&e) => return Ok(names),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in rd {
+        let fname = entry?.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = fname.strip_suffix(".req") {
+            if validate_name(stem).is_ok() {
+                names.push(stem.to_owned());
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Record an enrollment request. The first request for a name wins; later
+/// requests with the same key are idempotent, with another key `NameTaken`.
+/// An issued certificate that has expired counts as absent.
+pub fn write_pending(
+    dir: &Path,
+    name: &str,
+    pubkey: &[u8; 32],
+    source: SocketAddr,
+) -> Result<EnrollStatus> {
+    write_pending_at(dir, name, pubkey, source, now_unix())
+}
+
+/// Like [`write_pending`] with an explicit clock (used by tests).
+pub fn write_pending_at(
+    dir: &Path,
+    name: &str,
+    pubkey: &[u8; 32],
+    source: SocketAddr,
+    now: u64,
+) -> Result<EnrollStatus> {
+    check_enroll_name(name)?;
+    check_pubkey(pubkey)?;
+    let _lock = lock_ca(dir)?;
+    for _ in 0..2 {
+        if let Some(cert) = lookup_issued(dir, name)?.filter(|c| c.not_after >= now) {
+            return Ok(if &cert.pubkey == pubkey {
+                EnrollStatus::Issued(cert)
+            } else {
+                EnrollStatus::NameTaken
+            });
+        }
+        if let Some(existing) = read_pending(dir, name)? {
+            return Ok(if &existing.pubkey == pubkey {
+                EnrollStatus::Pending
+            } else {
+                EnrollStatus::NameTaken
+            });
+        }
+        if pending_names(dir)?.len() >= MAX_PENDING {
+            return Err(Error::state("too many pending requests"));
+        }
+        let f = PendingFile {
+            pubkey: STANDARD.encode(pubkey),
+            source: source.to_string(),
+            requested_at: now,
+        };
+        let text = toml::to_string(&f).map_err(|e| Error::state(e.to_string()))?;
+        ensure_dir(&dir.join("pending"))?;
+        match write_new(&req_path(dir, name), text.as_bytes(), MODE_PUBLIC) {
+            Ok(()) => return Ok(EnrollStatus::Pending),
+            // lost a race with a writer that does not take the lock: re-evaluate
+            Err(e) if is_exists(&e) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::state("could not record request"))
+}
+
+/// Pending requests, oldest first.
+pub fn list_pending(dir: &Path) -> Result<Vec<PendingRequest>> {
+    let mut v = Vec::new();
+    for name in pending_names(dir)? {
+        if let Some(r) = read_pending(dir, &name)? {
+            v.push(r);
+        }
+    }
+    v.sort_by(|a, b| (a.requested_at, &a.name).cmp(&(b.requested_at, &b.name)));
+    Ok(v)
+}
+
+pub fn deny(dir: &Path, name: &str) -> Result<()> {
+    validate_name(name)?;
+    let _lock = lock_ca(dir)?;
+    match remove_durable(&req_path(dir, name)) {
+        Ok(()) => Ok(()),
+        Err(e) if is_missing(&e) => Err(Error::state(format!("no pending request for {name:?}"))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---------- issued / revoked / expired ----------
+
+/// Read every `*.cert` in `path`. A file that does not decode is an error
+/// that names it.
+fn read_certs(path: &Path) -> Result<Vec<Cert>> {
+    let mut v = Vec::new();
+    let rd = match fs::read_dir(path) {
+        Ok(rd) => rd,
+        Err(e) if is_missing(&e) => return Ok(v),
+        Err(e) => return Err(io_ctx(path, e)),
+    };
+    for entry in rd {
+        let entry = entry.map_err(|e| io_ctx(path, e))?;
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') || !fname.ends_with(".cert") {
+            continue;
+        }
+        let file = entry.path();
+        let cert = Cert::decode(&read_file(&file)?).map_err(|e| file_ctx(&file, e))?;
+        v.push(cert);
+    }
+    v.sort_by(|a, b| (&a.name, a.serial).cmp(&(&b.name, b.serial)));
+    Ok(v)
+}
+
+pub fn list_issued(dir: &Path) -> Result<Vec<Cert>> {
+    read_certs(&dir.join("issued"))
+}
+
+pub fn list_revoked(dir: &Path) -> Result<Vec<Cert>> {
+    read_certs(&dir.join("revoked"))
+}
+
+/// Certificates that were replaced after they expired.
+pub fn list_expired(dir: &Path) -> Result<Vec<Cert>> {
+    read_certs(&dir.join("expired"))
+}
+
+/// The certificate in `issued/` for `name`, whether or not it has expired.
+pub fn lookup_issued(dir: &Path, name: &str) -> Result<Option<Cert>> {
+    validate_name(name)?;
+    let path = issued_path(dir, name);
+    match fs::read(&path) {
+        Ok(b) => Ok(Some(Cert::decode(&b).map_err(|e| file_ctx(&path, e))?)),
+        Err(e) if is_missing(&e) => Ok(None),
+        Err(e) => Err(io_ctx(&path, e)),
+    }
+}
+
+/// The current revocation list, verified against `ca.pub`; `None` if no
+/// certificate has ever been revoked.
+pub fn load_crl(dir: &Path) -> Result<Option<Crl>> {
+    let path = p(dir, "crl");
+    let b = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if is_missing(&e) => return Ok(None),
+        Err(e) => return Err(io_ctx(&path, e)),
+    };
+    let crl = Crl::decode(&b).map_err(|e| file_ctx(&path, e))?;
+    crl.verify(&load_ca_pub(dir)?)
+        .map_err(|e| file_ctx(&path, e))?;
+    Ok(Some(crl))
+}
+
+/// The highest CRL version ever published, kept apart from the CRL itself so
+/// that losing or rolling back `crl` cannot make a version number repeat.
+fn read_crl_floor(dir: &Path) -> Result<u64> {
+    let path = p(dir, "crl.version");
+    match fs::read_to_string(&path) {
+        Ok(s) => s
+            .trim()
+            .parse()
+            .map_err(|_| Error::state(format!("{}: not a version number", path.display()))),
+        Err(e) if is_missing(&e) => Ok(0),
+        Err(e) => Err(io_ctx(&path, e)),
+    }
+}
+
+fn next_serial(dir: &Path) -> Result<u64> {
+    let mut max = load_lighthouse_cert(dir)?.serial;
+    for c in list_issued(dir)?
+        .iter()
+        .chain(list_revoked(dir)?.iter())
+        .chain(list_expired(dir)?.iter())
+    {
+        max = max.max(c.serial);
+    }
+    if let Some(crl) = load_crl(dir)? {
+        max = max.max(crl.serials.iter().copied().max().unwrap_or(0));
+    }
+    max.checked_add(1)
+        .ok_or_else(|| Error::state("certificate serial space exhausted"))
+}
+
+// ---------- approve ----------
+
+#[derive(Clone, Debug)]
+pub struct ApproveOpts {
+    pub ip: Option<Ipv4Addr>,
+    pub routes: Vec<(Ipv4Addr, u8)>,
+    pub exit: bool,
+    pub days: u64,
+    /// If set, refuse unless the pending request's key has this verification
+    /// code (case-insensitive, dashes optional).
+    pub expect_code: Option<String>,
+}
+
+impl Default for ApproveOpts {
+    fn default() -> Self {
+        ApproveOpts {
+            ip: None,
+            routes: vec![],
+            exit: false,
+            days: DEFAULT_DAYS,
+            expect_code: None,
+        }
+    }
+}
+
+/// Mesh IPs that may not be handed out, with the reason. An address stays
+/// reserved for a revoked certificate until that certificate expires: a peer
+/// that has not seen the newest CRL would still accept it.
+fn ips_in_use(dir: &Path, now: u64) -> Result<HashMap<Ipv4Addr, String>> {
+    let mut used = HashMap::new();
+    for c in list_issued(dir)?.into_iter().filter(|c| c.not_after >= now) {
+        used.insert(c.ip, format!("already issued to {:?}", c.name));
+    }
+    for c in list_revoked(dir)?
+        .into_iter()
+        .filter(|c| c.not_after >= now)
+    {
+        used.entry(c.ip).or_insert_with(|| {
+            format!(
+                "held by {:?}, whose revoked certificate stays valid until {}",
+                c.name,
+                format_date(c.not_after)
+            )
+        });
+    }
+    Ok(used)
+}
+
+fn check_ip(
+    ip: Ipv4Addr,
+    net: Ipv4Addr,
+    prefix: u8,
+    lh: Ipv4Addr,
+    used: &HashMap<Ipv4Addr, String>,
+) -> Result<()> {
+    if !net_contains(net, prefix, ip) {
+        return Err(Error::invalid(format!(
+            "{ip} is outside the mesh network {}",
+            format_cidr(net, prefix)
+        )));
+    }
+    let base = u32::from(net);
+    let bcast = base | !(u32::MAX << (32 - u32::from(prefix)));
+    if u32::from(ip) == base || u32::from(ip) == bcast {
+        return Err(Error::invalid(format!(
+            "{ip} is the network or broadcast address"
+        )));
+    }
+    if ip == lh {
+        return Err(Error::invalid(format!("{ip} belongs to the lighthouse")));
+    }
+    if let Some(why) = used.get(&ip) {
+        return Err(Error::state(format!("{ip} is {why}")));
+    }
+    Ok(())
+}
+
+fn allocate_ip(
+    net: Ipv4Addr,
+    prefix: u8,
+    lh: Ipv4Addr,
+    used: &HashMap<Ipv4Addr, String>,
+) -> Result<Ipv4Addr> {
+    let base = u32::from(net);
+    let bcast = base | !(u32::MAX << (32 - u32::from(prefix)));
+    (base + 1..bcast)
+        .map(Ipv4Addr::from)
+        .find(|ip| *ip != lh && !used.contains_key(ip))
+        .ok_or_else(|| Error::state("no free addresses left in the mesh network"))
+}
+
+/// Approve a pending request and issue its certificate.
+pub fn approve(dir: &Path, name: &str, opts: ApproveOpts) -> Result<Cert> {
+    approve_at(dir, name, opts, now_unix())
+}
+
+/// Like [`approve`] with an explicit clock (used by tests).
+pub fn approve_at(dir: &Path, name: &str, opts: ApproveOpts, now: u64) -> Result<Cert> {
+    check_enroll_name(name)?;
+    if opts.days == 0 || opts.days > MAX_DAYS {
+        return Err(Error::invalid(format!(
+            "days must be between 1 and {MAX_DAYS}"
+        )));
+    }
+    if opts.routes.len() > MAX_ROUTES {
+        return Err(Error::invalid(format!("at most {MAX_ROUTES} routes")));
+    }
+    let expect_code = opts
+        .expect_code
+        .as_deref()
+        .map(normalize_code)
+        .transpose()?;
+
+    let _lock = lock_ca(dir)?;
+    let cfg = load_mesh(dir)?;
+    let (net, prefix) = cfg.net()?;
+    if !(8..=30).contains(&prefix) {
+        return Err(Error::state("mesh.toml has an unsupported network prefix"));
+    }
+    for &(rip, rp) in &opts.routes {
+        if parse_cidr(&format_cidr(rip, rp)).is_err() {
+            return Err(Error::invalid(format!(
+                "bad route {}",
+                format_cidr(rip, rp)
+            )));
+        }
+        if nets_overlap(rip, rp, net, prefix) {
+            return Err(Error::invalid(format!(
+                "route {} overlaps the mesh network {}",
+                format_cidr(rip, rp),
+                format_cidr(net, prefix)
+            )));
+        }
+    }
+    let req = read_pending(dir, name)?
+        .ok_or_else(|| Error::state(format!("no pending request for {name:?}")))?;
+    if let Some(want) = expect_code {
+        if want != req.code() {
+            return Err(Error::state(format!(
+                "verification code does not match the pending request for {name:?}; \
+                 its key may have been replaced (check `meshd pending` and the code \
+                 shown on the machine)"
+            )));
+        }
+    }
+    let stale = match lookup_issued(dir, name)? {
+        Some(c) if c.not_after >= now => {
+            return Err(Error::state(format!(
+                "a certificate for {name:?} is already issued; revoke it first"
+            )))
+        }
+        other => other,
+    };
+    let lh = load_lighthouse_cert(dir)?;
+    let used = ips_in_use(dir, now)?;
+    let ip = match opts.ip {
+        Some(ip) => {
+            check_ip(ip, net, prefix, lh.ip, &used)?;
+            ip
+        }
+        None => allocate_ip(net, prefix, lh.ip, &used)?,
+    };
+    let serial = next_serial(dir)?;
+    let key = load_ca_key(dir)?;
+    let mut cert = Cert {
+        version: CERT_VERSION,
+        kind: Kind::Node,
+        serial,
+        name: name.to_owned(),
+        ip,
+        prefix,
+        pubkey: req.pubkey,
+        exit: opts.exit,
+        not_before: now.saturating_sub(BACKDATE_SECS),
+        not_after: now.saturating_add(opts.days * SECS_PER_DAY),
+        routes: opts.routes,
+        signature: [0; 64],
+    };
+    cert.sign(&key)?;
+    let encoded = cert.encode()?;
+    if let Some(old) = stale {
+        // Archive, don't revoke: it cannot validate any more. Its serial is
+        // still found by `next_serial`, so it is never reused.
+        ensure_dir(&dir.join("expired"))?;
+        let dest = dir
+            .join("expired")
+            .join(format!("{name}.{}.cert", old.serial));
+        rename_durable(&issued_path(dir, name), &dest).map_err(|e| io_ctx(&dest, e))?;
+    }
+    match write_new(&issued_path(dir, name), &encoded, MODE_PUBLIC) {
+        Ok(()) => {}
+        Err(e) if is_exists(&e) => {
+            return Err(Error::state(format!(
+                "a certificate for {name:?} is already issued"
+            )))
+        }
+        Err(e) => return Err(e.into()),
+    }
+    match remove_durable(&req_path(dir, name)) {
+        Ok(()) => {}
+        Err(e) if is_missing(&e) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(cert)
+}
+
+// ---------- revoke ----------
+
+/// Revoke the certificate issued to `name` and publish a new signed CRL.
+///
+/// The new list is the union of the current CRL, every serial in `revoked/`
+/// and this certificate, so a lost or rolled-back `crl` cannot un-revoke
+/// anything. Its version is above the current CRL's, the floor in
+/// `crl.version`, and the number of revocations on record.
+pub fn revoke(dir: &Path, name: &str) -> Result<Crl> {
+    validate_name(name)?;
+    let _lock = lock_ca(dir)?;
+    let cert = lookup_issued(dir, name)?
+        .ok_or_else(|| Error::state(format!("no issued certificate for {name:?}")))?;
+    let key = load_ca_key(dir)?;
+    let existing = load_crl(dir)?;
+    let floor = read_crl_floor(dir)?;
+
+    let mut serials = existing
+        .as_ref()
+        .map(|c| c.serials.clone())
+        .unwrap_or_default();
+    serials.extend(list_revoked(dir)?.iter().map(|c| c.serial));
+    serials.push(cert.serial);
+    let mut crl = Crl::new(0, serials);
+
+    match existing {
+        // Already published (we crashed before moving the certificate).
+        Some(e) if e.serials == crl.serials => crl = e,
+        existing => {
+            let revocations = u64::try_from(crl.serials.len()).unwrap_or(u64::MAX);
+            let base = existing
+                .map_or(0, |e| e.version)
+                .max(floor)
+                .max(revocations.saturating_sub(1));
+            crl.version = base
+                .checked_add(1)
+                .ok_or_else(|| Error::state("CRL version exhausted"))?;
+            crl.sign(&key)?;
+        }
+    }
+    let encoded = crl.encode()?;
+    // Floor first: a crash between the two writes only skips a number.
+    if floor < crl.version {
+        atomic_write(
+            &p(dir, "crl.version"),
+            format!("{}\n", crl.version).as_bytes(),
+            MODE_PUBLIC,
+        )?;
+    }
+    atomic_write(&p(dir, "crl"), &encoded, MODE_PUBLIC)?;
+    // CRL first: if we crash before the move, a re-run finishes the job.
+    ensure_dir(&dir.join("revoked"))?;
+    let dest = dir
+        .join("revoked")
+        .join(format!("{name}.{}.cert", cert.serial));
+    rename_durable(&issued_path(dir, name), &dest).map_err(|e| io_ctx(&dest, e))?;
+    Ok(crl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("meshd-test-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn src() -> SocketAddr {
+        "203.0.113.9:5555".parse().unwrap()
+    }
+
+    fn setup() -> (PathBuf, String) {
+        let d = tmp();
+        let js = init(&d, "10.77.0.0/24", "vps.example.com:4242").unwrap();
+        (d, js)
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn enroll(d: &Path, name: &str, seed: u8) -> [u8; 32] {
+        let key = [seed; 32];
+        assert_eq!(
+            write_pending(d, name, &key, src()).unwrap(),
+            EnrollStatus::Pending
+        );
+        key
+    }
+
+    #[test]
+    fn init_creates_expected_files() {
+        let (d, js) = setup();
+        for f in [
+            "ca.key",
+            "ca.pub",
+            "lighthouse.key",
+            "lighthouse.cert",
+            "mesh.toml",
+            "ca.lock",
+        ] {
+            assert!(d.join(f).is_file(), "{f}");
+        }
+        for sub in ["pending", "issued", "revoked", "expired"] {
+            assert!(d.join(sub).is_dir());
+        }
+        assert_eq!(mode(&d.join("ca.key")), 0o600);
+        assert_eq!(mode(&d.join("lighthouse.key")), 0o600);
+        let info = parse_join_string(&js).unwrap();
+        assert_eq!(info.endpoint, "vps.example.com:4242");
+        assert_eq!(info.ca_pub, load_ca_pub(&d).unwrap());
+        let lh = load_lighthouse_cert(&d).unwrap();
+        assert_eq!(lh.kind, Kind::Lighthouse);
+        assert_eq!(lh.ip, Ipv4Addr::new(10, 77, 0, 1));
+        assert_eq!(lh.serial, 1);
+        lh.verify(&info.ca_pub, now_unix(), None).unwrap();
+        assert!(lh.not_after - lh.not_before > 3649 * SECS_PER_DAY);
+        let cfg = load_mesh(&d).unwrap();
+        assert_eq!(cfg.network, "10.77.0.0/24");
+        // no stray temp files or staging directories
+        for entry in fs::read_dir(&d).unwrap() {
+            let n = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!n.contains(".tmp") && !n.starts_with(".init"), "{n}");
+        }
+    }
+
+    #[test]
+    fn init_refuses_overwrite_and_bad_input() {
+        let (d, _) = setup();
+        let before = fs::read(d.join("ca.key")).unwrap();
+        assert!(init(&d, "10.77.0.0/24", "vps.example.com:4242").is_err());
+        assert_eq!(fs::read(d.join("ca.key")).unwrap(), before);
+        let d2 = tmp();
+        assert!(init(&d2, "10.77.0.1/24", "h:1").is_err());
+        assert!(init(&d2, "10.77.0.0/31", "h:1").is_err());
+        assert!(init(&d2, "10.77.0.0/24", "nohostport").is_err());
+        assert!(init(&d2, "10.77.0.0/24", "h:0").is_err());
+        assert!(init(&d2, "10.77.0.0/24", "h/x:5").is_err());
+        assert!(!d2.join("ca.key").exists());
+    }
+
+    #[test]
+    fn join_string_parsing() {
+        let key = [7u8; 32];
+        let s = make_join_string("1.2.3.4:99", &key);
+        assert_eq!(
+            parse_join_string(&s).unwrap(),
+            JoinInfo {
+                endpoint: "1.2.3.4:99".into(),
+                ca_pub: key
+            }
+        );
+        for bad in [
+            "",
+            "http://x:1/AAAA",
+            "meshd://x:1",
+            "meshd://x/AAAA",
+            "meshd://x:1/AAAA",
+            "meshd://x:1/!!!",
+            "meshd://:1/AAAA",
+        ] {
+            assert!(parse_join_string(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn full_flow_pending_approve_list_revoke() {
+        let (d, js) = setup();
+        let ca_pub = parse_join_string(&js).unwrap().ca_pub;
+        let key = enroll(&d, "studio", 1);
+        let pend = list_pending(&d).unwrap();
+        assert_eq!(pend.len(), 1);
+        assert_eq!(pend[0].name, "studio");
+        assert_eq!(pend[0].pubkey, key);
+        assert_eq!(pend[0].source, "203.0.113.9:5555");
+        assert_eq!(pend[0].code(), verification_code("studio", &key));
+
+        let c = approve(
+            &d,
+            "studio",
+            ApproveOpts {
+                exit: true,
+                routes: vec![(Ipv4Addr::new(192, 168, 1, 0), 24)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(c.serial, 2);
+        assert_eq!(c.ip, Ipv4Addr::new(10, 77, 0, 2));
+        assert!(c.exit);
+        assert_eq!(c.prefix, 24);
+        assert_eq!(c.pubkey, key);
+        c.verify(&ca_pub, now_unix(), None).unwrap();
+        assert!(list_pending(&d).unwrap().is_empty());
+        let listed = list_issued(&d).unwrap();
+        assert_eq!(listed, vec![c.clone()]);
+        assert_eq!(lookup_issued(&d, "studio").unwrap(), Some(c.clone()));
+        assert!(lookup_issued(&d, "nobody").unwrap().is_none());
+        assert!(load_crl(&d).unwrap().is_none());
+
+        // enrollment status now reports Issued for same key, NameTaken otherwise
+        assert_eq!(
+            write_pending(&d, "studio", &key, src()).unwrap(),
+            EnrollStatus::Issued(c.clone())
+        );
+        assert_eq!(
+            write_pending(&d, "studio", &[9; 32], src()).unwrap(),
+            EnrollStatus::NameTaken
+        );
+
+        let crl = revoke(&d, "studio").unwrap();
+        assert_eq!(crl.version, 1);
+        assert!(crl.contains(c.serial));
+        let loaded = load_crl(&d).unwrap().unwrap();
+        assert_eq!(loaded, crl);
+        loaded.verify(&ca_pub).unwrap();
+        assert!(matches!(
+            c.verify(&ca_pub, now_unix(), Some(&loaded)),
+            Err(Error::Revoked)
+        ));
+        assert!(list_issued(&d).unwrap().is_empty());
+        let revoked = list_revoked(&d).unwrap();
+        assert_eq!(revoked, vec![c.clone()]);
+        assert!(revoke(&d, "studio").is_err());
+
+        // name can be re-enrolled; serials never repeat, and the revoked
+        // certificate's address stays reserved while that certificate is valid
+        enroll(&d, "studio", 2);
+        let c2 = approve(&d, "studio", ApproveOpts::default()).unwrap();
+        assert_eq!(c2.serial, 3);
+        assert_eq!(c2.ip, Ipv4Addr::new(10, 77, 0, 3));
+        let crl2 = revoke(&d, "studio").unwrap();
+        assert_eq!(crl2.version, 2);
+        assert_eq!(crl2.serials, vec![2, 3]);
+        assert_eq!(list_revoked(&d).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ip_allocation_and_refusals() {
+        let (d, _) = setup();
+        for (i, n) in ["a", "b", "c"].iter().enumerate() {
+            enroll(&d, n, i as u8 + 1);
+        }
+        let a = approve(&d, "a", ApproveOpts::default()).unwrap();
+        let b = approve(
+            &d,
+            "b",
+            ApproveOpts {
+                ip: Some(Ipv4Addr::new(10, 77, 0, 3)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(a.ip, Ipv4Addr::new(10, 77, 0, 2));
+        assert_eq!(b.ip, Ipv4Addr::new(10, 77, 0, 3));
+        enroll(&d, "d", 4);
+        let c = approve(&d, "c", ApproveOpts::default()).unwrap();
+        assert_eq!(c.ip, Ipv4Addr::new(10, 77, 0, 4), "lowest free address");
+
+        let try_ip = |ip: [u8; 4]| {
+            approve(
+                &d,
+                "d",
+                ApproveOpts {
+                    ip: Some(Ipv4Addr::from(ip)),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(try_ip([10, 77, 1, 5]).is_err(), "outside network");
+        assert!(try_ip([10, 77, 0, 0]).is_err(), "network address");
+        assert!(try_ip([10, 77, 0, 255]).is_err(), "broadcast");
+        assert!(try_ip([10, 77, 0, 1]).is_err(), "lighthouse");
+        assert!(try_ip([10, 77, 0, 3]).is_err(), "already issued");
+        assert_eq!(list_pending(&d).unwrap().len(), 1, "d still pending");
+        assert!(try_ip([10, 77, 0, 77]).is_ok());
+    }
+
+    #[test]
+    fn allocation_exhaustion() {
+        let d = tmp();
+        init(&d, "10.9.9.0/30", "h:1").unwrap();
+        enroll(&d, "a", 1);
+        enroll(&d, "b", 2);
+        assert_eq!(
+            approve(&d, "a", ApproveOpts::default()).unwrap().ip,
+            Ipv4Addr::new(10, 9, 9, 2)
+        );
+        assert!(approve(&d, "b", ApproveOpts::default()).is_err());
+    }
+
+    #[test]
+    fn duplicate_names_and_pending_rules() {
+        let (d, _) = setup();
+        enroll(&d, "studio", 1);
+        // idempotent for same key, taken for another
+        assert_eq!(
+            write_pending(&d, "studio", &[1; 32], src()).unwrap(),
+            EnrollStatus::Pending
+        );
+        assert_eq!(
+            write_pending(&d, "studio", &[2; 32], src()).unwrap(),
+            EnrollStatus::NameTaken
+        );
+        assert_eq!(list_pending(&d).unwrap().len(), 1);
+        approve(&d, "studio", ApproveOpts::default()).unwrap();
+        // approving again: nothing pending any more
+        assert!(approve(&d, "studio", ApproveOpts::default()).is_err());
+        // even if forced to be pending again, issued name blocks approval
+        fs::write(
+            d.join("pending/studio.req"),
+            format!(
+                "pubkey = \"{}\"\nsource = \"x\"\nrequested_at = 1\n",
+                STANDARD.encode([5u8; 32])
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            approve(&d, "studio", ApproveOpts::default()),
+            Err(Error::State(_))
+        ));
+        // invalid and reserved names
+        for bad in [
+            "",
+            "Studio",
+            "a b",
+            "../x",
+            "x/y",
+            "lighthouse",
+            &"a".repeat(33),
+        ] {
+            assert!(write_pending(&d, bad, &[1; 32], src()).is_err(), "{bad}");
+            assert!(approve(&d, bad, ApproveOpts::default()).is_err(), "{bad}");
+            assert!(deny(&d, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pending_cap_and_deny() {
+        let (d, _) = setup();
+        for i in 0..MAX_PENDING {
+            enroll(&d, &format!("n{i}"), i as u8 + 1);
+        }
+        assert!(write_pending(&d, "overflow", &[1; 32], src()).is_err());
+        // existing names still answered at the cap
+        assert_eq!(
+            write_pending(&d, "n0", &[1; 32], src()).unwrap(),
+            EnrollStatus::Pending
+        );
+        deny(&d, "n3").unwrap();
+        assert!(deny(&d, "n3").is_err());
+        assert_eq!(list_pending(&d).unwrap().len(), MAX_PENDING - 1);
+        assert!(write_pending(&d, "overflow", &[1; 32], src()).is_ok());
+    }
+
+    #[test]
+    fn approve_option_validation() {
+        let (d, _) = setup();
+        enroll(&d, "x", 1);
+        let with = |o: ApproveOpts| approve(&d, "x", o);
+        assert!(with(ApproveOpts {
+            days: 0,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(with(ApproveOpts {
+            days: MAX_DAYS + 1,
+            ..Default::default()
+        })
+        .is_err());
+        // route overlapping the mesh network is refused
+        assert!(with(ApproveOpts {
+            routes: vec![(Ipv4Addr::new(10, 0, 0, 0), 8)],
+            ..Default::default()
+        })
+        .is_err());
+        assert!(with(ApproveOpts {
+            routes: vec![(Ipv4Addr::new(10, 77, 0, 128), 25)],
+            ..Default::default()
+        })
+        .is_err());
+        // host bits / bad prefix
+        assert!(with(ApproveOpts {
+            routes: vec![(Ipv4Addr::new(192, 168, 1, 1), 24)],
+            ..Default::default()
+        })
+        .is_err());
+        assert!(with(ApproveOpts {
+            routes: vec![(Ipv4Addr::new(192, 168, 1, 0), 33)],
+            ..Default::default()
+        })
+        .is_err());
+        assert!(with(ApproveOpts {
+            routes: vec![(Ipv4Addr::new(192, 168, 0, 0), 24); 33],
+            ..Default::default()
+        })
+        .is_err());
+        assert_eq!(list_pending(&d).unwrap().len(), 1);
+        let c = with(ApproveOpts {
+            days: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        let span = c.not_after - c.not_before;
+        assert_eq!(span, 10 * SECS_PER_DAY + BACKDATE_SECS);
+    }
+
+    #[test]
+    fn key_and_state_file_modes() {
+        let (d, _) = setup();
+        enroll(&d, "x", 1);
+        approve(&d, "x", ApproveOpts::default()).unwrap();
+        revoke(&d, "x").unwrap();
+        assert_eq!(mode(&d.join("ca.key")), 0o600);
+        assert_eq!(mode(&d.join("lighthouse.key")), 0o600);
+        assert_eq!(mode(&d.join("ca.pub")), 0o644);
+        assert!(mode(&d.join("crl")) & 0o002 == 0);
+    }
+
+    #[test]
+    fn tampered_crl_is_rejected_on_load() {
+        let (d, _) = setup();
+        enroll(&d, "x", 1);
+        approve(&d, "x", ApproveOpts::default()).unwrap();
+        revoke(&d, "x").unwrap();
+        let mut b = fs::read(d.join("crl")).unwrap();
+        b[7] ^= 1;
+        fs::write(d.join("crl"), b).unwrap();
+        assert!(load_crl(&d).is_err());
+    }
+
+    // ----- B1: serialised mutations -----
+
+    #[test]
+    fn concurrent_approves_get_distinct_serials_and_ips() {
+        use std::sync::{Arc, Barrier};
+        let (d, _) = setup();
+        let rounds = 12usize;
+        for i in 0..rounds * 2 {
+            enroll(&d, &format!("n{i}"), i as u8 + 1);
+        }
+        let mut certs = Vec::new();
+        for r in 0..rounds {
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|k| {
+                    let d = d.clone();
+                    let barrier = Arc::clone(&barrier);
+                    let name = format!("n{}", r * 2 + k);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        approve(&d, &name, ApproveOpts::default()).unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                certs.push(h.join().unwrap());
+            }
+        }
+        let serials: HashSet<u64> = certs.iter().map(|c| c.serial).collect();
+        let ips: HashSet<Ipv4Addr> = certs.iter().map(|c| c.ip).collect();
+        assert_eq!(serials.len(), rounds * 2, "duplicate serial issued");
+        assert_eq!(ips.len(), rounds * 2, "duplicate mesh IP issued");
+        assert_eq!(list_issued(&d).unwrap().len(), rounds * 2);
+    }
+
+    #[test]
+    fn concurrent_revokes_do_not_lose_each_other() {
+        use std::sync::{Arc, Barrier};
+        let (d, _) = setup();
+        let n = 8usize;
+        let mut serials = Vec::new();
+        for i in 0..n {
+            enroll(&d, &format!("n{i}"), i as u8 + 1);
+            serials.push(
+                approve(&d, &format!("n{i}"), ApproveOpts::default())
+                    .unwrap()
+                    .serial,
+            );
+        }
+        for r in 0..n / 2 {
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|k| {
+                    let d = d.clone();
+                    let barrier = Arc::clone(&barrier);
+                    let name = format!("n{}", r * 2 + k);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        revoke(&d, &name).unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+        let crl = load_crl(&d).unwrap().unwrap();
+        for s in &serials {
+            assert!(crl.contains(*s), "serial {s} lost");
+        }
+        assert_eq!(crl.version, n as u64, "one version per revocation");
+        assert_eq!(list_revoked(&d).unwrap().len(), n);
+        assert!(list_issued(&d).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lock_is_held_for_the_whole_operation() {
+        let (d, _) = setup();
+        enroll(&d, "x", 1);
+        let guard = lock_ca(&d).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || {
+            let r = approve(&d2, "x", ApproveOpts::default());
+            tx.send(()).unwrap();
+            r
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "approve ran while the CA lock was held elsewhere"
+        );
+        drop(guard);
+        t.join().unwrap().unwrap();
+    }
+
+    // ----- S1: verification codes -----
+
+    #[test]
+    fn approve_checks_the_expected_code() {
+        let (d, _) = setup();
+        let key = enroll(&d, "x", 1);
+        let code = verification_code("x", &key);
+        assert_eq!(code.len(), 19);
+        let with = |c: &str| {
+            approve(
+                &d,
+                "x",
+                ApproveOpts {
+                    expect_code: Some(c.to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        // a code for some other key (e.g. a squatter's) is refused, and
+        // nothing changes
+        let other = verification_code("x", &[2; 32]);
+        assert!(matches!(with(&other), Err(Error::State(_))));
+        assert!(with("not a code").is_err());
+        assert!(with("").is_err());
+        // old-style short code is not enough
+        assert!(with(&code[..9]).is_err());
+        assert_eq!(list_pending(&d).unwrap().len(), 1);
+        assert!(list_issued(&d).unwrap().is_empty());
+        // a deny + re-file with another key changes the code
+        deny(&d, "x").unwrap();
+        enroll(&d, "x", 3);
+        assert!(with(&code).is_err(), "code of the old key must not match");
+        // right code, any case, dashes optional
+        let new_code = verification_code("x", &[3; 32]);
+        let c = with(&new_code.to_lowercase().replace('-', "")).unwrap();
+        assert_eq!(c.pubkey, [3; 32]);
+        assert_eq!(verification_code(&c.name, &c.pubkey), new_code);
+    }
+
+    // ----- S2: revoked addresses stay reserved -----
+
+    #[test]
+    fn revoked_ip_stays_reserved_until_expiry() {
+        let (d, _) = setup();
+        let now = now_unix();
+        enroll(&d, "a", 1);
+        enroll(&d, "b", 2);
+        enroll(&d, "c", 3);
+        let a = approve_at(
+            &d,
+            "a",
+            ApproveOpts {
+                days: 10,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(a.ip, Ipv4Addr::new(10, 77, 0, 2));
+        revoke(&d, "a").unwrap();
+        // automatic allocation skips the revoked address
+        let b = approve_at(&d, "b", ApproveOpts::default(), now).unwrap();
+        assert_eq!(b.ip, Ipv4Addr::new(10, 77, 0, 3));
+        // so does an explicit request, with a message saying why
+        let err = approve_at(
+            &d,
+            "c",
+            ApproveOpts {
+                ip: Some(a.ip),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err}");
+        assert_eq!(list_pending(&d).unwrap().len(), 1);
+        // once the revoked certificate has expired the address is free again
+        let later = a.not_after + 1;
+        let c = approve_at(
+            &d,
+            "c",
+            ApproveOpts {
+                ip: Some(a.ip),
+                ..Default::default()
+            },
+            later,
+        )
+        .unwrap();
+        assert_eq!(c.ip, a.ip);
+    }
+
+    // ----- S4: private key file permissions -----
+
+    #[test]
+    fn private_keys_with_group_or_other_bits_are_refused() {
+        let (d, _) = setup();
+        enroll(&d, "x", 1);
+        let set = |f: &str, m: u32| {
+            fs::set_permissions(d.join(f), fs::Permissions::from_mode(m)).unwrap()
+        };
+        assert!(load_ca_key(&d).is_ok());
+        assert!(load_lighthouse_key(&d).is_ok());
+        set("ca.key", 0o400);
+        assert!(load_ca_key(&d).is_ok(), "read-only owner is fine");
+        for bad in [0o640, 0o604, 0o644, 0o660, 0o666, 0o610] {
+            set("ca.key", bad);
+            let err = load_ca_key(&d).unwrap_err().to_string();
+            assert!(err.contains("ca.key") && err.contains("chmod 600"), "{err}");
+            assert!(approve(&d, "x", ApproveOpts::default()).is_err());
+            assert!(revoke(&d, "x").is_err());
+            set("lighthouse.key", bad);
+            let err = load_lighthouse_key(&d).unwrap_err().to_string();
+            assert!(err.contains("lighthouse.key"), "{err}");
+            set("lighthouse.key", 0o600);
+        }
+        assert_eq!(list_pending(&d).unwrap().len(), 1, "nothing was signed");
+        set("ca.key", 0o600);
+        approve(&d, "x", ApproveOpts::default()).unwrap();
+    }
+
+    // ----- S5: expired certificates are renewable -----
+
+    #[test]
+    fn expired_certificate_is_replaced_on_reapproval() {
+        let (d, _) = setup();
+        let now = now_unix();
+        let old_key = enroll(&d, "x", 1);
+        let old = approve_at(
+            &d,
+            "x",
+            ApproveOpts {
+                days: 1,
+                ..Default::default()
+            },
+            now - 10 * SECS_PER_DAY,
+        )
+        .unwrap();
+        assert!(old.not_after < now);
+        // still listed as issued until replaced
+        assert_eq!(list_issued(&d).unwrap(), vec![old.clone()]);
+        // enrollment no longer reports the dead certificate, for either key
+        assert_eq!(
+            write_pending(&d, "x", &[9; 32], src()).unwrap(),
+            EnrollStatus::Pending
+        );
+        deny(&d, "x").unwrap();
+        assert_eq!(
+            write_pending(&d, "x", &old_key, src()).unwrap(),
+            EnrollStatus::Pending
+        );
+        deny(&d, "x").unwrap();
+        let new_key = enroll(&d, "x", 7);
+        let new = approve(&d, "x", ApproveOpts::default()).unwrap();
+        assert_eq!(new.pubkey, new_key);
+        assert!(new.serial > old.serial, "serials are never reused");
+        assert_eq!(new.ip, old.ip, "an expired certificate's address is free");
+        assert_eq!(lookup_issued(&d, "x").unwrap(), Some(new.clone()));
+        // old one archived, not revoked
+        let archived = d.join(format!("expired/x.{}.cert", old.serial));
+        assert!(archived.is_file());
+        assert_eq!(list_expired(&d).unwrap(), vec![old.clone()]);
+        assert!(list_revoked(&d).unwrap().is_empty());
+        assert!(load_crl(&d).unwrap().is_none());
+        // and its serial stays burnt even for other names
+        enroll(&d, "y", 8);
+        let y = approve(&d, "y", ApproveOpts::default()).unwrap();
+        assert!(y.serial > new.serial);
+        // a live certificate still blocks re-approval
+        enroll(&d, "z", 9);
+        approve(&d, "z", ApproveOpts::default()).unwrap();
+        fs::write(
+            d.join("pending/z.req"),
+            format!(
+                "pubkey = \"{}\"\nsource = \"x\"\nrequested_at = 1\n",
+                STANDARD.encode([5u8; 32])
+            ),
+        )
+        .unwrap();
+        assert!(approve(&d, "z", ApproveOpts::default()).is_err());
+    }
+
+    #[test]
+    fn archived_serial_is_never_reused_even_if_highest() {
+        let (d, _) = setup();
+        let now = now_unix();
+        enroll(&d, "x", 1);
+        let old = approve_at(
+            &d,
+            "x",
+            ApproveOpts {
+                days: 1,
+                ..Default::default()
+            },
+            now - 10 * SECS_PER_DAY,
+        )
+        .unwrap();
+        enroll(&d, "y", 2);
+        // replace x's cert; then take away the replacement so only the
+        // archive remembers the old serial
+        fs::create_dir_all(d.join("expired")).unwrap();
+        fs::rename(
+            d.join("issued/x.cert"),
+            d.join(format!("expired/x.{}.cert", old.serial)),
+        )
+        .unwrap();
+        let y = approve(&d, "y", ApproveOpts::default()).unwrap();
+        assert!(y.serial > old.serial);
+    }
+
+    // ----- S6: the CRL cannot shrink or go backwards -----
+
+    #[test]
+    fn crl_survives_deletion_and_rollback() {
+        let (d, js) = setup();
+        let ca_pub = parse_join_string(&js).unwrap().ca_pub;
+        let mut serials = Vec::new();
+        for (i, n) in ["a", "b", "c", "e"].iter().enumerate() {
+            enroll(&d, n, i as u8 + 1);
+            serials.push(approve(&d, n, ApproveOpts::default()).unwrap().serial);
+        }
+        let v1 = revoke(&d, "a").unwrap();
+        assert_eq!(v1.version, 1);
+        let crl_v1 = fs::read(d.join("crl")).unwrap();
+
+        // crl deleted
+        fs::remove_file(d.join("crl")).unwrap();
+        let v2 = revoke(&d, "b").unwrap();
+        assert!(v2.contains(serials[0]), "earlier revocation was lost");
+        assert!(v2.contains(serials[1]));
+        assert!(v2.version > v1.version);
+        v2.verify(&ca_pub).unwrap();
+
+        // crl rolled back to an older (validly signed) copy
+        fs::write(d.join("crl"), &crl_v1).unwrap();
+        let v3 = revoke(&d, "c").unwrap();
+        for s in &serials[..3] {
+            assert!(v3.contains(*s));
+        }
+        assert!(v3.version > v2.version, "version was reused after rollback");
+
+        // crl and crl.version both gone: the revocation count still bounds it
+        fs::remove_file(d.join("crl")).unwrap();
+        fs::remove_file(d.join("crl.version")).unwrap();
+        let v4 = revoke(&d, "e").unwrap();
+        for s in &serials {
+            assert!(v4.contains(*s));
+        }
+        assert!(v4.version > v3.version);
+        assert_eq!(load_crl(&d).unwrap().unwrap(), v4);
+        assert_eq!(
+            fs::read_to_string(d.join("crl.version")).unwrap().trim(),
+            v4.version.to_string()
+        );
+    }
+
+    #[test]
+    fn corrupt_crl_version_file_fails_closed() {
+        let (d, _) = setup();
+        enroll(&d, "a", 1);
+        approve(&d, "a", ApproveOpts::default()).unwrap();
+        fs::write(d.join("crl.version"), "banana").unwrap();
+        let err = revoke(&d, "a").unwrap_err().to_string();
+        assert!(err.contains("crl.version"), "{err}");
+        assert!(lookup_issued(&d, "a").unwrap().is_some());
+    }
+
+    // ----- N4, N6, N7 -----
+
+    #[test]
+    fn zero_key_cannot_enroll() {
+        let (d, _) = setup();
+        assert!(write_pending(&d, "x", &[0; 32], src()).is_err());
+        assert!(list_pending(&d).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_init_leaves_a_directory_that_can_be_initialised() {
+        let d = tmp();
+        // make one of the final moves fail
+        fs::create_dir_all(d.join("mesh.toml/blocker")).unwrap();
+        assert!(init(&d, "10.77.0.0/24", "h:1").is_err());
+        assert!(!d.join("ca.key").exists(), "no half-initialised CA");
+        assert!(!d.join("ca.pub").exists());
+        assert!(!d.join("lighthouse.key").exists());
+        for entry in fs::read_dir(&d).unwrap() {
+            let n = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!n.starts_with(".init"), "staging dir left behind: {n}");
+        }
+        fs::remove_dir_all(d.join("mesh.toml")).unwrap();
+        init(&d, "10.77.0.0/24", "h:1").unwrap();
+        assert!(d.join("ca.key").is_file());
+        // and a second init is still refused
+        assert!(init(&d, "10.77.0.0/24", "h:1").is_err());
+    }
+
+    #[test]
+    fn corrupt_files_are_named_in_errors() {
+        let (d, _) = setup();
+        enroll(&d, "a", 1);
+        enroll(&d, "b", 2);
+        approve(&d, "a", ApproveOpts::default()).unwrap();
+        fs::write(d.join("issued/broken.cert"), b"garbage").unwrap();
+        let err = list_issued(&d).unwrap_err().to_string();
+        assert!(err.contains("broken.cert"), "{err}");
+        // approve (which scans issued/) fails closed and says which file
+        let err = approve(&d, "b", ApproveOpts::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("broken.cert"), "{err}");
+        fs::remove_file(d.join("issued/broken.cert")).unwrap();
+
+        fs::write(d.join("revoked/old.7.cert"), b"x").unwrap();
+        let err = list_revoked(&d).unwrap_err().to_string();
+        assert!(err.contains("old.7.cert"), "{err}");
+        fs::remove_file(d.join("revoked/old.7.cert")).unwrap();
+
+        fs::write(d.join("issued/a.cert"), b"junk").unwrap();
+        let err = lookup_issued(&d, "a").unwrap_err().to_string();
+        assert!(err.contains("a.cert"), "{err}");
+
+        fs::write(d.join("crl"), b"junk").unwrap();
+        let err = load_crl(&d).unwrap_err().to_string();
+        assert!(err.contains("crl"), "{err}");
+        fs::write(d.join("pending/b.req"), "not toml ===").unwrap();
+        let err = list_pending(&d).unwrap_err().to_string();
+        assert!(err.contains("b.req"), "{err}");
+    }
+}

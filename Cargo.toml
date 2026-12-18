@@ -1,0 +1,21 @@
+[package]
+name = "meshd"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight mesh overlay for personal computers"
+license = "MIT"
+
+[dependencies]
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+
+[profile.release]
+lto = true
+strip = true
