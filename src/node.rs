@@ -5,14 +5,16 @@
 //!
 //! * UDP: receives datagrams and feeds the engine;
 //! * device: reads packets "from the OS" and feeds the engine;
-//! * timer: ticks timers, starts lighthouse handshakes (resolving the name
-//!   outside the lock) and writes the status file;
+//! * timer: ticks timers and writes the status file;
+//! * resolver: resolves the lighthouse name when a handshake is due, so a slow
+//!   resolver never delays a timer (it is not joined at shutdown);
 //! * hooks: runs the [`Hooks`] callbacks, so a slow or re-entrant hook can
 //!   never stall packet processing or deadlock on the state lock.
 //!
 //! All protocol state is one [`Engine`] behind a mutex. Engine methods never
-//! do I/O: they append datagrams and device packets to an [`Out`] that the
-//! caller flushes after releasing the lock. Nothing here blocks while the
+//! do I/O: they append datagrams, device packets, the CRL to save and the
+//! handshake math still to do to an [`Out`] that the caller carries out
+//! after releasing the lock. Nothing here blocks while the
 //! lock is held, and nothing panics on network input: every decoder returns
 //! a `Result`, and every table an unauthenticated sender can touch is bounded.
 
@@ -23,7 +25,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -155,6 +157,10 @@ pub trait Hooks: Send + Sync {
 pub struct NoHooks;
 impl Hooks for NoHooks {}
 
+/// Resolves the lighthouse's `host:port` to an IPv4 address. Blocking, and
+/// called on its own thread.
+pub type Resolver = Arc<dyn Fn(&str) -> Option<SocketAddrV4> + Send + Sync>;
+
 pub struct NodeOpts {
     /// Node directory; the engine persists the CRL here.
     pub dir: PathBuf,
@@ -175,6 +181,9 @@ pub struct NodeOpts {
     /// in-process tests run every node on 127.0.0.1. Defaults to false and is
     /// deliberately not read from `config.toml` or the command line.
     pub allow_loopback_endpoints: bool,
+    /// Name resolution for the lighthouse address (default: the system
+    /// resolver). Replaceable so tests can make it slow.
+    pub resolver: Option<Resolver>,
 }
 
 impl NodeOpts {
@@ -196,6 +205,7 @@ impl NodeOpts {
             local_subnets: Vec::new(),
             timing: Timing::default(),
             allow_loopback_endpoints: false,
+            resolver: None,
         }
     }
 }
@@ -386,6 +396,9 @@ struct Out {
     /// answer is done by the caller with the engine lock released, then
     /// handed to [`Engine::complete_hs1`].
     jobs: Vec<Hs1Job>,
+    /// A newer CRL to save (version, encoded). The engine never does I/O; the
+    /// caller writes it once the lock is released.
+    persist_crl: Option<(u64, Vec<u8>)>,
 }
 
 /// An admitted HS1 waiting for its HS2 to be computed.
@@ -530,7 +543,8 @@ struct Engine {
     name: String,
     creds: Arc<Creds>,
     ca_pub: [u8; 32],
-    dir: PathBuf,
+    /// Our listening port, for the endpoints we report.
+    port: u16,
     timing: Timing,
     relay_only: bool,
     policy: Policy,
@@ -1278,7 +1292,7 @@ impl Engine {
             Message::Ping => self.send_msg(idx, path, &Message::Pong, out),
             Message::Pong => {}
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
-            Message::Crl(bytes) => self.on_crl(&bytes),
+            Message::Crl(bytes) => self.on_crl(&bytes, out),
             Message::Relay { ip, inner } => {
                 // Only the lighthouse relays, and only once: anything it
                 // relays is processed like a UDP packet from that peer.
@@ -1287,6 +1301,37 @@ impl Engine {
             _ => {}
         }
         if confirms && self.lh.sess == Some(idx) {
+            self.send_register(now, out);
+        }
+    }
+
+    /// The machine's addresses or subnets changed (the laptop moved
+    /// networks): report the new endpoints to the lighthouse and rebuild the
+    /// route table, which skips routes that overlap a local subnet.
+    fn set_local(
+        &mut self,
+        now: Instant,
+        ips: &[Ipv4Addr],
+        subnets: Vec<(Ipv4Addr, u8)>,
+        out: &mut Out,
+    ) {
+        let mut eps: Vec<SocketAddrV4> = Vec::new();
+        for ip in ips {
+            let e = SocketAddrV4::new(*ip, self.port);
+            if !eps.contains(&e) {
+                eps.push(e);
+            }
+        }
+        eps.truncate(MAX_ENDPOINTS);
+        let moved = eps != self.local_endpoints;
+        self.local_endpoints = eps;
+        if self.policy.local_subnets != subnets {
+            self.policy.local_subnets = subnets;
+            // a route skipped under the new subnets deserves its warning
+            self.warned.clear();
+            self.dirty = true;
+        }
+        if moved && self.lh_usable() {
             self.send_register(now, out);
         }
     }
@@ -1497,7 +1542,7 @@ impl Engine {
         }
     }
 
-    fn on_crl(&mut self, bytes: &[u8]) {
+    fn on_crl(&mut self, bytes: &[u8], out: &mut Out) {
         let Ok(crl) = Crl::decode(bytes) else {
             return;
         };
@@ -1507,10 +1552,10 @@ impl Engine {
         if self.crl.as_ref().is_some_and(|c| crl.version <= c.version) {
             return;
         }
-        let path = config::crl_path(&self.dir);
-        if let Err(e) = atomic_write(&path, bytes, MODE_PUBLIC) {
-            eprintln!("meshd: cannot save {}: {e}", path.display());
-        }
+        // Saved by the caller after the lock is released. Versions only go
+        // up in memory, and the writer refuses to go backwards, so a late
+        // write cannot undo a newer one.
+        out.persist_crl = Some((crl.version, bytes.to_vec()));
         if crl.contains(self.own_serial) {
             eprintln!("meshd: this node's certificate has been revoked");
         }
@@ -1992,10 +2037,16 @@ impl Engine {
 struct Shared {
     state: Mutex<Engine>,
     creds: Arc<Creds>,
+    /// Node directory (the CRL is saved there) and the version last saved.
+    dir: PathBuf,
+    crl_saved: Mutex<u64>,
+    /// Wakes the resolver thread; `resolving` is set while a lookup is due or
+    /// running so the timer asks only once.
+    resolve_tx: Sender<()>,
+    resolving: AtomicBool,
     sock: UdpSocket,
     device: Arc<dyn Device>,
     stop: AtomicBool,
-    lh_host: String,
     runtime_dir: PathBuf,
     timing: Timing,
 }
@@ -2036,7 +2087,26 @@ impl Shared {
                 eprintln!("meshd: device write failed: {e}");
             }
         }
+        if let Some((version, bytes)) = out.persist_crl.take() {
+            self.save_crl(version, &bytes);
+        }
         (r, out.jobs)
+    }
+
+    /// Write the CRL file, never replacing it with an older version.
+    fn save_crl(&self, version: u64, bytes: &[u8]) {
+        let mut saved = self
+            .crl_saved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if version <= *saved {
+            return;
+        }
+        let path = config::crl_path(&self.dir);
+        match atomic_write(&path, bytes, MODE_PUBLIC) {
+            Ok(()) => *saved = version,
+            Err(e) => eprintln!("meshd: cannot save {}: {e}", path.display()),
+        }
     }
 
     fn stopping(&self) -> bool {
@@ -2120,16 +2190,32 @@ fn timer_loop(sh: Arc<Shared>) {
     while !sh.stopping() {
         thread::sleep(sh.timing.tick);
         let now = Instant::now();
-        let want = lock(&sh.state).lh_wants_handshake(now);
-        if want {
-            let addr = resolve(&sh.lh_host);
-            sh.with(|e, now, out| e.lh_resolved(now, addr, out));
+        // Name resolution may block for seconds; it happens on its own
+        // thread so timers never wait for it.
+        if lock(&sh.state).lh_wants_handshake(now) && !sh.resolving.swap(true, Ordering::SeqCst) {
+            let _ = sh.resolve_tx.send(());
         }
         sh.with(|e, now, out| e.tick(now, out));
         if now >= next_status {
             next_status = now + sh.timing.status_interval;
             write_status(&sh, &mut dir_ready);
         }
+    }
+}
+
+/// Resolves the lighthouse name when asked and hands the answer to the
+/// engine. Holds only a weak reference, and is never joined, so a lookup
+/// stuck in the resolver cannot delay shutdown or keep the socket open.
+fn resolver_loop(rx: Receiver<()>, sh: Weak<Shared>, host: String, resolver: Resolver) {
+    for () in rx {
+        let addr = resolver(&host);
+        let Some(sh) = sh.upgrade() else {
+            return;
+        };
+        if !sh.stopping() {
+            sh.with(|e, now, out| e.lh_resolved(now, addr, out));
+        }
+        sh.resolving.store(false, Ordering::SeqCst);
     }
 }
 
@@ -2198,7 +2284,9 @@ impl Node {
             local_subnets,
             timing,
             allow_loopback_endpoints: opts_allow_loopback,
+            resolver,
         } = opts;
+        let engine_dir = dir;
         config.validate()?;
         let ca_pub = config.ca_pub()?;
         if cert.kind != Kind::Node {
@@ -2209,7 +2297,7 @@ impl Node {
                 "node.cert was not issued for node.key (re-run `meshd join`)",
             ));
         }
-        let crl = load_saved_crl(&dir, &ca_pub);
+        let crl = load_saved_crl(&engine_dir, &ca_pub);
         cert.verify(&ca_pub, now_unix(), crl.as_ref())
             .map_err(|e| {
                 Error::state(format!(
@@ -2236,7 +2324,7 @@ impl Node {
                 cert: cert.encode()?,
             }),
             ca_pub,
-            dir,
+            port,
             relay_only: config.relay_only,
             policy: Policy::new(&cert, &config, &local_subnets),
             own_serial: cert.serial,
@@ -2275,13 +2363,18 @@ impl Node {
             allow_loopback: opts_allow_loopback,
             timing: timing.clone(),
         };
+        let (resolve_tx, resolve_rx) = channel();
+        let crl_version = engine.crl.as_ref().map_or(0, |c| c.version);
         let shared = Arc::new(Shared {
             creds: engine.creds.clone(),
+            dir: engine_dir,
+            crl_saved: Mutex::new(crl_version),
+            resolve_tx,
+            resolving: AtomicBool::new(false),
             state: Mutex::new(engine),
             sock,
             device,
             stop: AtomicBool::new(false),
-            lh_host: config.lighthouse.clone(),
             runtime_dir: config.runtime_dir.clone(),
             timing,
         });
@@ -2295,6 +2388,15 @@ impl Node {
         threads.push(spawn("meshd-device", Box::new(move || device_loop(s)))?);
         let s = shared.clone();
         threads.push(spawn("meshd-timer", Box::new(move || timer_loop(s)))?);
+        // not in `threads`: a lookup stuck in the resolver must not hold up
+        // shutdown (see `resolver_loop`)
+        let weak = Arc::downgrade(&shared);
+        let host = config.lighthouse.clone();
+        let resolver: Resolver = resolver.unwrap_or_else(|| Arc::new(resolve));
+        spawn(
+            "meshd-resolver",
+            Box::new(move || resolver_loop(resolve_rx, weak, host, resolver)),
+        )?;
         let debounce = shared.timing.hook_debounce;
         let hook_thread = spawn(
             "meshd-hooks",
@@ -2333,6 +2435,17 @@ impl NodeHandle {
     /// A snapshot of the node's state.
     pub fn status(&self) -> Status {
         lock(&self.shared.state).status(Instant::now())
+    }
+
+    /// The machine's interface addresses or subnets changed (a laptop moved
+    /// to another network). Replaces the values given at start: the new
+    /// addresses are reported to the lighthouse in a REGISTER right away, and
+    /// the route table is rebuilt, so a peer's subnet route that now overlaps
+    /// a local subnet is dropped (and one that no longer does is installed),
+    /// with `Hooks::on_routes_changed` reporting the difference.
+    pub fn set_local(&self, local_ips: &[Ipv4Addr], local_subnets: &[(Ipv4Addr, u8)]) {
+        self.shared
+            .with(|e, now, out| e.set_local(now, local_ips, local_subnets.to_vec(), out));
     }
 
     /// The UDP address the node listens on (port is the bound one).

@@ -227,6 +227,15 @@ fn revoked_node_is_cut_off_and_cannot_come_back() {
         a.status().peer("c").is_none() && b.status().peer("c").is_none()
     });
     assert!(mesh.lh().stats().crl_reloads >= 1);
+    // the nodes saved the list (outside the engine lock) for their next start
+    for n in [&a, &b] {
+        wait_until("the CRL to be saved", WAIT, || {
+            fs::read(meshd::config::crl_path(&n.dir))
+                .ok()
+                .and_then(|b| meshd::cert::Crl::decode(&b).ok())
+                .is_some_and(|c| c.version >= 1)
+        });
+    }
 
     // C's packets are no longer accepted: a control packet from B overtakes
     // anything C sends afterwards
@@ -1087,4 +1096,111 @@ fn register_churn_is_limited_and_does_not_fan_out() {
     // proven endpoints, so nothing new at all)
     let after = hooks.endpoints.lock().unwrap().len();
     assert!(after - hook_calls <= 2, "{} hook calls", after - hook_calls);
+}
+
+/// S2: a name lookup that takes seconds happens off the timer thread: the
+/// timers (status file) keep running and shutdown does not wait for it.
+#[test]
+fn a_slow_lighthouse_lookup_does_not_stall_the_timer_or_shutdown() {
+    let mesh = Mesh::new();
+    let lh = mesh.lh_addr;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c2 = calls.clone();
+    let resolver: meshd::node::Resolver = Arc::new(move |_| {
+        c2.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(Duration::from_secs(4));
+        match lh {
+            std::net::SocketAddr::V4(a) => Some(a),
+            std::net::SocketAddr::V6(_) => None,
+        }
+    });
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            resolver: Some(resolver),
+            ..NodeCfg::default()
+        },
+    );
+    let status_updated = |n: &TestNode| -> Option<u64> {
+        fs::read_to_string(n.runtime.join("status"))
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("updated: ")?.trim().parse().ok())
+    };
+    wait_until("the lookup to start", WAIT, || {
+        calls.load(Ordering::SeqCst) == 1
+    });
+    wait_until("a status file", WAIT, || status_updated(&a).is_some());
+    let first = status_updated(&a).unwrap();
+    thread::sleep(Duration::from_millis(1600));
+    assert!(
+        status_updated(&a).unwrap() > first,
+        "the timer thread kept running while the lookup was stuck"
+    );
+    assert_eq!(a.status().lighthouse, LighthouseState::Connecting);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one lookup at a time");
+
+    let TestNode { handle, .. } = a;
+    let t0 = Instant::now();
+    handle.shutdown();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "shutdown waited for the lookup: {:?}",
+        t0.elapsed()
+    );
+}
+
+/// S6: `set_local` replaces the local addresses and subnets on a running
+/// node: endpoints go to the lighthouse, and routes are re-evaluated.
+#[test]
+fn set_local_updates_endpoints_and_rebuilds_routes() {
+    let mesh = Mesh::new();
+    let hooks = Arc::new(RecordingHooks::default());
+    let lan = (ip(192, 168, 50, 0), 24);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            hooks: Some(hooks.clone()),
+            ..NodeCfg::default()
+        },
+    );
+    let r = mesh.node(
+        "r",
+        NodeCfg {
+            routes: vec![lan],
+            ..NodeCfg::default()
+        },
+    );
+    let (ycert, ykey) = issue(&mesh.ca_dir, "y", &[], false);
+    let mut y = Raw::connect(mesh.lh_addr, &ycert, &ykey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    y.send(&Message::Register { endpoints: vec![] });
+    mesh.wait_peers(&[&a, &r]);
+    let last_routes = || hooks.routes.lock().unwrap().last().cloned();
+    wait_until("the route to be installed", WAIT, || {
+        last_routes().is_some_and(|v| v.len() == 1 && (v[0].net, v[0].prefix) == lan)
+    });
+
+    // the laptop joins a network that uses 192.168.50.0/24 itself
+    let new_ip = ip(198, 51, 100, 7);
+    a.handle.set_local(&[new_ip], &[lan]);
+    wait_until("the overlapping route to be dropped", WAIT, || {
+        last_routes().is_some_and(|v| v.is_empty()) && a.status().routes.is_empty()
+    });
+    // and the lighthouse is told about the new address
+    let want = SocketAddrV4::new(new_ip, a.handle.local_addr().port());
+    let acert = a.cert.encode().unwrap();
+    let end = Instant::now() + WAIT;
+    let mut told = false;
+    while Instant::now() < end && !told {
+        if let Some(Message::Peer { cert, endpoints }) = y.recv(Duration::from_millis(200)) {
+            told = cert == acert && endpoints.contains(&want);
+        }
+    }
+    assert!(told, "the lighthouse never passed on {want}");
+
+    // back on the old network
+    a.handle.set_local(&[new_ip], &[]);
+    wait_until("the route to come back", WAIT, || {
+        last_routes().is_some_and(|v| v.len() == 1) && a.status().routes.len() == 1
+    });
 }

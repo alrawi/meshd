@@ -305,6 +305,17 @@ DATA plaintext, first byte is the message type:
   direct window). Unproven candidates are never reported, so what a hostile
   node registers cannot reach the host-route set. The platform layer installs
   OS state from these.
+- The engine never does file or network I/O under its lock: datagrams, device
+  writes and the CRL file are written after the lock is released (the CRL
+  writer never replaces a file with an older version), the lighthouse name is
+  resolved on its own thread, and the Diffie-Hellman work for incoming HS1s
+  runs outside the lock.
+- `NodeHandle::set_local(local_ips, local_subnets)` replaces the interface
+  addresses and subnets given at start: a changed address list is reported to
+  the lighthouse in a REGISTER at once, and a changed subnet list rebuilds the
+  route table (peer routes that now overlap a local subnet are skipped, ones
+  that no longer do are installed), with `on_routes_changed` reporting the
+  difference. The platform layer calls it when the OS reports a network change.
 
 ## Commands and files
 
@@ -324,7 +335,8 @@ meshd join | up | status                                                 (nodes)
   existing key is reused (re-join and renewal keep the key) and never
   overwritten.
 - `config.toml`: `lighthouse` (`host:port`, resolved again on every handshake
-  attempt), `ca_pubkey` (base64), `listen_port` (default 0, ephemeral),
+  attempt, on a thread of its own so a slow resolver delays neither timers nor
+  shutdown), `ca_pubkey` (base64), `listen_port` (default 0, ephemeral),
   `relay_only` (false), `accept_routes` (true), `exit_node` (none), `forward`
   (unset: on iff the certificate grants routes or exit), `runtime_dir`
   (`/var/run/meshd`). Unknown keys are an error. A re-join replaces
@@ -393,3 +405,12 @@ meshd join | up | status                                                 (nodes)
   not-yet-proven candidates follow the default route into the tunnel; the
   platform layer should keep the underlay socket off the tunnel (see the
   socket-marking item below) instead of relying on per-endpoint host routes.
+- **Platform layer: blocking TUN reads and socket marking (next PR).**
+  Closing a TUN file descriptor on Linux does not wake a thread blocked in
+  `read(2)`, so the real `Device::recv` must poll with a timeout (or use an
+  eventfd/self-pipe) and return `TimedOut` periodically, as the `Device` docs
+  already require. And instead of one host route per proven endpoint, the
+  underlay UDP socket should be kept off the tunnel by marking it: `SO_MARK`
+  plus an `ip rule` on Linux, `IP_BOUND_IF` on macOS. That removes most of the
+  surface `Hooks::on_endpoints_changed` exposes and lets unproven candidates be
+  probed safely while an exit route is up.
