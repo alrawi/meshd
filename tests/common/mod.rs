@@ -120,12 +120,26 @@ pub fn issue(ca_dir: &Path, name: &str, routes: &[(Ipv4Addr, u8)], exit: bool) -
     (cert, kp.private)
 }
 
+/// A lighthouse on loopback. Loopback endpoints are accepted (the test-only
+/// switch), since every test daemon lives on 127.0.0.1.
 pub fn start_lighthouse(ca_dir: &Path, port: u16, timing: lighthouse::Timing) -> LighthouseHandle {
+    start_lighthouse_with(ca_dir, port, timing, true)
+}
+
+/// Like [`start_lighthouse`]; `allow_loopback = false` runs the production
+/// endpoint rules.
+pub fn start_lighthouse_with(
+    ca_dir: &Path,
+    port: u16,
+    timing: lighthouse::Timing,
+    allow_loopback: bool,
+) -> LighthouseHandle {
     let mut o = LighthouseOpts::new(
         ca_dir.to_path_buf(),
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
     );
     o.timing = timing;
+    o.allow_loopback_endpoints = allow_loopback;
     lighthouse::start(o).unwrap()
 }
 
@@ -135,6 +149,7 @@ pub struct Mesh {
     pub ca_pub: [u8; 32],
     pub lh_addr: SocketAddr,
     lh: Option<LighthouseHandle>,
+    strict: bool,
 }
 
 #[derive(Default)]
@@ -151,6 +166,8 @@ pub struct NodeCfg {
     /// `host:port` to put in config.toml instead of the lighthouse's
     /// numeric address.
     pub lighthouse_host: Option<String>,
+    /// Run with the production endpoint rules (loopback endpoints refused).
+    pub strict_endpoints: bool,
 }
 
 impl NodeCfg {
@@ -199,10 +216,20 @@ impl TestNode {
 
 impl Mesh {
     pub fn new() -> Mesh {
+        Mesh::with(false)
+    }
+
+    /// A mesh whose lighthouse (and, with `strict_endpoints`, nodes) apply
+    /// the production endpoint rules.
+    pub fn strict() -> Mesh {
+        Mesh::with(true)
+    }
+
+    fn with(strict: bool) -> Mesh {
         let tmp = TempDir::new();
         let ca_dir = tmp.join("lh");
         let ca_pub = init_ca(&ca_dir);
-        let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+        let lh = start_lighthouse_with(&ca_dir, 0, fast_lh_timing(), !strict);
         let lh_addr = lh.local_addr();
         Mesh {
             tmp,
@@ -210,6 +237,7 @@ impl Mesh {
             ca_pub,
             lh_addr,
             lh: Some(lh),
+            strict,
         }
     }
 
@@ -224,10 +252,11 @@ impl Mesh {
     /// Start the lighthouse again on the port it had.
     pub fn start_lighthouse_again(&mut self) {
         assert!(self.lh.is_none());
-        self.lh = Some(start_lighthouse(
+        self.lh = Some(start_lighthouse_with(
             &self.ca_dir,
             self.lh_addr.port(),
             fast_lh_timing(),
+            !self.strict,
         ));
     }
 
@@ -264,6 +293,7 @@ impl Mesh {
         let mut opts = NodeOpts::new(dir.clone(), config, cert.clone(), key, dev);
         opts.timing = cfg.timing.unwrap_or_else(fast_timing);
         opts.local_subnets = cfg.local_subnets;
+        opts.allow_loopback_endpoints = !(cfg.strict_endpoints || self.strict);
         if let Some(h) = cfg.hooks {
             opts.hooks = h;
         }

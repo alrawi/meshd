@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use crate::cert::{format_cidr, net_contains, now_unix, Cert, Crl, Kind};
 use crate::config::{self, public_from_private, Config};
 use crate::device::Device;
+use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
 use crate::fsutil::{atomic_write, ensure_dir, MODE_PUBLIC};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY};
@@ -106,8 +107,13 @@ pub trait Hooks: Send + Sync {
     fn on_routes_changed(&self, _routes: &[RouteEntry]) {}
     /// The exit node was resolved, changed, or went away.
     fn on_exit_changed(&self, _exit: Option<&ExitInfo>) {}
-    /// The set of underlay addresses we talk to (the lighthouse and every
-    /// peer endpoint) changed; exit routing needs host routes for them.
+    /// The set of underlay addresses that exit routing must keep outside the
+    /// tunnel (host routes via the original gateway) changed. It holds the
+    /// resolved lighthouse address and the endpoints of peers that are
+    /// *proven* direct, meaning a PONG sealed under the peer's session key
+    /// arrived from that address within the direct window. Candidate
+    /// endpoints that peers or the lighthouse merely claim are never
+    /// reported: a hostile mesh node chooses what it claims.
     fn on_endpoints_changed(&self, _ips: &[Ipv4Addr]) {}
 }
 
@@ -131,6 +137,10 @@ pub struct NodeOpts {
     /// Subnets of our interfaces: peers' routes overlapping them are skipped.
     pub local_subnets: Vec<(Ipv4Addr, u8)>,
     pub timing: Timing,
+    /// Test-only: accept loopback addresses as peer endpoints, because the
+    /// in-process tests run every node on 127.0.0.1. Defaults to false and is
+    /// deliberately not read from `config.toml` or the command line.
+    pub allow_loopback_endpoints: bool,
 }
 
 impl NodeOpts {
@@ -151,6 +161,7 @@ impl NodeOpts {
             local_ips: Vec::new(),
             local_subnets: Vec::new(),
             timing: Timing::default(),
+            allow_loopback_endpoints: false,
         }
     }
 }
@@ -459,6 +470,7 @@ struct Engine {
     notified_endpoints: Vec<Ipv4Addr>,
     events: Option<Sender<HookEvent>>,
     ctr: Counters,
+    allow_loopback: bool,
 }
 
 fn push_unique(v: &mut Vec<SocketAddrV4>, a: SocketAddrV4, cap: usize) -> bool {
@@ -479,6 +491,25 @@ impl Engine {
             crl: self.crl.as_ref(),
             now: now_unix(),
         }
+    }
+
+    /// May `e` be used as a peer's endpoint? (See [`endpoint_allowed`].)
+    fn endpoint_ok(&self, e: &SocketAddrV4) -> bool {
+        // The test switch also stops treating a loopback lighthouse as "the
+        // lighthouse's own address", since every test node shares it.
+        let lh: Vec<Ipv4Addr> = self
+            .lh
+            .addr
+            .map(|a| *a.ip())
+            .filter(|ip| !(self.allow_loopback && ip.is_loopback()))
+            .into_iter()
+            .collect();
+        endpoint_allowed(
+            e,
+            (self.policy.ip, self.policy.prefix),
+            &lh,
+            self.allow_loopback,
+        )
     }
 
     fn alloc_idx(&self) -> u32 {
@@ -671,6 +702,7 @@ impl Engine {
             return;
         };
         let (own_ip, own_prefix) = (self.policy.ip, self.policy.prefix);
+        let learn_ok = matches!(path, NetPath::Direct(a) if self.endpoint_ok(&a));
         let via = match h.ctx {
             NetPath::Relay(ip) => Some(ip),
             NetPath::Direct(_) => None,
@@ -718,7 +750,7 @@ impl Engine {
         if let Some(p) = self.peers.get_mut(&ip) {
             p.sessions.push(resp_idx);
             p.last_rx = Some(now);
-            if let NetPath::Direct(a) = path {
+            if let (NetPath::Direct(a), true) = (path, learn_ok) {
                 if push_unique(&mut p.learned, a, MAX_LEARNED) {
                     self.dirty = true;
                 }
@@ -909,6 +941,7 @@ impl Engine {
             },
         );
         let mut extra = None;
+        let learn_ok = matches!(path, NetPath::Direct(a) if self.endpoint_ok(&a));
         match target {
             Target::Lighthouse => self.lh.init = None,
             Target::Peer(ip) => {
@@ -916,7 +949,7 @@ impl Engine {
                     p.hs = None;
                     p.sessions.push(init_idx);
                     p.last_rx = Some(now);
-                    if let NetPath::Direct(a) = path {
+                    if let (NetPath::Direct(a), true) = (path, learn_ok) {
                         extra = Some(a);
                         if push_unique(&mut p.learned, a, MAX_LEARNED) {
                             self.dirty = true;
@@ -1035,11 +1068,12 @@ impl Engine {
     ) {
         let direct_window = self.timing.direct_window;
         let relay_only = self.relay_only;
+        let src_ok = matches!(path, NetPath::Direct(a) if self.endpoint_ok(&a));
         let Some(p) = self.peers.get_mut(&ip) else {
             return;
         };
         p.last_rx = Some(now);
-        if let NetPath::Direct(a) = path {
+        if let (NetPath::Direct(a), true) = (path, src_ok) {
             if push_unique(&mut p.learned, a, MAX_LEARNED) {
                 self.dirty = true;
             }
@@ -1047,8 +1081,14 @@ impl Engine {
         match msg {
             Message::Ping => self.send_msg(idx, path, &Message::Pong, out),
             Message::Pong => {
-                if let (NetPath::Direct(a), false) = (path, relay_only) {
+                // The only thing that makes a peer direct: an authenticated
+                // PONG that arrived on the underlay from a usable address.
+                if let (NetPath::Direct(a), true, false) = (path, src_ok, relay_only) {
+                    let changed = p.direct.is_none_or(|(old, until)| old != a || until <= now);
                     p.direct = Some((a, now + direct_window));
+                    if changed {
+                        self.dirty = true;
+                    }
                 }
             }
             Message::Ip(pkt) => self.deliver(ip, &pkt, out),
@@ -1193,10 +1233,15 @@ impl Engine {
             Some(p) if p.cert.serial > cert.serial && p.cert.pubkey != cert.pubkey => return,
             Some(_) => self.update_peer_cert(cert),
         }
+        let mut eps: Vec<SocketAddrV4> = Vec::new();
+        for e in endpoints {
+            if self.endpoint_ok(&e) && !eps.contains(&e) {
+                eps.push(e);
+            }
+        }
+        eps.truncate(MAX_ENDPOINTS);
         if let Some(p) = self.peers.get_mut(&ip) {
             p.listed_at = now;
-            let mut eps = endpoints;
-            eps.truncate(MAX_ENDPOINTS);
             if p.endpoints != eps {
                 p.endpoints = eps;
                 self.dirty = true;
@@ -1323,9 +1368,29 @@ impl Engine {
         if self.lh.addr != Some(addr) {
             self.lh.addr = Some(addr);
             self.dirty = true;
+            self.refilter_endpoints();
         }
         if self.lh_wants_handshake(now) {
             self.start_handshake(Target::Lighthouse, now, out);
+        }
+    }
+
+    /// Drop stored endpoints that no longer pass the rules (the lighthouse
+    /// address just changed).
+    fn refilter_endpoints(&mut self) {
+        let ips: Vec<Ipv4Addr> = self.peers.keys().copied().collect();
+        for ip in ips {
+            let keep = |e: &Vec<SocketAddrV4>, this: &Engine| -> Vec<SocketAddrV4> {
+                e.iter().filter(|a| this.endpoint_ok(a)).copied().collect()
+            };
+            let (eps, learned) = match self.peers.get(&ip) {
+                Some(p) => (keep(&p.endpoints, self), keep(&p.learned, self)),
+                None => continue,
+            };
+            if let Some(p) = self.peers.get_mut(&ip) {
+                p.endpoints = eps;
+                p.learned = learned;
+            }
         }
     }
 
@@ -1452,6 +1517,12 @@ impl Engine {
             if has_sessions && silent {
                 self.drop_peer_sessions(ip);
             }
+            if let Some(p) = self.peers.get_mut(&ip) {
+                if p.direct.is_some_and(|(_, until)| until <= now) {
+                    p.direct = None;
+                    self.dirty = true;
+                }
+            }
             // non-current sessions with no traffic for a while go away
             let best = self.best_session(ip);
             let stale: Vec<u32> = self
@@ -1549,7 +1620,7 @@ impl Engine {
     }
 
     /// Recompute routes and notify hooks, if peers or addresses changed.
-    fn finish(&mut self) {
+    fn finish(&mut self, now: Instant) {
         if !self.dirty {
             return;
         }
@@ -1579,8 +1650,14 @@ impl Engine {
         if let Some(a) = self.lh.addr {
             ips.insert(*a.ip());
         }
+        // Only endpoints proven by a directly arrived, authenticated PONG:
+        // what peers merely claim must not steer the platform's routes.
         for p in self.peers.values() {
-            ips.extend(p.candidates().iter().map(|a| *a.ip()));
+            if let Some((a, until)) = p.direct {
+                if until > now {
+                    ips.insert(*a.ip());
+                }
+            }
         }
         let ips: Vec<Ipv4Addr> = ips.into_iter().collect();
         if ips != self.notified_endpoints {
@@ -1678,7 +1755,7 @@ impl Shared {
         let r = {
             let mut e = lock(&self.state);
             let r = f(&mut e, now, &mut out);
-            e.finish();
+            e.finish(now);
             r
         };
         for (to, pkt) in out.udp {
@@ -1811,6 +1888,7 @@ impl Node {
             local_ips,
             local_subnets,
             timing,
+            allow_loopback_endpoints: opts_allow_loopback,
         } = opts;
         config.validate()?;
         let ca_pub = config.ca_pub()?;
@@ -1871,6 +1949,7 @@ impl Node {
             notified_endpoints: Vec::new(),
             events: Some(tx),
             ctr: Counters::default(),
+            allow_loopback: opts_allow_loopback,
             timing: timing.clone(),
         };
         let shared = Arc::new(Shared {

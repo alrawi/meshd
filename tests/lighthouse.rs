@@ -23,10 +23,14 @@ struct Setup {
 }
 
 fn setup() -> Setup {
+    setup_with(true)
+}
+
+fn setup_with(allow_loopback: bool) -> Setup {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     let ca_pub = init_ca(&ca_dir);
-    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    let lh = start_lighthouse_with(&ca_dir, 0, fast_lh_timing(), allow_loopback);
     Setup {
         tmp,
         ca_dir,
@@ -118,6 +122,59 @@ fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
         .any(|m| matches!(m, Message::Peer { cert, .. } if Cert::decode(cert).unwrap() == cx)));
     assert_eq!(reply.last(), Some(&Message::Pong));
     assert_eq!(s.lh.stats().registers, 2);
+}
+
+/// B2: the endpoints the lighthouse passes on are filtered with the
+/// production rules; only the test switch lets loopback through.
+#[test]
+fn register_endpoints_are_filtered_before_they_are_passed_on() {
+    let s = setup_with(false);
+    let (mut x, _) = s.client("x");
+    let (mut y, _) = s.client("y");
+    let (mut z, _) = s.client("z");
+    let z_ip = z_cert_ip(&s);
+    let hostile = [
+        "127.0.0.1:9",        // loopback
+        "127.7.7.7:9",        // all of 127/8
+        "169.254.169.254:80", // link-local (cloud metadata)
+        "0.0.0.0:7",          // unspecified
+        "0.9.9.9:7",          // 0/8
+        "224.0.0.251:5353",   // multicast
+        "240.1.2.3:7",        // 240/4
+        "255.255.255.255:7",  // broadcast
+        "10.77.0.7:7",        // inside the mesh network
+        "198.51.100.4:0",     // port 0
+    ];
+    let mut list = eps(&hostile);
+    list.push(SocketAddrV4::new(z_ip, 4000)); // another mesh address
+    list.push("198.51.100.77:4000".parse().unwrap());
+    x.send(&Message::Register { endpoints: list });
+    y.send(&Message::Register { endpoints: vec![] });
+    z.send(&Message::Register { endpoints: vec![] });
+    let told: Vec<Vec<SocketAddrV4>> = y
+        .recv_all(SHORT)
+        .into_iter()
+        .chain(z.recv_all(SHORT))
+        .filter_map(|m| match m {
+            Message::Peer { cert, endpoints } => {
+                (Cert::decode(&cert).unwrap().name == "x").then_some(endpoints)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!told.is_empty(), "x was introduced");
+    for eps in told {
+        assert_eq!(
+            eps,
+            self::eps(&["198.51.100.77:4000"]),
+            "observed 127.0.0.1 is refused too, and only the public endpoint stays"
+        );
+    }
+}
+
+fn z_cert_ip(s: &Setup) -> Ipv4Addr {
+    let issued = ca::list_issued(&s.ca_dir).unwrap();
+    issued.iter().find(|c| c.name == "z").unwrap().ip
 }
 
 #[test]

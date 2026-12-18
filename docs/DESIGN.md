@@ -188,9 +188,18 @@ DATA plaintext, first byte is the message type:
   are dropped. A RELAY is only honoured inside the node's lighthouse session
   and only once: what it carries is processed like a UDP packet, with the
   sender's mesh IP as the path.
-- REGISTER endpoints with port 0 or an unspecified, multicast or broadcast
-  address are ignored. The lighthouse reports the observed address first, then
-  the self-reported ones, at most 32 in total.
+- Endpoint hygiene, applied by the lighthouse to REGISTER (and to the observed
+  address it adds) and again by every node to the endpoints in a PEER: an
+  endpoint is refused if its port is 0 or its address is in 0/8 (including the
+  unspecified address), loopback, link-local 169.254/16, multicast, 240/4
+  (including broadcast), inside the mesh network, or the lighthouse's own
+  address (any port). A node chooses what it registers, so none of these may
+  reach another node's candidate list. The lighthouse's own addresses are its
+  listening address (when specific) and what `mesh.toml` names. The
+  lighthouse reports the observed address first, then the self-reported ones,
+  at most 32 in total. Tests, which run everything on 127.0.0.1, set the
+  `allow_loopback_endpoints` field of `NodeOpts` / `LighthouseOpts`; it
+  defaults to false and cannot be set from `config.toml` or the command line.
 
 ## Paths
 
@@ -210,7 +219,10 @@ DATA plaintext, first byte is the message type:
   discard one as a replay of the other). Without it a peer reachable only
   through the lighthouse would fall silent for 60 s and be dropped.
 - A peer's endpoint candidates are the PEER endpoints plus up to four
-  addresses authenticated direct packets arrived from.
+  addresses authenticated direct packets arrived from, all after the endpoint
+  hygiene rules. Candidates are only probed (HS1, PING); a candidate counts for
+  anything else, in particular for the platform layer, only once it is
+  *proven*: an authenticated PONG arrived directly from it.
 - A peer the lighthouse stops listing keeps its entry (and sessions) until it
   has had no session for 5 minutes.
 - Packets for a peer with no usable session are queued (16 per peer, extra
@@ -246,7 +258,9 @@ DATA plaintext, first byte is the message type:
   overlap a local interface's subnet, with a warning.
 - Exit node: `exit_node = "name"` or `meshd up --exit-node name`. Installs
   `0.0.0.0/1` and `128.0.0.0/1` via the mesh, plus host routes via the original
-  default gateway for the lighthouse and every peer endpoint. Removed on exit.
+  default gateway for the lighthouse and every *proven direct* peer endpoint
+  (see `Hooks::on_endpoints_changed`), never for unproven candidates. Removed
+  on exit.
 
 ## Platform layer
 
@@ -259,8 +273,12 @@ DATA plaintext, first byte is the message type:
   it empty).
 - The engine reports changes through `Hooks`, called on their own thread in
   order: the set of accepted subnet routes, the exit node, and the set of
-  underlay addresses (the lighthouse and every peer candidate) for which exit
-  routing needs host routes. The platform layer installs OS state from these.
+  underlay addresses for which exit routing needs host routes: the resolved
+  lighthouse address plus the endpoints of peers that are proven direct (a
+  PONG sealed under the peer's session arrived from that address within the
+  direct window). Unproven candidates are never reported, so what a hostile
+  node registers cannot reach the host-route set. The platform layer installs
+  OS state from these.
 
 ## Commands and files
 
@@ -336,3 +354,13 @@ meshd join | up | status                                                 (nodes)
   session outlives its certificate by up to an hour. A restarted lighthouse
   has no sessions; nodes notice only after 35 s of silence and then
   re-handshake. An "unknown session" reply would shorten that.
+- **Endpoint proof and probes under an exit route.** "Proven direct" means an
+  authenticated PONG arrived from an address, which only the peer (holding the
+  session key) can produce; but a hostile *peer* on a network without source
+  address filtering could send such a PONG from a spoofed source and so get an
+  address of its choice into the host-route set. A PING that carries a fresh
+  nonce, echoed by the PONG, would tie the proof to the probed address; it
+  needs a wire change. Separately, while an exit route is up, probes to
+  not-yet-proven candidates follow the default route into the tunnel; the
+  platform layer should keep the underlay socket off the tunnel (see the
+  socket-marking item below) instead of relying on per-endpoint host routes.

@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::ca::{self, EnrollStatus};
 use crate::cert::{net_contains, now_unix, Cert, Crl, Kind};
 use crate::config::public_from_private;
+use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
@@ -89,6 +90,11 @@ pub struct LighthouseOpts {
     pub dir: PathBuf,
     pub listen: SocketAddrV4,
     pub timing: Timing,
+    /// Test-only: accept loopback addresses as node endpoints (and do not
+    /// treat a loopback lighthouse address as "our own"), because the
+    /// in-process tests run everything on 127.0.0.1. Defaults to false and is
+    /// deliberately not read from any file or command-line flag.
+    pub allow_loopback_endpoints: bool,
 }
 
 impl LighthouseOpts {
@@ -97,6 +103,7 @@ impl LighthouseOpts {
             dir,
             listen,
             timing: Timing::default(),
+            allow_loopback_endpoints: false,
         }
     }
 }
@@ -237,20 +244,6 @@ struct NodeRec {
     last_seen: Instant,
 }
 
-impl NodeRec {
-    /// Observed address first, then what the node reported about itself.
-    fn endpoints(&self) -> Vec<SocketAddrV4> {
-        let mut v = vec![self.observed];
-        for e in &self.reported {
-            if !v.contains(e) {
-                v.push(*e);
-            }
-        }
-        v.truncate(MAX_ENDPOINTS);
-        v
-    }
-}
-
 type FileKey = (SystemTime, u64, u64);
 
 fn file_key(path: &Path) -> Option<FileKey> {
@@ -278,6 +271,36 @@ struct Core {
     enroll_ip: IpLimiter,
     enroll_global: TokenBucket,
     enroll_tx: SyncSender<EnrollJob>,
+    /// The mesh network (lighthouse certificate address and prefix).
+    mesh: (Ipv4Addr, u8),
+    /// Addresses of this lighthouse that no node may claim as its own
+    /// endpoint.
+    own_ips: Vec<Ipv4Addr>,
+    allow_loopback: bool,
+}
+
+/// The lighthouse's own underlay addresses: its listening address if it has
+/// a specific one, and what `mesh.toml` says nodes connect to (resolved
+/// once, now). Loopback is left out under the test switch, because the tests
+/// run the lighthouse and every node on 127.0.0.1.
+fn own_addresses(dir: &Path, listen: &SocketAddrV4, allow_loopback: bool) -> Vec<Ipv4Addr> {
+    let mut v: Vec<Ipv4Addr> = Vec::new();
+    if !listen.ip().is_unspecified() {
+        v.push(*listen.ip());
+    }
+    if let Ok(mesh) = ca::load_mesh(dir) {
+        if let Ok(addrs) = mesh.endpoint.to_socket_addrs() {
+            for a in addrs {
+                if let SocketAddr::V4(a) = a {
+                    v.push(*a.ip());
+                }
+            }
+        }
+    }
+    v.retain(|ip| !(allow_loopback && ip.is_loopback()));
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// Start the lighthouse on `opts.listen`.
@@ -308,6 +331,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let (tx, rx) = sync_channel::<EnrollJob>(64);
     let now = Instant::now();
     let t = &opts.timing;
+    let (cert_ip, cert_prefix) = (cert.ip, cert.prefix);
     let core = Core {
         sock: sock.clone(),
         key,
@@ -325,6 +349,9 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         enroll_ip: IpLimiter::new(t.enroll_per_ip, MAX_TRACKED_IPS),
         enroll_global: TokenBucket::new(t.enroll_global, now),
         enroll_tx: tx,
+        mesh: (cert_ip, cert_prefix),
+        own_ips: own_addresses(&dir, &opts.listen, opts.allow_loopback_endpoints),
+        allow_loopback: opts.allow_loopback_endpoints,
         timing: opts.timing.clone(),
         ctr: ctr.clone(),
         dir: dir.clone(),
@@ -392,12 +419,25 @@ fn enroll_worker(rx: Receiver<EnrollJob>, sock: UdpSocket, dir: PathBuf, ctr: Ar
     }
 }
 
-fn sane_endpoint(e: &SocketAddrV4) -> bool {
-    let ip = e.ip();
-    e.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
-}
-
 impl Core {
+    fn endpoint_ok(&self, e: &SocketAddrV4) -> bool {
+        endpoint_allowed(e, self.mesh, &self.own_ips, self.allow_loopback)
+    }
+
+    /// What other nodes are told about `rec`: the observed address first,
+    /// then what the node reported about itself, minus anything that fails
+    /// the endpoint rules, at most [`MAX_ENDPOINTS`] in all.
+    fn endpoints_of(&self, rec: &NodeRec) -> Vec<SocketAddrV4> {
+        let mut v: Vec<SocketAddrV4> = Vec::new();
+        for e in std::iter::once(&rec.observed).chain(&rec.reported) {
+            if self.endpoint_ok(e) && !v.contains(e) {
+                v.push(*e);
+            }
+        }
+        v.truncate(MAX_ENDPOINTS);
+        v
+    }
+
     fn send(&self, to: SocketAddrV4, bytes: &[u8]) {
         let _ = self.sock.send_to(bytes, to);
     }
@@ -686,7 +726,7 @@ impl Core {
 
     fn peer_message(&self, rec: &NodeRec) -> Message {
         Message::Peer {
-            endpoints: rec.endpoints(),
+            endpoints: self.endpoints_of(rec),
             cert: rec.cert_bytes.clone(),
         }
     }
@@ -701,21 +741,27 @@ impl Core {
     ) {
         bump(&self.ctr.registers);
         let mut reported: Vec<SocketAddrV4> = Vec::new();
-        for e in endpoints.into_iter().filter(sane_endpoint) {
-            if !reported.contains(&e) {
+        for e in endpoints {
+            if self.endpoint_ok(&e) && !reported.contains(&e) {
                 reported.push(e);
             }
         }
         reported.truncate(MAX_ENDPOINTS - 1);
-        let changed = {
-            let Some(rec) = self.nodes.get_mut(&ip) else {
-                return;
-            };
-            rec.reported = reported;
-            let eps = rec.endpoints();
-            let changed = eps != rec.advertised;
-            rec.advertised = eps;
-            changed
+        let Some(rec) = self.nodes.get_mut(&ip) else {
+            return;
+        };
+        rec.reported = reported;
+        let eps = match self.nodes.get(&ip) {
+            Some(rec) => self.endpoints_of(rec),
+            None => return,
+        };
+        let changed = match self.nodes.get_mut(&ip) {
+            Some(rec) => {
+                let changed = eps != rec.advertised;
+                rec.advertised = eps;
+                changed
+            }
+            None => return,
         };
         // Reply: one PEER per other node seen recently, the CRL if there is
         // one, and a PONG so a node with no peers and no CRL still hears us.

@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -850,4 +850,65 @@ fn the_initiator_rekeys_without_interrupting_traffic() {
     // a session is replaced every 0.7 s and idles out 1.5 s after its last
     // packet: the new one plus at most three older ones
     assert!(max_sessions <= 4, "old sessions pile up: {max_sessions}");
+}
+
+/// B2 (the reviewer's R2): a hostile mesh node registers arbitrary
+/// endpoints. With the production rules neither the lighthouse nor the nodes
+/// pass them on, the endpoint hook never sees them, and nothing is sent to
+/// them.
+#[test]
+fn a_hostile_node_cannot_steer_endpoint_candidates_or_the_endpoint_hook() {
+    let mesh = Mesh::strict();
+    let hooks = Arc::new(RecordingHooks::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            hooks: Some(hooks.clone()),
+            ..NodeCfg::default()
+        },
+    );
+    mesh.wait_peers(&[&a]);
+    let victim = UdpSocket::bind("127.0.0.1:0").unwrap();
+    victim
+        .set_read_timeout(Some(Duration::from_millis(800)))
+        .unwrap();
+    let vport = victim.local_addr().unwrap().port();
+    let (mcert, mkey) = issue(&mesh.ca_dir, "m", &[], false);
+    let mut m = Raw::connect(mesh.lh_addr, &mcert, &mkey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    let public: SocketAddrV4 = "203.0.113.9:53".parse().unwrap();
+    m.send(&Message::Register {
+        endpoints: vec![
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, vport),
+            public,
+            "169.254.169.254:80".parse().unwrap(),
+            SocketAddrV4::new(a.ip(), 9), // A's own mesh address
+            "0.1.2.3:4".parse().unwrap(),
+            "240.0.0.1:4".parse().unwrap(),
+            "224.0.0.1:4".parse().unwrap(),
+        ],
+    });
+    wait_until("A to learn m", WAIT, || a.status().peer("m").is_some());
+
+    // The only candidate A holds for m is the public one.
+    assert_eq!(a.status().peer("m").unwrap().endpoint, Some(public));
+
+    // A talks to m: handshakes go to the relay and to 203.0.113.9:53 only.
+    a.os.inject(&packet(a.ip(), mcert.ip, 1));
+    let mut buf = [0u8; 2048];
+    assert!(
+        victim.recv_from(&mut buf).is_err(),
+        "nothing may reach the victim's loopback socket"
+    );
+
+    // The hook only ever reports the lighthouse's address.
+    thread::sleep(Duration::from_millis(300));
+    let calls = hooks.endpoints.lock().unwrap().clone();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert_eq!(
+            call,
+            vec![Ipv4Addr::LOCALHOST],
+            "only the lighthouse (127.0.0.1 here) is reported, not unproven candidates"
+        );
+    }
 }
