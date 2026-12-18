@@ -26,9 +26,9 @@ use crate::cert::{net_contains, now_unix, Cert, Crl, Kind};
 use crate::config::public_from_private;
 use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
-use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY};
+use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF_OPEN_PER_SOURCE};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::session::{Responder, Session, TrustAnchor};
+use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS, PKT_DATA};
 
 /// Largest inner packet the lighthouse will relay.
@@ -58,6 +58,10 @@ pub struct Timing {
     pub enroll_global: Limit,
     /// Handshake initiations per source IP.
     pub handshake_per_ip: Limit,
+    /// Handshake packets one node may have relayed to others, per second.
+    /// (Relayed handshakes cost the receiving node a Diffie-Hellman, so the
+    /// per-IP limit on HS1s sent to the lighthouse itself is not enough.)
+    pub relay_handshake_per_node: Limit,
 }
 
 impl Default for Timing {
@@ -79,6 +83,10 @@ impl Default for Timing {
             handshake_per_ip: Limit {
                 burst: 64.0,
                 per_sec: 32.0,
+            },
+            relay_handshake_per_node: Limit {
+                burst: 32.0,
+                per_sec: 8.0,
             },
         }
     }
@@ -122,6 +130,7 @@ struct Counters {
     relayed_data: AtomicU64,
     relayed_handshake: AtomicU64,
     relay_dropped: AtomicU64,
+    relay_limited: AtomicU64,
     crl_reloads: AtomicU64,
     nodes_online: AtomicUsize,
 }
@@ -150,6 +159,8 @@ pub struct Stats {
     pub relayed_data: u64,
     pub relayed_handshake: u64,
     pub relay_dropped: u64,
+    /// Relayed handshake packets dropped by the per-node limit.
+    pub relay_limited: u64,
     pub crl_reloads: u64,
     /// Nodes with a live session.
     pub nodes_online: usize,
@@ -183,6 +194,7 @@ impl LighthouseHandle {
             relayed_data: get(&c.relayed_data),
             relayed_handshake: get(&c.relayed_handshake),
             relay_dropped: get(&c.relay_dropped),
+            relay_limited: get(&c.relay_limited),
             crl_reloads: get(&c.crl_reloads),
             nodes_online: c.nodes_online.load(Ordering::Relaxed),
         }
@@ -230,6 +242,9 @@ struct LhSess {
     last_rx: Instant,
     heard: bool,
     last_dup_ping: Option<Instant>,
+    /// Where the node's authenticated HS3 came from: the only path a
+    /// repeated HS3 may be answered on.
+    hs_src: SocketAddrV4,
 }
 
 struct NodeRec {
@@ -264,10 +279,11 @@ struct Core {
     next_crl_check: Instant,
     timing: Timing,
     ctr: Arc<Counters>,
-    half: HalfOpenTable<()>,
+    half: HalfOpenTable<SocketAddrV4>,
     sessions: HashMap<u32, LhSess>,
     nodes: HashMap<Ipv4Addr, NodeRec>,
     hs_limiter: IpLimiter,
+    relay_hs_limiter: IpLimiter,
     enroll_ip: IpLimiter,
     enroll_global: TokenBucket,
     enroll_tx: SyncSender<EnrollJob>,
@@ -342,10 +358,11 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         crl,
         crl_msg,
         next_crl_check: now + t.crl_check,
-        half: HalfOpenTable::new(HALF_OPEN_CAP, t.half_open_expiry),
+        half: HalfOpenTable::new(HALF_OPEN_CAP, LH_HALF_OPEN_PER_SOURCE, t.half_open_expiry),
         sessions: HashMap::new(),
         nodes: HashMap::new(),
         hs_limiter: IpLimiter::new(t.handshake_per_ip, MAX_TRACKED_IPS),
+        relay_hs_limiter: IpLimiter::new(t.relay_handshake_per_node, MAX_TRACKED_IPS),
         enroll_ip: IpLimiter::new(t.enroll_per_ip, MAX_TRACKED_IPS),
         enroll_global: TokenBucket::new(t.enroll_global, now),
         enroll_tx: tx,
@@ -496,7 +513,7 @@ impl Core {
             return;
         }
         self.half.purge(now);
-        if self.half.is_full() {
+        if !self.half.has_room(*src.ip()) {
             return;
         }
         let Ok(mut r) = Responder::new(&self.key, self.cert_bytes.clone()) else {
@@ -517,26 +534,34 @@ impl Core {
         .encode() else {
             return;
         };
-        if self.half.insert(resp_idx, key, r, wire.clone(), now, ()) {
+        if self
+            .half
+            .insert(resp_idx, key, *src.ip(), r, wire.clone(), now, src)
+        {
             self.send(src, &wire);
         }
     }
 
     fn on_hs3(&mut self, now: Instant, src: SocketAddrV4, resp_idx: u32, msg: &[u8]) {
-        let Some(h) = self.half.take(resp_idx) else {
+        let Some(mut h) = self.half.take(resp_idx) else {
             // A repeated HS3 for a session we already built: the initiator
             // has not heard from us yet, so say something.
+            // The answer goes to the path this session was established on,
+            // not to wherever the (unauthenticated) repeat came from.
             let dup = self
                 .sessions
                 .get_mut(&resp_idx)
                 .filter(|s| !s.heard && s.last_dup_ping.is_none_or(|t| now - t >= DUP_PING_GAP))
                 .map(|s| {
                     s.last_dup_ping = Some(now);
-                    s.ip
+                    s.hs_src
                 });
-            if dup.is_some() {
-                self.send_on(resp_idx, src, &Message::Ping);
+            if let Some(to) = dup {
+                self.send_on(resp_idx, to, &Message::Ping);
             }
+            return;
+        };
+        let Some(responder) = h.take_responder() else {
             return;
         };
         let (net, prefix, lh_ip) = (self.cert.ip, self.cert.prefix, self.cert.ip);
@@ -546,7 +571,7 @@ impl Core {
                 crl: self.crl.as_ref(),
                 now: now_unix(),
             };
-            h.responder.read_msg3(msg, &anchor, |p| {
+            responder.read_msg3(msg, &anchor, |p| {
                 let c = &p.cert;
                 if c.kind != Kind::Node {
                     return Err(Error::invalid("not a node certificate"));
@@ -559,7 +584,13 @@ impl Core {
         };
         let (session, ident) = match res {
             Ok(x) => x,
-            Err(_) => {
+            Err(ReadFailure::Unchanged(responder, _)) => {
+                // Not a genuine msg3 (garbage, or a forged copy): the
+                // handshake stays pending for the real one.
+                self.half.put_back(h.with_responder(*responder));
+                return;
+            }
+            Err(ReadFailure::Rejected(_)) => {
                 bump(&self.ctr.handshakes_rejected);
                 return;
             }
@@ -603,6 +634,7 @@ impl Core {
                 last_rx: now,
                 heard: false,
                 last_dup_ping: None,
+                hs_src: src,
             },
         );
         match self.nodes.get_mut(&ip) {
@@ -807,6 +839,13 @@ impl Core {
             .is_some_and(|rec| self.is_fresh(rec, now));
         if inner.len() > MAX_RELAY_INNER || dst == from || !online {
             bump(&self.ctr.relay_dropped);
+            return;
+        }
+        // A relayed handshake packet makes the destination do a
+        // Diffie-Hellman and take a half-open slot, so how many one node may
+        // push at others is limited (data packets are not).
+        if inner.first() != Some(&PKT_DATA) && !self.relay_hs_limiter.allow(from, now) {
+            bump(&self.ctr.relay_limited);
             return;
         }
         // Count before sending: the destination may already have processed

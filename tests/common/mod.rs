@@ -86,6 +86,7 @@ pub fn fast_timing() -> Timing {
         peer_prune_after: Duration::from_secs(300),
         status_interval: Duration::from_millis(100),
         tick: Duration::from_millis(20),
+        ..Timing::default()
     }
 }
 
@@ -502,4 +503,38 @@ impl Raw {
         }
         v
     }
+}
+
+/// A well-formed HS1 from a throwaway key: it parses, and answering it costs
+/// the responder its Diffie-Hellman work. `idx` is the initiator index.
+pub fn hs1_with_index(msg1: &[u8], idx: u32) -> Vec<u8> {
+    Packet::Hs1 {
+        init_idx: idx,
+        msg: msg1.to_vec(),
+    }
+    .encode()
+    .unwrap()
+}
+
+/// The msg1 of a fresh handshake from a throwaway key. Reused with a new
+/// index each time it dodges the duplicate-HS1 cache.
+pub fn fresh_msg1() -> Vec<u8> {
+    let kp = generate_static_keypair().unwrap();
+    let mut i = Initiator::new(&kp.private, vec![0u8; 8]).unwrap();
+    i.write_msg1().unwrap()
+}
+
+/// Inject `pkt` at `from` once a second-ish until `to` receives it or `t`
+/// passes; true if it was delivered.
+pub fn try_deliver(from: &MemOs, to: &MemOs, pkt: &[u8], t: Duration) -> bool {
+    let end = Instant::now() + t;
+    while Instant::now() < end {
+        from.inject(pkt);
+        while let Some(got) = to.recv_timeout(Duration::from_millis(200)) {
+            if got == pkt {
+                return true;
+            }
+        }
+    }
+    false
 }

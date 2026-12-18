@@ -6,9 +6,10 @@ mod common;
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use meshd::ca;
@@ -911,4 +912,111 @@ fn a_hostile_node_cannot_steer_endpoint_candidates_or_the_endpoint_hook() {
             "only the lighthouse (127.0.0.1 here) is reported, not unproven candidates"
         );
     }
+}
+
+/// B1: a stream of unauthenticated HS1s from one socket used to fill the
+/// node's half-open table and lock out every inbound handshake. A handshakes
+/// on DESIGN's schedule (1 s retry, 5 tries) while the flood runs.
+#[test]
+fn an_hs1_flood_from_one_source_does_not_lock_a_node_out() {
+    let mesh = Mesh::new();
+    let mut slow = fast_timing();
+    slow.handshake_retry = Duration::from_secs(1);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(slow),
+            ..NodeCfg::default()
+        },
+    );
+    let b = mesh.node("b", NodeCfg::default());
+    mesh.wait_peers(&[&a, &b]);
+
+    let target = b.addr();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let flood = thread::spawn(move || {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // one msg1 reused with a fresh index each time: the duplicate cache
+        // never hits, so every packet would cost a full handshake step
+        let msg1 = fresh_msg1();
+        let t0 = Instant::now();
+        let mut n = 0u64;
+        while !stop2.load(Ordering::Relaxed) {
+            let pkt = hs1_with_index(&msg1, rand::random::<u32>() | 1);
+            send_to(&sock, &pkt, target);
+            n += 1;
+            let due = t0 + Duration::from_micros(n * 1_000_000 / 3000);
+            if let Some(d) = due.checked_duration_since(Instant::now()) {
+                thread::sleep(d);
+            }
+        }
+        n
+    });
+    thread::sleep(Duration::from_secs(1)); // long enough to fill any table
+    let p = packet(a.ip(), b.ip(), 1);
+    let started = Instant::now();
+    let delivered = try_deliver(&a.os, &b.os, &p, Duration::from_secs(4));
+    let took = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    let sent = flood.join().unwrap();
+    assert!(
+        delivered,
+        "A could not reach B under the flood ({sent} HS1s sent): a lockout"
+    );
+    eprintln!("delivered under flood after {took:?}");
+
+    // The flood really arrived, and was cut down rather than answered.
+    let c = b.status().counters;
+    assert!(
+        c.handshakes_limited > 500,
+        "the flood should have been refused cheaply: {c:?}"
+    );
+}
+
+/// B1, authenticated variant: a mesh node pushes RELAY{B, HS1} through the
+/// lighthouse as fast as it can. The lighthouse limits relayed handshake
+/// packets per sending node, and B keeps relayed HS1s in their own pool with
+/// a per-source cap, so A still gets through.
+#[test]
+fn relayed_hs1_flood_from_a_mesh_node_does_not_lock_a_node_out() {
+    let mesh = Mesh::new();
+    let mut slow = fast_timing();
+    slow.handshake_retry = Duration::from_secs(1);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(slow),
+            ..NodeCfg::default()
+        },
+    );
+    let b = mesh.node("b", NodeCfg::default());
+    let (mcert, mkey) = issue(&mesh.ca_dir, "m", &[], false);
+    let mut m = Raw::connect(mesh.lh_addr, &mcert, &mkey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    m.send(&Message::Register { endpoints: vec![] });
+    mesh.wait_peers(&[&a, &b]);
+
+    let msg1 = fresh_msg1();
+    let bip = b.ip();
+    let flood = |m: &mut Raw, n: usize| {
+        for _ in 0..n {
+            let inner = hs1_with_index(&msg1, rand::random::<u32>() | 1);
+            m.send(&Message::Relay { ip: bip, inner });
+        }
+    };
+    flood(&mut m, 300);
+    thread::sleep(Duration::from_millis(200));
+    let p = packet(a.ip(), b.ip(), 1);
+    let end = Instant::now() + Duration::from_secs(4);
+    let mut delivered = false;
+    while Instant::now() < end && !delivered {
+        flood(&mut m, 100);
+        delivered = try_deliver(&a.os, &b.os, &p, Duration::from_secs(1));
+    }
+    assert!(delivered, "A could not reach B under the relayed flood");
+    let limited = mesh.lh().stats().relay_limited;
+    assert!(
+        limited > 200,
+        "the lighthouse limited relayed HS1s: {limited}"
+    );
 }

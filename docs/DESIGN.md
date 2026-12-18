@@ -150,6 +150,14 @@ First byte is the packet type.
 - "5 tries" means five HS1 transmissions in total (the first plus four resends,
   1 s apart); HS3 is resent every second, at most ten times, until the first
   authenticated packet from the responder.
+- A packet that fails at the Noise level (garbage, truncated, forged) is
+  dropped and changes nothing: it does not cancel a pending handshake or
+  discard the packets queued behind it. A genuine HS2 whose certificate is
+  refused ends the handshake, except that a direct HS2 from the wrong party
+  (a stale NAT mapping now held by another node) restarts the handshake at
+  once, up to three times, keeping the queue. A direct HS2 is accepted only
+  from an address the HS1 was sent to (so a peer that answers from another
+  interface address is reached through the relay instead).
 - The responder sends a PING right after accepting HS3 (the lighthouse too).
   The initiator treats its session as usable, and flushes its queue, only
   once that first packet has arrived. A repeated HS3 for a session that has
@@ -165,6 +173,17 @@ First byte is the packet type.
   simply asks again 3 s later. Handshake initiations are limited per source IP
   too (burst 64, 32 per second). The enrollment disk work runs on its own
   thread so a busy `ca.lock` cannot stall relaying.
+- Handshake flood protection on a node (an HS1 costs three X25519 operations to
+  answer, and one source must not be able to occupy every slot):
+  HS1s that arrive over UDP are limited per source IP (burst 16, 4/s) and
+  overall (256/s); HS1s relayed by the lighthouse are limited per relayed mesh
+  IP (burst 8, 2/s). Half-open handshakes live in two tables of 128 for 10 s,
+  one for each way an HS1 arrived, and one source (an IP, or one relayed mesh
+  IP) may hold 4 in either, so a flood on one path cannot starve the other.
+  The lighthouse also limits the handshake packets one node has relayed to
+  others (burst 32, 8/s), and caps one source IP at 32 of its 256 half-open
+  slots. The Diffie-Hellman work for an admitted HS1 runs with the engine
+  lock released.
 
 DATA plaintext, first byte is the message type:
 
@@ -346,9 +365,12 @@ meshd join | up | status                                                 (nodes)
   40 bytes and the HS2 answer about 280, so a spoofed source can use a node or
   the lighthouse to reflect traffic at a victim at roughly 7:1, and every HS1
   costs two Diffie-Hellman operations. Half-open state is capped (256) and the
-  lighthouse limits HS1 per source IP, but nodes do not, and spoofed sources
-  defeat the per-IP limit. A stateless cookie exchange would fix both; it
-  needs a wire change.
+  lighthouse and nodes limit HS1 per source (and, on a node, overall), and a
+  node keeps relayed and direct half-open handshakes apart, so a single
+  source or a hostile mesh node cannot lock a node out. Spoofed sources still
+  defeat the per-IP limits: they can use up a node's direct pool (peers then
+  reach it through the relay) and the overall HS1 budget. A stateless cookie
+  exchange would close that; it needs a wire change.
 - **Certificate expiry and lighthouse restarts.** A certificate is checked when
   a session is established (and again at each rekey), not while it runs, so a
   session outlives its certificate by up to an hour. A restarted lighthouse

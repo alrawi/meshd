@@ -9,6 +9,7 @@ use std::time::Duration;
 use common::*;
 use meshd::ca;
 use meshd::cert::{Cert, Crl, Kind};
+use meshd::hs::LH_HALF_OPEN_PER_SOURCE;
 use meshd::limiter::Limit;
 use meshd::session::{generate_static_keypair, Initiator};
 use meshd::wire::{Message, Packet, MAX_ENDPOINTS};
@@ -286,7 +287,7 @@ fn relay_caps_size_and_refuses_unknown_or_self_destinations() {
 }
 
 #[test]
-fn duplicate_hs1_gets_the_identical_hs2_and_half_open_handshakes_are_capped() {
+fn duplicate_hs1_gets_the_identical_hs2_and_one_source_cannot_fill_the_half_open_table() {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
@@ -327,8 +328,10 @@ fn duplicate_hs1_gets_the_identical_hs2_and_half_open_handshakes_are_capped() {
     send_to(&sock, &hs1(1), lh.local_addr());
     assert_ne!(recv_hs2(&sock).unwrap(), a);
 
-    // flood: at most 256 half-open handshakes (two are taken already). Sent
-    // in small batches so the kernel's receive buffers cannot be the limit.
+    // flood: one source address holds at most its share of the half-open
+    // table (two entries are taken already; the table as a whole is capped
+    // at 256, see the `hs` unit tests). Sent in small batches so the
+    // kernel's receive buffers cannot be the limit.
     let mut answered = 0;
     let all: Vec<u32> = (100..400).collect();
     for chunk in all.chunks(20) {
@@ -341,11 +344,11 @@ fn duplicate_hs1_gets_the_identical_hs2_and_half_open_handshakes_are_capped() {
     }
     assert_eq!(
         answered,
-        256 - 2,
-        "cap is 256 half-open handshakes in total"
+        LH_HALF_OPEN_PER_SOURCE - 2,
+        "a source may hold {LH_HALF_OPEN_PER_SOURCE} half-open handshakes"
     );
 
-    // a full table refuses even a brand-new handshake
+    // a source at its share is refused even a brand-new handshake
     send_to(&sock, &hs1(9000), lh.local_addr());
     assert!(recv_hs2(&sock).is_none());
 }

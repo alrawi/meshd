@@ -33,9 +33,13 @@ use crate::device::Device;
 use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
 use crate::fsutil::{atomic_write, ensure_dir, MODE_PUBLIC};
-use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY};
+use crate::hs::{
+    hs1_key, HalfOpen, HalfOpenTable, Hs1Key, HALF_OPEN_EXPIRY, NODE_HALF_OPEN_DIRECT,
+    NODE_HALF_OPEN_PER_SOURCE, NODE_HALF_OPEN_RELAYED,
+};
+use crate::limiter::{IpLimiter, Limit, TokenBucket};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
-use crate::session::{Initiator, PeerIdentity, Responder, Session, TrustAnchor};
+use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS};
 
 pub use crate::routing::{ExitInfo, RouteEntry};
@@ -54,6 +58,8 @@ const HS3_MAX_TRIES: u32 = 10;
 /// Largest inner packet we put into a RELAY message.
 const MAX_RELAY_INNER: usize = crate::lighthouse::MAX_RELAY_INNER;
 const DEVICE_BUF: usize = 4096;
+/// Sources tracked by each per-source rate limiter.
+const MAX_TRACKED_SOURCES: usize = 4096;
 
 /// All timers. The defaults are DESIGN.md's values; tests shorten them.
 #[derive(Clone, Debug)]
@@ -80,6 +86,15 @@ pub struct Timing {
     pub status_interval: Duration,
     /// Socket read timeout and timer period.
     pub tick: Duration,
+    /// HS1s accepted from one source IP over UDP. A peer sends at most
+    /// `handshake_tries` per attempt, one attempt a second.
+    pub hs1_direct_per_ip: Limit,
+    /// HS1s accepted over UDP from everyone; bounds the Diffie-Hellman work a
+    /// spoofed-source flood can cause.
+    pub hs1_direct_global: Limit,
+    /// HS1s accepted through the lighthouse from one peer (by the mesh IP the
+    /// lighthouse names), in their own budget and half-open pool.
+    pub hs1_relayed_per_peer: Limit,
 }
 
 impl Default for Timing {
@@ -96,6 +111,18 @@ impl Default for Timing {
             peer_prune_after: Duration::from_secs(300),
             status_interval: Duration::from_secs(5),
             tick: Duration::from_millis(100),
+            hs1_direct_per_ip: Limit {
+                burst: 16.0,
+                per_sec: 4.0,
+            },
+            hs1_direct_global: Limit {
+                burst: 256.0,
+                per_sec: 256.0,
+            },
+            hs1_relayed_per_peer: Limit {
+                burst: 8.0,
+                per_sec: 2.0,
+            },
         }
     }
 }
@@ -231,6 +258,9 @@ pub struct Counters {
     /// Handshakes refused or failed (bad or revoked certificate, ...).
     pub handshakes_rejected: u64,
     pub handshakes_completed: u64,
+    /// HS1s dropped by a rate limit or because the half-open table (or the
+    /// sender's share of it) was full.
+    pub handshakes_limited: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +375,35 @@ enum Target {
 struct Out {
     udp: Vec<(SocketAddrV4, Vec<u8>)>,
     dev: Vec<Vec<u8>>,
+    /// HS1s that passed the cheap checks. The Diffie-Hellman work for the
+    /// answer is done by the caller with the engine lock released, then
+    /// handed to [`Engine::complete_hs1`].
+    jobs: Vec<Hs1Job>,
+}
+
+/// An admitted HS1 waiting for its HS2 to be computed.
+struct Hs1Job {
+    path: NetPath,
+    init_idx: u32,
+    msg: Vec<u8>,
+    key: Hs1Key,
+    src: Ipv4Addr,
+}
+
+/// Our long-term secrets, immutable, so the handshake math can run without
+/// the engine lock.
+struct Creds {
+    key: [u8; 32],
+    cert: Vec<u8>,
+}
+
+/// The responder's half of the work for an HS1: read msg1 (no secret
+/// operation) and write msg2 (three X25519 operations).
+fn compute_hs2(creds: &Creds, msg: &[u8]) -> Option<(Responder, Vec<u8>)> {
+    let mut r = Responder::new(&creds.key, creds.cert.clone()).ok()?;
+    r.read_msg1(msg).ok()?;
+    let m2 = r.write_msg2().ok()?;
+    Some((r, m2))
 }
 
 enum HookEvent {
@@ -371,6 +430,9 @@ struct Sess {
     /// Initiator only: HS3, resent until `heard`.
     hs3: Option<Hs3>,
     last_dup_ping: Option<Instant>,
+    /// Responder only: the path the HS1 arrived on. A repeated HS3 is
+    /// answered there and nowhere else.
+    hs_path: Option<NetPath>,
 }
 
 impl Sess {
@@ -387,7 +449,17 @@ struct PendingInit {
     target: Target,
     tries: u32,
     next: Instant,
+    /// Direct addresses this HS1 went to; a direct HS2 is accepted only from
+    /// one of them.
+    sent_to: Vec<SocketAddrV4>,
+    /// Immediate restarts after a wrong-peer answer (see `on_hs2`).
+    restarts: u8,
 }
+
+/// Addresses remembered per pending handshake.
+const MAX_SENT_TO: usize = 64;
+/// Immediate restarts after an authentic HS2 from the wrong party.
+const MAX_HS_RESTARTS: u8 = 3;
 
 struct Peer {
     cert: Cert,
@@ -449,8 +521,7 @@ struct LhState {
 
 struct Engine {
     name: String,
-    cert_bytes: Vec<u8>,
-    key: [u8; 32],
+    creds: Arc<Creds>,
     ca_pub: [u8; 32],
     dir: PathBuf,
     timing: Timing,
@@ -462,7 +533,14 @@ struct Engine {
     lh: LhState,
     sessions: HashMap<u32, Sess>,
     inits: HashMap<u32, PendingInit>,
-    half: HalfOpenTable<NetPath>,
+    /// Half-open handshakes by how the HS1 arrived: over UDP, or relayed by
+    /// the lighthouse. Separate tables and budgets, so flooding one path
+    /// cannot lock out the other.
+    half_direct: HalfOpenTable<NetPath>,
+    half_relayed: HalfOpenTable<NetPath>,
+    hs1_ip: IpLimiter,
+    hs1_global: TokenBucket,
+    hs1_relayed: IpLimiter,
     peers: HashMap<Ipv4Addr, Peer>,
     table: RouteTable,
     dirty: bool,
@@ -518,7 +596,8 @@ impl Engine {
             if i != 0
                 && !self.sessions.contains_key(&i)
                 && !self.inits.contains_key(&i)
-                && !self.half.contains(i)
+                && !self.half_direct.contains(i)
+                && !self.half_relayed.contains(i)
             {
                 return i;
             }
@@ -581,12 +660,21 @@ impl Engine {
     }
 
     /// Handshake packets for a peer go through the relay and to every known
-    /// endpoint at once; the first to complete wins.
-    fn send_hs(&mut self, target: Target, wire: &[u8], extra: Option<SocketAddrV4>, out: &mut Out) {
+    /// endpoint at once; the first to complete wins. Returns the direct
+    /// addresses used.
+    fn send_hs(
+        &mut self,
+        target: Target,
+        wire: &[u8],
+        extra: Option<SocketAddrV4>,
+        out: &mut Out,
+    ) -> Vec<SocketAddrV4> {
+        let mut sent = Vec::new();
         match target {
             Target::Lighthouse => {
                 if let Some(a) = self.lh.addr {
                     out.udp.push((a, wire.to_vec()));
+                    sent.push(a);
                 }
             }
             Target::Peer(ip) => {
@@ -606,10 +694,12 @@ impl Engine {
                     }
                     for a in c {
                         out.udp.push((a, wire.to_vec()));
+                        sent.push(a);
                     }
                 }
             }
         }
+        sent
     }
 
     // ----- input -----
@@ -642,39 +732,108 @@ impl Engine {
 
     // ----- handshake: responder -----
 
+    fn half_for(&mut self, path: NetPath) -> &mut HalfOpenTable<NetPath> {
+        match path {
+            NetPath::Direct(_) => &mut self.half_direct,
+            NetPath::Relay(_) => &mut self.half_relayed,
+        }
+    }
+
+    /// Take a half-open handshake out of whichever table holds it.
+    fn take_half(&mut self, resp_idx: u32) -> Option<HalfOpen<NetPath>> {
+        self.half_direct
+            .take(resp_idx)
+            .or_else(|| self.half_relayed.take(resp_idx))
+    }
+
+    /// The cheap part of answering an HS1, under the engine lock: rate
+    /// limits (per source, so a flood from one address or one relayed peer
+    /// is cut before it costs anything), the duplicate cache, and the
+    /// half-open budget of this path and source. What is left is queued in
+    /// `out.jobs` for the Diffie-Hellman work.
     fn on_hs1(&mut self, now: Instant, path: NetPath, init_idx: u32, msg: &[u8], out: &mut Out) {
         if self.relay_only && matches!(path, NetPath::Direct(_)) {
             return;
         }
+        let src = match path {
+            NetPath::Direct(a) => *a.ip(),
+            NetPath::Relay(ip) => ip,
+        };
+        let allowed = match path {
+            NetPath::Direct(_) => {
+                let global = self.timing.hs1_direct_global;
+                self.hs1_ip.allow(src, now) && self.hs1_global.allow(global, now)
+            }
+            NetPath::Relay(_) => self.hs1_relayed.allow(src, now),
+        };
+        if !allowed {
+            self.ctr.handshakes_limited += 1;
+            return;
+        }
         let key = hs1_key(init_idx, msg);
-        if let Some(hs2) = self.half.cached_hs2(&key).map(<[u8]>::to_vec) {
+        if let Some(hs2) = self.half_for(path).cached_hs2(&key).map(<[u8]>::to_vec) {
             self.send_path(path, hs2, out);
             return;
         }
-        self.half.purge(now);
-        if self.half.is_full() {
+        let table = self.half_for(path);
+        table.purge(now);
+        if !table.has_room(src) {
+            self.ctr.handshakes_limited += 1;
             return;
         }
-        let Ok(mut r) = Responder::new(&self.key, self.cert_bytes.clone()) else {
-            return;
-        };
-        if r.read_msg1(msg).is_err() {
-            return;
-        }
-        let Ok(m2) = r.write_msg2() else {
+        out.jobs.push(Hs1Job {
+            path,
+            init_idx,
+            msg: msg.to_vec(),
+            key,
+            src,
+        });
+    }
+
+    /// The rest of an HS1, with the HS2 computed (or not: `None` for a
+    /// message that did not parse).
+    fn complete_hs1(
+        &mut self,
+        now: Instant,
+        job: Hs1Job,
+        computed: Option<(Responder, Vec<u8>)>,
+        out: &mut Out,
+    ) {
+        let Some((responder, m2)) = computed else {
             return;
         };
         let resp_idx = self.alloc_idx();
         let Ok(wire) = (Packet::Hs2 {
             resp_idx,
-            init_idx,
+            init_idx: job.init_idx,
             msg: m2,
         })
         .encode() else {
             return;
         };
-        if self.half.insert(resp_idx, key, r, wire.clone(), now, path) {
-            self.send_path(path, wire, out);
+        let stored = self.half_for(job.path).insert(
+            resp_idx,
+            job.key,
+            job.src,
+            responder,
+            wire.clone(),
+            now,
+            job.path,
+        );
+        if stored {
+            self.send_path(job.path, wire, out);
+        }
+    }
+
+    /// Do the queued Diffie-Hellman work inline. The daemon does it with the
+    /// lock released ([`Shared::with`]); this is for callers that own the
+    /// engine outright.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn run_jobs(&mut self, now: Instant, out: &mut Out) {
+        for job in std::mem::take(&mut out.jobs) {
+            let computed = compute_hs2(&self.creds.clone(), &job.msg);
+            self.complete_hs1(now, job, computed, out);
         }
     }
 
@@ -682,10 +841,11 @@ impl Engine {
         if self.relay_only && matches!(path, NetPath::Direct(_)) {
             return;
         }
-        let Some(h) = self.half.take(resp_idx) else {
+        let Some(mut h) = self.take_half(resp_idx) else {
             // Repeated HS3 for a session we built: the initiator has not
-            // heard from us yet.
-            let again = self.sessions.get_mut(&resp_idx).is_some_and(|s| {
+            // heard from us yet. Answer on the path its HS1 arrived on, not
+            // on the (unauthenticated) path of the repeat.
+            let reply = self.sessions.get_mut(&resp_idx).and_then(|s| {
                 let ok = !s.initiator
                     && !s.heard
                     && s.last_dup_ping.is_none_or(|t| {
@@ -694,22 +854,32 @@ impl Engine {
                 if ok {
                     s.last_dup_ping = Some(now);
                 }
-                ok
+                s.hs_path.filter(|_| ok)
             });
-            if again {
-                self.send_msg(resp_idx, path, &Message::Ping, out);
+            if let Some(to) = reply {
+                self.send_msg(resp_idx, to, &Message::Ping, out);
             }
             return;
         };
+        let Some(responder) = h.take_responder() else {
+            return;
+        };
+        let hs1_path = h.ctx;
+        let init_idx = h.init_idx;
         let (own_ip, own_prefix) = (self.policy.ip, self.policy.prefix);
         let learn_ok = matches!(path, NetPath::Direct(a) if self.endpoint_ok(&a));
-        let via = match h.ctx {
-            NetPath::Relay(ip) => Some(ip),
-            NetPath::Direct(_) => None,
-        };
+        // A handshake that came through the lighthouse is bound to the mesh
+        // IP the lighthouse named, on the HS1 path and on the HS3 path alike.
+        let bound_to: Vec<Ipv4Addr> = [hs1_path, path]
+            .into_iter()
+            .filter_map(|p| match p {
+                NetPath::Relay(ip) => Some(ip),
+                NetPath::Direct(_) => None,
+            })
+            .collect();
         let res = {
             let anchor = self.anchor();
-            h.responder.read_msg3(msg, &anchor, |p| {
+            responder.read_msg3(msg, &anchor, |p| {
                 let c = &p.cert;
                 if c.kind != Kind::Node {
                     return Err(Error::invalid("not a node certificate"));
@@ -717,15 +887,25 @@ impl Engine {
                 if c.ip == own_ip || !net_contains(own_ip, own_prefix, c.ip) {
                     return Err(Error::invalid("address outside the mesh network"));
                 }
-                if via.is_some_and(|v| v != c.ip) {
+                if bound_to.iter().any(|&v| v != c.ip) {
                     return Err(Error::invalid("relayed from another address"));
                 }
                 Ok(())
             })
         };
-        let Ok((session, ident)) = res else {
-            self.ctr.handshakes_rejected += 1;
-            return;
+        let (session, ident) = match res {
+            Ok(x) => x,
+            Err(ReadFailure::Unchanged(responder, _)) => {
+                // Not a genuine msg3 for this handshake: it stays pending
+                // (with its original expiry) for the real one.
+                self.half_for(hs1_path)
+                    .put_back(h.with_responder(*responder));
+                return;
+            }
+            Err(ReadFailure::Rejected(_)) => {
+                self.ctr.handshakes_rejected += 1;
+                return;
+            }
         };
         let ip = ident.cert.ip;
         if !self.adopt_peer_cert(&ident, now) {
@@ -737,7 +917,7 @@ impl Engine {
             resp_idx,
             Sess {
                 s: session,
-                remote_idx: h.init_idx,
+                remote_idx: init_idx,
                 target: Target::Peer(ip),
                 initiator: false,
                 created: now,
@@ -745,6 +925,7 @@ impl Engine {
                 heard: false,
                 hs3: None,
                 last_dup_ping: Some(now),
+                hs_path: Some(hs1_path),
             },
         );
         if let Some(p) = self.peers.get_mut(&ip) {
@@ -757,8 +938,9 @@ impl Engine {
             }
         }
         self.cap_peer_sessions(ip);
-        // Confirm the session to the initiator right away.
-        self.send_msg(resp_idx, path, &Message::Ping, out);
+        // Confirm the session to the initiator right away, where its HS1
+        // came from.
+        self.send_msg(resp_idx, hs1_path, &Message::Ping, out);
         self.flush_queue(ip, now, out);
     }
 
@@ -804,7 +986,17 @@ impl Engine {
     // ----- handshake: initiator -----
 
     fn start_handshake(&mut self, target: Target, now: Instant, out: &mut Out) {
-        let Ok(mut init) = Initiator::new(&self.key, self.cert_bytes.clone()) else {
+        self.start_handshake_restart(target, 0, now, out);
+    }
+
+    fn start_handshake_restart(
+        &mut self,
+        target: Target,
+        restarts: u8,
+        now: Instant,
+        out: &mut Out,
+    ) {
+        let Ok(mut init) = Initiator::new(&self.creds.key, self.creds.cert.clone()) else {
             return;
         };
         let Ok(m1) = init.write_msg1() else {
@@ -825,17 +1017,19 @@ impl Engine {
                 None => return,
             },
         }
+        let sent_to = self.send_hs(target, &wire, None, out);
         self.inits.insert(
             idx,
             PendingInit {
                 init,
-                hs1: wire.clone(),
+                hs1: wire,
                 target,
                 tries: 1,
                 next: now + self.timing.handshake_retry,
+                sent_to,
+                restarts,
             },
         );
-        self.send_hs(target, &wire, None, out);
     }
 
     fn ensure_handshake(&mut self, ip: Ipv4Addr, now: Instant, out: &mut Out) {
@@ -880,33 +1074,75 @@ impl Engine {
         msg: &[u8],
         out: &mut Out,
     ) {
-        let Some(target) = self.inits.get(&init_idx).map(|p| p.target) else {
+        let Some(pi) = self.inits.get(&init_idx) else {
             return;
         };
+        let target = pi.target;
         let allowed = match (target, path) {
-            (Target::Lighthouse, NetPath::Direct(_)) => true,
+            // a direct HS2 only from an address this HS1 was sent to
+            (Target::Lighthouse, NetPath::Direct(a)) => pi.sent_to.contains(&a),
             (Target::Lighthouse, NetPath::Relay(_)) => false,
-            (Target::Peer(_), NetPath::Direct(_)) => !self.relay_only,
+            (Target::Peer(_), NetPath::Direct(a)) => !self.relay_only && pi.sent_to.contains(&a),
             (Target::Peer(ip), NetPath::Relay(src)) => src == ip,
         };
         if !allowed {
             return;
         }
-        let Some(pi) = self.inits.remove(&init_idx) else {
+        let Some(PendingInit {
+            init,
+            hs1,
+            target,
+            tries,
+            next,
+            sent_to,
+            restarts,
+        }) = self.inits.remove(&init_idx)
+        else {
             return;
         };
         let res = {
             let anchor = self.anchor();
-            pi.init.read_msg2(msg, &anchor, |p| match target {
+            init.read_msg2(msg, &anchor, |p| match target {
                 Target::Lighthouse if p.cert.kind == Kind::Lighthouse => Ok(()),
                 Target::Peer(ip) if p.cert.kind == Kind::Node && p.cert.ip == ip => Ok(()),
                 _ => Err(Error::invalid("responder is not who we expected")),
             })
         };
-        let Ok(accepted) = res else {
-            self.ctr.handshakes_rejected += 1;
-            self.on_init_failed(target, now);
-            return;
+        let accepted = match res {
+            Ok(a) => a,
+            Err(ReadFailure::Unchanged(init, _)) => {
+                // Garbage, or a forged copy: not an answer to our HS1. The
+                // handshake and everything queued behind it carry on.
+                self.inits.insert(
+                    init_idx,
+                    PendingInit {
+                        init: *init,
+                        hs1,
+                        target,
+                        tries,
+                        next,
+                        sent_to,
+                        restarts,
+                    },
+                );
+                return;
+            }
+            Err(ReadFailure::Rejected(_)) => {
+                self.ctr.handshakes_rejected += 1;
+                // An authentic answer from the wrong party over UDP (a
+                // stale NAT mapping now owned by another node, say) says
+                // nothing about the peer we want, whose own HS2 may still
+                // come through the relay: start over at once, keeping the
+                // queue, a few times before giving up.
+                if let (Target::Peer(_), NetPath::Direct(_)) = (target, path) {
+                    if restarts < MAX_HS_RESTARTS {
+                        self.start_handshake_restart(target, restarts + 1, now, out);
+                        return;
+                    }
+                }
+                self.on_init_failed(target, now);
+                return;
+            }
         };
         let Ok((m3, session, ident)) = accepted.write_msg3() else {
             self.on_init_failed(target, now);
@@ -938,6 +1174,7 @@ impl Engine {
                     next: now + self.timing.handshake_retry,
                 }),
                 last_dup_ping: None,
+                hs_path: None,
             },
         );
         let mut extra = None;
@@ -1395,7 +1632,8 @@ impl Engine {
     }
 
     fn tick(&mut self, now: Instant, out: &mut Out) {
-        self.half.purge(now);
+        self.half_direct.purge(now);
+        self.half_relayed.purge(now);
         self.tick_inits(now, out);
         self.tick_hs3(now, out);
         self.tick_lighthouse(now, out);
@@ -1424,7 +1662,14 @@ impl Engine {
             p.tries += 1;
             p.next = now + retry;
             let (wire, target) = (p.hs1.clone(), p.target);
-            self.send_hs(target, &wire, None, out);
+            let sent = self.send_hs(target, &wire, None, out);
+            if let Some(p) = self.inits.get_mut(&idx) {
+                for a in sent {
+                    if !p.sent_to.contains(&a) && p.sent_to.len() < MAX_SENT_TO {
+                        p.sent_to.push(a);
+                    }
+                }
+            }
         }
     }
 
@@ -1735,6 +1980,7 @@ impl Engine {
 
 struct Shared {
     state: Mutex<Engine>,
+    creds: Arc<Creds>,
     sock: UdpSocket,
     device: Arc<dyn Device>,
     stop: AtomicBool,
@@ -1750,6 +1996,19 @@ fn lock(m: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 impl Shared {
     /// Run `f` on the engine, then perform its I/O with the lock released.
     fn with<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> R {
+        let (r, jobs) = self.locked(f);
+        // The Diffie-Hellman work for admitted HS1s runs here, with the lock
+        // released, so a burst of handshakes never stalls data or timers.
+        for job in jobs {
+            let computed = compute_hs2(&self.creds, &job.msg);
+            self.locked(|e, now, out| e.complete_hs1(now, job, computed, out));
+        }
+        r
+    }
+
+    /// `f` on the engine under the lock, then its I/O with the lock
+    /// released. Returns what `f` returned and the HS1 jobs it queued.
+    fn locked<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> (R, Vec<Hs1Job>) {
         let mut out = Out::default();
         let now = Instant::now();
         let r = {
@@ -1766,7 +2025,7 @@ impl Shared {
                 eprintln!("meshd: device write failed: {e}");
             }
         }
-        r
+        (r, out.jobs)
     }
 
     fn stopping(&self) -> bool {
@@ -1922,8 +2181,10 @@ impl Node {
         let now = Instant::now();
         let engine = Engine {
             name: cert.name.clone(),
-            cert_bytes: cert.encode()?,
-            key,
+            creds: Arc::new(Creds {
+                key,
+                cert: cert.encode()?,
+            }),
             ca_pub,
             dir,
             relay_only: config.relay_only,
@@ -1941,7 +2202,19 @@ impl Node {
             },
             sessions: HashMap::new(),
             inits: HashMap::new(),
-            half: HalfOpenTable::new(HALF_OPEN_CAP, HALF_OPEN_EXPIRY),
+            half_direct: HalfOpenTable::new(
+                NODE_HALF_OPEN_DIRECT,
+                NODE_HALF_OPEN_PER_SOURCE,
+                HALF_OPEN_EXPIRY,
+            ),
+            half_relayed: HalfOpenTable::new(
+                NODE_HALF_OPEN_RELAYED,
+                NODE_HALF_OPEN_PER_SOURCE,
+                HALF_OPEN_EXPIRY,
+            ),
+            hs1_ip: IpLimiter::new(timing.hs1_direct_per_ip, MAX_TRACKED_SOURCES),
+            hs1_global: TokenBucket::new(timing.hs1_direct_global, now),
+            hs1_relayed: IpLimiter::new(timing.hs1_relayed_per_peer, MAX_TRACKED_SOURCES),
             peers: HashMap::new(),
             table: RouteTable::default(),
             dirty: false,
@@ -1953,6 +2226,7 @@ impl Node {
             timing: timing.clone(),
         };
         let shared = Arc::new(Shared {
+            creds: engine.creds.clone(),
             state: Mutex::new(engine),
             sock,
             device,
