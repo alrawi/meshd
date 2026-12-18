@@ -1,0 +1,323 @@
+//! Enrollment end to end: `enroll::join` against a running lighthouse and the
+//! CA commands.
+
+mod common;
+
+use std::fs;
+use std::net::{SocketAddr, UdpSocket};
+use std::os::unix::fs::PermissionsExt;
+use std::thread;
+use std::time::Duration;
+
+use common::*;
+use meshd::ca::{self, ApproveOpts};
+use meshd::cert::{now_unix, verification_code, Cert};
+use meshd::config::{self, Config};
+use meshd::enroll::{self, JoinEvent, JoinOpts};
+use meshd::lighthouse;
+use meshd::wire::Packet;
+
+struct Env {
+    tmp: TempDir,
+    ca_dir: std::path::PathBuf,
+    ca_pub: [u8; 32],
+    lh: lighthouse::LighthouseHandle,
+}
+
+fn env() -> Env {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    Env {
+        tmp,
+        ca_dir,
+        ca_pub,
+        lh,
+    }
+}
+
+impl Env {
+    fn join_string(&self, ca_pub: &[u8; 32]) -> String {
+        ca::make_join_string(
+            &format!("127.0.0.1:{}", self.lh.local_addr().port()),
+            ca_pub,
+        )
+    }
+
+    fn opts(&self, name: &str, dir: &str, ca_pub: &[u8; 32]) -> JoinOpts {
+        let mut o = JoinOpts::new(&self.join_string(ca_pub), name, self.tmp.join(dir));
+        o.poll_interval = Duration::from_millis(100);
+        o.timeout = Duration::from_secs(20);
+        o
+    }
+}
+
+fn spawn_join(opts: JoinOpts) -> thread::JoinHandle<(meshd::Result<Cert>, Vec<JoinEvent>)> {
+    thread::spawn(move || {
+        let mut events = Vec::new();
+        let r = enroll::join(&opts, |e| events.push(e));
+        (r, events)
+    })
+}
+
+fn wait_pending(ca_dir: &std::path::Path, name: &str) -> ca::PendingRequest {
+    let mut found = None;
+    wait_until(&format!("pending request {name}"), WAIT, || {
+        found = ca::list_pending(ca_dir)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == name);
+        found.is_some()
+    });
+    found.unwrap()
+}
+
+#[test]
+fn join_then_approve_writes_key_cert_and_config() {
+    let e = env();
+    let opts = e.opts("studio", "node-studio", &e.ca_pub);
+    let dir = opts.dir.clone();
+    let t = spawn_join(opts);
+
+    let pending = wait_pending(&e.ca_dir, "studio");
+    let (res, events) = {
+        // the key exists, mode 0600, before anything was approved
+        let key_path = config::key_path(&dir);
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let private = config::load_node_key(&dir).unwrap();
+        assert_eq!(
+            config::public_from_private(&private).unwrap(),
+            pending.pubkey,
+            "the request carries the public half of node.key"
+        );
+        assert!(
+            !config::cert_path(&dir).exists(),
+            "no certificate before approval"
+        );
+        ca::approve(
+            &e.ca_dir,
+            "studio",
+            ApproveOpts {
+                expect_code: Some(pending.code()),
+                ..ApproveOpts::default()
+            },
+        )
+        .unwrap();
+        t.join().unwrap()
+    };
+    let cert = res.expect("join succeeds after approval");
+    assert_eq!(cert.name, "studio");
+    assert_eq!(cert.pubkey, pending.pubkey);
+    assert_eq!(events[0], JoinEvent::Code(pending.code()));
+    assert_eq!(
+        events[0],
+        JoinEvent::Code(verification_code("studio", &pending.pubkey))
+    );
+    assert!(events.contains(&JoinEvent::Pending));
+
+    // what was written verifies and is usable by `up`
+    let files = config::load_node(&dir).unwrap();
+    assert_eq!(files.cert, cert);
+    files.cert.verify(&e.ca_pub, now_unix(), None).unwrap();
+    assert_eq!(files.config.ca_pub().unwrap(), e.ca_pub);
+    assert_eq!(
+        files.config.lighthouse,
+        format!("127.0.0.1:{}", e.lh.local_addr().port())
+    );
+    assert!(files.config.accept_routes && !files.config.relay_only);
+    assert_eq!(
+        config::public_from_private(&files.key).unwrap(),
+        files.cert.pubkey
+    );
+}
+
+#[test]
+fn rejoin_keeps_the_key_and_the_config_settings() {
+    let e = env();
+    let opts = e.opts("laptop", "node-laptop", &e.ca_pub);
+    let dir = opts.dir.clone();
+    let t = spawn_join(opts.clone());
+    wait_pending(&e.ca_dir, "laptop");
+    ca::approve(&e.ca_dir, "laptop", ApproveOpts::default()).unwrap();
+    t.join().unwrap().0.unwrap();
+    let key_before = fs::read(config::key_path(&dir)).unwrap();
+
+    // the operator's edits to config.toml survive a re-join
+    let mut cfg = Config::load(&config::config_path(&dir)).unwrap();
+    cfg.relay_only = true;
+    cfg.exit_node = Some("gw".into());
+    cfg.save(&config::config_path(&dir)).unwrap();
+
+    // the lighthouse already holds a certificate for this key: immediate answer
+    let again = enroll::join(&opts, |_| {}).unwrap();
+    assert_eq!(again.name, "laptop");
+    assert_eq!(fs::read(config::key_path(&dir)).unwrap(), key_before);
+    let cfg = Config::load(&config::config_path(&dir)).unwrap();
+    assert!(cfg.relay_only);
+    assert_eq!(cfg.exit_node.as_deref(), Some("gw"));
+}
+
+#[test]
+fn wrong_ca_in_join_string_is_rejected_and_nothing_is_installed() {
+    let e = env();
+    let other = TempDir::new();
+    let other_pub = init_ca(&other.join("ca2"));
+    assert_ne!(other_pub, e.ca_pub);
+
+    let opts = e.opts("studio", "node-studio", &other_pub);
+    let dir = opts.dir.clone();
+    let t = spawn_join(opts);
+    wait_pending(&e.ca_dir, "studio");
+    ca::approve(&e.ca_dir, "studio", ApproveOpts::default()).unwrap();
+    let (res, _) = t.join().unwrap();
+    let err = res.expect_err("a certificate from another CA must not be accepted");
+    assert!(err.to_string().contains("join string"), "{err}");
+    assert!(!config::cert_path(&dir).exists());
+    assert!(!config::config_path(&dir).exists());
+}
+
+#[test]
+fn name_taken_by_another_key_is_an_error() {
+    let e = env();
+    let first = e.opts("studio", "node-one", &e.ca_pub);
+    let t = spawn_join(first);
+    wait_pending(&e.ca_dir, "studio");
+    ca::approve(&e.ca_dir, "studio", ApproveOpts::default()).unwrap();
+    t.join().unwrap().0.unwrap();
+
+    let second = e.opts("studio", "node-two", &e.ca_pub);
+    let dir = second.dir.clone();
+    let err = enroll::join(&second, |_| {}).expect_err("the name belongs to another key");
+    assert!(err.to_string().contains("taken"), "{err}");
+    assert!(!config::cert_path(&dir).exists());
+    // the second machine still has its own, different key
+    assert_ne!(
+        fs::read(config::key_path(&dir)).unwrap(),
+        fs::read(config::key_path(&e.tmp.join("node-one"))).unwrap()
+    );
+}
+
+#[test]
+fn join_gives_up_after_its_timeout() {
+    let e = env();
+    let mut o = e.opts("nobody", "node-x", &e.ca_pub);
+    o.timeout = Duration::from_millis(400);
+    let start = std::time::Instant::now();
+    let err = enroll::join(&o, |_| {}).expect_err("nobody approves");
+    assert!(err.to_string().contains("gave up"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // a request did arrive
+    assert!(ca::list_pending(&e.ca_dir)
+        .unwrap()
+        .iter()
+        .any(|r| r.name == "nobody"));
+}
+
+#[test]
+fn join_survives_a_lighthouse_that_is_not_up_yet() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    // find a free port, leave it closed
+    let port = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut o = JoinOpts::new(
+        &ca::make_join_string(&format!("127.0.0.1:{port}"), &ca_pub),
+        "late",
+        tmp.join("node"),
+    );
+    o.poll_interval = Duration::from_millis(100);
+    o.timeout = Duration::from_secs(20);
+    let t = spawn_join(o);
+    thread::sleep(Duration::from_millis(400));
+    let _lh = start_lighthouse(&ca_dir, port, fast_lh_timing());
+    wait_pending(&ca_dir, "late");
+    ca::approve(&ca_dir, "late", ApproveOpts::default()).unwrap();
+    t.join()
+        .unwrap()
+        .0
+        .expect("join works once the lighthouse is up");
+}
+
+#[test]
+fn enrollment_is_rate_limited_per_source_and_never_floods_the_disk() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    init_ca(&ca_dir);
+    let mut t = fast_lh_timing();
+    t.enroll_per_ip.burst = 5.0;
+    t.enroll_per_ip.per_sec = 0.01;
+    let lh = start_lighthouse(&ca_dir, 0, t);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let req = Packet::EnrollRequest {
+        pubkey: [9; 32],
+        name: "flood".into(),
+    }
+    .encode()
+    .unwrap();
+    // (some datagrams may be lost in the kernel's receive buffer; that only
+    // makes the flood smaller)
+    for _ in 0..300 {
+        sock.send_to(&req, lh.local_addr()).unwrap();
+    }
+    wait_until("the flood to be rate limited", WAIT, || {
+        lh.stats().enroll_limited >= 150
+    });
+    let s = lh.stats();
+    assert_eq!(s.enroll_accepted, 5, "burst of 5, then nothing: {s:?}");
+    assert_eq!(ca::list_pending(&ca_dir).unwrap().len(), 1);
+
+    // a different source is not penalised for it
+    let other = UdpSocket::bind("127.0.0.2:0");
+    if let Ok(other) = other {
+        other.send_to(&req, lh.local_addr()).unwrap();
+        wait_until("second source accepted", WAIT, || {
+            lh.stats().enroll_accepted == 6
+        });
+    }
+}
+
+#[test]
+fn lighthouse_answers_enrollment_without_the_ca_key() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    init_ca(&ca_dir);
+    let (cert, _) = issue(&ca_dir, "known", &[], false);
+    // The lighthouse daemon must not need ca.key at all.
+    fs::rename(ca_dir.join("ca.key"), tmp.join("ca.key.away")).unwrap();
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let ask = |name: &str, key: [u8; 32]| -> Packet {
+        sock.send_to(
+            &Packet::EnrollRequest {
+                pubkey: key,
+                name: name.into(),
+            }
+            .encode()
+            .unwrap(),
+            lh.local_addr(),
+        )
+        .unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, from) = sock.recv_from(&mut buf).unwrap();
+        assert_eq!(from, lh.local_addr());
+        Packet::decode(&buf[..n]).unwrap()
+    };
+    assert_eq!(ask("fresh", [3; 32]), Packet::EnrollPending);
+    assert_eq!(ask("fresh", [4; 32]), Packet::EnrollTaken);
+    assert_eq!(ask("known", [5; 32]), Packet::EnrollTaken);
+    assert_eq!(
+        ask("known", cert.pubkey),
+        Packet::EnrollIssued {
+            cert: cert.encode().unwrap()
+        }
+    );
+    let _: SocketAddr = lh.local_addr();
+}

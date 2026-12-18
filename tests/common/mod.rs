@@ -1,0 +1,442 @@
+//! Shared helpers for the integration tests: temp dirs, a CA, a lighthouse on
+//! loopback, nodes with in-memory devices, and a raw protocol client.
+#![allow(dead_code)]
+
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use meshd::ca::{self, ApproveOpts};
+use meshd::cert::{now_unix, Cert, Kind};
+use meshd::config::Config;
+use meshd::device::{mem_pair, MemOs};
+use meshd::lighthouse::{self, LighthouseHandle, LighthouseOpts};
+use meshd::node::{ExitInfo, Hooks, Node, NodeHandle, NodeOpts, RouteEntry, Timing};
+use meshd::session::{generate_static_keypair, Initiator, Session, TrustAnchor};
+use meshd::wire::{Message, Packet};
+
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new() -> TempDir {
+        let d = std::env::temp_dir().join(format!("meshd-it-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&d).unwrap();
+        TempDir(d)
+    }
+
+    pub fn join(&self, p: &str) -> PathBuf {
+        self.0.join(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Poll `f` until it returns true; panic with `what` after `timeout`.
+pub fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + timeout;
+    loop {
+        if f() {
+            return;
+        }
+        assert!(Instant::now() < end, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub const WAIT: Duration = Duration::from_secs(10);
+
+/// Short timers so the whole suite runs in seconds.
+pub fn fast_timing() -> Timing {
+    Timing {
+        register_interval: Duration::from_millis(150),
+        lighthouse_dead_after: Duration::from_millis(1500),
+        handshake_retry: Duration::from_millis(100),
+        handshake_tries: 5,
+        ping_interval: Duration::from_millis(100),
+        direct_window: Duration::from_millis(600),
+        peer_dead_after: Duration::from_secs(4),
+        rekey_after: Duration::from_secs(3600),
+        peer_prune_after: Duration::from_secs(300),
+        status_interval: Duration::from_millis(100),
+        tick: Duration::from_millis(20),
+    }
+}
+
+pub fn fast_lh_timing() -> lighthouse::Timing {
+    lighthouse::Timing {
+        crl_check: Duration::from_millis(100),
+        tick: Duration::from_millis(20),
+        ..lighthouse::Timing::default()
+    }
+}
+
+/// Create a CA in `dir` for 10.77.0.0/24; returns its public key.
+pub fn init_ca(dir: &Path) -> [u8; 32] {
+    ca::init(dir, "10.77.0.0/24", "127.0.0.1:1").unwrap();
+    ca::load_ca_pub(dir).unwrap()
+}
+
+/// Enroll `name` straight through the CA library (no network).
+pub fn issue(ca_dir: &Path, name: &str, routes: &[(Ipv4Addr, u8)], exit: bool) -> (Cert, [u8; 32]) {
+    let kp = generate_static_keypair().unwrap();
+    ca::write_pending(ca_dir, name, &kp.public, "127.0.0.1:1".parse().unwrap()).unwrap();
+    let cert = ca::approve(
+        ca_dir,
+        name,
+        ApproveOpts {
+            routes: routes.to_vec(),
+            exit,
+            ..ApproveOpts::default()
+        },
+    )
+    .unwrap();
+    (cert, kp.private)
+}
+
+pub fn start_lighthouse(ca_dir: &Path, port: u16, timing: lighthouse::Timing) -> LighthouseHandle {
+    let mut o = LighthouseOpts::new(
+        ca_dir.to_path_buf(),
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+    );
+    o.timing = timing;
+    lighthouse::start(o).unwrap()
+}
+
+pub struct Mesh {
+    pub tmp: TempDir,
+    pub ca_dir: PathBuf,
+    pub ca_pub: [u8; 32],
+    pub lh_addr: SocketAddr,
+    lh: Option<LighthouseHandle>,
+}
+
+#[derive(Default)]
+pub struct NodeCfg {
+    pub routes: Vec<(Ipv4Addr, u8)>,
+    pub exit: bool,
+    pub relay_only: bool,
+    pub no_accept_routes: bool,
+    pub exit_node: Option<String>,
+    pub forward: Option<bool>,
+    pub local_subnets: Vec<(Ipv4Addr, u8)>,
+    pub hooks: Option<Arc<dyn Hooks>>,
+    pub timing: Option<Timing>,
+    /// `host:port` to put in config.toml instead of the lighthouse's
+    /// numeric address.
+    pub lighthouse_host: Option<String>,
+}
+
+impl NodeCfg {
+    pub fn relay_only() -> NodeCfg {
+        NodeCfg {
+            relay_only: true,
+            ..NodeCfg::default()
+        }
+    }
+}
+
+pub struct TestNode {
+    pub name: String,
+    pub cert: Cert,
+    pub os: MemOs,
+    pub handle: NodeHandle,
+    pub dir: PathBuf,
+    pub runtime: PathBuf,
+}
+
+impl TestNode {
+    pub fn ip(&self) -> Ipv4Addr {
+        self.cert.ip
+    }
+
+    pub fn status(&self) -> meshd::node::Status {
+        self.handle.status()
+    }
+
+    pub fn peer_path(&self, name: &str) -> Option<meshd::node::PathState> {
+        self.status().peer(name).map(|p| p.path)
+    }
+}
+
+impl Mesh {
+    pub fn new() -> Mesh {
+        let tmp = TempDir::new();
+        let ca_dir = tmp.join("lh");
+        let ca_pub = init_ca(&ca_dir);
+        let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+        let lh_addr = lh.local_addr();
+        Mesh {
+            tmp,
+            ca_dir,
+            ca_pub,
+            lh_addr,
+            lh: Some(lh),
+        }
+    }
+
+    pub fn lh(&self) -> &LighthouseHandle {
+        self.lh.as_ref().expect("lighthouse is stopped")
+    }
+
+    pub fn stop_lighthouse(&mut self) {
+        self.lh.take().expect("already stopped").shutdown();
+    }
+
+    /// Start the lighthouse again on the port it had.
+    pub fn start_lighthouse_again(&mut self) {
+        assert!(self.lh.is_none());
+        self.lh = Some(start_lighthouse(
+            &self.ca_dir,
+            self.lh_addr.port(),
+            fast_lh_timing(),
+        ));
+    }
+
+    /// Issue a certificate and start a node with it.
+    pub fn node(&self, name: &str, cfg: NodeCfg) -> TestNode {
+        let (cert, key) = issue(&self.ca_dir, name, &cfg.routes, cfg.exit);
+        self.node_with(name, cert, key, &self.ca_pub, cfg)
+    }
+
+    /// Start a node with an explicit certificate, key and CA key (to test
+    /// foreign certificates).
+    pub fn node_with(
+        &self,
+        name: &str,
+        cert: Cert,
+        key: [u8; 32],
+        ca_pub: &[u8; 32],
+        cfg: NodeCfg,
+    ) -> TestNode {
+        let dir = self.tmp.join(&format!("node-{name}"));
+        let runtime = self.tmp.join(&format!("run-{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        let host = cfg
+            .lighthouse_host
+            .clone()
+            .unwrap_or_else(|| self.lh_addr.to_string());
+        let mut config = Config::new(&host, ca_pub);
+        config.relay_only = cfg.relay_only;
+        config.accept_routes = !cfg.no_accept_routes;
+        config.exit_node = cfg.exit_node;
+        config.forward = cfg.forward;
+        config.runtime_dir = runtime.clone();
+        let (dev, os) = mem_pair(&format!("mem-{name}"));
+        let mut opts = NodeOpts::new(dir.clone(), config, cert.clone(), key, dev);
+        opts.timing = cfg.timing.unwrap_or_else(fast_timing);
+        opts.local_subnets = cfg.local_subnets;
+        if let Some(h) = cfg.hooks {
+            opts.hooks = h;
+        }
+        let handle = Node::start(opts).unwrap();
+        TestNode {
+            name: name.to_owned(),
+            cert,
+            os,
+            handle,
+            dir,
+            runtime,
+        }
+    }
+
+    /// Wait until every node has every other node in its peer table and a
+    /// session to the lighthouse.
+    pub fn wait_peers(&self, nodes: &[&TestNode]) {
+        for n in nodes {
+            for other in nodes.iter().filter(|o| o.name != n.name) {
+                wait_until(
+                    &format!("{} to learn about {}", n.name, other.name),
+                    WAIT,
+                    || n.status().peer(&other.name).is_some(),
+                );
+            }
+        }
+    }
+}
+
+/// A minimal IPv4 packet; `tag` makes the payload unique.
+pub fn packet(src: Ipv4Addr, dst: Ipv4Addr, tag: u32) -> Vec<u8> {
+    let len = 20 + 24;
+    let mut p = vec![0u8; len];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    for (i, b) in p[20..].iter_mut().enumerate() {
+        *b = (tag as u8).wrapping_add(i as u8) ^ (tag >> 8) as u8;
+    }
+    p[20..24].copy_from_slice(&tag.to_be_bytes());
+    p
+}
+
+/// Wait for exactly `pkt` to appear on `os`, skipping nothing: the next
+/// packet delivered must be it.
+pub fn expect_next(os: &MemOs, pkt: &[u8]) {
+    let got = os
+        .recv_timeout(WAIT)
+        .unwrap_or_else(|| panic!("no packet delivered within {WAIT:?}"));
+    assert_eq!(got, pkt, "delivered packet differs from the injected one");
+}
+
+/// Re-inject `pkt` at `from` until `to` receives it (for paths that need a
+/// moment to come up). Returns once delivered.
+pub fn deliver_eventually(from: &MemOs, to: &MemOs, pkt: &[u8], timeout: Duration) {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        from.inject(pkt);
+        while let Some(got) = to.recv_timeout(Duration::from_millis(150)) {
+            if got == pkt {
+                return;
+            }
+        }
+    }
+    panic!("packet was never delivered");
+}
+
+/// Records every hook call.
+#[derive(Default)]
+pub struct RecordingHooks {
+    pub routes: Mutex<Vec<Vec<RouteEntry>>>,
+    pub exits: Mutex<Vec<Option<ExitInfo>>>,
+    pub endpoints: Mutex<Vec<Vec<Ipv4Addr>>>,
+}
+
+impl Hooks for RecordingHooks {
+    fn on_routes_changed(&self, r: &[RouteEntry]) {
+        self.routes.lock().unwrap().push(r.to_vec());
+    }
+    fn on_exit_changed(&self, e: Option<&ExitInfo>) {
+        self.exits.lock().unwrap().push(e.cloned());
+    }
+    fn on_endpoints_changed(&self, ips: &[Ipv4Addr]) {
+        self.endpoints.lock().unwrap().push(ips.to_vec());
+    }
+}
+
+/// A hand-driven protocol client: handshakes with a lighthouse (or node) and
+/// then speaks raw messages.
+pub struct Raw {
+    pub sock: UdpSocket,
+    pub peer: SocketAddr,
+    pub sess: Session,
+    pub local_idx: u32,
+    pub remote_idx: u32,
+}
+
+impl Raw {
+    /// Full initiator handshake; `None` if the other side never answers HS1
+    /// or its certificate does not verify.
+    pub fn connect(
+        peer: SocketAddr,
+        cert: &Cert,
+        key: &[u8; 32],
+        ca_pub: &[u8; 32],
+        expect_kind: Kind,
+    ) -> Option<Raw> {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut init = Initiator::new(key, cert.encode().unwrap()).unwrap();
+        let idx = rand::random::<u32>() | 1;
+        let m1 = init.write_msg1().unwrap();
+        sock.send_to(
+            &Packet::Hs1 {
+                init_idx: idx,
+                msg: m1,
+            }
+            .encode()
+            .unwrap(),
+            peer,
+        )
+        .unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = sock.recv_from(&mut buf).ok()?;
+        let Ok(Packet::Hs2 {
+            resp_idx,
+            init_idx,
+            msg,
+        }) = Packet::decode(&buf[..n])
+        else {
+            return None;
+        };
+        assert_eq!(init_idx, idx);
+        let anchor = TrustAnchor {
+            ca_pub,
+            crl: None,
+            now: now_unix(),
+        };
+        let acc = init
+            .read_msg2(&msg, &anchor, |p| {
+                assert_eq!(p.cert.kind, expect_kind);
+                Ok(())
+            })
+            .ok()?;
+        let (m3, sess, _) = acc.write_msg3().unwrap();
+        sock.send_to(&Packet::Hs3 { resp_idx, msg: m3 }.encode().unwrap(), peer)
+            .unwrap();
+        Some(Raw {
+            sock,
+            peer,
+            sess,
+            local_idx: idx,
+            remote_idx: resp_idx,
+        })
+    }
+
+    pub fn send(&mut self, msg: &Message) {
+        let (counter, ct) = self.sess.seal(&msg.encode().unwrap()).unwrap();
+        let wire = Packet::Data {
+            receiver_idx: self.remote_idx,
+            counter,
+            ciphertext: ct,
+        }
+        .encode()
+        .unwrap();
+        self.sock.send_to(&wire, self.peer).unwrap();
+    }
+
+    /// Next message for us within `timeout`.
+    pub fn recv(&mut self, timeout: Duration) -> Option<Message> {
+        let end = Instant::now() + timeout;
+        loop {
+            let left = end.checked_duration_since(Instant::now())?;
+            self.sock
+                .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let Ok((n, _)) = self.sock.recv_from(&mut buf) else {
+                return None;
+            };
+            if let Ok(Packet::Data {
+                receiver_idx,
+                counter,
+                ciphertext,
+            }) = Packet::decode(&buf[..n])
+            {
+                if receiver_idx == self.local_idx {
+                    if let Ok(plain) = self.sess.open(counter, &ciphertext) {
+                        if let Ok(m) = Message::decode(&plain) {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Everything that arrives until `quiet` passes with nothing new.
+    pub fn recv_all(&mut self, quiet: Duration) -> Vec<Message> {
+        let mut v = Vec::new();
+        while let Some(m) = self.recv(quiet) {
+            v.push(m);
+        }
+        v
+    }
+}

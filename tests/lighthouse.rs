@@ -1,0 +1,468 @@
+//! The lighthouse seen from a hand-driven client: introductions, relaying,
+//! handshake limits, revocation.
+
+mod common;
+
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::time::Duration;
+
+use common::*;
+use meshd::ca;
+use meshd::cert::{Cert, Crl, Kind};
+use meshd::limiter::Limit;
+use meshd::session::{generate_static_keypair, Initiator};
+use meshd::wire::{Message, Packet, MAX_ENDPOINTS};
+
+const SHORT: Duration = Duration::from_millis(400);
+
+struct Setup {
+    tmp: TempDir,
+    ca_dir: std::path::PathBuf,
+    ca_pub: [u8; 32],
+    lh: meshd::lighthouse::LighthouseHandle,
+}
+
+fn setup() -> Setup {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    Setup {
+        tmp,
+        ca_dir,
+        ca_pub,
+        lh,
+    }
+}
+
+impl Setup {
+    /// Issue a certificate and connect a raw client; consumes the
+    /// lighthouse's confirming PING.
+    fn client(&self, name: &str) -> (Raw, Cert) {
+        let (cert, key) = issue(&self.ca_dir, name, &[], false);
+        let mut raw = Raw::connect(
+            self.lh.local_addr(),
+            &cert,
+            &key,
+            &self.ca_pub,
+            Kind::Lighthouse,
+        )
+        .expect("handshake with the lighthouse");
+        assert_eq!(raw.recv(WAIT), Some(Message::Ping), "session confirmation");
+        (raw, cert)
+    }
+}
+
+fn eps(list: &[&str]) -> Vec<SocketAddrV4> {
+    list.iter().map(|s| s.parse().unwrap()).collect()
+}
+
+#[test]
+fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
+    let s = setup();
+    let (mut x, cx) = s.client("x");
+    let (mut y, cy) = s.client("y");
+
+    x.send(&Message::Ping);
+    assert_eq!(x.recv(WAIT), Some(Message::Pong));
+
+    x.send(&Message::Register {
+        endpoints: eps(&[
+            "192.168.1.5:4000",
+            "0.0.0.0:7",
+            "10.0.0.1:0",
+            "192.168.1.5:4000",
+        ]),
+    });
+    let replies = x.recv_all(SHORT);
+    // one PEER per other node, then the PONG; no CRL yet
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    match &replies[0] {
+        Message::Peer { cert, endpoints } => {
+            assert_eq!(Cert::decode(cert).unwrap(), cy);
+            // observed address first
+            assert_eq!(endpoints.first().unwrap().ip(), &Ipv4Addr::LOCALHOST);
+        }
+        m => panic!("expected PEER, got {m:?}"),
+    }
+    assert_eq!(replies[1], Message::Pong);
+
+    // Y hears about X right away when X registers, and again in its own reply
+    let pushed = y.recv_all(SHORT);
+    let first = pushed
+        .iter()
+        .find_map(|m| match m {
+            Message::Peer { cert, endpoints } => {
+                Some((Cert::decode(cert).unwrap(), endpoints.clone()))
+            }
+            _ => None,
+        })
+        .expect("Y is told about X");
+    assert_eq!(first.0, cx);
+    assert_eq!(
+        first.1.len(),
+        2,
+        "observed + the one sane reported endpoint: {:?}",
+        first.1
+    );
+    assert_eq!(first.1[0].port(), x.sock.local_addr().unwrap().port());
+    assert_eq!(
+        first.1[1],
+        "192.168.1.5:4000".parse::<SocketAddrV4>().unwrap()
+    );
+
+    y.send(&Message::Register { endpoints: vec![] });
+    let reply = y.recv_all(SHORT);
+    assert!(reply
+        .iter()
+        .any(|m| matches!(m, Message::Peer { cert, .. } if Cert::decode(cert).unwrap() == cx)));
+    assert_eq!(reply.last(), Some(&Message::Pong));
+    assert_eq!(s.lh.stats().registers, 2);
+}
+
+#[test]
+fn register_lists_stay_within_the_wire_limit() {
+    let s = setup();
+    let (mut x, _) = s.client("x");
+    let (mut y, _) = s.client("y");
+    let many: Vec<SocketAddrV4> = (1..=MAX_ENDPOINTS as u16)
+        .map(|i| SocketAddrV4::new(Ipv4Addr::new(10, 9, 9, 9), 1000 + i))
+        .collect();
+    x.send(&Message::Register { endpoints: many });
+    y.send(&Message::Register { endpoints: vec![] });
+    let msgs = y.recv_all(SHORT);
+    let n = msgs
+        .iter()
+        .filter_map(|m| match m {
+            Message::Peer { endpoints, .. } => Some(endpoints.len()),
+            _ => None,
+        })
+        .max()
+        .expect("PEER for x");
+    assert_eq!(n, MAX_ENDPOINTS);
+}
+
+#[test]
+fn relay_names_the_authenticated_sender_never_the_payload() {
+    let s = setup();
+    let (mut x, cx) = s.client("x");
+    let (mut y, cy) = s.client("y");
+    let (mut z, _cz) = s.client("z");
+
+    // an inner packet that lies about who it is from changes nothing
+    let mut inner = vec![0x04u8];
+    inner.extend_from_slice(&cy.ip.octets());
+    inner.extend_from_slice(&[7; 30]);
+    x.send(&Message::Relay {
+        ip: cy.ip,
+        inner: inner.clone(),
+    });
+    let got = loop {
+        match y.recv(WAIT).expect("relayed message") {
+            Message::Relay { ip, inner } => break (ip, inner),
+            _ => continue, // PEER pushes
+        }
+    };
+    assert_eq!(
+        got.0, cx.ip,
+        "source is X's address, filled in by the lighthouse"
+    );
+    assert_eq!(got.1, inner);
+
+    // and the other direction names Y
+    y.send(&Message::Relay {
+        ip: cx.ip,
+        inner: vec![0x01, 1, 2, 3],
+    });
+    let got = loop {
+        match x.recv(WAIT).expect("relayed message") {
+            Message::Relay { ip, inner } => break (ip, inner),
+            _ => continue,
+        }
+    };
+    assert_eq!(got, (cy.ip, vec![0x01, 1, 2, 3]));
+    wait_until("counters", WAIT, || {
+        let st = s.lh.stats();
+        st.relayed == 2 && st.relayed_data == 1 && st.relayed_handshake == 1
+    });
+
+    // Z hears none of it
+    assert!(z
+        .recv_all(SHORT)
+        .iter()
+        .all(|m| !matches!(m, Message::Relay { .. })));
+}
+
+#[test]
+fn relay_caps_size_and_refuses_unknown_or_self_destinations() {
+    let s = setup();
+    let (mut x, cx) = s.client("x");
+    let (mut y, cy) = s.client("y");
+    y.recv_all(SHORT); // clear pushes
+
+    x.send(&Message::Relay {
+        ip: cy.ip,
+        inner: vec![0x04; 1500],
+    });
+    match y.recv(WAIT) {
+        Some(Message::Relay { inner, .. }) => assert_eq!(inner.len(), 1500),
+        m => panic!("1500 bytes must pass: {m:?}"),
+    }
+    let dropped = s.lh.stats().relay_dropped;
+    x.send(&Message::Relay {
+        ip: cy.ip,
+        inner: vec![0x04; 1501],
+    });
+    x.send(&Message::Relay {
+        ip: Ipv4Addr::new(10, 77, 0, 200), // nobody
+        inner: vec![0x04; 40],
+    });
+    x.send(&Message::Relay {
+        ip: cx.ip, // itself
+        inner: vec![0x04; 40],
+    });
+    wait_until("three drops", WAIT, || {
+        s.lh.stats().relay_dropped == dropped + 3
+    });
+    assert!(y.recv_all(SHORT).is_empty());
+    assert!(x.recv_all(Duration::from_millis(100)).is_empty());
+}
+
+#[test]
+fn duplicate_hs1_gets_the_identical_hs2_and_half_open_handshakes_are_capped() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    init_ca(&ca_dir);
+    let mut t = fast_lh_timing();
+    t.handshake_per_ip = Limit {
+        burst: 1e9,
+        per_sec: 1e9,
+    };
+    let lh = start_lighthouse(&ca_dir, 0, t);
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+    let kp = generate_static_keypair().unwrap();
+    let hs1 = |idx: u32| -> Vec<u8> {
+        let mut i = Initiator::new(&kp.private, vec![1]).unwrap();
+        Packet::Hs1 {
+            init_idx: idx,
+            msg: i.write_msg1().unwrap(),
+        }
+        .encode()
+        .unwrap()
+    };
+    let recv_hs2 = |sock: &UdpSocket| -> Option<Vec<u8>> {
+        let mut buf = [0u8; 2048];
+        let (n, _) = sock.recv_from(&mut buf).ok()?;
+        assert_eq!(buf[0], 0x02);
+        Some(buf[..n].to_vec())
+    };
+
+    let first = hs1(1);
+    sock.send_to(&first, lh.local_addr()).unwrap();
+    let a = recv_hs2(&sock).expect("HS2");
+    sock.send_to(&first, lh.local_addr()).unwrap();
+    let b = recv_hs2(&sock).expect("HS2 again");
+    assert_eq!(a, b, "a repeated HS1 is answered identically");
+    // same index, different message: a different handshake
+    sock.send_to(&hs1(1), lh.local_addr()).unwrap();
+    assert_ne!(recv_hs2(&sock).unwrap(), a);
+
+    // flood: at most 256 half-open handshakes (two are taken already). Sent
+    // in small batches so the kernel's receive buffers cannot be the limit.
+    let mut answered = 0;
+    let all: Vec<u32> = (100..400).collect();
+    for chunk in all.chunks(20) {
+        for i in chunk {
+            sock.send_to(&hs1(*i), lh.local_addr()).unwrap();
+        }
+        while recv_hs2(&sock).is_some() {
+            answered += 1;
+        }
+    }
+    assert_eq!(
+        answered,
+        256 - 2,
+        "cap is 256 half-open handshakes in total"
+    );
+
+    // a full table refuses even a brand-new handshake
+    sock.send_to(&hs1(9000), lh.local_addr()).unwrap();
+    assert!(recv_hs2(&sock).is_none());
+}
+
+#[test]
+fn half_open_handshakes_expire() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    init_ca(&ca_dir);
+    let mut t = fast_lh_timing();
+    t.half_open_expiry = Duration::from_millis(300);
+    let lh = start_lighthouse(&ca_dir, 0, t);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let kp = generate_static_keypair().unwrap();
+    let mut init = Initiator::new(&kp.private, vec![1]).unwrap();
+    let hs1 = Packet::Hs1 {
+        init_idx: 1,
+        msg: init.write_msg1().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    let ask = |sock: &UdpSocket| {
+        sock.send_to(&hs1, lh.local_addr()).unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = sock.recv_from(&mut buf).unwrap();
+        buf[..n].to_vec()
+    };
+    let first = ask(&sock);
+    assert_eq!(ask(&sock), first, "cached while half open");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_ne!(
+        ask(&sock),
+        first,
+        "after expiry the same HS1 starts a fresh handshake"
+    );
+}
+
+#[test]
+fn handshake_rate_limit_applies_per_source() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    init_ca(&ca_dir);
+    let mut t = fast_lh_timing();
+    t.handshake_per_ip = Limit {
+        burst: 5.0,
+        per_sec: 0.01,
+    };
+    let lh = start_lighthouse(&ca_dir, 0, t);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let kp = generate_static_keypair().unwrap();
+    for i in 1..=40u32 {
+        let mut init = Initiator::new(&kp.private, vec![1]).unwrap();
+        let m = Packet::Hs1 {
+            init_idx: i,
+            msg: init.write_msg1().unwrap(),
+        };
+        sock.send_to(&m.encode().unwrap(), lh.local_addr()).unwrap();
+    }
+    wait_until("limiter to engage", WAIT, || {
+        lh.stats().handshakes_limited >= 30
+    });
+}
+
+#[test]
+fn revoked_certificate_is_refused_at_handshake() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "r", &[], false);
+    ca::revoke(&s.ca_dir, "r").unwrap();
+    wait_until("lighthouse to load the list", WAIT, || {
+        s.lh.stats().crl_reloads == 1
+    });
+    let mut raw = Raw::connect(s.lh.local_addr(), &cert, &key, &s.ca_pub, Kind::Lighthouse)
+        .expect("HS1 is answered; the certificate is only seen in HS3");
+    raw.send(&Message::Register { endpoints: vec![] });
+    assert!(raw.recv(SHORT).is_none());
+    wait_until("refusal counted", WAIT, || {
+        s.lh.stats().handshakes_rejected == 1
+    });
+    assert_eq!(s.lh.stats().nodes_online, 0);
+}
+
+#[test]
+fn revoking_pushes_the_list_and_drops_the_node() {
+    let s = setup();
+    let (mut x, _cx) = s.client("x");
+    let (mut y, cy) = s.client("y");
+    x.send(&Message::Register { endpoints: vec![] });
+    y.send(&Message::Register { endpoints: vec![] });
+    x.recv_all(SHORT);
+    y.recv_all(SHORT);
+    assert_eq!(s.lh.stats().nodes_online, 2);
+
+    let crl = ca::revoke(&s.ca_dir, "y").unwrap();
+    // X receives the new list without asking
+    let got = loop {
+        match x.recv(WAIT).expect("CRL push") {
+            Message::Crl(b) => break b,
+            _ => continue,
+        }
+    };
+    let decoded = Crl::decode(&got).unwrap();
+    decoded.verify(&s.ca_pub).unwrap();
+    assert_eq!(decoded, crl);
+    assert!(decoded.contains(cy.serial));
+    wait_until("Y to be dropped", WAIT, || s.lh.stats().nodes_online == 1);
+
+    // Y's session is gone: it gets no reply any more
+    y.send(&Message::Ping);
+    assert!(y.recv(SHORT).is_none());
+    // X's next REGISTER carries the list again and no PEER for Y
+    x.send(&Message::Register { endpoints: vec![] });
+    let msgs = x.recv_all(SHORT);
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::Crl(_))),
+        "{msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|m| matches!(m, Message::Peer { .. })),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn lighthouse_ignores_garbage_and_unknown_sessions() {
+    let s = setup();
+    let (mut x, _) = s.client("x");
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    for pkt in [
+        vec![],
+        vec![0x04],
+        vec![0xff; 100],
+        Packet::Data {
+            receiver_idx: 12345,
+            counter: 0,
+            ciphertext: vec![0; 32],
+        }
+        .encode()
+        .unwrap(),
+        Packet::Hs3 {
+            resp_idx: 777,
+            msg: vec![1; 90],
+        }
+        .encode()
+        .unwrap(),
+        Packet::Hs2 {
+            resp_idx: 1,
+            init_idx: 2,
+            msg: vec![1; 90],
+        }
+        .encode()
+        .unwrap(),
+        Packet::EnrollIssued { cert: vec![1; 10] }.encode().unwrap(),
+    ] {
+        sock.send_to(&pkt, s.lh.local_addr()).unwrap();
+    }
+    let mut buf = [0u8; 2048];
+    assert!(sock.recv_from(&mut buf).is_err(), "no reply to garbage");
+    // a session replays nothing: re-sending a captured packet is dropped
+    x.send(&Message::Ping);
+    assert_eq!(x.recv(WAIT), Some(Message::Pong));
+    let (counter, ct) = x.sess.seal(&Message::Ping.encode().unwrap()).unwrap();
+    let wire = Packet::Data {
+        receiver_idx: x.remote_idx,
+        counter,
+        ciphertext: ct,
+    }
+    .encode()
+    .unwrap();
+    x.sock.send_to(&wire, x.peer).unwrap();
+    assert_eq!(x.recv(WAIT), Some(Message::Pong));
+    x.sock.send_to(&wire, x.peer).unwrap();
+    assert!(x.recv(SHORT).is_none(), "replayed packet must be ignored");
+    let _ = &s.tmp;
+}

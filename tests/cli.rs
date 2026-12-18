@@ -75,3 +75,159 @@ fn approve_with_code_and_prints_signed_code() {
         text(&out)
     );
 }
+
+mod daemon_cli {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use meshd::ca::{self, ApproveOpts};
+    use meshd::config;
+
+    use super::{meshd, text, tmp};
+
+    /// Kills the child when dropped, so a failing test leaves nothing behind.
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn lighthouse_run_and_join_work_through_the_binary() {
+        let lh_dir = tmp();
+        let node_dir = tmp();
+        let out = meshd(
+            &[
+                "lighthouse",
+                "init",
+                "--network",
+                "10.77.0.0/24",
+                "--endpoint",
+                "127.0.0.1:1",
+            ],
+            &lh_dir,
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        let ca_pub = ca::load_ca_pub(&lh_dir).unwrap();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_meshd"))
+            .args(["lighthouse", "run", "--listen", "127.0.0.1:0", "--dir"])
+            .arg(&lh_dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let _guard = Guard(child);
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let addr = line
+            .split("listening on ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap_or_else(|| panic!("unexpected first line {line:?}"))
+            .to_owned();
+        let join = ca::make_join_string(&addr, &ca_pub);
+
+        let joiner = Command::new(env!("CARGO_BIN_EXE_meshd"))
+            .args([
+                "join",
+                &join,
+                "--name",
+                "studio",
+                "--poll-ms",
+                "100",
+                "--dir",
+            ])
+            .arg(&node_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut joiner = Guard(joiner);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let pending = loop {
+            if let Some(r) = ca::list_pending(&lh_dir)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.name == "studio")
+            {
+                break r;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no request reached the lighthouse"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let pending_list = text(&meshd(&["pending"], &lh_dir));
+        assert!(pending_list.contains(&pending.code()), "{pending_list}");
+        ca::approve(&lh_dir, "studio", ApproveOpts::default()).unwrap();
+        let status = loop {
+            if let Some(st) = joiner.0.try_wait().unwrap() {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "join did not finish");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut joiner.0.stdout.take().unwrap(), &mut out).unwrap();
+        assert!(status.success(), "{out}");
+        assert!(
+            out.contains(&format!("Verification code: {}", pending.code())),
+            "{out}"
+        );
+        assert!(out.contains("Approved: studio is 10.77.0.2"), "{out}");
+
+        let files = config::load_node(&node_dir).unwrap();
+        assert_eq!(files.cert.name, "studio");
+        assert_eq!(files.config.lighthouse, addr);
+
+        // `up` loads the files, then says the TUN layer is not there yet
+        let up = meshd(&["up", "--exit-node", "gw", "--relay-only"], &node_dir);
+        assert!(!up.status.success());
+        let msg = text(&up);
+        assert!(msg.contains("TUN") && msg.contains("studio"), "{msg}");
+        // and it complains clearly about a directory that was never joined
+        let up = meshd(&["up"], &tmp());
+        assert!(!up.status.success());
+    }
+
+    #[test]
+    fn status_prints_the_daemons_file_and_explains_when_there_is_none() {
+        let dir = tmp();
+        fs::create_dir_all(&dir).unwrap();
+        let run = tmp();
+        let ca = [1u8; 32];
+        let mut cfg = config::Config::new("127.0.0.1:1", &ca);
+        cfg.runtime_dir = run.clone();
+        cfg.save(&config::config_path(&dir)).unwrap();
+
+        let out = meshd(&["status"], &dir);
+        assert!(!out.status.success());
+        assert!(text(&out).contains("is meshd running"), "{}", text(&out));
+
+        fs::create_dir_all(&run).unwrap();
+        let body = format!(
+            "updated: {}\nnode: x 10.77.0.2/24\npeers: 0\n",
+            meshd::cert::now_unix()
+        );
+        fs::write(run.join("status"), &body).unwrap();
+        let out = meshd(&["status"], &dir);
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), body);
+        assert!(!text(&out).contains("warning"));
+
+        fs::write(run.join("status"), "updated: 1000\nnode: x\n").unwrap();
+        let out = meshd(&["status"], &dir);
+        assert!(out.status.success());
+        assert!(
+            text(&out).contains("is meshd still running"),
+            "{}",
+            text(&out)
+        );
+    }
+}
