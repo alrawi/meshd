@@ -1,14 +1,19 @@
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
 use meshd::ca::{self, ApproveOpts, DEFAULT_DAYS, DEFAULT_DIR};
 use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, verification_code, Cert};
+use meshd::config::{self, Config, DEFAULT_NODE_DIR};
+use meshd::enroll::{self, JoinEvent, JoinOpts};
+use meshd::lighthouse::{self, LighthouseOpts};
 use meshd::{Error, Result};
 
-const DEFAULT_NODE_DIR: &str = "/etc/meshd";
+/// A status file older than this is probably from a daemon that is gone.
+const STATUS_STALE_SECS: u64 = 30;
 
 #[derive(Parser)]
 #[command(
@@ -86,6 +91,12 @@ enum Command {
         join_string: String,
         #[arg(long)]
         name: String,
+        /// Seconds between requests (testing)
+        #[arg(long, hide = true, default_value_t = 3_000)]
+        poll_ms: u64,
+        /// Give up after this many seconds
+        #[arg(long, hide = true, default_value_t = 3_600)]
+        timeout_secs: u64,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -94,6 +105,9 @@ enum Command {
         /// Route all traffic through this exit node
         #[arg(long)]
         exit_node: Option<String>,
+        /// Never use direct paths; send everything through the lighthouse
+        #[arg(long)]
+        relay_only: bool,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -115,15 +129,17 @@ enum LighthouseCommand {
         dir: LhDir,
     },
     /// Run the lighthouse daemon
-    Run(LhDir),
+    Run {
+        /// UDP address to listen on
+        #[arg(long, default_value = "0.0.0.0:51820")]
+        listen: SocketAddrV4,
+        #[command(flatten)]
+        dir: LhDir,
+    },
 }
 
 fn parse_cidr_arg(s: &str) -> std::result::Result<(Ipv4Addr, u8), String> {
     parse_cidr(s).map_err(|e| e.to_string())
-}
-
-fn not_implemented(what: &str) -> Result<()> {
-    Err(Error::state(format!("`{what}` is not implemented yet")))
 }
 
 fn describe(c: &Cert) -> String {
@@ -161,7 +177,16 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Join string (give this to new machines):\n\n  {join}\n");
                 Ok(())
             }
-            LighthouseCommand::Run(_) => not_implemented("lighthouse run"),
+            LighthouseCommand::Run { listen, dir } => {
+                let handle = lighthouse::start(LighthouseOpts::new(dir.dir.clone(), listen))?;
+                println!(
+                    "meshd: lighthouse listening on {} (state in {})",
+                    handle.local_addr(),
+                    dir.dir.display()
+                );
+                handle.wait();
+                Ok(())
+            }
         },
         Command::Pending(d) => {
             let reqs = ca::list_pending(&d.dir)?;
@@ -230,9 +255,79 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Join { .. } => not_implemented("join"),
-        Command::Up { .. } => not_implemented("up"),
-        Command::Status(_) => not_implemented("status"),
+        Command::Join {
+            join_string,
+            name,
+            poll_ms,
+            timeout_secs,
+            dir,
+        } => {
+            let mut opts = JoinOpts::new(&join_string, &name, dir.dir.clone());
+            opts.poll_interval = Duration::from_millis(poll_ms.max(1));
+            opts.timeout = Duration::from_secs(timeout_secs);
+            let cert = enroll::join(&opts, |ev| match ev {
+                JoinEvent::Code(code) => {
+                    println!("Verification code: {code}");
+                    println!(
+                        "Waiting for approval. On the lighthouse, check that `meshd pending` \
+                         shows this code, then run: meshd approve {name} --code {code}"
+                    );
+                }
+                JoinEvent::Pending => println!("The lighthouse has your request."),
+            })?;
+            println!(
+                "Approved: {} is {} on the mesh (certificate expires {}).",
+                cert.name,
+                cert.ip,
+                format_date(cert.not_after)
+            );
+            println!("Wrote key, certificate and config to {}", dir.dir.display());
+            Ok(())
+        }
+        Command::Up {
+            exit_node,
+            relay_only,
+            dir,
+        } => {
+            let mut files = config::load_node(&dir.dir)?;
+            if exit_node.is_some() {
+                files.config.exit_node = exit_node;
+            }
+            if relay_only {
+                files.config.relay_only = true;
+            }
+            files.config.validate()?;
+            Err(Error::state(format!(
+                "cannot bring the interface up: the TUN device layer arrives in the next                  release (configuration for {} at {} loaded fine)",
+                files.cert.name, files.cert.ip
+            )))
+        }
+        Command::Status(d) => {
+            let cfg = Config::load(&config::config_path(&d.dir))?;
+            let path = cfg.runtime_dir.join("status");
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Error::state(format!(
+                        "no status file at {}; is meshd running?",
+                        path.display()
+                    ))
+                } else {
+                    Error::Io(e)
+                }
+            })?;
+            print!("{text}");
+            let updated = text
+                .lines()
+                .find_map(|l| l.strip_prefix("updated: "))
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            if let Some(u) = updated {
+                let age = now_unix().saturating_sub(u);
+                if age > STATUS_STALE_SECS {
+                    eprintln!("meshd: warning: this status is {age}s old; is meshd still running?");
+                }
+            }
+            Ok(())
+        }
     }
 }
 
