@@ -18,6 +18,7 @@ pub mod fsutil;
 pub mod hs;
 pub mod lighthouse;
 pub mod limiter;
+pub mod node;
 pub mod routing;
 pub mod session;
 pub mod wire;

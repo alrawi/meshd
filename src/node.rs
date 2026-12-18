@@ -1,0 +1,1959 @@
+//! The node engine: lighthouse session, peer sessions, direct/relayed paths,
+//! routing and filtering, over a real UDP socket and a [`Device`].
+//!
+//! Threads (blocking I/O, no async runtime):
+//!
+//! * UDP: receives datagrams and feeds the engine;
+//! * device: reads packets "from the OS" and feeds the engine;
+//! * timer: ticks timers, starts lighthouse handshakes (resolving the name
+//!   outside the lock) and writes the status file;
+//! * hooks: runs the [`Hooks`] callbacks, so a slow or re-entrant hook can
+//!   never stall packet processing or deadlock on the state lock.
+//!
+//! All protocol state is one [`Engine`] behind a mutex. Engine methods never
+//! do I/O: they append datagrams and device packets to an [`Out`] that the
+//! caller flushes after releasing the lock. Nothing here blocks while the
+//! lock is held, and nothing panics on network input: every decoder returns
+//! a `Result`, and every table an unauthenticated sender can touch is bounded.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::cert::{format_cidr, net_contains, now_unix, Cert, Crl, Kind};
+use crate::config::{self, public_from_private, Config};
+use crate::device::Device;
+use crate::error::{Error, Result};
+use crate::fsutil::{atomic_write, ensure_dir, MODE_PUBLIC};
+use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY};
+use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
+use crate::session::{Initiator, PeerIdentity, Responder, Session, TrustAnchor};
+use crate::wire::{Message, Packet, MAX_ENDPOINTS};
+
+pub use crate::routing::{ExitInfo, RouteEntry};
+
+/// Packets queued per peer while its handshake runs.
+pub const QUEUE_LIMIT: usize = 16;
+/// Peers remembered (all of them hold CA-signed certificates).
+const MAX_PEERS: usize = 1024;
+/// Direct addresses learned from authenticated packets, per peer.
+const MAX_LEARNED: usize = 4;
+/// Sessions kept per peer; a peer re-handshaking in a loop cannot make us
+/// hold more (the oldest go first).
+const MAX_PEER_SESSIONS: usize = 8;
+/// HS3 retransmissions before a session that never got an answer is dropped.
+const HS3_MAX_TRIES: u32 = 10;
+/// Largest inner packet we put into a RELAY message.
+const MAX_RELAY_INNER: usize = crate::lighthouse::MAX_RELAY_INNER;
+const DEVICE_BUF: usize = 4096;
+
+/// All timers. The defaults are DESIGN.md's values; tests shorten them.
+#[derive(Clone, Debug)]
+pub struct Timing {
+    /// REGISTER interval.
+    pub register_interval: Duration,
+    /// Re-handshake with the lighthouse after this long without hearing it.
+    pub lighthouse_dead_after: Duration,
+    /// HS1 / HS3 retransmission interval.
+    pub handshake_retry: Duration,
+    /// HS1 transmissions before giving up on a handshake.
+    pub handshake_tries: u32,
+    /// Direct PING interval.
+    pub ping_interval: Duration,
+    /// A peer is direct this long after a PONG arrives directly.
+    pub direct_window: Duration,
+    /// A peer with nothing heard for this long is dead (its sessions go).
+    pub peer_dead_after: Duration,
+    /// The initiator starts a new handshake after this long.
+    pub rekey_after: Duration,
+    /// Peers the lighthouse stopped listing, with no session, are forgotten
+    /// after this long.
+    pub peer_prune_after: Duration,
+    pub status_interval: Duration,
+    /// Socket read timeout and timer period.
+    pub tick: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            register_interval: Duration::from_secs(10),
+            lighthouse_dead_after: Duration::from_secs(35),
+            handshake_retry: Duration::from_secs(1),
+            handshake_tries: 5,
+            ping_interval: Duration::from_secs(5),
+            direct_window: Duration::from_secs(15),
+            peer_dead_after: Duration::from_secs(60),
+            rekey_after: Duration::from_secs(3600),
+            peer_prune_after: Duration::from_secs(300),
+            status_interval: Duration::from_secs(5),
+            tick: Duration::from_millis(100),
+        }
+    }
+}
+
+/// Callbacks for the platform layer. They run on a dedicated thread, in the
+/// order the changes happened, and only when the value actually changed.
+pub trait Hooks: Send + Sync {
+    /// The set of accepted subnet routes changed.
+    fn on_routes_changed(&self, _routes: &[RouteEntry]) {}
+    /// The exit node was resolved, changed, or went away.
+    fn on_exit_changed(&self, _exit: Option<&ExitInfo>) {}
+    /// The set of underlay addresses we talk to (the lighthouse and every
+    /// peer endpoint) changed; exit routing needs host routes for them.
+    fn on_endpoints_changed(&self, _ips: &[Ipv4Addr]) {}
+}
+
+/// Hooks that do nothing.
+pub struct NoHooks;
+impl Hooks for NoHooks {}
+
+pub struct NodeOpts {
+    /// Node directory; the engine persists the CRL here.
+    pub dir: PathBuf,
+    pub config: Config,
+    pub cert: Cert,
+    /// Our X25519 private key.
+    pub key: [u8; 32],
+    pub device: Arc<dyn Device>,
+    pub hooks: Arc<dyn Hooks>,
+    /// Addresses of our interfaces, reported to the lighthouse together with
+    /// the listening port. (Enumerating interfaces needs libc and arrives
+    /// with the platform layer.)
+    pub local_ips: Vec<Ipv4Addr>,
+    /// Subnets of our interfaces: peers' routes overlapping them are skipped.
+    pub local_subnets: Vec<(Ipv4Addr, u8)>,
+    pub timing: Timing,
+}
+
+impl NodeOpts {
+    pub fn new(
+        dir: PathBuf,
+        config: Config,
+        cert: Cert,
+        key: [u8; 32],
+        device: Arc<dyn Device>,
+    ) -> Self {
+        NodeOpts {
+            dir,
+            config,
+            cert,
+            key,
+            device,
+            hooks: Arc::new(NoHooks),
+            local_ips: Vec::new(),
+            local_subnets: Vec::new(),
+            timing: Timing::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathState {
+    /// A PONG arrived directly from the peer recently.
+    Direct,
+    /// A session exists; data goes through the lighthouse.
+    Relayed,
+    /// No live session.
+    Idle,
+}
+
+impl std::fmt::Display for PathState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PathState::Direct => "direct",
+            PathState::Relayed => "relayed",
+            PathState::Idle => "idle",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LighthouseState {
+    Up,
+    /// Handshaking, or not heard recently.
+    Connecting,
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerStatus {
+    pub name: String,
+    pub ip: Ipv4Addr,
+    pub path: PathState,
+    /// The direct endpoint while direct, else the first known candidate.
+    pub endpoint: Option<SocketAddrV4>,
+    pub last_seen_secs: Option<u64>,
+    /// Accepted subnet routes that go through this peer.
+    pub routes: Vec<(Ipv4Addr, u8)>,
+    /// Is this our chosen exit node?
+    pub exit: bool,
+    /// Live sessions with this peer (two while simultaneous handshakes or a
+    /// rekey overlap).
+    pub sessions: usize,
+}
+
+/// What the engine has done with packets so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// IP packets sent to peers / delivered to the device.
+    pub tx_ip: u64,
+    pub rx_ip: u64,
+    pub drop_malformed: u64,
+    pub drop_no_route: u64,
+    pub drop_unknown_peer: u64,
+    pub drop_queue_full: u64,
+    pub drop_handshake_failed: u64,
+    pub drop_no_path: u64,
+    pub drop_inbound_src: u64,
+    pub drop_inbound_dst: u64,
+    /// Handshakes refused or failed (bad or revoked certificate, ...).
+    pub handshakes_rejected: u64,
+    pub handshakes_completed: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub name: String,
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
+    pub relay_only: bool,
+    pub lighthouse_addr: Option<SocketAddrV4>,
+    pub lighthouse: LighthouseState,
+    pub lighthouse_heard_secs: Option<u64>,
+    pub peers: Vec<PeerStatus>,
+    pub routes: Vec<RouteEntry>,
+    pub exit: Option<ExitInfo>,
+    pub counters: Counters,
+    /// Unix time of the snapshot.
+    pub updated: u64,
+}
+
+impl Status {
+    pub fn peer(&self, name: &str) -> Option<&PeerStatus> {
+        self.peers.iter().find(|p| p.name == name)
+    }
+
+    /// The text of the status file.
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "updated: {}", self.updated);
+        let _ = writeln!(s, "node: {} {}/{}", self.name, self.ip, self.prefix);
+        if self.relay_only {
+            let _ = writeln!(s, "mode: relay only");
+        }
+        let lh = match self.lighthouse {
+            LighthouseState::Up => "up",
+            LighthouseState::Connecting => "connecting",
+        };
+        let addr = self
+            .lighthouse_addr
+            .map_or_else(|| "unresolved".to_owned(), |a| a.to_string());
+        let heard = self
+            .lighthouse_heard_secs
+            .map_or_else(String::new, |h| format!(", heard {h}s ago"));
+        let _ = writeln!(s, "lighthouse: {addr} {lh}{heard}");
+        match &self.exit {
+            Some(e) => {
+                let _ = writeln!(s, "exit node: {} ({})", e.name, e.ip);
+            }
+            None => {
+                let _ = writeln!(s, "exit node: none");
+            }
+        }
+        let _ = writeln!(s, "peers: {}", self.peers.len());
+        for p in &self.peers {
+            let endpoint = p.endpoint.map_or_else(|| "-".to_owned(), |e| e.to_string());
+            let seen = p
+                .last_seen_secs
+                .map_or_else(|| "never".to_owned(), |t| format!("{t}s ago"));
+            let mut used: Vec<String> = p.routes.iter().map(|&(n, l)| format_cidr(n, l)).collect();
+            if p.exit {
+                used.push("exit node".to_owned());
+            }
+            let routes = if used.is_empty() {
+                "-".to_owned()
+            } else {
+                used.join(",")
+            };
+            let _ = writeln!(
+                s,
+                "  {:<20} {:<15} {:<8} {:<21} seen {:<10} routes {routes}",
+                p.name, p.ip, p.path, endpoint, seen
+            );
+        }
+        let c = &self.counters;
+        let _ = writeln!(
+            s,
+            "packets: sent {} received {} dropped {}",
+            c.tx_ip,
+            c.rx_ip,
+            c.drop_malformed
+                + c.drop_no_route
+                + c.drop_unknown_peer
+                + c.drop_queue_full
+                + c.drop_handshake_failed
+                + c.drop_no_path
+                + c.drop_inbound_src
+                + c.drop_inbound_dst
+        );
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// engine
+// ---------------------------------------------------------------------------
+
+/// How a packet reached us.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetPath {
+    Direct(SocketAddrV4),
+    /// Inside a RELAY from the lighthouse; the address is the sender's mesh
+    /// IP, filled in by the lighthouse from its authenticated session.
+    Relay(Ipv4Addr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Lighthouse,
+    Peer(Ipv4Addr),
+}
+
+#[derive(Default)]
+struct Out {
+    udp: Vec<(SocketAddrV4, Vec<u8>)>,
+    dev: Vec<Vec<u8>>,
+}
+
+enum HookEvent {
+    Routes(Vec<RouteEntry>),
+    Exit(Option<ExitInfo>),
+    Endpoints(Vec<Ipv4Addr>),
+}
+
+struct Hs3 {
+    pkt: Vec<u8>,
+    tries: u32,
+    next: Instant,
+}
+
+struct Sess {
+    s: Session,
+    remote_idx: u32,
+    target: Target,
+    initiator: bool,
+    created: Instant,
+    last_rx: Instant,
+    /// Has an authenticated packet arrived on this session?
+    heard: bool,
+    /// Initiator only: HS3, resent until `heard`.
+    hs3: Option<Hs3>,
+    last_dup_ping: Option<Instant>,
+}
+
+impl Sess {
+    /// An initiator session is usable once the responder proved it holds it;
+    /// a responder session is usable at once.
+    fn usable(&self) -> bool {
+        !self.initiator || self.heard
+    }
+}
+
+struct PendingInit {
+    init: Initiator,
+    hs1: Vec<u8>,
+    target: Target,
+    tries: u32,
+    next: Instant,
+}
+
+struct Peer {
+    cert: Cert,
+    /// Candidates from the lighthouse's PEER messages.
+    endpoints: Vec<SocketAddrV4>,
+    /// Addresses authenticated packets came from.
+    learned: Vec<SocketAddrV4>,
+    listed_at: Instant,
+    last_rx: Option<Instant>,
+    /// Direct endpoint and when it stops counting as direct.
+    direct: Option<(SocketAddrV4, Instant)>,
+    queue: VecDeque<Vec<u8>>,
+    /// Local index of our pending outgoing handshake.
+    hs: Option<u32>,
+    hs_cooldown: Option<Instant>,
+    last_ping: Option<Instant>,
+    /// Local indexes of this peer's sessions, oldest first.
+    sessions: Vec<u32>,
+}
+
+impl Peer {
+    fn new(cert: Cert, now: Instant) -> Peer {
+        Peer {
+            cert,
+            endpoints: Vec::new(),
+            learned: Vec::new(),
+            listed_at: now,
+            last_rx: None,
+            direct: None,
+            queue: VecDeque::new(),
+            hs: None,
+            hs_cooldown: None,
+            last_ping: None,
+            sessions: Vec::new(),
+        }
+    }
+
+    fn candidates(&self) -> Vec<SocketAddrV4> {
+        let mut v = self.endpoints.clone();
+        for l in &self.learned {
+            if !v.contains(l) {
+                v.push(*l);
+            }
+        }
+        v
+    }
+}
+
+struct LhState {
+    addr: Option<SocketAddrV4>,
+    /// Newest session that has heard from the lighthouse.
+    sess: Option<u32>,
+    last_rx: Option<Instant>,
+    /// Local index of our pending handshake.
+    init: Option<u32>,
+    last_register: Option<Instant>,
+    next_attempt: Instant,
+}
+
+struct Engine {
+    name: String,
+    cert_bytes: Vec<u8>,
+    key: [u8; 32],
+    ca_pub: [u8; 32],
+    dir: PathBuf,
+    timing: Timing,
+    relay_only: bool,
+    policy: Policy,
+    own_serial: u64,
+    local_endpoints: Vec<SocketAddrV4>,
+    crl: Option<Crl>,
+    lh: LhState,
+    sessions: HashMap<u32, Sess>,
+    inits: HashMap<u32, PendingInit>,
+    half: HalfOpenTable<NetPath>,
+    peers: HashMap<Ipv4Addr, Peer>,
+    table: RouteTable,
+    dirty: bool,
+    warned: HashSet<(Ipv4Addr, u8, String)>,
+    notified_endpoints: Vec<Ipv4Addr>,
+    events: Option<Sender<HookEvent>>,
+    ctr: Counters,
+}
+
+fn push_unique(v: &mut Vec<SocketAddrV4>, a: SocketAddrV4, cap: usize) -> bool {
+    if v.contains(&a) {
+        return false;
+    }
+    if v.len() >= cap {
+        v.remove(0);
+    }
+    v.push(a);
+    true
+}
+
+impl Engine {
+    fn anchor(&self) -> TrustAnchor<'_> {
+        TrustAnchor {
+            ca_pub: &self.ca_pub,
+            crl: self.crl.as_ref(),
+            now: now_unix(),
+        }
+    }
+
+    fn alloc_idx(&self) -> u32 {
+        loop {
+            let i = rand::random::<u32>();
+            if i != 0
+                && !self.sessions.contains_key(&i)
+                && !self.inits.contains_key(&i)
+                && !self.half.contains(i)
+            {
+                return i;
+            }
+        }
+    }
+
+    fn lh_usable(&self) -> bool {
+        self.lh.sess.is_some() && self.lh.addr.is_some()
+    }
+
+    fn seal_wire(&mut self, idx: u32, msg: &Message) -> Option<Vec<u8>> {
+        let s = self.sessions.get_mut(&idx)?;
+        let plain = msg.encode().ok()?;
+        let (counter, ct) = s.s.seal(&plain).ok()?;
+        Packet::Data {
+            receiver_idx: s.remote_idx,
+            counter,
+            ciphertext: ct,
+        }
+        .encode()
+        .ok()
+    }
+
+    /// Send a ready wire packet to the lighthouse.
+    fn send_lighthouse(&mut self, msg: &Message, out: &mut Out) -> bool {
+        let (Some(idx), Some(addr)) = (self.lh.sess, self.lh.addr) else {
+            return false;
+        };
+        match self.seal_wire(idx, msg) {
+            Some(w) => {
+                out.udp.push((addr, w));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Wrap a wire packet for `dst` in a RELAY through the lighthouse.
+    fn relay_wire(&mut self, dst: Ipv4Addr, inner: Vec<u8>, out: &mut Out) -> bool {
+        if inner.len() > MAX_RELAY_INNER {
+            return false;
+        }
+        self.send_lighthouse(&Message::Relay { ip: dst, inner }, out)
+    }
+
+    /// Deliver a wire packet along `path`.
+    fn send_path(&mut self, path: NetPath, wire: Vec<u8>, out: &mut Out) {
+        match path {
+            NetPath::Direct(a) => out.udp.push((a, wire)),
+            NetPath::Relay(ip) => {
+                self.relay_wire(ip, wire, out);
+            }
+        }
+    }
+
+    fn send_msg(&mut self, idx: u32, path: NetPath, msg: &Message, out: &mut Out) {
+        if let Some(w) = self.seal_wire(idx, msg) {
+            self.send_path(path, w, out);
+        }
+    }
+
+    /// Handshake packets for a peer go through the relay and to every known
+    /// endpoint at once; the first to complete wins.
+    fn send_hs(&mut self, target: Target, wire: &[u8], extra: Option<SocketAddrV4>, out: &mut Out) {
+        match target {
+            Target::Lighthouse => {
+                if let Some(a) = self.lh.addr {
+                    out.udp.push((a, wire.to_vec()));
+                }
+            }
+            Target::Peer(ip) => {
+                if self.lh_usable() {
+                    self.relay_wire(ip, wire.to_vec(), out);
+                }
+                if !self.relay_only {
+                    let mut c = self
+                        .peers
+                        .get(&ip)
+                        .map(Peer::candidates)
+                        .unwrap_or_default();
+                    if let Some(e) = extra {
+                        if !c.contains(&e) {
+                            c.push(e);
+                        }
+                    }
+                    for a in c {
+                        out.udp.push((a, wire.to_vec()));
+                    }
+                }
+            }
+        }
+    }
+
+    // ----- input -----
+
+    fn on_udp(&mut self, now: Instant, src: SocketAddrV4, buf: &[u8], out: &mut Out) {
+        self.on_wire(now, NetPath::Direct(src), buf, out);
+    }
+
+    fn on_wire(&mut self, now: Instant, path: NetPath, buf: &[u8], out: &mut Out) {
+        let Ok(pkt) = Packet::decode(buf) else {
+            return;
+        };
+        match pkt {
+            Packet::Hs1 { init_idx, msg } => self.on_hs1(now, path, init_idx, &msg, out),
+            Packet::Hs2 {
+                resp_idx,
+                init_idx,
+                msg,
+            } => self.on_hs2(now, path, resp_idx, init_idx, &msg, out),
+            Packet::Hs3 { resp_idx, msg } => self.on_hs3(now, path, resp_idx, &msg, out),
+            Packet::Data {
+                receiver_idx,
+                counter,
+                ciphertext,
+            } => self.on_data(now, path, receiver_idx, counter, &ciphertext, out),
+            // enrollment packets are for the join client and the lighthouse
+            _ => {}
+        }
+    }
+
+    // ----- handshake: responder -----
+
+    fn on_hs1(&mut self, now: Instant, path: NetPath, init_idx: u32, msg: &[u8], out: &mut Out) {
+        if self.relay_only && matches!(path, NetPath::Direct(_)) {
+            return;
+        }
+        let key = hs1_key(init_idx, msg);
+        if let Some(hs2) = self.half.cached_hs2(&key).map(<[u8]>::to_vec) {
+            self.send_path(path, hs2, out);
+            return;
+        }
+        self.half.purge(now);
+        if self.half.is_full() {
+            return;
+        }
+        let Ok(mut r) = Responder::new(&self.key, self.cert_bytes.clone()) else {
+            return;
+        };
+        if r.read_msg1(msg).is_err() {
+            return;
+        }
+        let Ok(m2) = r.write_msg2() else {
+            return;
+        };
+        let resp_idx = self.alloc_idx();
+        let Ok(wire) = (Packet::Hs2 {
+            resp_idx,
+            init_idx,
+            msg: m2,
+        })
+        .encode() else {
+            return;
+        };
+        if self.half.insert(resp_idx, key, r, wire.clone(), now, path) {
+            self.send_path(path, wire, out);
+        }
+    }
+
+    fn on_hs3(&mut self, now: Instant, path: NetPath, resp_idx: u32, msg: &[u8], out: &mut Out) {
+        if self.relay_only && matches!(path, NetPath::Direct(_)) {
+            return;
+        }
+        let Some(h) = self.half.take(resp_idx) else {
+            // Repeated HS3 for a session we built: the initiator has not
+            // heard from us yet.
+            let again = self.sessions.get_mut(&resp_idx).is_some_and(|s| {
+                let ok = !s.initiator
+                    && !s.heard
+                    && s.last_dup_ping.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= Duration::from_millis(200)
+                    });
+                if ok {
+                    s.last_dup_ping = Some(now);
+                }
+                ok
+            });
+            if again {
+                self.send_msg(resp_idx, path, &Message::Ping, out);
+            }
+            return;
+        };
+        let (own_ip, own_prefix) = (self.policy.ip, self.policy.prefix);
+        let via = match h.ctx {
+            NetPath::Relay(ip) => Some(ip),
+            NetPath::Direct(_) => None,
+        };
+        let res = {
+            let anchor = self.anchor();
+            h.responder.read_msg3(msg, &anchor, |p| {
+                let c = &p.cert;
+                if c.kind != Kind::Node {
+                    return Err(Error::invalid("not a node certificate"));
+                }
+                if c.ip == own_ip || !net_contains(own_ip, own_prefix, c.ip) {
+                    return Err(Error::invalid("address outside the mesh network"));
+                }
+                if via.is_some_and(|v| v != c.ip) {
+                    return Err(Error::invalid("relayed from another address"));
+                }
+                Ok(())
+            })
+        };
+        let Ok((session, ident)) = res else {
+            self.ctr.handshakes_rejected += 1;
+            return;
+        };
+        let ip = ident.cert.ip;
+        if !self.adopt_peer_cert(&ident, now) {
+            self.ctr.handshakes_rejected += 1;
+            return;
+        }
+        self.ctr.handshakes_completed += 1;
+        self.sessions.insert(
+            resp_idx,
+            Sess {
+                s: session,
+                remote_idx: h.init_idx,
+                target: Target::Peer(ip),
+                initiator: false,
+                created: now,
+                last_rx: now,
+                heard: false,
+                hs3: None,
+                last_dup_ping: Some(now),
+            },
+        );
+        if let Some(p) = self.peers.get_mut(&ip) {
+            p.sessions.push(resp_idx);
+            p.last_rx = Some(now);
+            if let NetPath::Direct(a) = path {
+                if push_unique(&mut p.learned, a, MAX_LEARNED) {
+                    self.dirty = true;
+                }
+            }
+        }
+        self.cap_peer_sessions(ip);
+        // Confirm the session to the initiator right away.
+        self.send_msg(resp_idx, path, &Message::Ping, out);
+        self.flush_queue(ip, now, out);
+    }
+
+    /// Record the certificate a handshake produced. Returns false if the
+    /// identity is stale (an older certificate with a different key).
+    fn adopt_peer_cert(&mut self, ident: &PeerIdentity, now: Instant) -> bool {
+        let cert = &ident.cert;
+        match self.peers.get(&cert.ip) {
+            Some(p) if p.cert.serial > cert.serial && p.cert.pubkey != cert.pubkey => false,
+            Some(_) => {
+                self.update_peer_cert(cert.clone());
+                true
+            }
+            None => {
+                if self.peers.len() >= MAX_PEERS {
+                    return false;
+                }
+                self.peers.insert(cert.ip, Peer::new(cert.clone(), now));
+                self.dirty = true;
+                true
+            }
+        }
+    }
+
+    /// Replace a peer's certificate by a newer one (higher serial); drop its
+    /// sessions if the key changed. Same or lower serial: keep what we have.
+    fn update_peer_cert(&mut self, cert: Cert) {
+        let ip = cert.ip;
+        let Some(p) = self.peers.get_mut(&ip) else {
+            return;
+        };
+        if cert.serial <= p.cert.serial {
+            return;
+        }
+        let key_changed = p.cert.pubkey != cert.pubkey;
+        p.cert = cert;
+        self.dirty = true;
+        if key_changed {
+            self.drop_peer_sessions(ip);
+        }
+    }
+
+    // ----- handshake: initiator -----
+
+    fn start_handshake(&mut self, target: Target, now: Instant, out: &mut Out) {
+        let Ok(mut init) = Initiator::new(&self.key, self.cert_bytes.clone()) else {
+            return;
+        };
+        let Ok(m1) = init.write_msg1() else {
+            return;
+        };
+        let idx = self.alloc_idx();
+        let Ok(wire) = (Packet::Hs1 {
+            init_idx: idx,
+            msg: m1,
+        })
+        .encode() else {
+            return;
+        };
+        match target {
+            Target::Lighthouse => self.lh.init = Some(idx),
+            Target::Peer(ip) => match self.peers.get_mut(&ip) {
+                Some(p) => p.hs = Some(idx),
+                None => return,
+            },
+        }
+        self.inits.insert(
+            idx,
+            PendingInit {
+                init,
+                hs1: wire.clone(),
+                target,
+                tries: 1,
+                next: now + self.timing.handshake_retry,
+            },
+        );
+        self.send_hs(target, &wire, None, out);
+    }
+
+    fn ensure_handshake(&mut self, ip: Ipv4Addr, now: Instant, out: &mut Out) {
+        let Some(p) = self.peers.get(&ip) else {
+            return;
+        };
+        let waiting_for_answer = p.sessions.iter().any(|i| {
+            self.sessions
+                .get(i)
+                .is_some_and(|s| s.initiator && !s.heard)
+        });
+        if p.hs.is_some() || waiting_for_answer || p.hs_cooldown.is_some_and(|t| now < t) {
+            return;
+        }
+        self.start_handshake(Target::Peer(ip), now, out);
+    }
+
+    fn on_init_failed(&mut self, target: Target, now: Instant) {
+        let retry = self.timing.handshake_retry;
+        match target {
+            Target::Lighthouse => {
+                self.lh.init = None;
+                self.lh.next_attempt = now + retry;
+            }
+            Target::Peer(ip) => {
+                if let Some(p) = self.peers.get_mut(&ip) {
+                    p.hs = None;
+                    p.hs_cooldown = Some(now + retry);
+                    self.ctr.drop_handshake_failed += p.queue.len() as u64;
+                    p.queue.clear();
+                }
+            }
+        }
+    }
+
+    fn on_hs2(
+        &mut self,
+        now: Instant,
+        path: NetPath,
+        resp_idx: u32,
+        init_idx: u32,
+        msg: &[u8],
+        out: &mut Out,
+    ) {
+        let Some(target) = self.inits.get(&init_idx).map(|p| p.target) else {
+            return;
+        };
+        let allowed = match (target, path) {
+            (Target::Lighthouse, NetPath::Direct(_)) => true,
+            (Target::Lighthouse, NetPath::Relay(_)) => false,
+            (Target::Peer(_), NetPath::Direct(_)) => !self.relay_only,
+            (Target::Peer(ip), NetPath::Relay(src)) => src == ip,
+        };
+        if !allowed {
+            return;
+        }
+        let Some(pi) = self.inits.remove(&init_idx) else {
+            return;
+        };
+        let res = {
+            let anchor = self.anchor();
+            pi.init.read_msg2(msg, &anchor, |p| match target {
+                Target::Lighthouse if p.cert.kind == Kind::Lighthouse => Ok(()),
+                Target::Peer(ip) if p.cert.kind == Kind::Node && p.cert.ip == ip => Ok(()),
+                _ => Err(Error::invalid("responder is not who we expected")),
+            })
+        };
+        let Ok(accepted) = res else {
+            self.ctr.handshakes_rejected += 1;
+            self.on_init_failed(target, now);
+            return;
+        };
+        let Ok((m3, session, ident)) = accepted.write_msg3() else {
+            self.on_init_failed(target, now);
+            return;
+        };
+        if matches!(target, Target::Peer(_)) && !self.adopt_peer_cert(&ident, now) {
+            self.ctr.handshakes_rejected += 1;
+            self.on_init_failed(target, now);
+            return;
+        }
+        let Ok(hs3) = (Packet::Hs3 { resp_idx, msg: m3 }).encode() else {
+            self.on_init_failed(target, now);
+            return;
+        };
+        self.ctr.handshakes_completed += 1;
+        self.sessions.insert(
+            init_idx,
+            Sess {
+                s: session,
+                remote_idx: resp_idx,
+                target,
+                initiator: true,
+                created: now,
+                last_rx: now,
+                heard: false,
+                hs3: Some(Hs3 {
+                    pkt: hs3.clone(),
+                    tries: 1,
+                    next: now + self.timing.handshake_retry,
+                }),
+                last_dup_ping: None,
+            },
+        );
+        let mut extra = None;
+        match target {
+            Target::Lighthouse => self.lh.init = None,
+            Target::Peer(ip) => {
+                if let Some(p) = self.peers.get_mut(&ip) {
+                    p.hs = None;
+                    p.sessions.push(init_idx);
+                    p.last_rx = Some(now);
+                    if let NetPath::Direct(a) = path {
+                        extra = Some(a);
+                        if push_unique(&mut p.learned, a, MAX_LEARNED) {
+                            self.dirty = true;
+                        }
+                    }
+                }
+                self.cap_peer_sessions(ip);
+            }
+        }
+        self.send_hs(target, &hs3, extra, out);
+    }
+
+    // ----- transport -----
+
+    fn on_data(
+        &mut self,
+        now: Instant,
+        path: NetPath,
+        idx: u32,
+        counter: u64,
+        ct: &[u8],
+        out: &mut Out,
+    ) {
+        let relay_only = self.relay_only;
+        let Some(s) = self.sessions.get_mut(&idx) else {
+            return;
+        };
+        // Which paths may carry this session?
+        match (s.target, path) {
+            (Target::Lighthouse, NetPath::Relay(_)) => return,
+            (Target::Peer(_), NetPath::Direct(_)) if relay_only => return,
+            (Target::Peer(ip), NetPath::Relay(src)) if src != ip => return,
+            _ => {}
+        }
+        let Ok(plain) = s.s.open(counter, ct) else {
+            return;
+        };
+        s.last_rx = now;
+        let first = !s.heard;
+        s.heard = true;
+        let confirms = first && s.initiator;
+        if confirms {
+            s.hs3 = None;
+        }
+        let (target, created) = (s.target, s.created);
+        let Ok(msg) = Message::decode(&plain) else {
+            return;
+        };
+        match target {
+            Target::Lighthouse => self.lh_rx(now, idx, created, confirms, path, msg, out),
+            Target::Peer(ip) => self.peer_rx(now, ip, confirms, idx, path, msg, out),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lh_rx(
+        &mut self,
+        now: Instant,
+        idx: u32,
+        created: Instant,
+        confirms: bool,
+        path: NetPath,
+        msg: Message,
+        out: &mut Out,
+    ) {
+        self.lh.last_rx = Some(now);
+        let newest = self
+            .lh
+            .sess
+            .and_then(|i| self.sessions.get(&i))
+            .is_none_or(|cur| created >= cur.created);
+        if (confirms || self.lh.sess.is_none()) && newest {
+            let first_up = self.lh.sess.is_none();
+            self.lh.sess = Some(idx);
+            if first_up {
+                eprintln!("meshd: connected to lighthouse");
+            }
+            // register right away
+            self.lh.last_register = None;
+        }
+        match msg {
+            Message::Ping => self.send_msg(idx, path, &Message::Pong, out),
+            Message::Pong => {}
+            Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
+            Message::Crl(bytes) => self.on_crl(&bytes),
+            Message::Relay { ip, inner } => {
+                // Only the lighthouse relays, and only once: anything it
+                // relays is processed like a UDP packet from that peer.
+                self.on_wire(now, NetPath::Relay(ip), &inner, out);
+            }
+            _ => {}
+        }
+        if confirms && self.lh.sess == Some(idx) {
+            self.send_register(now, out);
+        }
+    }
+
+    fn send_register(&mut self, now: Instant, out: &mut Out) {
+        let mut endpoints = self.local_endpoints.clone();
+        endpoints.truncate(MAX_ENDPOINTS);
+        if self.send_lighthouse(&Message::Register { endpoints }, out) {
+            self.lh.last_register = Some(now);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn peer_rx(
+        &mut self,
+        now: Instant,
+        ip: Ipv4Addr,
+        confirms: bool,
+        idx: u32,
+        path: NetPath,
+        msg: Message,
+        out: &mut Out,
+    ) {
+        let direct_window = self.timing.direct_window;
+        let relay_only = self.relay_only;
+        let Some(p) = self.peers.get_mut(&ip) else {
+            return;
+        };
+        p.last_rx = Some(now);
+        if let NetPath::Direct(a) = path {
+            if push_unique(&mut p.learned, a, MAX_LEARNED) {
+                self.dirty = true;
+            }
+        }
+        match msg {
+            Message::Ping => self.send_msg(idx, path, &Message::Pong, out),
+            Message::Pong => {
+                if let (NetPath::Direct(a), false) = (path, relay_only) {
+                    p.direct = Some((a, now + direct_window));
+                }
+            }
+            Message::Ip(pkt) => self.deliver(ip, &pkt, out),
+            _ => {}
+        }
+        if confirms {
+            self.flush_queue(ip, now, out);
+        }
+    }
+
+    /// Inbound IP packet from an authenticated peer.
+    fn deliver(&mut self, ip: Ipv4Addr, pkt: &[u8], out: &mut Out) {
+        let Some(info) = routing::parse_ipv4(pkt) else {
+            self.ctr.drop_malformed += 1;
+            return;
+        };
+        let Some(peer) = self.peers.get(&ip) else {
+            return;
+        };
+        match routing::check_inbound(&self.policy, &peer.cert, info.src, info.dst) {
+            Ok(()) => {
+                self.ctr.rx_ip += 1;
+                out.dev.push(pkt[..info.len].to_vec());
+            }
+            Err(DropReason::SourceNotAllowed) => self.ctr.drop_inbound_src += 1,
+            Err(_) => self.ctr.drop_inbound_dst += 1,
+        }
+    }
+
+    // ----- outbound -----
+
+    fn on_device_packet(&mut self, now: Instant, pkt: &[u8], out: &mut Out) {
+        let Some(info) = routing::parse_ipv4(pkt) else {
+            self.ctr.drop_malformed += 1;
+            return;
+        };
+        let decision = {
+            let peers = &self.peers;
+            routing::select_outbound(
+                &self.policy,
+                &self.table,
+                |ip| peers.contains_key(&ip),
+                info.dst,
+            )
+        };
+        match decision {
+            Outbound::Peer(ip) => self.send_ip(ip, pkt[..info.len].to_vec(), now, out),
+            Outbound::Drop(DropReason::UnknownPeer) => self.ctr.drop_unknown_peer += 1,
+            Outbound::Drop(_) => self.ctr.drop_no_route += 1,
+        }
+    }
+
+    /// Newest session of a peer that may carry data.
+    fn best_session(&self, ip: Ipv4Addr) -> Option<u32> {
+        let p = self.peers.get(&ip)?;
+        p.sessions
+            .iter()
+            .rev()
+            .find(|i| self.sessions.get(i).is_some_and(Sess::usable))
+            .copied()
+    }
+
+    fn direct_endpoint(&self, ip: Ipv4Addr, now: Instant) -> Option<SocketAddrV4> {
+        if self.relay_only {
+            return None;
+        }
+        self.peers
+            .get(&ip)?
+            .direct
+            .filter(|(_, until)| *until > now)
+            .map(|(a, _)| a)
+    }
+
+    fn send_ip(&mut self, ip: Ipv4Addr, pkt: Vec<u8>, now: Instant, out: &mut Out) {
+        match self.best_session(ip) {
+            Some(idx) => self.send_data(ip, idx, pkt, now, out),
+            None => {
+                let Some(p) = self.peers.get_mut(&ip) else {
+                    return;
+                };
+                if p.queue.len() >= QUEUE_LIMIT {
+                    self.ctr.drop_queue_full += 1;
+                } else {
+                    p.queue.push_back(pkt);
+                }
+                self.ensure_handshake(ip, now, out);
+            }
+        }
+    }
+
+    fn send_data(&mut self, ip: Ipv4Addr, idx: u32, pkt: Vec<u8>, now: Instant, out: &mut Out) {
+        let path = match self.direct_endpoint(ip, now) {
+            Some(a) => NetPath::Direct(a),
+            None if self.lh_usable() => NetPath::Relay(ip),
+            None => {
+                self.ctr.drop_no_path += 1;
+                return;
+            }
+        };
+        self.ctr.tx_ip += 1;
+        self.send_msg(idx, path, &Message::Ip(pkt), out);
+    }
+
+    fn flush_queue(&mut self, ip: Ipv4Addr, now: Instant, out: &mut Out) {
+        let Some(idx) = self.best_session(ip) else {
+            return;
+        };
+        let Some(p) = self.peers.get_mut(&ip) else {
+            return;
+        };
+        let queued: Vec<Vec<u8>> = p.queue.drain(..).collect();
+        for pkt in queued {
+            self.send_data(ip, idx, pkt, now, out);
+        }
+    }
+
+    // ----- lighthouse messages -----
+
+    fn on_peer_msg(&mut self, now: Instant, endpoints: Vec<SocketAddrV4>, cert_bytes: &[u8]) {
+        let Ok(cert) = Cert::decode(cert_bytes) else {
+            return;
+        };
+        let ok = cert.kind == Kind::Node
+            && cert.ip != self.policy.ip
+            && net_contains(self.policy.ip, self.policy.prefix, cert.ip)
+            && cert.serial != self.own_serial
+            && cert
+                .verify(&self.ca_pub, now_unix(), self.crl.as_ref())
+                .is_ok();
+        if !ok {
+            return;
+        }
+        let ip = cert.ip;
+        match self.peers.get(&ip) {
+            None => {
+                if self.peers.len() >= MAX_PEERS {
+                    return;
+                }
+                self.peers.insert(ip, Peer::new(cert, now));
+                self.dirty = true;
+            }
+            Some(p) if p.cert.serial > cert.serial && p.cert.pubkey != cert.pubkey => return,
+            Some(_) => self.update_peer_cert(cert),
+        }
+        if let Some(p) = self.peers.get_mut(&ip) {
+            p.listed_at = now;
+            let mut eps = endpoints;
+            eps.truncate(MAX_ENDPOINTS);
+            if p.endpoints != eps {
+                p.endpoints = eps;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn on_crl(&mut self, bytes: &[u8]) {
+        let Ok(crl) = Crl::decode(bytes) else {
+            return;
+        };
+        if crl.verify(&self.ca_pub).is_err() {
+            return;
+        }
+        if self.crl.as_ref().is_some_and(|c| crl.version <= c.version) {
+            return;
+        }
+        let path = config::crl_path(&self.dir);
+        if let Err(e) = atomic_write(&path, bytes, MODE_PUBLIC) {
+            eprintln!("meshd: cannot save {}: {e}", path.display());
+        }
+        if crl.contains(self.own_serial) {
+            eprintln!("meshd: this node's certificate has been revoked");
+        }
+        let revoked: Vec<Ipv4Addr> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| crl.contains(p.cert.serial))
+            .map(|(ip, _)| *ip)
+            .collect();
+        self.crl = Some(crl);
+        for ip in revoked {
+            self.remove_peer(ip);
+        }
+    }
+
+    // ----- removal -----
+
+    fn remove_session(&mut self, idx: u32) {
+        let Some(s) = self.sessions.remove(&idx) else {
+            return;
+        };
+        match s.target {
+            Target::Peer(ip) => {
+                if let Some(p) = self.peers.get_mut(&ip) {
+                    p.sessions.retain(|i| *i != idx);
+                }
+            }
+            Target::Lighthouse => {
+                if self.lh.sess == Some(idx) {
+                    // fall back to the newest other session that has heard
+                    self.lh.sess = self
+                        .sessions
+                        .iter()
+                        .filter(|(_, s)| s.target == Target::Lighthouse && s.heard)
+                        .max_by_key(|(_, s)| s.created)
+                        .map(|(i, _)| *i);
+                }
+            }
+        }
+    }
+
+    /// Remove a peer's oldest sessions beyond [`MAX_PEER_SESSIONS`].
+    fn cap_peer_sessions(&mut self, ip: Ipv4Addr) {
+        loop {
+            let oldest = match self.peers.get(&ip) {
+                Some(p) if p.sessions.len() > MAX_PEER_SESSIONS => p.sessions[0],
+                _ => return,
+            };
+            self.remove_session(oldest);
+        }
+    }
+
+    fn drop_peer_sessions(&mut self, ip: Ipv4Addr) {
+        let idxs: Vec<u32> = self
+            .peers
+            .get(&ip)
+            .map(|p| p.sessions.clone())
+            .unwrap_or_default();
+        for i in idxs {
+            self.remove_session(i);
+        }
+        if let Some(p) = self.peers.get_mut(&ip) {
+            p.direct = None;
+        }
+    }
+
+    fn remove_peer(&mut self, ip: Ipv4Addr) {
+        self.drop_peer_sessions(ip);
+        if let Some(hs) = self.peers.get(&ip).and_then(|p| p.hs) {
+            self.inits.remove(&hs);
+        }
+        if self.peers.remove(&ip).is_some() {
+            self.dirty = true;
+        }
+    }
+
+    // ----- timers -----
+
+    fn lh_wants_handshake(&self, now: Instant) -> bool {
+        if self.lh.init.is_some() || now < self.lh.next_attempt {
+            return false;
+        }
+        let unanswered = self
+            .sessions
+            .values()
+            .any(|s| s.target == Target::Lighthouse && s.initiator && !s.heard);
+        if unanswered {
+            return false;
+        }
+        match self.lh.sess.and_then(|i| self.sessions.get(&i)) {
+            None => true,
+            Some(s) => {
+                s.initiator && now.saturating_duration_since(s.created) >= self.timing.rekey_after
+            }
+        }
+    }
+
+    fn lh_resolved(&mut self, now: Instant, addr: Option<SocketAddrV4>, out: &mut Out) {
+        let Some(addr) = addr else {
+            self.lh.next_attempt = now + self.timing.handshake_retry;
+            return;
+        };
+        if self.lh.addr != Some(addr) {
+            self.lh.addr = Some(addr);
+            self.dirty = true;
+        }
+        if self.lh_wants_handshake(now) {
+            self.start_handshake(Target::Lighthouse, now, out);
+        }
+    }
+
+    fn tick(&mut self, now: Instant, out: &mut Out) {
+        self.half.purge(now);
+        self.tick_inits(now, out);
+        self.tick_hs3(now, out);
+        self.tick_lighthouse(now, out);
+        self.tick_peers(now, out);
+    }
+
+    fn tick_inits(&mut self, now: Instant, out: &mut Out) {
+        let due: Vec<u32> = self
+            .inits
+            .iter()
+            .filter(|(_, p)| p.next <= now)
+            .map(|(i, _)| *i)
+            .collect();
+        for idx in due {
+            let max = self.timing.handshake_tries;
+            let retry = self.timing.handshake_retry;
+            let Some(p) = self.inits.get_mut(&idx) else {
+                continue;
+            };
+            if p.tries >= max {
+                let target = p.target;
+                self.inits.remove(&idx);
+                self.on_init_failed(target, now);
+                continue;
+            }
+            p.tries += 1;
+            p.next = now + retry;
+            let (wire, target) = (p.hs1.clone(), p.target);
+            self.send_hs(target, &wire, None, out);
+        }
+    }
+
+    fn tick_hs3(&mut self, now: Instant, out: &mut Out) {
+        let due: Vec<u32> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.hs3.as_ref().is_some_and(|h| h.next <= now))
+            .map(|(i, _)| *i)
+            .collect();
+        let retry = self.timing.handshake_retry;
+        for idx in due {
+            let Some(s) = self.sessions.get_mut(&idx) else {
+                continue;
+            };
+            let target = s.target;
+            let Some(h) = s.hs3.as_mut() else {
+                continue;
+            };
+            if h.tries >= HS3_MAX_TRIES {
+                self.remove_session(idx);
+                self.on_init_failed(target, now);
+                continue;
+            }
+            h.tries += 1;
+            h.next = now + retry;
+            let pkt = h.pkt.clone();
+            self.send_hs(target, &pkt, None, out);
+        }
+    }
+
+    fn tick_lighthouse(&mut self, now: Instant, out: &mut Out) {
+        if let Some(last) = self.lh.last_rx {
+            if now.saturating_duration_since(last) >= self.timing.lighthouse_dead_after {
+                eprintln!("meshd: lighthouse silent; reconnecting");
+                let dead: Vec<u32> = self
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| s.target == Target::Lighthouse)
+                    .map(|(i, _)| *i)
+                    .collect();
+                for i in dead {
+                    self.remove_session(i);
+                }
+                self.lh.sess = None;
+                self.lh.last_rx = None;
+                self.lh.next_attempt = now;
+            }
+        }
+        if self.lh_usable()
+            && self
+                .lh
+                .last_register
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.timing.register_interval)
+        {
+            self.send_register(now, out);
+        }
+        // older lighthouse sessions (after a rekey) idle out
+        let dead_after = self.timing.peer_dead_after;
+        let current = self.lh.sess;
+        let stale: Vec<u32> = self
+            .sessions
+            .iter()
+            .filter(|(i, s)| {
+                s.target == Target::Lighthouse
+                    && s.heard
+                    && Some(**i) != current
+                    && now.saturating_duration_since(s.last_rx) >= dead_after
+            })
+            .map(|(i, _)| *i)
+            .collect();
+        for i in stale {
+            self.remove_session(i);
+        }
+    }
+
+    fn tick_peers(&mut self, now: Instant, out: &mut Out) {
+        let dead_after = self.timing.peer_dead_after;
+        let ips: Vec<Ipv4Addr> = self.peers.keys().copied().collect();
+        for ip in ips {
+            // liveness: one clock per peer, not per session
+            let (has_sessions, silent) = match self.peers.get(&ip) {
+                Some(p) => (
+                    !p.sessions.is_empty(),
+                    p.last_rx
+                        .is_none_or(|t| now.saturating_duration_since(t) >= dead_after),
+                ),
+                None => continue,
+            };
+            if has_sessions && silent {
+                self.drop_peer_sessions(ip);
+            }
+            // non-current sessions with no traffic for a while go away
+            let best = self.best_session(ip);
+            let stale: Vec<u32> = self
+                .peers
+                .get(&ip)
+                .map(|p| p.sessions.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| {
+                    Some(*i) != best
+                        && self.sessions.get(i).is_some_and(|s| {
+                            s.heard && now.saturating_duration_since(s.last_rx) >= dead_after
+                        })
+                })
+                .collect();
+            for i in stale {
+                self.remove_session(i);
+            }
+            // queued packets without any handshake under way
+            if self.best_session(ip).is_none()
+                && self.peers.get(&ip).is_some_and(|p| !p.queue.is_empty())
+            {
+                self.ensure_handshake(ip, now, out);
+            }
+            // rekey: the initiator of the newest session starts over
+            if let Some(idx) = self.best_session(ip) {
+                let due = self.sessions.get(&idx).is_some_and(|s| {
+                    s.initiator
+                        && now.saturating_duration_since(s.created) >= self.timing.rekey_after
+                });
+                if due {
+                    self.ensure_handshake(ip, now, out);
+                }
+                let ping_due = self.peers.get(&ip).is_some_and(|p| {
+                    p.last_ping.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= self.timing.ping_interval
+                    })
+                });
+                if ping_due {
+                    self.do_ping(ip, idx, now, out);
+                }
+            }
+            // forget peers the lighthouse no longer lists
+            let prune = self.peers.get(&ip).is_some_and(|p| {
+                p.sessions.is_empty()
+                    && p.hs.is_none()
+                    && p.queue.is_empty()
+                    && now.saturating_duration_since(p.listed_at) >= self.timing.peer_prune_after
+            });
+            if prune {
+                self.remove_peer(ip);
+            }
+        }
+    }
+
+    /// Direct PING to the current endpoint, or to every candidate if the
+    /// peer is not direct; plus a relayed PING when not direct, so a peer
+    /// that is only reachable through the lighthouse stays alive.
+    fn do_ping(&mut self, ip: Ipv4Addr, idx: u32, now: Instant, out: &mut Out) {
+        if let Some(p) = self.peers.get_mut(&ip) {
+            p.last_ping = Some(now);
+        }
+        let direct = self.direct_endpoint(ip, now);
+        if !self.relay_only {
+            let targets = match direct {
+                Some(a) => vec![a],
+                None => self
+                    .peers
+                    .get(&ip)
+                    .map(Peer::candidates)
+                    .unwrap_or_default(),
+            };
+            if !targets.is_empty() {
+                if let Some(w) = self.seal_wire(idx, &Message::Ping) {
+                    for a in targets {
+                        out.udp.push((a, w.clone()));
+                    }
+                }
+            }
+        }
+        if direct.is_none() && self.lh_usable() {
+            // sealed separately: the receiver drops copies of one packet
+            if let Some(w) = self.seal_wire(idx, &Message::Ping) {
+                self.relay_wire(ip, w, out);
+            }
+        }
+    }
+
+    // ----- bookkeeping -----
+
+    fn send_event(&self, ev: HookEvent) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(ev);
+        }
+    }
+
+    /// Recompute routes and notify hooks, if peers or addresses changed.
+    fn finish(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let table = {
+            let certs: Vec<&Cert> = self.peers.values().map(|p| &p.cert).collect();
+            routing::build_table(&self.policy, &certs)
+        };
+        for s in &table.skipped {
+            if self.warned.insert((s.net, s.prefix, s.peer.clone())) {
+                eprintln!(
+                    "meshd: warning: not installing route {} from {}: {}",
+                    format_cidr(s.net, s.prefix),
+                    s.peer,
+                    s.reason
+                );
+            }
+        }
+        if table.routes != self.table.routes {
+            self.send_event(HookEvent::Routes(table.routes.clone()));
+        }
+        if table.exit != self.table.exit {
+            self.send_event(HookEvent::Exit(table.exit.clone()));
+        }
+        self.table = table;
+        let mut ips: BTreeSet<Ipv4Addr> = BTreeSet::new();
+        if let Some(a) = self.lh.addr {
+            ips.insert(*a.ip());
+        }
+        for p in self.peers.values() {
+            ips.extend(p.candidates().iter().map(|a| *a.ip()));
+        }
+        let ips: Vec<Ipv4Addr> = ips.into_iter().collect();
+        if ips != self.notified_endpoints {
+            self.notified_endpoints = ips.clone();
+            self.send_event(HookEvent::Endpoints(ips));
+        }
+    }
+
+    fn status(&self, now: Instant) -> Status {
+        let mut peers: Vec<PeerStatus> = self
+            .peers
+            .values()
+            .map(|p| {
+                let live = p
+                    .sessions
+                    .iter()
+                    .any(|i| self.sessions.get(i).is_some_and(Sess::usable));
+                let direct = self.direct_endpoint(p.cert.ip, now);
+                let path = if !live {
+                    PathState::Idle
+                } else if direct.is_some() {
+                    PathState::Direct
+                } else {
+                    PathState::Relayed
+                };
+                PeerStatus {
+                    name: p.cert.name.clone(),
+                    ip: p.cert.ip,
+                    path,
+                    endpoint: direct.or_else(|| p.candidates().first().copied()),
+                    last_seen_secs: p
+                        .last_rx
+                        .map(|t| now.saturating_duration_since(t).as_secs()),
+                    routes: self
+                        .table
+                        .routes
+                        .iter()
+                        .filter(|r| r.via == p.cert.ip)
+                        .map(|r| (r.net, r.prefix))
+                        .collect(),
+                    exit: self.table.exit.as_ref().is_some_and(|e| e.ip == p.cert.ip),
+                    sessions: p.sessions.len(),
+                }
+            })
+            .collect();
+        peers.sort_by_key(|p| u32::from(p.ip));
+        let heard = self
+            .lh
+            .last_rx
+            .map(|t| now.saturating_duration_since(t).as_secs());
+        Status {
+            name: self.name.clone(),
+            ip: self.policy.ip,
+            prefix: self.policy.prefix,
+            relay_only: self.relay_only,
+            lighthouse_addr: self.lh.addr,
+            lighthouse: if self.lh_usable() {
+                LighthouseState::Up
+            } else {
+                LighthouseState::Connecting
+            },
+            lighthouse_heard_secs: heard,
+            peers,
+            routes: self.table.routes.clone(),
+            exit: self.table.exit.clone(),
+            counters: self.ctr.clone(),
+            updated: now_unix(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// threads and handle
+// ---------------------------------------------------------------------------
+
+struct Shared {
+    state: Mutex<Engine>,
+    sock: UdpSocket,
+    device: Arc<dyn Device>,
+    stop: AtomicBool,
+    lh_host: String,
+    runtime_dir: PathBuf,
+    timing: Timing,
+}
+
+fn lock(m: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    /// Run `f` on the engine, then perform its I/O with the lock released.
+    fn with<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> R {
+        let mut out = Out::default();
+        let now = Instant::now();
+        let r = {
+            let mut e = lock(&self.state);
+            let r = f(&mut e, now, &mut out);
+            e.finish();
+            r
+        };
+        for (to, pkt) in out.udp {
+            let _ = self.sock.send_to(&pkt, to);
+        }
+        for pkt in out.dev {
+            if let Err(e) = self.device.send(&pkt) {
+                eprintln!("meshd: device write failed: {e}");
+            }
+        }
+        r
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+fn udp_loop(sh: Arc<Shared>) {
+    let mut buf = vec![0u8; 4096];
+    while !sh.stopping() {
+        match sh.sock.recv_from(&mut buf) {
+            Ok((n, SocketAddr::V4(src))) => {
+                sh.with(|e, now, out| e.on_udp(now, src, &buf[..n], out));
+            }
+            Ok(_) => {}
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionRefused => {}
+                _ => thread::sleep(Duration::from_millis(10)),
+            },
+        }
+    }
+}
+
+fn device_loop(sh: Arc<Shared>) {
+    let mut buf = vec![0u8; DEVICE_BUF];
+    while !sh.stopping() {
+        match sh.device.recv(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                sh.with(|e, now, out| e.on_device_packet(now, &buf[..n], out));
+            }
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted => {}
+                io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => {
+                    if !sh.stopping() {
+                        eprintln!("meshd: device closed: {e}");
+                    }
+                    break;
+                }
+                _ => {
+                    eprintln!("meshd: device read failed: {e}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            },
+        }
+    }
+}
+
+/// Resolve the lighthouse name to an IPv4 address (blocking; never called
+/// with the engine lock held).
+fn resolve(host: &str) -> Option<SocketAddrV4> {
+    host.to_socket_addrs().ok()?.find_map(|a| match a {
+        SocketAddr::V4(v4) => Some(v4),
+        SocketAddr::V6(_) => None,
+    })
+}
+
+fn write_status(sh: &Shared, ensured: &mut bool) {
+    let text = {
+        let e = lock(&sh.state);
+        e.status(Instant::now()).render()
+    };
+    if !*ensured {
+        *ensured = ensure_dir(&sh.runtime_dir).is_ok();
+    }
+    let path = sh.runtime_dir.join("status");
+    if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PUBLIC) {
+        eprintln!("meshd: cannot write {}: {e}", path.display());
+    }
+}
+
+fn timer_loop(sh: Arc<Shared>) {
+    let mut next_status = Instant::now();
+    let mut dir_ready = false;
+    while !sh.stopping() {
+        thread::sleep(sh.timing.tick);
+        let now = Instant::now();
+        let want = lock(&sh.state).lh_wants_handshake(now);
+        if want {
+            let addr = resolve(&sh.lh_host);
+            sh.with(|e, now, out| e.lh_resolved(now, addr, out));
+        }
+        sh.with(|e, now, out| e.tick(now, out));
+        if now >= next_status {
+            next_status = now + sh.timing.status_interval;
+            write_status(&sh, &mut dir_ready);
+        }
+    }
+}
+
+fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>) {
+    for ev in rx {
+        match ev {
+            HookEvent::Routes(r) => hooks.on_routes_changed(&r),
+            HookEvent::Exit(e) => hooks.on_exit_changed(e.as_ref()),
+            HookEvent::Endpoints(v) => hooks.on_endpoints_changed(&v),
+        }
+    }
+}
+
+pub struct Node;
+
+impl Node {
+    /// Start the engine: bind the socket and spawn the threads.
+    pub fn start(opts: NodeOpts) -> Result<NodeHandle> {
+        let NodeOpts {
+            dir,
+            config,
+            cert,
+            key,
+            device,
+            hooks,
+            local_ips,
+            local_subnets,
+            timing,
+        } = opts;
+        config.validate()?;
+        let ca_pub = config.ca_pub()?;
+        if cert.kind != Kind::Node {
+            return Err(Error::state("node.cert is not a node certificate"));
+        }
+        if public_from_private(&key)? != cert.pubkey {
+            return Err(Error::state(
+                "node.cert was not issued for node.key (re-run `meshd join`)",
+            ));
+        }
+        let crl = load_saved_crl(&dir, &ca_pub);
+        cert.verify(&ca_pub, now_unix(), crl.as_ref())
+            .map_err(|e| {
+                Error::state(format!(
+                    "this node's certificate is not usable ({e}); re-run `meshd join` and have \
+                 the operator approve it again"
+                ))
+            })?;
+
+        let sock = UdpSocket::bind(("0.0.0.0", config.listen_port))?;
+        sock.set_read_timeout(Some(timing.tick))?;
+        let addr = sock.local_addr()?;
+        let port = addr.port();
+        let local_endpoints: Vec<SocketAddrV4> = local_ips
+            .iter()
+            .map(|ip| SocketAddrV4::new(*ip, port))
+            .collect();
+
+        let (tx, rx) = channel();
+        let now = Instant::now();
+        let engine = Engine {
+            name: cert.name.clone(),
+            cert_bytes: cert.encode()?,
+            key,
+            ca_pub,
+            dir,
+            relay_only: config.relay_only,
+            policy: Policy::new(&cert, &config, &local_subnets),
+            own_serial: cert.serial,
+            local_endpoints,
+            crl,
+            lh: LhState {
+                addr: None,
+                sess: None,
+                last_rx: None,
+                init: None,
+                last_register: None,
+                next_attempt: now,
+            },
+            sessions: HashMap::new(),
+            inits: HashMap::new(),
+            half: HalfOpenTable::new(HALF_OPEN_CAP, HALF_OPEN_EXPIRY),
+            peers: HashMap::new(),
+            table: RouteTable::default(),
+            dirty: false,
+            warned: HashSet::new(),
+            notified_endpoints: Vec::new(),
+            events: Some(tx),
+            ctr: Counters::default(),
+            timing: timing.clone(),
+        };
+        let shared = Arc::new(Shared {
+            state: Mutex::new(engine),
+            sock,
+            device,
+            stop: AtomicBool::new(false),
+            lh_host: config.lighthouse.clone(),
+            runtime_dir: config.runtime_dir.clone(),
+            timing,
+        });
+        let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+            thread::Builder::new().name(name.into()).spawn(f)
+        };
+        let mut threads = Vec::new();
+        let s = shared.clone();
+        threads.push(spawn("meshd-udp", Box::new(move || udp_loop(s)))?);
+        let s = shared.clone();
+        threads.push(spawn("meshd-device", Box::new(move || device_loop(s)))?);
+        let s = shared.clone();
+        threads.push(spawn("meshd-timer", Box::new(move || timer_loop(s)))?);
+        let hook_thread = spawn("meshd-hooks", Box::new(move || hook_loop(rx, hooks)))?;
+        Ok(NodeHandle {
+            shared,
+            addr,
+            threads,
+            hook_thread: Some(hook_thread),
+        })
+    }
+}
+
+/// The persisted CRL, if it exists and its signature verifies.
+fn load_saved_crl(dir: &Path, ca_pub: &[u8; 32]) -> Option<Crl> {
+    let path = config::crl_path(dir);
+    let bytes = std::fs::read(&path).ok()?;
+    match Crl::decode(&bytes).and_then(|c| c.verify(ca_pub).map(|()| c)) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("meshd: ignoring {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+pub struct NodeHandle {
+    shared: Arc<Shared>,
+    addr: SocketAddr,
+    threads: Vec<JoinHandle<()>>,
+    hook_thread: Option<JoinHandle<()>>,
+}
+
+impl NodeHandle {
+    /// A snapshot of the node's state.
+    pub fn status(&self) -> Status {
+        lock(&self.shared.state).status(Instant::now())
+    }
+
+    /// The UDP address the node listens on (port is the bound one).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stop all threads and release the socket.
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.device.close();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        // dropping the sender ends the hook thread after it drains
+        lock(&self.shared.state).events = None;
+        if let Some(t) = self.hook_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for NodeHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
