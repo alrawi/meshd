@@ -369,6 +369,13 @@ meshd join | up | status                                                 (nodes)
 - Integration (in-process, loopback UDP, in-memory devices): enrollment and
   approval; two nodes exchange packets directly; same with `relay_only`;
   revoked node is refused; route and filter decisions.
+- Engine (deterministic, no sockets or threads: the node engine is driven
+  packet by packet with a fake clock, a hand-played lighthouse and hand-played
+  peers): CRL signature and rollback; the lighthouse's CRL file (rollback,
+  forged and garbled files); relayed-HS3 identity binding; `direct` moving only
+  on a directly arrived PONG and what the endpoint hook then reports; HS3
+  retransmission, give-up and duplicates; half-open caps and the separate
+  direct and relayed pools; `relay_only`; garbage and misplaced HS2/HS3.
 - Linux end-to-end where the environment allows: network namespaces and real TUN.
 - macOS: `cargo check --target aarch64-apple-darwin` in CI plus a macOS CI build;
   first real-hardware run is the owner's.

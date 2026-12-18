@@ -572,6 +572,22 @@ struct Engine {
     allow_loopback: bool,
 }
 
+/// Everything an [`Engine`] is built from.
+struct EngineParams<'a> {
+    cert: &'a Cert,
+    key: [u8; 32],
+    ca_pub: [u8; 32],
+    config: &'a Config,
+    local_ips: &'a [Ipv4Addr],
+    local_subnets: &'a [(Ipv4Addr, u8)],
+    crl: Option<Crl>,
+    port: u16,
+    timing: Timing,
+    allow_loopback: bool,
+    events: Option<Sender<HookEvent>>,
+    now: Instant,
+}
+
 fn push_unique(v: &mut Vec<SocketAddrV4>, a: SocketAddrV4, cap: usize) -> bool {
     if v.contains(&a) {
         return false;
@@ -584,6 +600,73 @@ fn push_unique(v: &mut Vec<SocketAddrV4>, a: SocketAddrV4, cap: usize) -> bool {
 }
 
 impl Engine {
+    fn new(p: EngineParams<'_>) -> Result<Engine> {
+        let EngineParams {
+            cert,
+            key,
+            ca_pub,
+            config,
+            local_ips,
+            local_subnets,
+            crl,
+            port,
+            timing,
+            allow_loopback,
+            events,
+            now,
+        } = p;
+        let local_endpoints: Vec<SocketAddrV4> = local_ips
+            .iter()
+            .map(|ip| SocketAddrV4::new(*ip, port))
+            .collect();
+        Ok(Engine {
+            name: cert.name.clone(),
+            creds: Arc::new(Creds {
+                key,
+                cert: cert.encode()?,
+            }),
+            ca_pub,
+            port,
+            relay_only: config.relay_only,
+            policy: Policy::new(cert, config, local_subnets),
+            own_serial: cert.serial,
+            local_endpoints,
+            crl,
+            lh: LhState {
+                addr: None,
+                sess: None,
+                last_rx: None,
+                init: None,
+                last_register: None,
+                next_attempt: now,
+            },
+            sessions: HashMap::new(),
+            inits: HashMap::new(),
+            half_direct: HalfOpenTable::new(
+                NODE_HALF_OPEN_DIRECT,
+                NODE_HALF_OPEN_PER_SOURCE,
+                HALF_OPEN_EXPIRY,
+            ),
+            half_relayed: HalfOpenTable::new(
+                NODE_HALF_OPEN_RELAYED,
+                NODE_HALF_OPEN_PER_SOURCE,
+                HALF_OPEN_EXPIRY,
+            ),
+            hs1_ip: IpLimiter::new(timing.hs1_direct_per_ip, MAX_TRACKED_SOURCES),
+            hs1_global: TokenBucket::new(timing.hs1_direct_global, now),
+            hs1_relayed: IpLimiter::new(timing.hs1_relayed_per_peer, MAX_TRACKED_SOURCES),
+            peers: HashMap::new(),
+            table: RouteTable::default(),
+            dirty: false,
+            warned: HashSet::new(),
+            notified_endpoints: Vec::new(),
+            events,
+            ctr: Counters::default(),
+            allow_loopback,
+            timing,
+        })
+    }
+
     fn anchor(&self) -> TrustAnchor<'_> {
         TrustAnchor {
             ca_pub: &self.ca_pub,
@@ -2310,59 +2393,21 @@ impl Node {
         sock.set_read_timeout(Some(timing.tick))?;
         let addr = sock.local_addr()?;
         let port = addr.port();
-        let local_endpoints: Vec<SocketAddrV4> = local_ips
-            .iter()
-            .map(|ip| SocketAddrV4::new(*ip, port))
-            .collect();
-
         let (tx, rx) = channel();
-        let now = Instant::now();
-        let engine = Engine {
-            name: cert.name.clone(),
-            creds: Arc::new(Creds {
-                key,
-                cert: cert.encode()?,
-            }),
+        let engine = Engine::new(EngineParams {
+            cert: &cert,
+            key,
             ca_pub,
-            port,
-            relay_only: config.relay_only,
-            policy: Policy::new(&cert, &config, &local_subnets),
-            own_serial: cert.serial,
-            local_endpoints,
+            config: &config,
+            local_ips: &local_ips,
+            local_subnets: &local_subnets,
             crl,
-            lh: LhState {
-                addr: None,
-                sess: None,
-                last_rx: None,
-                init: None,
-                last_register: None,
-                next_attempt: now,
-            },
-            sessions: HashMap::new(),
-            inits: HashMap::new(),
-            half_direct: HalfOpenTable::new(
-                NODE_HALF_OPEN_DIRECT,
-                NODE_HALF_OPEN_PER_SOURCE,
-                HALF_OPEN_EXPIRY,
-            ),
-            half_relayed: HalfOpenTable::new(
-                NODE_HALF_OPEN_RELAYED,
-                NODE_HALF_OPEN_PER_SOURCE,
-                HALF_OPEN_EXPIRY,
-            ),
-            hs1_ip: IpLimiter::new(timing.hs1_direct_per_ip, MAX_TRACKED_SOURCES),
-            hs1_global: TokenBucket::new(timing.hs1_direct_global, now),
-            hs1_relayed: IpLimiter::new(timing.hs1_relayed_per_peer, MAX_TRACKED_SOURCES),
-            peers: HashMap::new(),
-            table: RouteTable::default(),
-            dirty: false,
-            warned: HashSet::new(),
-            notified_endpoints: Vec::new(),
-            events: Some(tx),
-            ctr: Counters::default(),
-            allow_loopback: opts_allow_loopback,
+            port,
             timing: timing.clone(),
-        };
+            allow_loopback: opts_allow_loopback,
+            events: Some(tx),
+            now: Instant::now(),
+        })?;
         let (resolve_tx, resolve_rx) = channel();
         let crl_version = engine.crl.as_ref().map_or(0, |c| c.version);
         let shared = Arc::new(Shared {
@@ -2480,7 +2525,1211 @@ impl Drop for NodeHandle {
 
 #[cfg(test)]
 mod tests {
+    //! Deterministic engine tests: no sockets, no threads, time is an argument.
+    //! A [`World`] holds a CA; engines are driven by feeding them packets and
+    //! reading their [`Out`]; test-controlled "remote" parties and a fake
+    //! lighthouse speak the real handshake and session code.
+
     use super::*;
+    use crate::session::generate_static_keypair;
+    use ed25519_dalek::SigningKey;
+    use rand::rngs::OsRng;
+
+    // ----- fixtures -----
+
+    const LH_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 51820);
+
+    struct World {
+        ca: SigningKey,
+        ca_pub: [u8; 32],
+        t0: Instant,
+    }
+
+    impl World {
+        fn new() -> World {
+            let ca = SigningKey::generate(&mut OsRng);
+            let ca_pub = ca.verifying_key().to_bytes();
+            World {
+                ca,
+                ca_pub,
+                t0: Instant::now(),
+            }
+        }
+
+        fn at(&self, ms: u64) -> Instant {
+            self.t0 + Duration::from_millis(ms)
+        }
+
+        fn party(&self, name: &str, last: u8) -> Party {
+            self.party_kind(name, last, Kind::Node, |_| {})
+        }
+
+        fn party_kind(
+            &self,
+            name: &str,
+            last: u8,
+            kind: Kind,
+            edit: impl FnOnce(&mut Cert),
+        ) -> Party {
+            let kp = generate_static_keypair().unwrap();
+            let mut cert = Cert {
+                version: 1,
+                kind,
+                serial: u64::from(last),
+                name: name.into(),
+                ip: Ipv4Addr::new(10, 77, 0, last),
+                prefix: 24,
+                pubkey: kp.public,
+                exit: false,
+                not_before: 0,
+                not_after: u64::MAX,
+                routes: vec![],
+                signature: [0; 64],
+            };
+            edit(&mut cert);
+            cert.sign(&self.ca).unwrap();
+            Party {
+                cert,
+                key: kp.private,
+            }
+        }
+
+        fn crl(&self, version: u64, serials: &[u64], signer: &SigningKey) -> Vec<u8> {
+            let mut c = Crl::new(version, serials.to_vec());
+            c.sign(signer).unwrap();
+            c.encode().unwrap()
+        }
+
+        fn anchor(&self) -> TrustAnchor<'_> {
+            TrustAnchor {
+                ca_pub: &self.ca_pub,
+                crl: None,
+                now: now_unix(),
+            }
+        }
+    }
+
+    struct Party {
+        cert: Cert,
+        key: [u8; 32],
+    }
+
+    impl Party {
+        fn ip(&self) -> Ipv4Addr {
+            self.cert.ip
+        }
+    }
+
+    struct Fixture {
+        e: Engine,
+        events: Receiver<HookEvent>,
+    }
+
+    fn engine_with(
+        w: &World,
+        me: &Party,
+        edit_cfg: impl FnOnce(&mut Config),
+        edit_timing: impl FnOnce(&mut Timing),
+    ) -> Fixture {
+        let mut cfg = Config::new("lighthouse.example:51820", &w.ca_pub);
+        edit_cfg(&mut cfg);
+        let mut timing = Timing::default();
+        edit_timing(&mut timing);
+        let (tx, events) = channel();
+        let e = Engine::new(EngineParams {
+            cert: &me.cert,
+            key: me.key,
+            ca_pub: w.ca_pub,
+            config: &cfg,
+            local_ips: &[],
+            local_subnets: &[],
+            crl: None,
+            port: 4000,
+            timing,
+            allow_loopback: false,
+            events: Some(tx),
+            now: w.t0,
+        })
+        .unwrap();
+        Fixture { e, events }
+    }
+
+    fn engine(w: &World, me: &Party) -> Fixture {
+        engine_with(w, me, |_| {}, |_| {})
+    }
+
+    /// Feed one packet that arrived on `path`; do the queued handshake math
+    /// inline; return what the engine wants to send.
+    fn feed(e: &mut Engine, now: Instant, path: NetPath, pkt: &[u8]) -> Out {
+        let mut out = Out::default();
+        e.on_wire(now, path, pkt, &mut out);
+        e.run_jobs(now, &mut out);
+        e.finish(now);
+        out
+    }
+
+    fn tick(e: &mut Engine, now: Instant) -> Out {
+        let mut out = Out::default();
+        e.tick(now, &mut out);
+        e.run_jobs(now, &mut out);
+        e.finish(now);
+        out
+    }
+
+    fn sa(s: &str) -> SocketAddrV4 {
+        s.parse().unwrap()
+    }
+
+    fn direct(s: &str) -> NetPath {
+        NetPath::Direct(sa(s))
+    }
+
+    /// The lighthouse, played by the test: a real responder session with the
+    /// engine, able to seal anything to it and to read what it sends.
+    struct FakeLh {
+        sess: Session,
+        remote_idx: u32,
+        local_idx: u32,
+    }
+
+    impl FakeLh {
+        /// The engine's HS1 to the lighthouse, answered and completed.
+        fn connect(w: &World, e: &mut Engine, now: Instant) -> FakeLh {
+            let lh = w.party_kind("lh", 1, Kind::Lighthouse, |_| {});
+            let mut out = Out::default();
+            e.lh_resolved(now, Some(LH_ADDR), &mut out);
+            let (init_idx, msg1) = out
+                .udp
+                .iter()
+                .find_map(|(to, w)| match Packet::decode(w) {
+                    Ok(Packet::Hs1 { init_idx, msg }) if *to == LH_ADDR => Some((init_idx, msg)),
+                    _ => None,
+                })
+                .expect("HS1 to the lighthouse");
+            let mut r = Responder::new(&lh.key, lh.cert.encode().unwrap()).unwrap();
+            r.read_msg1(&msg1).unwrap();
+            let m2 = r.write_msg2().unwrap();
+            let resp_idx = 7777;
+            let hs2 = Packet::Hs2 {
+                resp_idx,
+                init_idx,
+                msg: m2,
+            }
+            .encode()
+            .unwrap();
+            let out = feed(e, now, NetPath::Direct(LH_ADDR), &hs2);
+            let msg3 = out
+                .udp
+                .iter()
+                .find_map(|(_, w)| match Packet::decode(w) {
+                    Ok(Packet::Hs3 { msg, .. }) => Some(msg),
+                    _ => None,
+                })
+                .expect("HS3 to the lighthouse");
+            let (sess, _) = r
+                .read_msg3(&msg3, &w.anchor(), |_| Ok(()))
+                .map_err(ReadFailure::into_error)
+                .unwrap();
+            let mut f = FakeLh {
+                sess,
+                remote_idx: init_idx,
+                local_idx: resp_idx,
+            };
+            // the first packet from the lighthouse confirms the session
+            let ping = f.seal(&Message::Ping);
+            feed(e, now, NetPath::Direct(LH_ADDR), &ping);
+            assert!(e.lh_usable(), "lighthouse session is up");
+            f
+        }
+
+        fn seal(&mut self, m: &Message) -> Vec<u8> {
+            let (counter, ciphertext) = self.sess.seal(&m.encode().unwrap()).unwrap();
+            Packet::Data {
+                receiver_idx: self.remote_idx,
+                counter,
+                ciphertext,
+            }
+            .encode()
+            .unwrap()
+        }
+
+        /// `inner` delivered to the engine as if `from` had sent it through
+        /// the lighthouse.
+        fn relay_to_engine(&mut self, from: Ipv4Addr, inner: Vec<u8>) -> Vec<u8> {
+            self.seal(&Message::Relay { ip: from, inner })
+        }
+
+        /// What the engine addressed to the lighthouse.
+        fn read(&mut self, out: &Out) -> Vec<Message> {
+            let mut v = Vec::new();
+            for (to, w) in &out.udp {
+                if *to != LH_ADDR {
+                    continue;
+                }
+                if let Ok(Packet::Data {
+                    receiver_idx,
+                    counter,
+                    ciphertext,
+                }) = Packet::decode(w)
+                {
+                    assert_eq!(receiver_idx, self.local_idx);
+                    if let Ok(plain) = self.sess.open(counter, &ciphertext) {
+                        v.push(Message::decode(&plain).unwrap());
+                    }
+                }
+            }
+            v
+        }
+    }
+
+    /// Everything an engine sent, with relayed packets unwrapped.
+    #[derive(Debug)]
+    enum Sent {
+        Direct(SocketAddrV4, Packet),
+        Relayed(Ipv4Addr, Packet),
+    }
+
+    fn sent(out: &Out, lh: Option<&mut FakeLh>) -> Vec<Sent> {
+        let mut v = Vec::new();
+        let mut lh = lh;
+        for (to, wire) in &out.udp {
+            if *to == LH_ADDR {
+                if let Some(lh) = lh.as_deref_mut() {
+                    let one = Out {
+                        udp: vec![(*to, wire.clone())],
+                        ..Out::default()
+                    };
+                    for m in lh.read(&one) {
+                        if let Message::Relay { ip, inner } = m {
+                            v.push(Sent::Relayed(ip, Packet::decode(&inner).unwrap()));
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Ok(p) = Packet::decode(wire) {
+                v.push(Sent::Direct(*to, p));
+            }
+        }
+        v
+    }
+
+    fn hs2_of(s: &[Sent]) -> Option<(u32, u32, Vec<u8>)> {
+        s.iter().find_map(|x| match x {
+            Sent::Direct(
+                _,
+                Packet::Hs2 {
+                    resp_idx,
+                    init_idx,
+                    msg,
+                },
+            )
+            | Sent::Relayed(
+                _,
+                Packet::Hs2 {
+                    resp_idx,
+                    init_idx,
+                    msg,
+                },
+            ) => Some((*resp_idx, *init_idx, msg.clone())),
+            _ => None,
+        })
+    }
+
+    /// A test-controlled peer that initiates a handshake towards an engine.
+    struct Remote {
+        party: Party,
+        init: Option<Initiator>,
+        idx: u32,
+    }
+
+    struct RemoteSess {
+        s: Session,
+        local_idx: u32,
+        remote_idx: u32,
+    }
+
+    impl RemoteSess {
+        fn seal(&mut self, m: &Message) -> Vec<u8> {
+            let (counter, ciphertext) = self.s.seal(&m.encode().unwrap()).unwrap();
+            Packet::Data {
+                receiver_idx: self.remote_idx,
+                counter,
+                ciphertext,
+            }
+            .encode()
+            .unwrap()
+        }
+
+        fn open(&mut self, wire: &[u8]) -> Option<Message> {
+            match Packet::decode(wire).ok()? {
+                Packet::Data {
+                    receiver_idx,
+                    counter,
+                    ciphertext,
+                } if receiver_idx == self.local_idx => {
+                    let plain = self.s.open(counter, &ciphertext).ok()?;
+                    Message::decode(&plain).ok()
+                }
+                _ => None,
+            }
+        }
+    }
+
+    impl Remote {
+        fn new(party: Party, idx: u32) -> Remote {
+            Remote {
+                party,
+                init: None,
+                idx,
+            }
+        }
+
+        fn hs1(&mut self) -> Vec<u8> {
+            let mut i = Initiator::new(&self.party.key, self.party.cert.encode().unwrap()).unwrap();
+            let msg = i.write_msg1().unwrap();
+            self.init = Some(i);
+            Packet::Hs1 {
+                init_idx: self.idx,
+                msg,
+            }
+            .encode()
+            .unwrap()
+        }
+
+        /// Process the engine's HS2; returns the HS3 packet and the session.
+        fn hs3(&mut self, w: &World, hs2: (u32, u32, Vec<u8>)) -> (Vec<u8>, RemoteSess) {
+            let (resp_idx, init_idx, msg) = hs2;
+            assert_eq!(init_idx, self.idx);
+            let acc = self
+                .init
+                .take()
+                .unwrap()
+                .read_msg2(&msg, &w.anchor(), |_| Ok(()))
+                .map_err(ReadFailure::into_error)
+                .unwrap();
+            let (m3, s, _) = acc.write_msg3().unwrap();
+            (
+                Packet::Hs3 { resp_idx, msg: m3 }.encode().unwrap(),
+                RemoteSess {
+                    s,
+                    local_idx: self.idx,
+                    remote_idx: resp_idx,
+                },
+            )
+        }
+    }
+
+    // ----- CRL -----
+
+    #[test]
+    fn a_crl_must_be_signed_by_the_ca_and_newer_than_the_one_held() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let p = w.party("p", 3);
+        let mut f = engine(&w, &me);
+        let e = &mut f.e;
+        let now = w.at(0);
+        e.on_peer_msg(
+            now,
+            vec![sa("198.51.100.3:4000")],
+            &p.cert.encode().unwrap(),
+        );
+        assert!(e.peers.contains_key(&p.ip()));
+        let mallory = SigningKey::generate(&mut OsRng);
+        let crl = |e: &mut Engine, bytes: Vec<u8>| {
+            let mut out = Out::default();
+            e.on_crl(&bytes, &mut out);
+            e.finish(now);
+            out.persist_crl
+        };
+
+        // unsigned (all-zero signature) and signed by someone else: ignored,
+        // although they would revoke the peer
+        let mut unsigned = Crl::new(9, vec![p.cert.serial]);
+        unsigned.signature = [0; 64];
+        assert!(crl(e, unsigned.encode().unwrap()).is_none());
+        assert!(crl(e, w.crl(9, &[p.cert.serial], &mallory)).is_none());
+        assert!(crl(e, vec![1, 2, 3]).is_none(), "garbage");
+        assert!(e.crl.is_none());
+        assert!(e.peers.contains_key(&p.ip()), "nobody was evicted");
+
+        // a genuine list that revokes nobody we know: accepted and saved
+        let v5 = w.crl(5, &[42], &w.ca);
+        assert_eq!(crl(e, v5.clone()), Some((5, v5)));
+        assert_eq!(e.crl.as_ref().unwrap().version, 5);
+
+        // rollback: an older, or equal, genuine list is refused
+        assert!(crl(e, w.crl(4, &[p.cert.serial], &w.ca)).is_none());
+        assert!(crl(e, w.crl(5, &[p.cert.serial], &w.ca)).is_none());
+        assert_eq!(e.crl.as_ref().unwrap().version, 5);
+        assert!(e.peers.contains_key(&p.ip()));
+
+        // a newer one is taken and evicts the revoked peer
+        let v6 = w.crl(6, &[42, p.cert.serial], &w.ca);
+        assert_eq!(crl(e, v6.clone()), Some((6, v6)));
+        assert!(!e.peers.contains_key(&p.ip()));
+        // and the new list is used for what follows: the revoked certificate
+        // is not introduced again
+        e.on_peer_msg(now, vec![], &p.cert.encode().unwrap());
+        assert!(!e.peers.contains_key(&p.ip()));
+    }
+
+    #[test]
+    fn the_engine_does_not_touch_the_disk_for_a_crl() {
+        // `Engine` has no directory at all: the bytes to save come back in
+        // `Out` and the caller writes them once the lock is released.
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let mut out = Out::default();
+        let bytes = w.crl(3, &[], &w.ca);
+        f.e.on_crl(&bytes, &mut out);
+        assert_eq!(out.persist_crl, Some((3, bytes)));
+    }
+
+    // ----- handshake: identity binding of relayed packets -----
+
+    /// A node with a lighthouse session and peers X, Y and Z known.
+    struct Net {
+        w: World,
+        f: Fixture,
+        lh: FakeLh,
+        x: Party,
+        y: Party,
+        z: Party,
+    }
+
+    fn net_with(edit_cfg: impl FnOnce(&mut Config), edit_timing: impl FnOnce(&mut Timing)) -> Net {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine_with(&w, &me, edit_cfg, edit_timing);
+        let lh = FakeLh::connect(&w, &mut f.e, w.at(0));
+        let (x, y, z) = (w.party("x", 3), w.party("y", 4), w.party("z", 5));
+        Net { w, f, lh, x, y, z }
+    }
+
+    fn net() -> Net {
+        net_with(|_| {}, |_| {})
+    }
+
+    #[test]
+    fn a_relayed_hs3_must_carry_the_certificate_of_the_peer_it_is_relayed_from() {
+        let mut n = net();
+        let now = n.w.at(10);
+        let x_ip = n.x.ip();
+        // (the lighthouse handshake counts as one completed already)
+        let base = n.f.e.ctr.handshakes_completed;
+
+        // 1. HS1 and HS3 both relayed from X with X's certificate: accepted,
+        //    and the confirming PING goes back through the relay to X
+        let mut rx = Remote::new(
+            Party {
+                cert: n.x.cert.clone(),
+                key: n.x.key,
+            },
+            100,
+        );
+        let hs1 = rx.hs1();
+        let wire = n.lh.relay_to_engine(x_ip, hs1);
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        let s = sent(&out, Some(&mut n.lh));
+        let (hs3, mut rs) = rx.hs3(&n.w, hs2_of(&s).expect("HS2 back to X"));
+        assert!(matches!(&s[0], Sent::Relayed(ip, Packet::Hs2 { .. }) if *ip == x_ip));
+        let wire = n.lh.relay_to_engine(x_ip, hs3);
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.ctr.handshakes_completed, base + 1);
+        let s = sent(&out, Some(&mut n.lh));
+        let ping = s
+            .iter()
+            .find_map(|x| match x {
+                Sent::Relayed(ip, Packet::Data { .. }) => Some(*ip),
+                _ => None,
+            })
+            .expect("a PING through the relay");
+        assert_eq!(ping, x_ip);
+        let _ = rs.seal(&Message::Ping);
+
+        // 2. HS1 relayed from Y, HS3 relayed from Y but built with Z's
+        //    certificate and key: refused, nothing is created for Z
+        let mut rz = Remote::new(
+            Party {
+                cert: n.z.cert.clone(),
+                key: n.z.key,
+            },
+            200,
+        );
+        let wire = n.lh.relay_to_engine(n.y.ip(), rz.hs1());
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        let (hs3, _) = rz.hs3(&n.w, hs2_of(&sent(&out, Some(&mut n.lh))).unwrap());
+        let wire = n.lh.relay_to_engine(n.y.ip(), hs3);
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.ctr.handshakes_rejected, 1);
+        assert_eq!(n.f.e.ctr.handshakes_completed, base + 1);
+        assert!(!n.f.e.peers.contains_key(&n.z.ip()));
+        assert!(!n.f.e.peers.contains_key(&n.y.ip()));
+
+        // 3. HS1 arrived *directly*, HS3 relayed from Y with Z's
+        //    certificate: refused as well (the HS3 path counts too)
+        let mut rz = Remote::new(
+            Party {
+                cert: n.z.cert.clone(),
+                key: n.z.key,
+            },
+            300,
+        );
+        let z_addr = "198.51.100.5:4000";
+        let out = feed(&mut n.f.e, now, direct(z_addr), &rz.hs1());
+        let (hs3, _) = rz.hs3(&n.w, hs2_of(&sent(&out, None)).unwrap());
+        let wire = n.lh.relay_to_engine(n.y.ip(), hs3);
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.ctr.handshakes_rejected, 2);
+        assert!(!n.f.e.peers.contains_key(&n.z.ip()));
+
+        // 4. HS1 direct from Z, HS3 relayed from Z with Z's certificate:
+        //    accepted, and the confirming PING goes to where the HS1 came
+        //    from, not through the relay the HS3 happened to use
+        let mut rz = Remote::new(
+            Party {
+                cert: n.z.cert.clone(),
+                key: n.z.key,
+            },
+            400,
+        );
+        let out = feed(&mut n.f.e, now, direct(z_addr), &rz.hs1());
+        let (hs3, _) = rz.hs3(&n.w, hs2_of(&sent(&out, None)).unwrap());
+        let wire = n.lh.relay_to_engine(n.z.ip(), hs3);
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.ctr.handshakes_completed, base + 2);
+        let s = sent(&out, Some(&mut n.lh));
+        assert!(
+            s.iter()
+                .any(|x| matches!(x, Sent::Direct(a, Packet::Data { .. }) if *a == sa(z_addr))),
+            "PING on the HS1 path: {s:?}"
+        );
+        assert!(!s.iter().any(|x| matches!(x, Sent::Relayed(..))));
+    }
+
+    // ----- helpers for the tests below -----
+
+    /// A valid HS1 from a throwaway key (answering it costs the engine its
+    /// handshake math).
+    fn fresh_hs1(idx: u32) -> Vec<u8> {
+        let kp = generate_static_keypair().unwrap();
+        let mut i = Initiator::new(&kp.private, vec![0; 4]).unwrap();
+        Packet::Hs1 {
+            init_idx: idx,
+            msg: i.write_msg1().unwrap(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// A packet from `src` to `dst` that passes `parse_ipv4`.
+    fn ip_packet(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&40u16.to_be_bytes());
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        p
+    }
+
+    /// A test-controlled peer that answers the engine's handshake.
+    struct Answerer {
+        party: Party,
+        resp: Option<Responder>,
+        resp_idx: u32,
+        init_idx: u32,
+    }
+
+    impl Answerer {
+        fn new(party: Party, resp_idx: u32) -> Answerer {
+            Answerer {
+                party,
+                resp: None,
+                resp_idx,
+                init_idx: 0,
+            }
+        }
+
+        /// The HS2 wire packet for an HS1 wire packet.
+        fn hs2(&mut self, hs1: &[u8]) -> Vec<u8> {
+            let Ok(Packet::Hs1 { init_idx, msg }) = Packet::decode(hs1) else {
+                panic!("not an HS1");
+            };
+            let mut r = Responder::new(&self.party.key, self.party.cert.encode().unwrap()).unwrap();
+            r.read_msg1(&msg).unwrap();
+            let m2 = r.write_msg2().unwrap();
+            self.resp = Some(r);
+            self.init_idx = init_idx;
+            Packet::Hs2 {
+                resp_idx: self.resp_idx,
+                init_idx,
+                msg: m2,
+            }
+            .encode()
+            .unwrap()
+        }
+
+        /// Read the engine's HS3 (msg only); returns the session.
+        fn accept(&mut self, w: &World, hs3: &[u8]) -> RemoteSess {
+            let Ok(Packet::Hs3 { msg, .. }) = Packet::decode(hs3) else {
+                panic!("not an HS3");
+            };
+            let (s, _) = self
+                .resp
+                .take()
+                .unwrap()
+                .read_msg3(&msg, &w.anchor(), |_| Ok(()))
+                .map_err(ReadFailure::into_error)
+                .unwrap();
+            RemoteSess {
+                s,
+                local_idx: self.resp_idx,
+                remote_idx: self.init_idx,
+            }
+        }
+    }
+
+    fn hs1_of(s: &[Sent]) -> Option<(SocketAddrV4, Vec<u8>)> {
+        s.iter().find_map(|x| match x {
+            Sent::Direct(a, p @ Packet::Hs1 { .. }) => Some((*a, p.encode().unwrap())),
+            _ => None,
+        })
+    }
+
+    fn hs3_copies(s: &[Sent]) -> usize {
+        s.iter()
+            .filter(|x| matches!(x, Sent::Direct(_, Packet::Hs3 { .. })))
+            .count()
+    }
+
+    /// The newest `Endpoints` hook event since the last call.
+    fn last_endpoints(rx: &Receiver<HookEvent>) -> Option<Vec<Ipv4Addr>> {
+        rx.try_iter()
+            .filter_map(|ev| match ev {
+                HookEvent::Endpoints(v) => Some(v),
+                _ => None,
+            })
+            .last()
+    }
+
+    const X_ADDR: &str = "198.51.100.3:4000";
+
+    /// An engine with no lighthouse, knowing peer X at `X_ADDR`, plus X's
+    /// party. Direct paths only.
+    fn direct_net(edit_cfg: impl FnOnce(&mut Config)) -> (World, Fixture, Party, Party) {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine_with(&w, &me, edit_cfg, |_| {});
+        let x = w.party("x", 3);
+        f.e.on_peer_msg(w.at(0), vec![sa(X_ADDR)], &x.cert.encode().unwrap());
+        (w, f, me, x)
+    }
+
+    fn clone_party(p: &Party) -> Party {
+        Party {
+            cert: p.cert.clone(),
+            key: p.key,
+        }
+    }
+
+    // ----- paths: `direct` moves only on a directly-arrived PONG -----
+
+    #[test]
+    fn direct_moves_only_on_a_directly_arrived_authenticated_pong() {
+        let mut n = net();
+        let w = &n.w;
+        let now = w.at(10);
+        let x_ip = n.x.ip();
+        let e_ip = Ipv4Addr::new(10, 77, 0, 2);
+        n.f.e
+            .on_peer_msg(now, vec![sa(X_ADDR)], &n.x.cert.encode().unwrap());
+        // X handshakes with us directly and the session is confirmed
+        let mut rx = Remote::new(clone_party(&n.x), 100);
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &rx.hs1());
+        let (hs3, mut xs) = rx.hs3(w, hs2_of(&sent(&out, None)).unwrap());
+        feed(&mut n.f.e, now, direct(X_ADDR), &hs3);
+        let dir = |e: &Engine, t: Instant| e.direct_endpoint(x_ip, t);
+        let lh_only = vec![*LH_ADDR.ip()];
+        assert_eq!(last_endpoints(&n.f.events), Some(lh_only.clone()));
+        assert_eq!(dir(&n.f.e, now), None);
+
+        // a direct PING (answered with a PONG) and direct data do not make
+        // the peer direct: only a PONG proves the return path
+        let ping = xs.seal(&Message::Ping);
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &ping);
+        assert_eq!(out.udp.len(), 1, "PONG back to the PING's source");
+        let data = xs.seal(&Message::Ip(ip_packet(x_ip, e_ip)));
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &data);
+        assert_eq!(out.dev.len(), 1, "delivered to the device");
+        assert_eq!(dir(&n.f.e, now), None);
+        assert_eq!(
+            n.f.e.status(now).peer("x").unwrap().path,
+            PathState::Relayed
+        );
+
+        // a PONG that came through the lighthouse relay is not direct
+        let pong = xs.seal(&Message::Pong);
+        let wire = n.lh.relay_to_engine(x_ip, pong);
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(dir(&n.f.e, now), None);
+
+        // a direct PONG from an address that fails the endpoint rules is
+        // not accepted either (loopback, link-local, the mesh itself)
+        for bad in ["127.0.0.1:4000", "169.254.169.254:80", "10.77.0.9:4000"] {
+            let pong = xs.seal(&Message::Pong);
+            feed(&mut n.f.e, now, direct(bad), &pong);
+            assert_eq!(dir(&n.f.e, now), None, "{bad}");
+        }
+        assert_eq!(last_endpoints(&n.f.events), None, "nothing proven yet");
+
+        // a direct PONG does; and only now is the address reported
+        let pong = xs.seal(&Message::Pong);
+        feed(&mut n.f.e, now, direct(X_ADDR), &pong);
+        assert_eq!(dir(&n.f.e, now), Some(sa(X_ADDR)));
+        assert_eq!(n.f.e.status(now).peer("x").unwrap().path, PathState::Direct);
+        assert_eq!(
+            last_endpoints(&n.f.events),
+            Some(vec![*sa(X_ADDR).ip(), *LH_ADDR.ip()])
+        );
+
+        // refreshed PONGs from the same address change nothing
+        let later = now + Duration::from_secs(5);
+        let pong = xs.seal(&Message::Pong);
+        feed(&mut n.f.e, later, direct(X_ADDR), &pong);
+        assert_eq!(last_endpoints(&n.f.events), None);
+
+        // when the window passes without another PONG, the peer is no
+        // longer direct and the address leaves the reported set
+        let window = n.f.e.timing.direct_window;
+        let expired = later + window + Duration::from_millis(1);
+        assert_eq!(dir(&n.f.e, expired), None);
+        tick(&mut n.f.e, expired);
+        assert_eq!(last_endpoints(&n.f.events), Some(lh_only));
+    }
+
+    #[test]
+    fn unproven_candidates_are_probed_but_never_reported() {
+        let mut n = net();
+        let now = n.w.at(10);
+        // a peer whose PEER message claims many addresses, good and bad
+        let claimed = vec![
+            sa("198.51.100.3:4000"),
+            sa("203.0.113.77:1"),
+            sa("127.0.0.1:9"),
+            sa("169.254.169.254:80"),
+            sa("10.77.0.2:9"),
+            sa("0.0.0.0:7"),
+            sa("240.0.0.1:7"),
+            sa("224.0.0.1:7"),
+            sa("198.51.100.4:0"),
+            sa("203.0.113.1:22"), // the lighthouse's own address, other port
+        ];
+        n.f.e.on_peer_msg(now, claimed, &n.x.cert.encode().unwrap());
+        n.f.e.finish(now);
+        assert_eq!(
+            n.f.e.peers[&n.x.ip()].endpoints,
+            vec![sa("198.51.100.3:4000"), sa("203.0.113.77:1")],
+            "only usable endpoints are kept"
+        );
+        // they are tried: a packet for X sends HS1 to both
+        let mut out = Out::default();
+        n.f.e.on_device_packet(
+            now,
+            &ip_packet(Ipv4Addr::new(10, 77, 0, 2), n.x.ip()),
+            &mut out,
+        );
+        let s = sent(&out, Some(&mut n.lh));
+        let tried: Vec<SocketAddrV4> = s
+            .iter()
+            .filter_map(|x| match x {
+                Sent::Direct(a, Packet::Hs1 { .. }) => Some(*a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tried, vec![sa("198.51.100.3:4000"), sa("203.0.113.77:1")]);
+        // ...but the hook only ever hears about the lighthouse
+        assert_eq!(
+            last_endpoints(&n.f.events),
+            Some(vec![*LH_ADDR.ip()]),
+            "unproven candidates stay out of the host-route set"
+        );
+    }
+
+    // ----- handshake loss and duplicates -----
+
+    #[test]
+    fn hs3_is_retransmitted_then_given_up_and_the_queue_is_dropped() {
+        let (w, mut f, me, x) = direct_net(|_| {});
+        let e_ip = me.ip();
+        let mut t = 0u64;
+        // a packet for X starts a handshake; HS1 goes to X's endpoint
+        let mut out = Out::default();
+        f.e.on_device_packet(w.at(t), &ip_packet(e_ip, x.ip()), &mut out);
+        let (to, hs1) = hs1_of(&sent(&out, None)).expect("HS1");
+        assert_eq!(to, sa(X_ADDR));
+        let mut xa = Answerer::new(clone_party(&x), 900);
+        let hs2 = xa.hs2(&hs1);
+        // X answers; E's HS3 is lost, over and over
+        let out = feed(&mut f.e, w.at(t), direct(X_ADDR), &hs2);
+        let mut copies = hs3_copies(&sent(&out, None));
+        assert_eq!(copies, 1);
+        let retry = f.e.timing.handshake_retry;
+        let step = retry.as_millis() as u64 + 10;
+        for _ in 0..HS3_MAX_TRIES + 2 {
+            t += step;
+            let out = tick(&mut f.e, w.at(t));
+            copies += hs3_copies(&sent(&out, None));
+        }
+        assert_eq!(
+            copies, HS3_MAX_TRIES as usize,
+            "the first HS3 plus resends, ten in all"
+        );
+        // then the session is dropped and what was queued behind it with it
+        assert_eq!(f.e.peers[&x.ip()].sessions.len(), 0);
+        assert!(
+            f.e.sessions.is_empty()
+                || f.e
+                    .sessions
+                    .values()
+                    .all(|s| s.target != Target::Peer(x.ip()))
+        );
+        assert_eq!(f.e.peers[&x.ip()].queue.len(), 0);
+        assert_eq!(f.e.ctr.drop_handshake_failed, 1);
+    }
+
+    #[test]
+    fn a_retransmitted_hs3_that_gets_through_confirms_the_session() {
+        let (w, mut f, me, x) = direct_net(|_| {});
+        let pkt = ip_packet(me.ip(), x.ip());
+        let mut out = Out::default();
+        f.e.on_device_packet(w.at(0), &pkt, &mut out);
+        let (_, hs1) = hs1_of(&sent(&out, None)).unwrap();
+        let mut xa = Answerer::new(clone_party(&x), 900);
+        let hs2 = xa.hs2(&hs1);
+        // HS3 #1 and the data queued behind it go out together and are lost
+        let first = feed(&mut f.e, w.at(0), direct(X_ADDR), &hs2);
+        assert_eq!(first.udp.len(), 1, "HS3 only: the queue waits for X");
+        assert_eq!(f.e.peers[&x.ip()].queue.len(), 1);
+        let out = tick(&mut f.e, w.at(1100)); // HS3 #2: lost
+        assert_eq!(hs3_copies(&sent(&out, None)), 1);
+        let out = tick(&mut f.e, w.at(2200)); // HS3 #3: arrives
+        let hs3 = out
+            .udp
+            .iter()
+            .find_map(|(_, w)| {
+                matches!(Packet::decode(w), Ok(Packet::Hs3 { .. })).then(|| w.clone())
+            })
+            .unwrap();
+        let mut xs = xa.accept(&w, &hs3);
+        // X's first message (a PONG, which also proves the path) confirms
+        // the session and releases the queue on it
+        let pong = xs.seal(&Message::Pong);
+        let out = feed(&mut f.e, w.at(2210), direct(X_ADDR), &pong);
+        let got: Vec<_> = out
+            .udp
+            .iter()
+            .filter_map(|(a, w)| xs.open(w).map(|m| (*a, m)))
+            .collect();
+        assert!(
+            got.iter()
+                .any(|(a, m)| *a == sa(X_ADDR) && matches!(m, Message::Ip(p) if *p == pkt)),
+            "the queued packet went out once confirmed: {got:?}"
+        );
+        assert_eq!(f.e.peers[&x.ip()].queue.len(), 0);
+        let out = tick(&mut f.e, w.at(5000));
+        assert_eq!(
+            hs3_copies(&sent(&out, None)),
+            0,
+            "no HS3 after confirmation"
+        );
+        assert_eq!(f.e.ctr.drop_handshake_failed, 0);
+    }
+
+    #[test]
+    fn a_duplicate_hs3_is_answered_with_a_ping_on_the_hs1_path_only() {
+        let (w, mut f, _me, x) = direct_net(|_| {});
+        let mut rx = Remote::new(clone_party(&x), 100);
+        let out = feed(&mut f.e, w.at(0), direct(X_ADDR), &rx.hs1());
+        let (hs3, _) = rx.hs3(&w, hs2_of(&sent(&out, None)).unwrap());
+        let out = feed(&mut f.e, w.at(0), direct(X_ADDR), &hs3);
+        assert_eq!(out.udp.len(), 1, "confirming PING to X");
+        assert_eq!(out.udp[0].0, sa(X_ADDR));
+
+        // a repeat right away is ignored (rate limit)...
+        let attacker = "192.0.2.66:9999";
+        let out = feed(&mut f.e, w.at(50), direct(attacker), &hs3);
+        assert!(out.udp.is_empty());
+        // ...and later it is answered, but on the path the session was made
+        // on, whoever sent the repeat
+        let out = feed(&mut f.e, w.at(400), direct(attacker), &hs3);
+        assert_eq!(out.udp.len(), 1, "one PING");
+        assert_eq!(out.udp[0].0, sa(X_ADDR), "to X, not to the sender");
+        // not twice in quick succession
+        let out = feed(&mut f.e, w.at(450), direct(attacker), &hs3);
+        assert!(out.udp.is_empty());
+    }
+
+    fn count_hs2(out: &Out) -> usize {
+        out.udp
+            .iter()
+            .filter(|(_, w)| matches!(Packet::decode(w), Ok(Packet::Hs2 { .. })))
+            .count()
+    }
+
+    // ----- half-open limits -----
+
+    #[test]
+    fn half_open_tables_are_capped_per_source_and_the_pools_are_separate() {
+        let mut n = net();
+        let now = n.w.at(10);
+        let per = NODE_HALF_OPEN_PER_SOURCE;
+        let base = n.f.e.ctr.handshakes_limited;
+
+        // direct: one source address (any port) gets `per` slots
+        let mut answered = 0;
+        for i in 0..per + 6 {
+            let src = format!("198.18.0.9:{}", 1000 + i);
+            let out = feed(&mut n.f.e, now, direct(&src), &fresh_hs1(500 + i as u32));
+            answered += count_hs2(&out);
+        }
+        assert_eq!(answered, per);
+        assert_eq!(n.f.e.half_direct.len(), per);
+        assert_eq!(n.f.e.ctr.handshakes_limited - base, 6);
+
+        // another source is not affected
+        let out = feed(&mut n.f.e, now, direct("198.18.0.10:1000"), &fresh_hs1(900));
+        assert_eq!(count_hs2(&out), 1);
+
+        // the relayed pool is another one: X, relayed, still gets its slots
+        let x_ip = n.x.ip();
+        let before = n.f.e.ctr.handshakes_limited;
+        for i in 0..per + 2 {
+            let wire = n.lh.relay_to_engine(x_ip, fresh_hs1(700 + i as u32));
+            feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        }
+        assert_eq!(n.f.e.half_relayed.len(), per);
+        assert_eq!(n.f.e.ctr.handshakes_limited - before, 2);
+        assert_eq!(n.f.e.half_direct.len(), per + 1, "direct pool untouched");
+        // and so is a second relayed peer
+        let wire = n.lh.relay_to_engine(n.y.ip(), fresh_hs1(800));
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.half_relayed.len(), per + 1);
+    }
+
+    #[test]
+    fn a_full_direct_pool_does_not_stop_relayed_handshakes() {
+        let mut n = net();
+        let now = n.w.at(10);
+        let per = NODE_HALF_OPEN_PER_SOURCE;
+        // fill the direct pool from many sources
+        let sources = NODE_HALF_OPEN_DIRECT / per;
+        for i in 0..sources {
+            let src = format!("198.18.1.{}:1000", i + 1);
+            for j in 0..per {
+                feed(
+                    &mut n.f.e,
+                    now,
+                    direct(&src),
+                    &fresh_hs1((i * 10 + j) as u32 + 1),
+                );
+            }
+        }
+        assert_eq!(n.f.e.half_direct.len(), NODE_HALF_OPEN_DIRECT);
+        let before = n.f.e.ctr.handshakes_limited;
+        let out = feed(&mut n.f.e, now, direct("198.18.2.1:1"), &fresh_hs1(9000));
+        assert_eq!(
+            count_hs2(&out),
+            0,
+            "a new direct source finds the pool full"
+        );
+        assert_eq!(n.f.e.ctr.handshakes_limited, before + 1);
+
+        // a real peer still gets through the relay, completes, and is
+        // known afterwards
+        let x_ip = n.x.ip();
+        let mut rx = Remote::new(clone_party(&n.x), 100);
+        let wire = n.lh.relay_to_engine(x_ip, rx.hs1());
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        let s = sent(&out, Some(&mut n.lh));
+        let (hs3, _) = rx.hs3(&n.w, hs2_of(&s).expect("HS2 through the relay"));
+        let wire = n.lh.relay_to_engine(x_ip, hs3);
+        let done = n.f.e.ctr.handshakes_completed;
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.ctr.handshakes_completed, done + 1);
+    }
+
+    #[test]
+    fn relayed_hs1s_are_limited_per_relaying_peer() {
+        let mut n = net();
+        let now = n.w.at(10);
+        let burst = n.f.e.timing.hs1_relayed_per_peer.burst as usize;
+        let before = n.f.e.ctr.handshakes_limited;
+        for i in 0..burst + 20 {
+            let wire = n.lh.relay_to_engine(n.x.ip(), fresh_hs1(i as u32 + 1));
+            feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        }
+        assert!(n.f.e.ctr.handshakes_limited - before >= 20);
+        // another peer has its own budget
+        let before = n.f.e.ctr.handshakes_limited;
+        let wire = n.lh.relay_to_engine(n.z.ip(), fresh_hs1(9999));
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.ctr.handshakes_limited, before);
+        assert_eq!(n.f.e.half_relayed.len(), NODE_HALF_OPEN_PER_SOURCE + 1);
+    }
+
+    // ----- relay_only -----
+
+    #[test]
+    fn relay_only_ignores_direct_handshake_packets() {
+        let mut n = net_with(|c| c.relay_only = true, |_| {});
+        let now = n.w.at(10);
+        let x_ip = n.x.ip();
+        n.f.e
+            .on_peer_msg(now, vec![sa(X_ADDR)], &n.x.cert.encode().unwrap());
+
+        // a direct HS1 is not even answered
+        let mut rx = Remote::new(clone_party(&n.x), 100);
+        let hs1 = rx.hs1();
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &hs1);
+        assert!(out.udp.is_empty());
+        assert_eq!(n.f.e.half_direct.len(), 0);
+
+        // our own handshake to X goes through the relay only
+        let mut out = Out::default();
+        n.f.e
+            .on_device_packet(now, &ip_packet(Ipv4Addr::new(10, 77, 0, 2), x_ip), &mut out);
+        let s = sent(&out, Some(&mut n.lh));
+        assert!(hs1_of(&s).is_none(), "no direct HS1: {s:?}");
+        let relayed_hs1 = s
+            .iter()
+            .find_map(|x| match x {
+                Sent::Relayed(_, Packet::Hs1 { init_idx, msg }) => Some((*init_idx, msg.clone())),
+                _ => None,
+            })
+            .expect("HS1 via the relay");
+        // a direct HS2 for it (right answer, right address) is ignored
+        let mut xa = Answerer::new(clone_party(&n.x), 900);
+        let wire = Packet::Hs1 {
+            init_idx: relayed_hs1.0,
+            msg: relayed_hs1.1,
+        }
+        .encode()
+        .unwrap();
+        let hs2 = xa.hs2(&wire);
+        let base = n.f.e.ctr.handshakes_completed;
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &hs2);
+        assert!(out.udp.is_empty(), "no HS3 for a direct HS2");
+        assert_eq!(n.f.e.ctr.handshakes_completed, base);
+        // through the relay it is accepted
+        let wire = n.lh.relay_to_engine(x_ip, hs2);
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.ctr.handshakes_completed, base + 1);
+        let s = sent(&out, Some(&mut n.lh));
+        assert!(s
+            .iter()
+            .any(|x| matches!(x, Sent::Relayed(_, Packet::Hs3 { .. }))));
+        assert!(!s
+            .iter()
+            .any(|x| matches!(x, Sent::Direct(_, Packet::Hs3 { .. }))));
+
+        // and a direct HS3 for a relayed HS1 is ignored
+        let mut ry = Remote::new(clone_party(&n.y), 101);
+        let wire = n.lh.relay_to_engine(n.y.ip(), ry.hs1());
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        let s = sent(&out, Some(&mut n.lh));
+        let (hs3, _) = ry.hs3(&n.w, hs2_of(&s).unwrap());
+        let base = n.f.e.ctr.handshakes_completed;
+        feed(&mut n.f.e, now, direct("198.51.100.8:4000"), &hs3);
+        assert_eq!(n.f.e.ctr.handshakes_completed, base);
+        let wire = n.lh.relay_to_engine(n.y.ip(), hs3);
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
+        assert_eq!(n.f.e.ctr.handshakes_completed, base + 1);
+    }
+
+    // ----- garbage and wrong answers -----
+
+    #[test]
+    fn garbage_and_misplaced_hs2_leave_the_pending_handshake_and_queue_alone() {
+        let (w, mut f, me, x) = direct_net(|_| {});
+        let pkt = ip_packet(me.ip(), x.ip());
+        let mut out = Out::default();
+        f.e.on_device_packet(w.at(0), &pkt, &mut out);
+        let (_, wire) = hs1_of(&sent(&out, None)).unwrap();
+        let Ok(Packet::Hs1 { init_idx, .. }) = Packet::decode(&wire) else {
+            panic!()
+        };
+        let mut xa = Answerer::new(clone_party(&x), 900);
+        let genuine = xa.hs2(&wire);
+        let junk = Packet::Hs2 {
+            resp_idx: 77,
+            init_idx,
+            msg: vec![7; 96],
+        }
+        .encode()
+        .unwrap();
+        // junk from the right address; the real thing from the wrong one
+        feed(&mut f.e, w.at(5), direct(X_ADDR), &junk);
+        feed(&mut f.e, w.at(6), direct("192.0.2.66:1"), &genuine);
+        assert!(f.e.inits.contains_key(&init_idx), "still pending");
+        assert_eq!(f.e.peers[&x.ip()].queue.len(), 1, "queue kept");
+        assert_eq!(f.e.ctr.handshakes_completed, 0);
+        // the real thing from the right one finishes it
+        let out = feed(&mut f.e, w.at(7), direct(X_ADDR), &genuine);
+        assert_eq!(hs3_copies(&sent(&out, None)), 1);
+        assert_eq!(f.e.ctr.handshakes_completed, 1);
+    }
+
+    #[test]
+    fn garbage_hs3_does_not_destroy_the_half_open_handshake() {
+        let (w, mut f, _me, x) = direct_net(|_| {});
+        let mut rx = Remote::new(clone_party(&x), 100);
+        let out = feed(&mut f.e, w.at(0), direct(X_ADDR), &rx.hs1());
+        let hs2 = hs2_of(&sent(&out, None)).unwrap();
+        let resp_idx = hs2.0;
+        assert_eq!(f.e.half_direct.len(), 1);
+        let junk = Packet::Hs3 {
+            resp_idx,
+            msg: vec![9; 120],
+        }
+        .encode()
+        .unwrap();
+        feed(&mut f.e, w.at(1), direct(X_ADDR), &junk);
+        assert_eq!(f.e.half_direct.len(), 1, "kept for the real HS3");
+        let (hs3, _) = rx.hs3(&w, hs2);
+        feed(&mut f.e, w.at(2), direct(X_ADDR), &hs3);
+        assert_eq!(f.e.ctr.handshakes_completed, 1);
+        assert_eq!(f.e.half_direct.len(), 0);
+    }
+
+    #[test]
+    fn an_answer_from_the_wrong_party_restarts_a_few_times_then_fails() {
+        let (w, mut f, me, x) = direct_net(|_| {});
+        let other = w.party("other", 9);
+        let mut out = Out::default();
+        f.e.on_device_packet(w.at(0), &ip_packet(me.ip(), x.ip()), &mut out);
+        let mut current = hs1_of(&sent(&out, None)).unwrap().1;
+        let mut restarts = 0;
+        for round in 0..=MAX_HS_RESTARTS {
+            // whoever now owns that address answers with its own certificate
+            let mut imp = Answerer::new(clone_party(&other), 600 + round as u32);
+            let hs2 = imp.hs2(&current);
+            let out = feed(&mut f.e, w.at(10 + round as u64), direct(X_ADDR), &hs2);
+            match hs1_of(&sent(&out, None)) {
+                Some((_, wire)) => {
+                    restarts += 1;
+                    current = wire;
+                    assert_eq!(f.e.peers[&x.ip()].queue.len(), 1, "queue kept");
+                }
+                None => break,
+            }
+        }
+        assert_eq!(restarts, MAX_HS_RESTARTS as usize);
+        assert_eq!(f.e.ctr.handshakes_rejected, MAX_HS_RESTARTS as u64 + 1);
+        assert_eq!(f.e.ctr.handshakes_completed, 0);
+    }
 
     #[derive(Default)]
     struct Rec {

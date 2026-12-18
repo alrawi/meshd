@@ -431,6 +431,99 @@ fn revoked_certificate_is_refused_at_handshake() {
     assert_eq!(s.lh.stats().nodes_online, 0);
 }
 
+/// Replace the CA directory's CRL file the way an attacker with write access
+/// would: a new file, renamed over the old one.
+fn replace_crl_file(dir: &std::path::Path, bytes: &[u8]) {
+    let tmp = dir.join("crl.attacker");
+    std::fs::write(&tmp, bytes).unwrap();
+    std::fs::rename(&tmp, dir.join("crl")).unwrap();
+}
+
+/// Give the lighthouse several CRL check intervals to look at the file.
+fn let_the_lighthouse_look() {
+    std::thread::sleep(fast_lh_timing().crl_check * 6);
+}
+
+fn refused_at_handshake(s: &Setup, cert: &Cert, key: &[u8; 32], before: u64) {
+    let mut raw = Raw::connect(s.lh.local_addr(), cert, key, &s.ca_pub, Kind::Lighthouse)
+        .expect("HS1 is answered; the certificate is only seen in HS3");
+    raw.send(&Message::Register { endpoints: vec![] });
+    assert!(raw.recv(SHORT).is_none(), "a revoked node got an answer");
+    wait_until("refusal counted", WAIT, || {
+        s.lh.stats().handshakes_rejected > before
+    });
+}
+
+#[test]
+fn an_older_crl_file_does_not_bring_a_revoked_node_back() {
+    let s = setup();
+    let (cert_r, key_r) = issue(&s.ca_dir, "r", &[], false);
+    let (cert_q, key_q) = issue(&s.ca_dir, "q", &[], false);
+    let v1 = {
+        ca::revoke(&s.ca_dir, "r").unwrap();
+        std::fs::read(s.ca_dir.join("crl")).unwrap()
+    };
+    wait_until("v1", WAIT, || s.lh.stats().crl_reloads == 1);
+    ca::revoke(&s.ca_dir, "q").unwrap();
+    wait_until("v2", WAIT, || s.lh.stats().crl_reloads == 2);
+
+    // roll the file back to the older, validly signed list (which does not
+    // contain q)
+    replace_crl_file(&s.ca_dir, &v1);
+    let_the_lighthouse_look();
+    assert_eq!(s.lh.stats().crl_reloads, 2, "the older list was not taken");
+    let before = s.lh.stats().handshakes_rejected;
+    refused_at_handshake(&s, &cert_q, &key_q, before);
+    let before = s.lh.stats().handshakes_rejected;
+    refused_at_handshake(&s, &cert_r, &key_r, before);
+}
+
+#[test]
+fn a_crl_file_that_is_not_signed_by_the_ca_is_ignored() {
+    let s = setup();
+    let (cert_r, key_r) = issue(&s.ca_dir, "r", &[], false);
+    let (cert_ok, key_ok) = issue(&s.ca_dir, "ok", &[], false);
+    let crl = ca::revoke(&s.ca_dir, "r").unwrap();
+    wait_until("v1", WAIT, || s.lh.stats().crl_reloads == 1);
+    let good = std::fs::read(s.ca_dir.join("crl")).unwrap();
+
+    // 1. a much newer list signed by some other key, emptying the revocations
+    let rogue = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let mut forged = Crl::new(crl.version + 50, vec![]);
+    forged.sign(&rogue).unwrap();
+    replace_crl_file(&s.ca_dir, &forged.encode().unwrap());
+    let_the_lighthouse_look();
+    assert_eq!(s.lh.stats().crl_reloads, 1);
+    let before = s.lh.stats().handshakes_rejected;
+    refused_at_handshake(&s, &cert_r, &key_r, before);
+
+    // 2. the genuine list with its version bumped (signature no longer fits)
+    let mut bumped = good.clone();
+    bumped[7] = bumped[7].wrapping_add(10);
+    replace_crl_file(&s.ca_dir, &bumped);
+    let_the_lighthouse_look();
+    assert_eq!(s.lh.stats().crl_reloads, 1);
+
+    // 3. garbage
+    replace_crl_file(&s.ca_dir, b"not a crl");
+    let_the_lighthouse_look();
+    assert_eq!(s.lh.stats().crl_reloads, 1);
+    let before = s.lh.stats().handshakes_rejected;
+    refused_at_handshake(&s, &cert_r, &key_r, before);
+
+    // an innocent node is still served throughout
+    let mut raw = Raw::connect(
+        s.lh.local_addr(),
+        &cert_ok,
+        &key_ok,
+        &s.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
+    raw.send(&Message::Register { endpoints: vec![] });
+    assert!(raw.recv(WAIT).is_some());
+}
+
 #[test]
 fn revoking_pushes_the_list_and_drops_the_node() {
     let s = setup();
