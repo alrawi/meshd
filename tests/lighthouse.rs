@@ -261,13 +261,13 @@ fn duplicate_hs1_gets_the_identical_hs2_and_half_open_handshakes_are_capped() {
     };
 
     let first = hs1(1);
-    sock.send_to(&first, lh.local_addr()).unwrap();
+    send_to(&sock, &first, lh.local_addr());
     let a = recv_hs2(&sock).expect("HS2");
-    sock.send_to(&first, lh.local_addr()).unwrap();
+    send_to(&sock, &first, lh.local_addr());
     let b = recv_hs2(&sock).expect("HS2 again");
     assert_eq!(a, b, "a repeated HS1 is answered identically");
     // same index, different message: a different handshake
-    sock.send_to(&hs1(1), lh.local_addr()).unwrap();
+    send_to(&sock, &hs1(1), lh.local_addr());
     assert_ne!(recv_hs2(&sock).unwrap(), a);
 
     // flood: at most 256 half-open handshakes (two are taken already). Sent
@@ -276,7 +276,7 @@ fn duplicate_hs1_gets_the_identical_hs2_and_half_open_handshakes_are_capped() {
     let all: Vec<u32> = (100..400).collect();
     for chunk in all.chunks(20) {
         for i in chunk {
-            sock.send_to(&hs1(*i), lh.local_addr()).unwrap();
+            send_to(&sock, &hs1(*i), lh.local_addr());
         }
         while recv_hs2(&sock).is_some() {
             answered += 1;
@@ -289,7 +289,7 @@ fn duplicate_hs1_gets_the_identical_hs2_and_half_open_handshakes_are_capped() {
     );
 
     // a full table refuses even a brand-new handshake
-    sock.send_to(&hs1(9000), lh.local_addr()).unwrap();
+    send_to(&sock, &hs1(9000), lh.local_addr());
     assert!(recv_hs2(&sock).is_none());
 }
 
@@ -312,7 +312,7 @@ fn half_open_handshakes_expire() {
     .encode()
     .unwrap();
     let ask = |sock: &UdpSocket| {
-        sock.send_to(&hs1, lh.local_addr()).unwrap();
+        send_to(sock, &hs1, lh.local_addr());
         let mut buf = [0u8; 2048];
         let (n, _) = sock.recv_from(&mut buf).unwrap();
         buf[..n].to_vec()
@@ -346,7 +346,7 @@ fn handshake_rate_limit_applies_per_source() {
             init_idx: i,
             msg: init.write_msg1().unwrap(),
         };
-        sock.send_to(&m.encode().unwrap(), lh.local_addr()).unwrap();
+        send_to(&sock, &m.encode().unwrap(), lh.local_addr());
     }
     wait_until("limiter to engage", WAIT, || {
         lh.stats().handshakes_limited >= 30
@@ -445,7 +445,7 @@ fn lighthouse_ignores_garbage_and_unknown_sessions() {
         .unwrap(),
         Packet::EnrollIssued { cert: vec![1; 10] }.encode().unwrap(),
     ] {
-        sock.send_to(&pkt, s.lh.local_addr()).unwrap();
+        send_to(&sock, &pkt, s.lh.local_addr());
     }
     let mut buf = [0u8; 2048];
     assert!(sock.recv_from(&mut buf).is_err(), "no reply to garbage");
@@ -460,9 +460,9 @@ fn lighthouse_ignores_garbage_and_unknown_sessions() {
     }
     .encode()
     .unwrap();
-    x.sock.send_to(&wire, x.peer).unwrap();
+    send_to(&x.sock, &wire, x.peer);
     assert_eq!(x.recv(WAIT), Some(Message::Pong));
-    x.sock.send_to(&wire, x.peer).unwrap();
+    send_to(&x.sock, &wire, x.peer);
     assert!(x.recv(SHORT).is_none(), "replayed packet must be ignored");
     let _ = &s.tmp;
 }

@@ -263,7 +263,7 @@ fn enrollment_is_rate_limited_per_source_and_never_floods_the_disk() {
     // (some datagrams may be lost in the kernel's receive buffer; that only
     // makes the flood smaller)
     for _ in 0..300 {
-        sock.send_to(&req, lh.local_addr()).unwrap();
+        send_to(&sock, &req, lh.local_addr());
     }
     wait_until("the flood to be rate limited", WAIT, || {
         lh.stats().enroll_limited >= 150
@@ -275,10 +275,14 @@ fn enrollment_is_rate_limited_per_source_and_never_floods_the_disk() {
         ca::list_pending(&ca_dir).unwrap().len() == 1
     });
 
-    // a different source is not penalised for it
-    let other = UdpSocket::bind("127.0.0.2:0");
-    if let Ok(other) = other {
-        other.send_to(&req, lh.local_addr()).unwrap();
+    // A different source is not penalised for it. 127.0.0.2 is a loopback
+    // address only on Linux (macOS configures just 127.0.0.1 on lo0), so
+    // this half runs there; the per-source separation itself is unit tested
+    // in `limiter`.
+    #[cfg(target_os = "linux")]
+    {
+        let other = UdpSocket::bind("127.0.0.2:0").expect("Linux routes all of 127/8 to lo");
+        send_to(&other, &req, lh.local_addr());
         wait_until("second source accepted", WAIT, || {
             lh.stats().enroll_accepted == 6
         });

@@ -37,6 +37,27 @@ impl Drop for TempDir {
     }
 }
 
+/// `send_to` that retries when the OS's send buffer is momentarily full
+/// (macOS answers a fast burst of datagrams with ENOBUFS; Linux blocks).
+pub fn send_to(sock: &UdpSocket, buf: &[u8], to: impl std::net::ToSocketAddrs) {
+    let to: SocketAddr = to.to_socket_addrs().unwrap().next().unwrap();
+    for _ in 0..200 {
+        match sock.send_to(buf, to) {
+            Ok(_) => return,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) || e.raw_os_error() == Some(libc::ENOBUFS) =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("send_to {to}: {e}"),
+        }
+    }
+    panic!("send_to {to}: send buffer stayed full");
+}
+
 /// Poll `f` until it returns true; panic with `what` after `timeout`.
 pub fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + timeout;
@@ -153,6 +174,18 @@ pub struct TestNode {
 impl TestNode {
     pub fn ip(&self) -> Ipv4Addr {
         self.cert.ip
+    }
+
+    /// Where to send datagrams to this node. The node binds the wildcard
+    /// address, so `local_addr()` reads `0.0.0.0:<port>`; Linux delivers
+    /// datagrams sent there to the local host but macOS does not ("No route
+    /// to host"), so tests always target loopback explicitly.
+    pub fn addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.handle.local_addr().port()))
+    }
+
+    pub fn v4(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.handle.local_addr().port())
     }
 
     pub fn status(&self) -> meshd::node::Status {

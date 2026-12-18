@@ -312,7 +312,7 @@ fn node_with_a_certificate_from_another_ca_gets_nowhere() {
 
     // ...and so is a direct handshake with A: A answers HS1 (it cannot know
     // yet), then refuses the certificate in HS3 and stays silent
-    let mut raw = Raw::connect(a.handle.local_addr(), &cert, &key, &mesh.ca_pub, Kind::Node)
+    let mut raw = Raw::connect(a.addr(), &cert, &key, &mesh.ca_pub, Kind::Node)
         .expect("A answers the first handshake message");
     raw.send(&Message::Ping);
     assert!(
@@ -622,21 +622,7 @@ fn garbage_on_the_wire_changes_nothing() {
     expect_next(&b.os, &p);
 
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let targets = [
-        mesh.lh_addr,
-        a.handle
-            .local_addr()
-            .to_string()
-            .replace("0.0.0.0", "127.0.0.1")
-            .parse()
-            .unwrap(),
-        b.handle
-            .local_addr()
-            .to_string()
-            .replace("0.0.0.0", "127.0.0.1")
-            .parse()
-            .unwrap(),
-    ];
+    let targets = [mesh.lh_addr, a.addr(), b.addr()];
     let mut seed = 0x1234_5678u32;
     let mut next = || {
         seed ^= seed << 13;
@@ -650,7 +636,7 @@ fn garbage_on_the_wire_changes_nothing() {
         if let Some(first) = buf.first_mut() {
             *first = [1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 7][(next() % 10) as usize];
         }
-        sock.send_to(&buf, targets[i % 3]).unwrap();
+        send_to(&sock, &buf, targets[i % 3]);
     }
     // structurally valid packets that name sessions that do not exist
     for target in targets {
@@ -674,7 +660,7 @@ fn garbage_on_the_wire_changes_nothing() {
                 msg: vec![3; 120],
             },
         ] {
-            sock.send_to(&pkt.encode().unwrap(), target).unwrap();
+            send_to(&sock, &pkt.encode().unwrap(), target);
         }
     }
     // The mesh still works. The flood can fill a socket's receive buffer, and
