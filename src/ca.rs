@@ -109,7 +109,7 @@ pub struct JoinInfo {
     pub ca_pub: [u8; 32],
 }
 
-fn validate_endpoint(ep: &str) -> Result<()> {
+pub(crate) fn validate_endpoint(ep: &str) -> Result<()> {
     let (host, port) = ep
         .rsplit_once(':')
         .ok_or_else(|| Error::invalid("endpoint must look like host:port"))?;
@@ -196,7 +196,7 @@ fn read_key32(path: &Path) -> Result<[u8; 32]> {
 /// Read a private key file, refusing it if group or others have any access.
 /// The mode is taken from the opened file, so it cannot change between the
 /// check and the read.
-fn read_private_key32(path: &Path) -> Result<[u8; 32]> {
+pub(crate) fn read_private_key32(path: &Path) -> Result<[u8; 32]> {
     let mut f = File::open(path).map_err(|e| io_ctx(path, e))?;
     let meta = f.metadata().map_err(|e| io_ctx(path, e))?;
     if !meta.is_file() {
@@ -219,7 +219,7 @@ fn read_private_key32(path: &Path) -> Result<[u8; 32]> {
     parse_key32(&s).map_err(|e| file_ctx(path, e))
 }
 
-fn key_text(key: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn key_text(key: &[u8; 32]) -> Vec<u8> {
     format!("{}\n", STANDARD.encode(key)).into_bytes()
 }
 
