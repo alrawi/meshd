@@ -354,8 +354,8 @@ mod tests {
         let b = party(&ca, "beta", 3);
         let ok = |p: &PeerIdentity| p.cert.verify(&capub, 100, None);
 
-        let mut i = Initiator::new(&a.kp.private, a.cert.encode()).unwrap();
-        let mut r = Responder::new(&b.kp.private, b.cert.encode()).unwrap();
+        let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         let m1 = i.write_msg1().unwrap();
         r.read_msg1(&m1).unwrap();
         let m2 = r.write_msg2().unwrap();
@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(peer_b.cert.name, "beta");
         assert_eq!(peer_b.static_key, b.kp.public);
         let (m3, si, peer_b2) = i.write_msg3().unwrap();
-        assert_eq!(peer_b2.cert_bytes, b.cert.encode());
+        assert_eq!(peer_b2.cert_bytes, b.cert.encode().unwrap());
         let (sr, peer_a) = r.read_msg3(&m3, ok).unwrap();
         assert_eq!(peer_a.cert.name, "alpha");
         assert_eq!(peer_a.static_key, a.kp.public);
@@ -440,8 +440,8 @@ mod tests {
         let b = party(&ca, "beta", 3);
         let other = party(&ca, "gamma", 4);
         // responder presents gamma's cert while using beta's static key
-        let mut i = Initiator::new(&a.kp.private, a.cert.encode()).unwrap();
-        let mut r = Responder::new(&b.kp.private, other.cert.encode()).unwrap();
+        let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b.kp.private, other.cert.encode().unwrap()).unwrap();
         let m1 = i.write_msg1().unwrap();
         r.read_msg1(&m1).unwrap();
         let m2 = r.write_msg2().unwrap();
@@ -461,8 +461,8 @@ mod tests {
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
         let other = party(&ca, "gamma", 4);
-        let mut i = Initiator::new(&a.kp.private, other.cert.encode()).unwrap();
-        let mut r = Responder::new(&b.kp.private, b.cert.encode()).unwrap();
+        let mut i = Initiator::new(&a.kp.private, other.cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         let m1 = i.write_msg1().unwrap();
         r.read_msg1(&m1).unwrap();
         let m2 = r.write_msg2().unwrap();
@@ -479,7 +479,7 @@ mod tests {
         let ca = SigningKey::generate(&mut OsRng);
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
-        let mut i = Initiator::new(&a.kp.private, a.cert.encode()).unwrap();
+        let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
         let mut r = Responder::new(&b.kp.private, vec![1, 2, 3]).unwrap();
         let m1 = i.write_msg1().unwrap();
         r.read_msg1(&m1).unwrap();
@@ -494,9 +494,9 @@ mod tests {
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
         let mut crl = Crl::new(1, vec![3]);
-        crl.sign(&ca);
-        let mut i = Initiator::new(&a.kp.private, a.cert.encode()).unwrap();
-        let mut r = Responder::new(&b.kp.private, b.cert.encode()).unwrap();
+        crl.sign(&ca).unwrap();
+        let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         let m1 = i.write_msg1().unwrap();
         r.read_msg1(&m1).unwrap();
         let m2 = r.write_msg2().unwrap();
@@ -510,8 +510,8 @@ mod tests {
         let ca = SigningKey::generate(&mut OsRng);
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
-        let mut i = Initiator::new(&a.kp.private, a.cert.encode()).unwrap();
-        let mut r = Responder::new(&b.kp.private, b.cert.encode()).unwrap();
+        let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         let m1 = i.write_msg1().unwrap();
         r.read_msg1(&m1).unwrap();
         let mut m2 = r.write_msg2().unwrap();
@@ -519,7 +519,7 @@ mod tests {
         m2[last] ^= 1;
         assert!(i.read_msg2(&m2, |_| Ok(())).is_err());
         // truncated msg1
-        let mut r2 = Responder::new(&b.kp.private, b.cert.encode()).unwrap();
+        let mut r2 = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         assert!(r2.read_msg1(&m1[..10]).is_err());
         assert!(r2.read_msg1(&[]).is_err());
     }

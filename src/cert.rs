@@ -77,6 +77,26 @@ fn verify_sig(ca_pub: &[u8; 32], domain: &[u8], body: &[u8], sig: &[u8; 64]) -> 
         .map_err(|_| Error::BadSignature)
 }
 
+/// A route must have a prefix of at most 32 and no host bits set.
+fn check_route(ip: Ipv4Addr, prefix: u8) -> Result<()> {
+    if prefix > 32 {
+        return Err(Error::invalid("route prefix longer than 32"));
+    }
+    if u32::from(ip) & !mask(prefix) != 0 {
+        return Err(Error::invalid("route has host bits set"));
+    }
+    Ok(())
+}
+
+/// The all-zero X25519 public key is a low-order point: the DH result with it
+/// is a constant, so a certificate for it would be usable by anyone.
+fn check_pubkey(key: &[u8; 32]) -> Result<()> {
+    if key.iter().all(|&b| b == 0) {
+        return Err(Error::invalid("all-zero public key"));
+    }
+    Ok(())
+}
+
 impl Cert {
     /// Check structural limits (the same ones `decode` enforces).
     pub fn validate(&self) -> Result<()> {
@@ -90,19 +110,28 @@ impl Cert {
         if self.routes.len() > MAX_ROUTES {
             return Err(Error::invalid("too many routes"));
         }
-        if self.routes.iter().any(|&(_, p)| p > 32) {
-            return Err(Error::invalid("route prefix longer than 32"));
+        for &(ip, p) in &self.routes {
+            check_route(ip, p)?;
         }
+        check_pubkey(&self.pubkey)?;
         Ok(())
     }
 
     /// Everything the signature covers (all bytes but the signature).
-    pub fn body(&self) -> Vec<u8> {
+    ///
+    /// Fails only if a length does not fit its one-byte field; it never
+    /// clamps, so it cannot emit a malformed body. (Use [`Cert::validate`]
+    /// for the full set of structural limits.)
+    pub fn body(&self) -> Result<Vec<u8>> {
+        let name_len =
+            u8::try_from(self.name.len()).map_err(|_| Error::invalid("name too long to encode"))?;
+        let route_count = u8::try_from(self.routes.len())
+            .map_err(|_| Error::invalid("too many routes to encode"))?;
         let mut b = Vec::with_capacity(160);
         b.push(self.version);
         b.push(self.kind as u8);
         b.extend_from_slice(&self.serial.to_be_bytes());
-        b.push(u8::try_from(self.name.len()).unwrap_or(u8::MAX));
+        b.push(name_len);
         b.extend_from_slice(self.name.as_bytes());
         b.extend_from_slice(&self.ip.octets());
         b.push(self.prefix);
@@ -110,22 +139,23 @@ impl Cert {
         b.push(if self.exit { FLAG_EXIT } else { 0 });
         b.extend_from_slice(&self.not_before.to_be_bytes());
         b.extend_from_slice(&self.not_after.to_be_bytes());
-        b.push(u8::try_from(self.routes.len()).unwrap_or(u8::MAX));
+        b.push(route_count);
         for (ip, p) in &self.routes {
             b.extend_from_slice(&ip.octets());
             b.push(*p);
         }
-        b
+        Ok(b)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut b = self.body();
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut b = self.body()?;
         b.extend_from_slice(&self.signature);
-        b
+        Ok(b)
     }
 
     /// Strict decoder: rejects trailing bytes, unknown version/kind/flags,
-    /// invalid names, prefixes over 32 and more than 32 routes.
+    /// invalid names, prefixes over 32, an all-zero public key, routes with
+    /// host bits set and more than 32 routes.
     pub fn decode(buf: &[u8]) -> Result<Cert> {
         let mut r = Reader::new(buf);
         let version = r.u8()?;
@@ -149,6 +179,7 @@ impl Cert {
             return Err(Error::invalid("prefix longer than 32"));
         }
         let pubkey = r.array::<32>()?;
+        check_pubkey(&pubkey)?;
         let flags = r.u8()?;
         if flags & !FLAG_EXIT != 0 {
             return Err(Error::invalid("unknown certificate flags"));
@@ -163,9 +194,7 @@ impl Cert {
         for _ in 0..count {
             let rip = Ipv4Addr::from(r.array::<4>()?);
             let rp = r.u8()?;
-            if rp > 32 {
-                return Err(Error::invalid("route prefix longer than 32"));
-            }
+            check_route(rip, rp)?;
             routes.push((rip, rp));
         }
         let signature = r.array::<64>()?;
@@ -189,7 +218,7 @@ impl Cert {
     /// Sign with the CA key, replacing `signature`.
     pub fn sign(&mut self, ca: &SigningKey) -> Result<()> {
         self.validate()?;
-        let sig = ca.sign(&signing_input(CERT_DOMAIN, &self.body()));
+        let sig = ca.sign(&signing_input(CERT_DOMAIN, &self.body()?));
         self.signature = sig.to_bytes();
         Ok(())
     }
@@ -199,7 +228,7 @@ impl Cert {
     /// The caller is responsible for having verified the CRL itself.
     pub fn verify(&self, ca_pub: &[u8; 32], now: u64, crl: Option<&Crl>) -> Result<()> {
         self.validate()?;
-        verify_sig(ca_pub, CERT_DOMAIN, &self.body(), &self.signature)?;
+        verify_sig(ca_pub, CERT_DOMAIN, &self.body()?, &self.signature)?;
         if now < self.not_before {
             return Err(Error::NotYetValid);
         }
@@ -224,7 +253,11 @@ pub struct Crl {
 }
 
 impl Crl {
-    pub fn new(version: u64, serials: Vec<u64>) -> Self {
+    /// Build an unsigned list. Serials are sorted and de-duplicated so the
+    /// encoding is canonical.
+    pub fn new(version: u64, mut serials: Vec<u64>) -> Self {
+        serials.sort_unstable();
+        serials.dedup();
         Crl {
             version,
             serials,
@@ -236,21 +269,29 @@ impl Crl {
         self.serials.contains(&serial)
     }
 
-    fn body(&self) -> Vec<u8> {
+    /// Fails if the serials are not strictly ascending (the only form
+    /// `decode` accepts) or do not fit the `u32` count.
+    fn body(&self) -> Result<Vec<u8>> {
+        if self.serials.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::invalid(
+                "revocation list serials must be strictly ascending",
+            ));
+        }
+        let n = u32::try_from(self.serials.len())
+            .map_err(|_| Error::invalid("too many revoked serials to encode"))?;
         let mut b = Vec::with_capacity(12 + self.serials.len() * 8);
         b.extend_from_slice(&self.version.to_be_bytes());
-        let n = u32::try_from(self.serials.len()).unwrap_or(u32::MAX);
         b.extend_from_slice(&n.to_be_bytes());
         for s in &self.serials {
             b.extend_from_slice(&s.to_be_bytes());
         }
-        b
+        Ok(b)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut b = self.body();
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut b = self.body()?;
         b.extend_from_slice(&self.signature);
-        b
+        Ok(b)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Crl> {
@@ -266,7 +307,13 @@ impl Crl {
         }
         let mut serials = Vec::with_capacity(count);
         for _ in 0..count {
-            serials.push(r.u64()?);
+            let s = r.u64()?;
+            if serials.last().is_some_and(|&prev| prev >= s) {
+                return Err(Error::invalid(
+                    "revocation list serials must be strictly ascending",
+                ));
+            }
+            serials.push(s);
         }
         let signature = r.array::<64>()?;
         r.finish()?;
@@ -277,12 +324,15 @@ impl Crl {
         })
     }
 
-    pub fn sign(&mut self, ca: &SigningKey) {
-        self.signature = ca.sign(&signing_input(CRL_DOMAIN, &self.body())).to_bytes();
+    pub fn sign(&mut self, ca: &SigningKey) -> Result<()> {
+        self.signature = ca
+            .sign(&signing_input(CRL_DOMAIN, &self.body()?))
+            .to_bytes();
+        Ok(())
     }
 
     pub fn verify(&self, ca_pub: &[u8; 32]) -> Result<()> {
-        verify_sig(ca_pub, CRL_DOMAIN, &self.body(), &self.signature)
+        verify_sig(ca_pub, CRL_DOMAIN, &self.body()?, &self.signature)
     }
 }
 
@@ -400,7 +450,7 @@ mod tests {
     fn roundtrip_and_verify() {
         let ca = ca();
         let c = sample(&ca);
-        let d = Cert::decode(&c.encode()).unwrap();
+        let d = Cert::decode(&c.encode().unwrap()).unwrap();
         assert_eq!(c, d);
         d.verify(&pubkey(&ca), 1500, None).unwrap();
     }
@@ -408,7 +458,7 @@ mod tests {
     #[test]
     fn every_flipped_byte_is_rejected() {
         let ca = ca();
-        let enc = sample(&ca).encode();
+        let enc = sample(&ca).encode().unwrap();
         for i in 0..enc.len() {
             for bit in [0x01u8, 0x80] {
                 let mut t = enc.clone();
@@ -442,20 +492,20 @@ mod tests {
         assert!(c.verify(&pk, 2000, None).is_ok());
         assert!(matches!(c.verify(&pk, 2001, None), Err(Error::Expired)));
         let mut crl = Crl::new(1, vec![7]);
-        crl.sign(&ca);
+        crl.sign(&ca).unwrap();
         assert!(matches!(
             c.verify(&pk, 1500, Some(&crl)),
             Err(Error::Revoked)
         ));
         let mut other = Crl::new(2, vec![8]);
-        other.sign(&ca);
+        other.sign(&ca).unwrap();
         assert!(c.verify(&pk, 1500, Some(&other)).is_ok());
     }
 
     #[test]
     fn strict_decode_rules() {
         let ca = ca();
-        let good = sample(&ca).encode();
+        let good = sample(&ca).encode().unwrap();
         // trailing byte
         let mut t = good.clone();
         t.push(0);
@@ -475,36 +525,108 @@ mod tests {
         // uppercase name
         let mut c = sample(&ca);
         c.name = "Studio".into();
-        assert!(Cert::decode(&c.encode()).is_err());
+        assert!(Cert::decode(&c.encode().unwrap()).is_err());
         assert!(c.clone().sign(&ca).is_err());
         c.name = String::new();
-        assert!(Cert::decode(&c.encode()).is_err());
+        assert!(Cert::decode(&c.encode().unwrap()).is_err());
         c.name = "a".repeat(33);
-        assert!(Cert::decode(&c.encode()).is_err());
+        assert!(Cert::decode(&c.encode().unwrap()).is_err());
         c.name = "a".repeat(32);
-        assert!(Cert::decode(&c.encode()).is_ok());
+        assert!(Cert::decode(&c.encode().unwrap()).is_ok());
         // prefix > 32
         let mut c = sample(&ca);
         c.prefix = 33;
-        assert!(Cert::decode(&c.encode()).is_err());
+        assert!(Cert::decode(&c.encode().unwrap()).is_err());
         assert!(c.sign(&ca).is_err());
         // route prefix > 32
         let mut c = sample(&ca);
         c.routes = vec![(Ipv4Addr::new(1, 0, 0, 0), 40)];
-        assert!(Cert::decode(&c.encode()).is_err());
+        assert!(Cert::decode(&c.encode().unwrap()).is_err());
         // too many routes
         let mut c = sample(&ca);
         c.routes = vec![(Ipv4Addr::new(1, 0, 0, 0), 8); 33];
-        assert!(Cert::decode(&c.encode()).is_err());
+        assert!(Cert::decode(&c.encode().unwrap()).is_err());
         c.routes.truncate(32);
-        assert!(Cert::decode(&c.encode()).is_ok());
+        assert!(Cert::decode(&c.encode().unwrap()).is_ok());
         // unknown flag bit
         let mut c = sample(&ca);
         c.name = "x".into();
-        let mut enc = c.encode();
+        let mut enc = c.encode().unwrap();
         let flag_idx = 1 + 1 + 8 + 1 + 1 + 4 + 1 + 32;
         enc[flag_idx] |= 0x02;
         assert!(Cert::decode(&enc).is_err());
+    }
+
+    #[test]
+    fn zero_pubkey_rejected() {
+        let ca = ca();
+        let mut c = sample(&ca);
+        c.pubkey = [0; 32];
+        assert!(c.validate().is_err());
+        assert!(c.sign(&ca).is_err());
+        // a validly-shaped encoding with a zero key must not decode either
+        assert!(Cert::decode(&c.encode().unwrap()).is_err());
+        c.pubkey[31] = 1;
+        c.sign(&ca).unwrap();
+        assert!(Cert::decode(&c.encode().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn route_host_bits_rejected() {
+        let ca = ca();
+        let mut c = sample(&ca);
+        c.routes = vec![(Ipv4Addr::new(192, 168, 1, 1), 24)];
+        assert!(c.validate().is_err());
+        assert!(c.sign(&ca).is_err());
+        assert!(Cert::decode(&c.encode().unwrap()).is_err());
+        c.routes = vec![
+            (Ipv4Addr::new(192, 168, 1, 1), 32),
+            (Ipv4Addr::UNSPECIFIED, 0),
+        ];
+        c.sign(&ca).unwrap();
+        assert!(Cert::decode(&c.encode().unwrap()).is_ok());
+        c.routes = vec![(Ipv4Addr::new(10, 0, 0, 1), 0)];
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn encoders_refuse_instead_of_clamping() {
+        let ca = ca();
+        let mut c = sample(&ca);
+        c.name = "a".repeat(256);
+        assert!(c.body().is_err());
+        assert!(c.encode().is_err());
+        let mut c = sample(&ca);
+        c.routes = vec![(Ipv4Addr::new(1, 0, 0, 0), 8); 256];
+        assert!(c.body().is_err());
+        // out-of-range but representable values encode, then fail validation
+        c.routes.truncate(33);
+        assert!(c.encode().is_ok() && c.validate().is_err());
+        let mut crl = Crl::new(1, vec![]);
+        crl.serials = vec![5, 3];
+        assert!(crl.sign(&ca).is_err());
+        assert!(crl.encode().is_err());
+    }
+
+    #[test]
+    fn crl_is_canonical() {
+        let ca = ca();
+        let crl = Crl::new(1, vec![9, 2, 9, 5, 2]);
+        assert_eq!(crl.serials, vec![2, 5, 9]);
+        // hand-built encodings with duplicate / unsorted serials are refused
+        for serials in [vec![5u64, 5], vec![5, 3], vec![1, 2, 2], vec![u64::MAX, 0]] {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&1u64.to_be_bytes());
+            raw.extend_from_slice(&(serials.len() as u32).to_be_bytes());
+            for s in &serials {
+                raw.extend_from_slice(&s.to_be_bytes());
+            }
+            raw.extend_from_slice(&[0u8; 64]);
+            assert!(Crl::decode(&raw).is_err(), "{serials:?}");
+        }
+        let mut ok = Crl::new(1, vec![1, 2]);
+        ok.sign(&ca).unwrap();
+        assert!(Crl::decode(&ok.encode().unwrap()).is_ok());
     }
 
     #[test]
@@ -513,7 +635,10 @@ mod tests {
         let mut c = sample(&ca);
         c.kind = Kind::Lighthouse;
         c.sign(&ca).unwrap();
-        assert_eq!(Cert::decode(&c.encode()).unwrap().kind, Kind::Lighthouse);
+        assert_eq!(
+            Cert::decode(&c.encode().unwrap()).unwrap().kind,
+            Kind::Lighthouse
+        );
     }
 
     #[test]
@@ -521,12 +646,12 @@ mod tests {
         let ca = ca();
         let pk = pubkey(&ca);
         let mut crl = Crl::new(3, vec![2, 5, 9]);
-        crl.sign(&ca);
-        let d = Crl::decode(&crl.encode()).unwrap();
+        crl.sign(&ca).unwrap();
+        let d = Crl::decode(&crl.encode().unwrap()).unwrap();
         assert_eq!(crl, d);
         d.verify(&pk).unwrap();
         assert!(d.contains(5) && !d.contains(6));
-        let enc = crl.encode();
+        let enc = crl.encode().unwrap();
         for i in 0..enc.len() {
             let mut t = enc.clone();
             t[i] ^= 1;
@@ -546,8 +671,11 @@ mod tests {
         assert!(Crl::decode(&t).is_err());
         // empty list
         let mut e = Crl::new(0, vec![]);
-        e.sign(&ca);
-        assert!(Crl::decode(&e.encode()).unwrap().verify(&pk).is_ok());
+        e.sign(&ca).unwrap();
+        assert!(Crl::decode(&e.encode().unwrap())
+            .unwrap()
+            .verify(&pk)
+            .is_ok());
     }
 
     #[test]
@@ -556,7 +684,7 @@ mod tests {
         let c = sample(&ca);
         // A CRL signature must not validate as a cert signature and vice versa.
         let mut crl = Crl::new(1, vec![]);
-        crl.sign(&ca);
+        crl.sign(&ca).unwrap();
         let mut forged = c.clone();
         forged.signature = crl.signature;
         assert!(forged.verify(&pubkey(&ca), 1500, None).is_err());

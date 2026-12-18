@@ -208,7 +208,7 @@ pub fn init(dir: &Path, network_cidr: &str, endpoint: &str) -> Result<String> {
         signature: [0; 64],
     };
     cert.sign(&seed)?;
-    atomic_write(&p(dir, "lighthouse.cert"), &cert.encode(), MODE_PUBLIC)?;
+    atomic_write(&p(dir, "lighthouse.cert"), &cert.encode()?, MODE_PUBLIC)?;
 
     let cfg = MeshConfig {
         network: format_cidr(net, prefix),
@@ -560,7 +560,7 @@ pub fn approve_at(dir: &Path, name: &str, opts: ApproveOpts, now: u64) -> Result
         signature: [0; 64],
     };
     cert.sign(&key)?;
-    match write_new(&issued_path(dir, name), &cert.encode(), MODE_PUBLIC) {
+    match write_new(&issued_path(dir, name), &cert.encode()?, MODE_PUBLIC) {
         Ok(()) => {}
         Err(e) if is_exists(&e) => {
             return Err(Error::state(format!(
@@ -593,9 +593,9 @@ pub fn revoke(dir: &Path, name: &str) -> Result<Crl> {
             .version
             .checked_add(1)
             .ok_or_else(|| Error::state("CRL version exhausted"))?;
-        crl.sign(&key);
+        crl.sign(&key)?;
         // CRL first: if we crash before the move, a re-run finishes the job.
-        atomic_write(&p(dir, "crl"), &crl.encode(), MODE_PUBLIC)?;
+        atomic_write(&p(dir, "crl"), &crl.encode()?, MODE_PUBLIC)?;
     }
     ensure_dir(&dir.join("revoked"))?;
     let dest = dir

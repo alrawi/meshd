@@ -28,7 +28,7 @@ pub const MSG_CRL: u8 = 13;
 /// Poly1305 tag length; a DATA ciphertext can never be shorter.
 pub const AEAD_TAG_LEN: usize = 16;
 /// Most endpoints carried in one REGISTER or PEER message. Longer lists are
-/// truncated when encoding and rejected when decoding.
+/// rejected both when encoding and when decoding.
 pub const MAX_ENDPOINTS: usize = 32;
 
 /// A UDP packet as it appears on the wire.
@@ -72,7 +72,9 @@ fn nonempty(b: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl Packet {
-    pub fn encode(&self) -> Vec<u8> {
+    /// Encode for the wire. Fails (instead of truncating) if the enrollment
+    /// name does not fit its one-byte length.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut b = Vec::new();
         match self {
             Packet::Hs1 { init_idx, msg } => {
@@ -108,7 +110,9 @@ impl Packet {
             Packet::EnrollRequest { pubkey, name } => {
                 b.push(PKT_ENROLL_REQUEST);
                 b.extend_from_slice(pubkey);
-                b.push(u8::try_from(name.len()).unwrap_or(u8::MAX));
+                let len = u8::try_from(name.len())
+                    .map_err(|_| Error::invalid("enrollment name too long to encode"))?;
+                b.push(len);
                 b.extend_from_slice(name.as_bytes());
             }
             Packet::EnrollPending => b.push(PKT_ENROLL_PENDING),
@@ -118,7 +122,7 @@ impl Packet {
             }
             Packet::EnrollTaken => b.push(PKT_ENROLL_TAKEN),
         }
-        b
+        Ok(b)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Packet> {
@@ -211,13 +215,17 @@ pub enum Message {
     Crl(Vec<u8>),
 }
 
-fn put_endpoints(b: &mut Vec<u8>, eps: &[SocketAddrV4]) {
-    let eps = eps.get(..MAX_ENDPOINTS).unwrap_or(eps);
-    b.push(u8::try_from(eps.len()).unwrap_or(u8::MAX));
+fn put_endpoints(b: &mut Vec<u8>, eps: &[SocketAddrV4]) -> Result<()> {
+    if eps.len() > MAX_ENDPOINTS {
+        return Err(Error::invalid("too many endpoints to encode"));
+    }
+    let n = u8::try_from(eps.len()).map_err(|_| Error::invalid("too many endpoints"))?;
+    b.push(n);
     for ep in eps {
         b.extend_from_slice(&ep.ip().octets());
         b.extend_from_slice(&ep.port().to_be_bytes());
     }
+    Ok(())
 }
 
 fn get_endpoints(r: &mut Reader<'_>) -> Result<Vec<SocketAddrV4>> {
@@ -235,7 +243,9 @@ fn get_endpoints(r: &mut Reader<'_>) -> Result<Vec<SocketAddrV4>> {
 }
 
 impl Message {
-    pub fn encode(&self) -> Vec<u8> {
+    /// Encode for the wire. Fails (instead of truncating) if an endpoint list
+    /// is longer than [`MAX_ENDPOINTS`].
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut b = Vec::new();
         match self {
             Message::Ping => b.push(MSG_PING),
@@ -246,11 +256,11 @@ impl Message {
             }
             Message::Register { endpoints } => {
                 b.push(MSG_REGISTER);
-                put_endpoints(&mut b, endpoints);
+                put_endpoints(&mut b, endpoints)?;
             }
             Message::Peer { endpoints, cert } => {
                 b.push(MSG_PEER);
-                put_endpoints(&mut b, endpoints);
+                put_endpoints(&mut b, endpoints)?;
                 b.extend_from_slice(cert);
             }
             Message::Relay { ip, inner } => {
@@ -263,7 +273,7 @@ impl Message {
                 b.extend_from_slice(c);
             }
         }
-        b
+        Ok(b)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Message> {
@@ -317,7 +327,7 @@ mod tests {
     /// Every strict prefix shorter than `min_len` must fail; the full
     /// encoding must round-trip.
     fn check_packet(p: Packet, min_len: usize) {
-        let enc = p.encode();
+        let enc = p.encode().unwrap();
         assert_eq!(Packet::decode(&enc).unwrap(), p);
         for n in 0..enc.len().min(min_len) {
             assert!(Packet::decode(&enc[..n]).is_err(), "{p:?} prefix {n}");
@@ -337,7 +347,7 @@ mod tests {
     }
 
     fn check_msg(m: Message, min_len: usize) {
-        let enc = m.encode();
+        let enc = m.encode().unwrap();
         assert_eq!(Message::decode(&enc).unwrap(), m);
         for n in 0..enc.len().min(min_len) {
             assert!(Message::decode(&enc[..n]).is_err(), "{m:?} prefix {n}");
@@ -345,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn packets_roundtrip_and_truncate() {
+    fn packets_roundtrip() {
         check_packet(
             Packet::Hs1 {
                 init_idx: 1,
@@ -380,7 +390,7 @@ mod tests {
             pubkey: [3; 32],
             name: "studio".into(),
         };
-        let full = req.encode().len();
+        let full = req.encode().unwrap().len();
         check_packet(req, full);
         check_packet(Packet::EnrollPending, 1);
         check_packet(Packet::EnrollIssued { cert: vec![1; 200] }, 2);
@@ -394,21 +404,38 @@ mod tests {
             init_idx: 0x0A0B_0C0D,
             msg: vec![0xEE],
         };
-        assert_eq!(p.encode(), vec![2, 1, 2, 3, 4, 0xA, 0xB, 0xC, 0xD, 0xEE]);
+        assert_eq!(
+            p.encode().unwrap(),
+            vec![2, 1, 2, 3, 4, 0xA, 0xB, 0xC, 0xD, 0xEE]
+        );
         let p = Packet::Data {
             receiver_idx: 1,
             counter: 2,
             ciphertext: vec![0; 16],
         };
-        let e = p.encode();
+        let e = p.encode().unwrap();
         assert_eq!(&e[..13], &[4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2]);
         let p = Packet::EnrollRequest {
             pubkey: [1; 32],
             name: "ab".into(),
         };
-        let e = p.encode();
+        let e = p.encode().unwrap();
         assert_eq!(e[0], 0x10);
         assert_eq!(&e[33..], &[2, b'a', b'b']);
+    }
+
+    #[test]
+    fn encoder_refuses_oversized_name() {
+        let big = Packet::EnrollRequest {
+            pubkey: [1; 32],
+            name: "a".repeat(256),
+        };
+        assert!(big.encode().is_err());
+        let ok = Packet::EnrollRequest {
+            pubkey: [1; 32],
+            name: "a".repeat(32),
+        };
+        assert!(Packet::decode(&ok.encode().unwrap()).is_ok());
     }
 
     #[test]
@@ -429,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_roundtrip_and_truncate() {
+    fn messages_roundtrip() {
         check_msg(Message::Ping, 1);
         check_msg(Message::Pong, 1);
         check_msg(Message::Ip(vec![0x45; 60]), 2);
@@ -454,16 +481,26 @@ mod tests {
 
     #[test]
     fn endpoint_limits() {
-        let long = Message::Register { endpoints: eps(40) };
-        match Message::decode(&long.encode()).unwrap() {
+        let max = Message::Register {
+            endpoints: eps(MAX_ENDPOINTS),
+        };
+        match Message::decode(&max.encode().unwrap()).unwrap() {
             Message::Register { endpoints } => assert_eq!(endpoints.len(), MAX_ENDPOINTS),
             m => panic!("unexpected {m:?}"),
         }
+        // too many endpoints is an error, never a silent truncation
+        let long = Message::Register { endpoints: eps(40) };
+        assert!(long.encode().is_err());
+        let long = Message::Peer {
+            endpoints: eps(MAX_ENDPOINTS + 1),
+            cert: vec![1],
+        };
+        assert!(long.encode().is_err());
         let mut raw = vec![MSG_REGISTER, 200];
         raw.resize(2 + 200 * 6, 0);
         assert!(Message::decode(&raw).is_err());
         // Register with trailing bytes
-        let mut e = Message::Register { endpoints: eps(1) }.encode();
+        let mut e = Message::Register { endpoints: eps(1) }.encode().unwrap();
         e.push(0);
         assert!(Message::decode(&e).is_err());
         assert!(Message::decode(&[MSG_PING, 0]).is_err());
