@@ -147,6 +147,47 @@ First byte is the packet type.
   packet arrives. Responder caches HS2 per HS1 to answer duplicates and caps
   half-open handshakes at 256 for 10 s.
 - Rekey: the initiator starts a fresh handshake after 1 hour.
+- "5 tries" means five HS1 transmissions in total (the first plus four resends,
+  1 s apart); HS3 is resent every second, at most ten times, until the first
+  authenticated packet from the responder.
+- A packet that fails at the Noise level (garbage, truncated, forged) is
+  dropped and changes nothing: it does not cancel a pending handshake or
+  discard the packets queued behind it. A genuine HS2 whose certificate is
+  refused ends the handshake, except that a direct HS2 from the wrong party
+  (a stale NAT mapping now held by another node) restarts the handshake at
+  once, up to three times, keeping the queue. A direct HS2 is accepted only
+  from an address the HS1 was sent to (so a peer that answers from another
+  interface address is reached through the relay instead).
+- The responder sends a PING right after accepting HS3 (the lighthouse too).
+  The initiator treats its session as usable, and flushes its queue, only
+  once that first packet has arrived. A repeated HS3 for a session that has
+  not been heard from yet makes the responder send another PING.
+- Handshake packets may arrive directly from any address (a peer reaches us
+  over UDP without the lighthouse) or relayed. A relayed packet is attributed
+  to the mesh IP the lighthouse names, taken from the sender's authenticated
+  session, and an HS3 relayed from X (or answering an HS1 relayed from X) must
+  carry a certificate for X. A direct HS2 is accepted only from an address the
+  HS1 went to; HS2 from the lighthouse only directly.
+- Sessions are capped per peer (8 on a node, 4 per node on the lighthouse);
+  the oldest go first. A non-current session with no traffic for 60 s is
+  dropped; a peer silent for 60 s loses all its sessions.
+- Enrollment packets (0x10-0x13) are answered by the lighthouse only. The
+  lighthouse limits them per source IP (burst 10, one per second) and overall
+  (burst 100, 20 per second); excess requests get no answer, and the node
+  simply asks again 3 s later. Handshake initiations are limited per source IP
+  too (burst 64, 32 per second). The enrollment disk work runs on its own
+  thread so a busy `ca.lock` cannot stall relaying.
+- Handshake flood protection on a node (an HS1 costs three X25519 operations to
+  answer, and one source must not be able to occupy every slot):
+  HS1s that arrive over UDP are limited per source IP (burst 16, 4/s) and
+  overall (256/s); HS1s relayed by the lighthouse are limited per relayed mesh
+  IP (burst 8, 2/s). Half-open handshakes live in two tables of 128 for 10 s,
+  one for each way an HS1 arrived, and one source (an IP, or one relayed mesh
+  IP) may hold 4 in either, so a flood on one path cannot starve the other.
+  The lighthouse also limits the handshake packets one node has relayed to
+  others (burst 32, 8/s), and caps one source IP at 32 of its 256 half-open
+  slots. The Diffie-Hellman work for an admitted HS1 runs with the engine
+  lock released.
 
 DATA plaintext, first byte is the message type:
 
@@ -158,6 +199,38 @@ DATA plaintext, first byte is the message type:
 13 CRL       | revocation list
 ```
 
+- The lighthouse answers REGISTER with one PEER per other node seen in the
+  last 60 s, the CRL if there is one, and always a final PONG, so a node with
+  no peers and no CRL still hears from it (that is what the node's 35 s
+  silence timer listens for). It also pushes a node's PEER to the others when
+  the node first registers or its endpoints really change, and pushes the CRL
+  to everyone when the file changes, so neither waits for the next REGISTER.
+- REGISTER churn is bounded: the lighthouse honours REGISTERs per session at
+  a burst of 3 and then one a second, dropping the rest unanswered (a node
+  sends one every 10 s); PEER pushes about one node are sent at most once a
+  second, and changes that arrive sooner are coalesced into the next push (a
+  change that is undone before it is sent is never sent). A node does not
+  re-verify a PEER certificate it already holds, and delivers hook events
+  debounced (default 500 ms, coalesced per kind, unchanged values dropped).
+- The `ip` in a RELAY *from* the lighthouse is taken from the sender's
+  authenticated session, never from anything the sender wrote. Inner packets
+  over 1500 bytes, relays to a node that is not online, and relays to oneself
+  are dropped. A RELAY is only honoured inside the node's lighthouse session
+  and only once: what it carries is processed like a UDP packet, with the
+  sender's mesh IP as the path.
+- Endpoint hygiene, applied by the lighthouse to REGISTER (and to the observed
+  address it adds) and again by every node to the endpoints in a PEER: an
+  endpoint is refused if its port is 0 or its address is in 0/8 (including the
+  unspecified address), loopback, link-local 169.254/16, multicast, 240/4
+  (including broadcast), inside the mesh network, or the lighthouse's own
+  address (any port). A node chooses what it registers, so none of these may
+  reach another node's candidate list. The lighthouse's own addresses are its
+  listening address (when specific) and what `mesh.toml` names. The
+  lighthouse reports the observed address first, then the self-reported ones,
+  at most 32 in total. Tests, which run everything on 127.0.0.1, set the
+  `allow_loopback_endpoints` field of `NodeOpts` / `LighthouseOpts`; it
+  defaults to false and cannot be set from `config.toml` or the command line.
+
 ## Paths
 
 - The lighthouse records each node's observed address and its self-reported
@@ -168,7 +241,23 @@ DATA plaintext, first byte is the message type:
   candidates if it has none. A PING is answered by PONG over the path it came on.
   A peer is "direct" for 15 s after a PONG arrives directly from it (proves both
   directions). Otherwise traffic goes inside RELAY through the lighthouse.
-- `relay_only = true` in the config disables direct paths.
+- `relay_only = true` in the config disables direct paths: nothing is sent
+  to a peer's endpoints, and HS1/HS2/HS3 or DATA arriving directly from a peer
+  are ignored.
+- When a peer is not direct, each 5 s round also sends a PING through the
+  relay (sealed separately from the direct ones, so the receiver does not
+  discard one as a replay of the other). Without it a peer reachable only
+  through the lighthouse would fall silent for 60 s and be dropped.
+- A peer's endpoint candidates are the PEER endpoints plus up to four
+  addresses authenticated direct packets arrived from, all after the endpoint
+  hygiene rules. Candidates are only probed (HS1, PING); a candidate counts for
+  anything else, in particular for the platform layer, only once it is
+  *proven*: an authenticated PONG arrived directly from it.
+- A peer the lighthouse stops listing keeps its entry (and sessions) until it
+  has had no session for 5 minutes.
+- Packets for a peer with no usable session are queued (16 per peer, extra
+  ones dropped) while a handshake runs; if the handshake fails the queue is
+  discarded. Packets for a mesh address with no known peer are dropped.
 
 ## Routing
 
@@ -178,6 +267,19 @@ DATA plaintext, first byte is the message type:
   (if accepted), or anything if P is my chosen exit node. Destination must be my
   mesh IP, or, when I forward, inside my certified routes or anything outside
   the mesh network if my certificate allows exit.
+- Only well-formed IPv4 packets pass in either direction: version 4, header
+  complete, total length within the buffer, at most 1400 bytes. Multicast,
+  broadcast and unspecified destinations are never routed or forwarded.
+- Equal-length routes advertised by several peers go to the lowest peer IP.
+  A route that overlaps the mesh network itself is skipped like one that
+  overlaps a local subnet.
+- A chosen exit node must carry the exit flag; if it does not (or is not
+  known) there is no exit node and traffic is dropped, not sent in the clear.
+- Tightening of "anything if P is my chosen exit node": the exit node may use
+  any source address *outside the mesh network*. It may not claim another
+  mesh peer's address.
+- `forward = true` cannot grant more than the certificate does: with no routes
+  and no exit flag the destination rules still allow only our own address.
 - Forwarding nodes enable IP forwarding and masquerade mesh traffic leaving any
   other interface: `nft` (fallback `iptables`) on Linux, a `pf` anchor
   (`com.apple/meshd`) on macOS. Forwarding is on when the certificate grants it,
@@ -186,14 +288,38 @@ DATA plaintext, first byte is the message type:
   overlap a local interface's subnet, with a warning.
 - Exit node: `exit_node = "name"` or `meshd up --exit-node name`. Installs
   `0.0.0.0/1` and `128.0.0.0/1` via the mesh, plus host routes via the original
-  default gateway for the lighthouse and every peer endpoint. Removed on exit.
+  default gateway for the lighthouse and every *proven direct* peer endpoint
+  (see `Hooks::on_endpoints_changed`), never for unproven candidates. Removed
+  on exit.
 
 ## Platform layer
 
 - Linux: `/dev/net/tun`, `IFF_TUN | IFF_NO_PI`, interface `mesh0`.
 - macOS: `utun` control socket; 4-byte address-family header added and stripped.
 - MTU 1300. Configuration by shelling out to the OS tools.
-- A `Device` trait hides the TUN so tests can use an in-memory device.
+- A `Device` trait hides the TUN so tests can use an in-memory device. Besides
+  `recv`/`send`/`name` it has `close()`, which the engine calls on shutdown to
+  unblock a reader parked in `recv` (a device whose `recv` times out may leave
+  it empty).
+- The engine reports changes through `Hooks`, called on their own thread in
+  order: the set of accepted subnet routes, the exit node, and the set of
+  underlay addresses for which exit routing needs host routes: the resolved
+  lighthouse address plus the endpoints of peers that are proven direct (a
+  PONG sealed under the peer's session arrived from that address within the
+  direct window). Unproven candidates are never reported, so what a hostile
+  node registers cannot reach the host-route set. The platform layer installs
+  OS state from these.
+- The engine never does file or network I/O under its lock: datagrams, device
+  writes and the CRL file are written after the lock is released (the CRL
+  writer never replaces a file with an older version), the lighthouse name is
+  resolved on its own thread, and the Diffie-Hellman work for incoming HS1s
+  runs outside the lock.
+- `NodeHandle::set_local(local_ips, local_subnets)` replaces the interface
+  addresses and subnets given at start: a changed address list is reported to
+  the lighthouse in a REGISTER at once, and a changed subnet list rebuilds the
+  route table (peer routes that now overlap a local subnet are skipped, ones
+  that no longer do are installed), with `on_routes_changed` reporting the
+  difference. The platform layer calls it when the OS reports a network change.
 
 ## Commands and files
 
@@ -207,8 +333,26 @@ meshd join | up | status                                                 (nodes)
   `revoked/`, `expired/`, `crl`, `crl.version`, `ca.lock`. Loading `ca.key` or
   `lighthouse.key` fails if the file has any group or other permission bit set.
 - Node dir (default `/etc/meshd`): `node.key` (0600), `node.cert`, `config.toml`, `crl`.
-- `meshd status` prints a status file the daemon rewrites every few seconds:
-  each peer, direct or relayed, last seen, routes in use.
+  `node.key` is the base64 X25519 private key on one line, like the lighthouse
+  keys; loading it fails if group or others have any access. `join` creates
+  the directory with mode 0700 and the key first, with `write_new`, so an
+  existing key is reused (re-join and renewal keep the key) and never
+  overwritten.
+- `config.toml`: `lighthouse` (`host:port`, resolved again on every handshake
+  attempt, on a thread of its own so a slow resolver delays neither timers nor
+  shutdown), `ca_pubkey` (base64), `listen_port` (default 0, ephemeral),
+  `relay_only` (false), `accept_routes` (true), `exit_node` (none), `forward`
+  (unset: on iff the certificate grants routes or exit), `runtime_dir`
+  (`/var/run/meshd`). Unknown keys are an error. A re-join replaces
+  `lighthouse` and `ca_pubkey` and keeps everything else.
+- `meshd status` prints the status file `<runtime_dir>/status`, which the
+  daemon rewrites atomically every 5 s: own name and address, lighthouse
+  state, the exit node, and per peer its name, address, `direct`, `relayed`
+  or `idle`, endpoint, time since last heard and the routes in use, then
+  packet counters. It warns if the file is more than 30 s old.
+- `meshd lighthouse run [--dir D] [--listen 0.0.0.0:51820]` runs the daemon;
+  it reads `ca.pub`, `lighthouse.key`, `lighthouse.cert` and `crl` and writes
+  `pending/`, never `ca.key`.
 - Ships `packaging/meshd.service`, `packaging/meshd-lighthouse.service` and
   `packaging/com.meshd.plist`.
 
@@ -225,6 +369,13 @@ meshd join | up | status                                                 (nodes)
 - Integration (in-process, loopback UDP, in-memory devices): enrollment and
   approval; two nodes exchange packets directly; same with `relay_only`;
   revoked node is refused; route and filter decisions.
+- Engine (deterministic, no sockets or threads: the node engine is driven
+  packet by packet with a fake clock, a hand-played lighthouse and hand-played
+  peers): CRL signature and rollback; the lighthouse's CRL file (rollback,
+  forged and garbled files); relayed-HS3 identity binding; `direct` moving only
+  on a directly arrived PONG and what the endpoint hook then reports; HS3
+  retransmission, give-up and duplicates; half-open caps and the separate
+  direct and relayed pools; `relay_only`; garbage and misplaced HS2/HS3.
 - Linux end-to-end where the environment allows: network namespaces and real TUN.
 - macOS: `cargo check --target aarch64-apple-darwin` in CI plus a macOS CI build;
   first real-hardware run is the owner's.
@@ -240,3 +391,37 @@ meshd join | up | status                                                 (nodes)
   (for example `ca.key` root:root 0600 with `lighthouse.key`, `pending/` and the
   lock under a `meshd` group, or a separate directory for the CA) is deferred to
   the daemon change, where it can be settled together with the service units.
+- **Reflection and CPU cost of unauthenticated handshakes.** An HS1 is about
+  40 bytes and the HS2 answer about 280, so a spoofed source can use a node or
+  the lighthouse to reflect traffic at a victim at roughly 7:1, and every HS1
+  costs two Diffie-Hellman operations. Half-open state is capped (256) and the
+  lighthouse and nodes limit HS1 per source (and, on a node, overall), and a
+  node keeps relayed and direct half-open handshakes apart, so a single
+  source or a hostile mesh node cannot lock a node out. Spoofed sources still
+  defeat the per-IP limits: they can use up a node's direct pool (peers then
+  reach it through the relay) and the overall HS1 budget. A stateless cookie
+  exchange would close that; it needs a wire change.
+- **Certificate expiry and lighthouse restarts.** A certificate is checked when
+  a session is established (and again at each rekey), not while it runs, so a
+  session outlives its certificate by up to an hour. A restarted lighthouse
+  has no sessions; nodes notice only after 35 s of silence and then
+  re-handshake. An "unknown session" reply would shorten that.
+- **Endpoint proof and probes under an exit route.** "Proven direct" means an
+  authenticated PONG arrived from an address, which only the peer (holding the
+  session key) can produce; but a hostile *peer* on a network without source
+  address filtering could send such a PONG from a spoofed source and so get an
+  address of its choice into the host-route set. A PING that carries a fresh
+  nonce, echoed by the PONG, would tie the proof to the probed address; it
+  needs a wire change. Separately, while an exit route is up, probes to
+  not-yet-proven candidates follow the default route into the tunnel; the
+  platform layer should keep the underlay socket off the tunnel (see the
+  socket-marking item below) instead of relying on per-endpoint host routes.
+- **Platform layer: blocking TUN reads and socket marking (next PR).**
+  Closing a TUN file descriptor on Linux does not wake a thread blocked in
+  `read(2)`, so the real `Device::recv` must poll with a timeout (or use an
+  eventfd/self-pipe) and return `TimedOut` periodically, as the `Device` docs
+  already require. And instead of one host route per proven endpoint, the
+  underlay UDP socket should be kept off the tunnel by marking it: `SO_MARK`
+  plus an `ip rule` on Linux, `IP_BOUND_IF` on macOS. That removes most of the
+  surface `Hooks::on_endpoints_changed` exposes and lets unproven candidates be
+  probed safely while an exit route is up.
