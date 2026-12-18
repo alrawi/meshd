@@ -9,11 +9,16 @@
 //! kind, expected mesh IP, ...) and runs last, so it cannot be used to skip
 //! CA verification.
 //!
-//! Handshake steps that read a message take `self` by value. If a step fails
-//! the handshake object is gone: a half-advanced Noise state can never be
-//! reused, and the caller must start over with a fresh `Initiator` or
-//! `Responder`. (Resend the cached msg1 instead of calling `write_msg1`
-//! again.)
+//! Handshake steps that read a message take `self` by value, so a handshake
+//! whose Noise state advanced can never be reused. There is one exception
+//! that matters on a network anyone can write to: if the packet does not
+//! even parse and authenticate at the Noise level (garbage, truncation, a
+//! forged copy), `snow` rolls its state back, and the step hands the
+//! untouched handshake object back inside [`ReadFailure::Unchanged`] so a
+//! stray datagram cannot destroy a pending handshake. Only when the Noise
+//! message was genuine and the *certificate* is refused is the handshake
+//! spent ([`ReadFailure::Rejected`]). (Resend the cached msg1 instead of
+//! calling `write_msg1` again.)
 
 use snow::params::NoiseParams;
 use snow::{Builder, HandshakeState, StatelessTransportState};
@@ -118,6 +123,39 @@ fn write(hs: &mut HandshakeState, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Why reading a handshake message failed.
+pub enum ReadFailure<H> {
+    /// The message failed at the Noise level and the state is as it was
+    /// before: the handshake object is returned for further use.
+    Unchanged(Box<H>, Error),
+    /// The message was authentic but the peer was refused (certificate,
+    /// binding, or the caller's check); the handshake is spent.
+    Rejected(Error),
+}
+
+impl<H> ReadFailure<H> {
+    pub fn error(&self) -> &Error {
+        match self {
+            ReadFailure::Unchanged(_, e) | ReadFailure::Rejected(e) => e,
+        }
+    }
+
+    pub fn into_error(self) -> Error {
+        match self {
+            ReadFailure::Unchanged(_, e) | ReadFailure::Rejected(e) => e,
+        }
+    }
+}
+
+impl<H> std::fmt::Debug for ReadFailure<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadFailure::Unchanged(_, e) => write!(f, "Unchanged({e:?})"),
+            ReadFailure::Rejected(e) => write!(f, "Rejected({e:?})"),
+        }
+    }
+}
+
 /// Decode the certificate payload and bind it to the remote static key.
 fn bind_peer(hs: &HandshakeState, payload: &[u8]) -> Result<PeerIdentity> {
     let rs = hs
@@ -178,16 +216,20 @@ impl Initiator {
 
     /// Consume msg2. Succeeds only if the responder's certificate decodes,
     /// is bound to its static key, verifies against `anchor`, and passes
-    /// `expect`. Takes `self`: on any failure the handshake is dropped and
-    /// must be restarted from scratch.
+    /// `expect`. If the message fails at the Noise level the initiator comes
+    /// back in [`ReadFailure::Unchanged`]; any other failure spends it.
     pub fn read_msg2(
         mut self,
         msg: &[u8],
         anchor: &TrustAnchor<'_>,
         expect: impl FnOnce(&PeerIdentity) -> Result<()>,
-    ) -> Result<AcceptedInitiator> {
-        let payload = read(&mut self.hs, msg)?;
-        let peer = accept_peer(&self.hs, &payload, anchor, expect)?;
+    ) -> std::result::Result<AcceptedInitiator, ReadFailure<Initiator>> {
+        let payload = match read(&mut self.hs, msg) {
+            Ok(p) => p,
+            Err(e) => return Err(ReadFailure::Unchanged(Box::new(self), e)),
+        };
+        let peer =
+            accept_peer(&self.hs, &payload, anchor, expect).map_err(ReadFailure::Rejected)?;
         Ok(AcceptedInitiator {
             hs: self.hs,
             cert: self.cert,
@@ -246,16 +288,21 @@ impl Responder {
 
     /// Consume msg3; yields a session only if the initiator's certificate is
     /// bound to its static key, verifies against `anchor`, and passes
-    /// `expect`.
+    /// `expect`. A message that fails at the Noise level hands the responder
+    /// back in [`ReadFailure::Unchanged`]; any other failure spends it.
     pub fn read_msg3(
         mut self,
         msg: &[u8],
         anchor: &TrustAnchor<'_>,
         expect: impl FnOnce(&PeerIdentity) -> Result<()>,
-    ) -> Result<(Session, PeerIdentity)> {
-        let payload = read(&mut self.hs, msg)?;
-        let peer = accept_peer(&self.hs, &payload, anchor, expect)?;
-        let session = into_session(self.hs)?;
+    ) -> std::result::Result<(Session, PeerIdentity), ReadFailure<Responder>> {
+        let payload = match read(&mut self.hs, msg) {
+            Ok(p) => p,
+            Err(e) => return Err(ReadFailure::Unchanged(Box::new(self), e)),
+        };
+        let peer =
+            accept_peer(&self.hs, &payload, anchor, expect).map_err(ReadFailure::Rejected)?;
+        let session = into_session(self.hs).map_err(ReadFailure::Rejected)?;
         Ok((session, peer))
     }
 }
@@ -524,7 +571,10 @@ mod tests {
             called = true;
             Ok(())
         });
-        assert!(matches!(res, Err(Error::KeyMismatch)));
+        assert!(matches!(
+            res,
+            Err(ReadFailure::Rejected(Error::KeyMismatch))
+        ));
         assert!(!called, "expect must not run for an unbound cert");
     }
 
@@ -540,7 +590,62 @@ mod tests {
         let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         let m2 = run_to_msg2(&mut i, &mut r);
         let (m3, _, _) = i.read_msg2(&m2, &tr, ok).unwrap().write_msg3().unwrap();
-        assert!(matches!(r.read_msg3(&m3, &tr, ok), Err(Error::KeyMismatch)));
+        assert!(matches!(
+            r.read_msg3(&m3, &tr, ok),
+            Err(ReadFailure::Rejected(Error::KeyMismatch))
+        ));
+    }
+
+    #[test]
+    fn a_garbage_message_leaves_the_handshake_usable() {
+        let ca = SigningKey::generate(&mut OsRng);
+        let capub = ca.verifying_key().to_bytes();
+        let tr = anchor(&capub, None);
+        let a = party(&ca, "alpha", 2);
+        let b = party(&ca, "beta", 3);
+        let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
+        let m2 = run_to_msg2(&mut i, &mut r);
+
+        // garbage, a truncated message and a bit-flipped one: each hands the
+        // initiator back, and the genuine msg2 then still works
+        let mut flipped = m2.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 1;
+        for bad in [vec![0u8; 5], m2[..m2.len() / 2].to_vec(), flipped] {
+            i = match i.read_msg2(&bad, &tr, ok) {
+                Err(ReadFailure::Unchanged(i, _)) => *i,
+                Ok(_) => panic!("garbage was accepted"),
+                Err(e) => panic!("expected Unchanged, got {e:?}"),
+            };
+        }
+        let (m3, _, _) = i.read_msg2(&m2, &tr, ok).unwrap().write_msg3().unwrap();
+
+        // the same for the responder's msg3
+        let mut flipped = m3.clone();
+        flipped[10] ^= 1;
+        for bad in [vec![9u8; 7], m3[..20].to_vec(), flipped] {
+            r = match r.read_msg3(&bad, &tr, ok) {
+                Err(ReadFailure::Unchanged(r, _)) => *r,
+                Ok(_) => panic!("garbage was accepted"),
+                Err(e) => panic!("expected Unchanged, got {e:?}"),
+            };
+        }
+        assert!(r.read_msg3(&m3, &tr, ok).is_ok());
+    }
+
+    #[test]
+    fn a_refused_certificate_spends_the_handshake() {
+        let ca = SigningKey::generate(&mut OsRng);
+        let capub = ca.verifying_key().to_bytes();
+        let tr = anchor(&capub, None);
+        let a = party(&ca, "alpha", 2);
+        let b = party(&ca, "beta", 3);
+        let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
+        let m2 = run_to_msg2(&mut i, &mut r);
+        let res = i.read_msg2(&m2, &tr, |_| Err(Error::invalid("not who we wanted")));
+        assert!(matches!(res, Err(ReadFailure::Rejected(_))));
     }
 
     #[test]
@@ -569,7 +674,10 @@ mod tests {
         let mut i = Initiator::new(&a_kp.private, a_cert.encode().unwrap()).unwrap();
         let mut r = Responder::new(&b_kp.private, b_cert.encode().unwrap()).unwrap();
         let m2 = run_to_msg2(&mut i, &mut r);
-        let init_side = i.read_msg2(&m2, tr, ok).map(|_| ());
+        let init_side = i
+            .read_msg2(&m2, tr, ok)
+            .map(|_| ())
+            .map_err(ReadFailure::into_error);
         // responder checks initiator (fresh handshake so the initiator proceeds)
         let tr_permissive = TrustAnchor {
             ca_pub: tr.ca_pub,
@@ -582,9 +690,11 @@ mod tests {
         let resp_side = match i.read_msg2(&m2, &tr_permissive, ok) {
             Ok(acc) => {
                 let (m3, _, _) = acc.write_msg3().unwrap();
-                r.read_msg3(&m3, tr, ok).map(|_| ())
+                r.read_msg3(&m3, tr, ok)
+                    .map(|_| ())
+                    .map_err(ReadFailure::into_error)
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into_error()),
         };
         (init_side, resp_side)
     }
@@ -663,7 +773,10 @@ mod tests {
         let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         let m2 = run_to_msg2(&mut i, &mut r);
         let res = i.read_msg2(&m2, &anchor(&capub, Some(&forged)), ok);
-        assert!(matches!(res, Err(Error::BadSignature)));
+        assert!(matches!(
+            res,
+            Err(ReadFailure::Rejected(Error::BadSignature))
+        ));
     }
 
     #[test]
@@ -682,7 +795,10 @@ mod tests {
                 Err(Error::invalid("expected the lighthouse"))
             }
         });
-        assert!(matches!(res, Err(Error::Invalid(_))));
+        assert!(matches!(
+            res,
+            Err(ReadFailure::Rejected(Error::Invalid(_)))
+        ));
     }
 
     #[test]
