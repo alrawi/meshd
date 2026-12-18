@@ -677,13 +677,13 @@ fn garbage_on_the_wire_changes_nothing() {
             sock.send_to(&pkt.encode().unwrap(), target).unwrap();
         }
     }
-    // the mesh still works
+    // The mesh still works. The flood can fill a socket's receive buffer, and
+    // then the kernel drops even good datagrams for a moment: that is UDP, not
+    // the engine, so retry until the backlog has drained.
     let q = packet(b.ip(), a.ip(), 2);
-    b.os.inject(&q);
-    expect_next(&a.os, &q);
+    deliver_eventually(&b.os, &a.os, &q, WAIT);
     let r = packet(a.ip(), b.ip(), 3);
-    a.os.inject(&r);
-    expect_next(&b.os, &r);
+    deliver_eventually(&a.os, &b.os, &r, WAIT);
     assert_eq!(a.status().peers.len(), 1);
     assert_eq!(mesh.lh().stats().nodes_online, 2);
 }

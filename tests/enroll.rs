@@ -270,7 +270,10 @@ fn enrollment_is_rate_limited_per_source_and_never_floods_the_disk() {
     });
     let s = lh.stats();
     assert_eq!(s.enroll_accepted, 5, "burst of 5, then nothing: {s:?}");
-    assert_eq!(ca::list_pending(&ca_dir).unwrap().len(), 1);
+    // the accepted requests are written by the worker thread, a moment later
+    wait_until("the request to be recorded", WAIT, || {
+        ca::list_pending(&ca_dir).unwrap().len() == 1
+    });
 
     // a different source is not penalised for it
     let other = UdpSocket::bind("127.0.0.2:0");
