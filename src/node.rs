@@ -1068,7 +1068,7 @@ impl Engine {
         let Some(peer) = self.peers.get(&ip) else {
             return;
         };
-        match routing::check_inbound(&self.policy, &peer.cert, info.src, info.dst) {
+        match routing::check_inbound(&self.policy, &self.table, &peer.cert, info.src, info.dst) {
             Ok(()) => {
                 self.ctr.rx_ip += 1;
                 out.dev.push(pkt[..info.len].to_vec());

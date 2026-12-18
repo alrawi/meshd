@@ -795,10 +795,7 @@ mod tests {
                 Err(Error::invalid("expected the lighthouse"))
             }
         });
-        assert!(matches!(
-            res,
-            Err(ReadFailure::Rejected(Error::Invalid(_)))
-        ));
+        assert!(matches!(res, Err(ReadFailure::Rejected(Error::Invalid(_)))));
     }
 
     #[test]

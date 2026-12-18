@@ -256,16 +256,53 @@ pub fn select_outbound(
     }
 }
 
+/// Destinations an exit node never forwards to unless one of its own
+/// certified routes covers them: this host and its neighbours (loopback,
+/// link-local — which includes cloud metadata services at 169.254.169.254 —
+/// 0/8, 240/4), multicast and broadcast, and every private range (RFC 1918
+/// and the carrier-grade 100.64/10), which belong to whatever network the
+/// exit node itself sits in.
+pub fn is_exit_forbidden_dst(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || o[0] == 0
+        || o[0] >= 240
+        || ip.is_private()
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+}
+
+/// Is `dst` inside the certified route (`net`/`prefix`) of a subnet router,
+/// and a host address of it? The network and directed-broadcast addresses
+/// of a route (when it has more than two addresses) are not hosts.
+fn is_host_in_route(net: Ipv4Addr, prefix: u8, dst: Ipv4Addr) -> bool {
+    if !net_contains(net, prefix, dst) {
+        return false;
+    }
+    if prefix >= 31 {
+        return true;
+    }
+    let host_mask = u32::MAX >> prefix;
+    let host = u32::from(dst) & host_mask;
+    host != 0 && host != host_mask
+}
+
 /// May a packet from `peer` (authenticated by its session) with these
 /// addresses pass?
 ///
 /// Source: the peer's own mesh IP, or an address in one of its certified
 /// routes that we accept, or (if it is our chosen exit node) any address
-/// outside the mesh network. Destination: our mesh IP, or, when we forward,
-/// an address in our own certified routes, or any address outside the mesh
-/// network if our certificate allows exit.
+/// outside the mesh network that is not inside a subnet route we accepted
+/// from a *different* peer. Destination: our mesh IP, or, when we forward,
+/// a host address in our own certified routes, or (if our certificate allows
+/// exit) any address outside the mesh network except the ranges in
+/// [`is_exit_forbidden_dst`], which only a certified route can expose.
+/// `table` holds the routes we accepted.
 pub fn check_inbound(
     policy: &Policy,
+    table: &RouteTable,
     peer: &Cert,
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -276,15 +313,26 @@ pub fn check_inbound(
                 .routes
                 .iter()
                 .any(|&(n, p)| net_contains(n, p, src) && policy.skip_reason(n, p).is_none()))
-        || (policy.is_exit(peer) && !policy.mesh_contains(src));
+        || (policy.is_exit(peer)
+            && !policy.mesh_contains(src)
+            && !table
+                .routes
+                .iter()
+                .any(|r| r.via != peer.ip && net_contains(r.net, r.prefix, src)));
     if !src_ok {
         return Err(DropReason::SourceNotAllowed);
     }
     let dst_ok = dst == policy.ip
         || (policy.forward
             && !is_special_dst(dst)
-            && (policy.routes.iter().any(|&(n, p)| net_contains(n, p, dst))
-                || (policy.exit && !policy.mesh_contains(dst))));
+            && (policy
+                .routes
+                .iter()
+                .any(|&(n, p)| is_host_in_route(n, p, dst))
+                || (policy.exit
+                    && !policy.mesh_contains(dst)
+                    && !is_exit_forbidden_dst(dst)
+                    && !policy.routes.iter().any(|&(n, p)| net_contains(n, p, dst)))));
     if !dst_ok {
         return Err(DropReason::DestNotAllowed);
     }
@@ -314,6 +362,16 @@ mod tests {
             routes: routes.to_vec(),
             signature: [0; 64],
         }
+    }
+
+    /// `check_inbound` with the route table built from `peer` alone.
+    fn ci(
+        pol: &Policy,
+        peer: &Cert,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+    ) -> std::result::Result<(), DropReason> {
+        check_inbound(pol, &build_table(pol, &[peer]), peer, src, dst)
     }
 
     fn cfg() -> Config {
@@ -530,11 +588,11 @@ mod tests {
         let a = cert("a", 3, &[], false);
         let pol = policy(&me, |_| {}, &[]);
         let me_ip = ip(10, 77, 0, 2);
-        assert_eq!(check_inbound(&pol, &a, a.ip, me_ip), Ok(()));
+        assert_eq!(ci(&pol, &a, a.ip, me_ip), Ok(()));
         // another peer's address, our own address, or an outside address
         for spoof in [ip(10, 77, 0, 4), me_ip, ip(8, 8, 8, 8)] {
             assert_eq!(
-                check_inbound(&pol, &a, spoof, me_ip),
+                ci(&pol, &a, spoof, me_ip),
                 Err(DropReason::SourceNotAllowed)
             );
         }
@@ -547,20 +605,17 @@ mod tests {
         let src = ip(192, 168, 50, 7);
         let me_ip = ip(10, 77, 0, 2);
         let pol = policy(&me, |_| {}, &[]);
-        assert_eq!(check_inbound(&pol, &r, src, me_ip), Ok(()));
+        assert_eq!(ci(&pol, &r, src, me_ip), Ok(()));
         assert_eq!(
-            check_inbound(&pol, &r, ip(192, 168, 51, 7), me_ip),
+            ci(&pol, &r, ip(192, 168, 51, 7), me_ip),
             Err(DropReason::SourceNotAllowed)
         );
         let off = policy(&me, |c| c.accept_routes = false, &[]);
-        assert_eq!(
-            check_inbound(&off, &r, src, me_ip),
-            Err(DropReason::SourceNotAllowed)
-        );
+        assert_eq!(ci(&off, &r, src, me_ip), Err(DropReason::SourceNotAllowed));
         // a skipped (overlapping) route is not accepted either
         let overlap = policy(&me, |_| {}, &[(ip(192, 168, 50, 0), 24)]);
         assert_eq!(
-            check_inbound(&overlap, &r, src, me_ip),
+            ci(&overlap, &r, src, me_ip),
             Err(DropReason::SourceNotAllowed)
         );
     }
@@ -572,21 +627,21 @@ mod tests {
         let other = cert("o", 4, &[], true);
         let me_ip = ip(10, 77, 0, 2);
         let pol = policy(&me, |c| c.exit_node = Some("gw".into()), &[]);
-        assert_eq!(check_inbound(&pol, &gw, ip(8, 8, 8, 8), me_ip), Ok(()));
+        assert_eq!(ci(&pol, &gw, ip(8, 8, 8, 8), me_ip), Ok(()));
         // the exit node may not claim another mesh peer's address
         assert_eq!(
-            check_inbound(&pol, &gw, ip(10, 77, 0, 4), me_ip),
+            ci(&pol, &gw, ip(10, 77, 0, 4), me_ip),
             Err(DropReason::SourceNotAllowed)
         );
         // a different exit-capable peer is not our exit node
         assert_eq!(
-            check_inbound(&pol, &other, ip(8, 8, 8, 8), me_ip),
+            ci(&pol, &other, ip(8, 8, 8, 8), me_ip),
             Err(DropReason::SourceNotAllowed)
         );
         // no exit configured
         let none = policy(&me, |_| {}, &[]);
         assert_eq!(
-            check_inbound(&none, &gw, ip(8, 8, 8, 8), me_ip),
+            ci(&none, &gw, ip(8, 8, 8, 8), me_ip),
             Err(DropReason::SourceNotAllowed)
         );
     }
@@ -601,50 +656,38 @@ mod tests {
         // plain node: only itself
         let plain = cert("me", 2, &[], false);
         let pol = policy(&plain, |_| {}, &[]);
-        assert_eq!(check_inbound(&pol, &a, a.ip, me_ip), Ok(()));
+        assert_eq!(ci(&pol, &a, a.ip, me_ip), Ok(()));
+        assert_eq!(ci(&pol, &a, a.ip, lan), Err(DropReason::DestNotAllowed));
         assert_eq!(
-            check_inbound(&pol, &a, a.ip, lan),
-            Err(DropReason::DestNotAllowed)
-        );
-        assert_eq!(
-            check_inbound(&pol, &a, a.ip, ip(10, 77, 0, 9)),
+            ci(&pol, &a, a.ip, ip(10, 77, 0, 9)),
             Err(DropReason::DestNotAllowed)
         );
 
         // subnet router: its routes, not the internet
         let router = cert("me", 2, &[(ip(192, 168, 50, 0), 24)], false);
         let pol = policy(&router, |_| {}, &[]);
-        assert_eq!(check_inbound(&pol, &a, a.ip, lan), Ok(()));
-        assert_eq!(
-            check_inbound(&pol, &a, a.ip, outside),
-            Err(DropReason::DestNotAllowed)
-        );
+        assert_eq!(ci(&pol, &a, a.ip, lan), Ok(()));
+        assert_eq!(ci(&pol, &a, a.ip, outside), Err(DropReason::DestNotAllowed));
         // forward = false turns forwarding off even though the cert grants it
         let pol = policy(&router, |c| c.forward = Some(false), &[]);
-        assert_eq!(
-            check_inbound(&pol, &a, a.ip, lan),
-            Err(DropReason::DestNotAllowed)
-        );
-        assert_eq!(check_inbound(&pol, &a, a.ip, me_ip), Ok(()));
+        assert_eq!(ci(&pol, &a, a.ip, lan), Err(DropReason::DestNotAllowed));
+        assert_eq!(ci(&pol, &a, a.ip, me_ip), Ok(()));
 
         // exit node: anything outside the mesh, but never mesh addresses
         let exit = cert("me", 2, &[], true);
         let pol = policy(&exit, |_| {}, &[]);
-        assert_eq!(check_inbound(&pol, &a, a.ip, outside), Ok(()));
+        assert_eq!(ci(&pol, &a, a.ip, outside), Ok(()));
         assert_eq!(
-            check_inbound(&pol, &a, a.ip, ip(10, 77, 0, 9)),
+            ci(&pol, &a, a.ip, ip(10, 77, 0, 9)),
             Err(DropReason::DestNotAllowed)
         );
         assert_eq!(
-            check_inbound(&pol, &a, a.ip, ip(224, 0, 0, 1)),
+            ci(&pol, &a, a.ip, ip(224, 0, 0, 1)),
             Err(DropReason::DestNotAllowed)
         );
         // forward = true cannot grant what the certificate does not
         let pol = policy(&plain, |c| c.forward = Some(true), &[]);
-        assert_eq!(
-            check_inbound(&pol, &a, a.ip, outside),
-            Err(DropReason::DestNotAllowed)
-        );
+        assert_eq!(ci(&pol, &a, a.ip, outside), Err(DropReason::DestNotAllowed));
     }
 
     #[test]
@@ -656,5 +699,178 @@ mod tests {
         let exit = cert("me", 2, &[], true);
         assert!(policy(&exit, |_| {}, &[]).forward);
         assert!(!policy(&exit, |c| c.forward = Some(false), &[]).forward);
+    }
+
+    // ----- S4: exit node and subnet router tightening -----
+
+    #[test]
+    fn exit_node_may_not_source_another_peers_subnet_or_the_mesh() {
+        let me = cert("me", 2, &[], false);
+        let gw = cert("gw", 3, &[], true);
+        let router = cert("r", 4, &[(ip(192, 168, 50, 0), 24)], false);
+        let pol = policy(&me, |c| c.exit_node = Some("gw".into()), &[]);
+        let table = build_table(&pol, &[&gw, &router]);
+        let me_ip = ip(10, 77, 0, 2);
+        let from_gw = |src| check_inbound(&pol, &table, &gw, src, me_ip);
+        // impersonating a LAN host behind the subnet router
+        assert_eq!(
+            from_gw(ip(192, 168, 50, 7)),
+            Err(DropReason::SourceNotAllowed)
+        );
+        // the mesh range, as before
+        assert_eq!(from_gw(ip(10, 77, 0, 4)), Err(DropReason::SourceNotAllowed));
+        // the internet, and a private range nobody routes, stay fine
+        assert_eq!(from_gw(ip(8, 8, 8, 8)), Ok(()));
+        assert_eq!(from_gw(ip(192, 168, 51, 7)), Ok(()));
+        // the router itself still sources its own subnet
+        assert_eq!(
+            check_inbound(&pol, &table, &router, ip(192, 168, 50, 7), me_ip),
+            Ok(())
+        );
+        // a route the exit node owns itself does not block its own sources
+        let gw2 = cert("gw", 3, &[(ip(172, 20, 0, 0), 16)], true);
+        let table = build_table(&pol, &[&gw2, &router]);
+        assert_eq!(
+            check_inbound(&pol, &table, &gw2, ip(172, 20, 1, 1), me_ip),
+            Ok(())
+        );
+        // a route we did not accept (overlaps a local subnet, or
+        // accept_routes off) does not count as another peer's route
+        let local = policy(
+            &me,
+            |c| c.exit_node = Some("gw".into()),
+            &[(ip(192, 168, 50, 0), 24)],
+        );
+        let table = build_table(&local, &[&gw, &router]);
+        assert!(table.routes.is_empty());
+        assert_eq!(
+            check_inbound(&local, &table, &gw, ip(192, 168, 50, 7), me_ip),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn exit_node_refuses_local_and_private_destinations() {
+        let a = cert("a", 3, &[], false);
+        let exit = cert("me", 2, &[], true);
+        let pol = policy(&exit, |_| {}, &[]);
+        for bad in [
+            ip(127, 0, 0, 1),
+            ip(127, 255, 255, 254),
+            ip(169, 254, 169, 254),
+            ip(169, 254, 0, 1),
+            ip(0, 1, 2, 3),
+            ip(0, 0, 0, 0),
+            ip(240, 0, 0, 1),
+            ip(255, 255, 255, 254),
+            ip(255, 255, 255, 255),
+            ip(224, 0, 0, 1),
+            ip(239, 255, 255, 250),
+            ip(10, 0, 0, 1),
+            ip(10, 77, 0, 9),
+            ip(172, 16, 0, 1),
+            ip(172, 31, 255, 255),
+            ip(192, 168, 1, 1),
+            ip(100, 64, 0, 1),
+            ip(100, 127, 255, 254),
+        ] {
+            assert_eq!(
+                ci(&pol, &a, a.ip, bad),
+                Err(DropReason::DestNotAllowed),
+                "{bad} must not be forwarded"
+            );
+        }
+        // addresses next to those ranges are ordinary internet
+        for good in [
+            ip(8, 8, 8, 8),
+            ip(1, 1, 1, 1),
+            ip(172, 15, 255, 255),
+            ip(172, 32, 0, 1),
+            ip(100, 63, 255, 255),
+            ip(100, 128, 0, 1),
+            ip(169, 253, 0, 1),
+            ip(169, 255, 0, 1),
+            ip(126, 255, 255, 255),
+            ip(128, 0, 0, 1),
+            ip(223, 255, 255, 255),
+        ] {
+            assert_eq!(ci(&pol, &a, a.ip, good), Ok(()), "{good} should pass");
+        }
+    }
+
+    #[test]
+    fn exit_node_exposes_a_private_range_only_through_its_own_route() {
+        let a = cert("a", 3, &[], false);
+        let exit_router = cert("me", 2, &[(ip(192, 168, 60, 0), 24)], true);
+        let pol = policy(&exit_router, |_| {}, &[]);
+        assert_eq!(ci(&pol, &a, a.ip, ip(192, 168, 60, 7)), Ok(()));
+        assert_eq!(
+            ci(&pol, &a, a.ip, ip(192, 168, 61, 7)),
+            Err(DropReason::DestNotAllowed),
+            "another private range is still refused"
+        );
+        assert_eq!(
+            ci(&pol, &a, a.ip, ip(127, 0, 0, 1)),
+            Err(DropReason::DestNotAllowed)
+        );
+        assert_eq!(ci(&pol, &a, a.ip, ip(8, 8, 8, 8)), Ok(()));
+        // a route that is not private is just as explicit
+        let pub_router = cert("me", 2, &[(ip(203, 0, 113, 0), 24)], true);
+        let pol = policy(&pub_router, |_| {}, &[]);
+        assert_eq!(ci(&pol, &a, a.ip, ip(203, 0, 113, 9)), Ok(()));
+        // ...and its network and broadcast addresses are not hosts
+        for edge in [ip(203, 0, 113, 0), ip(203, 0, 113, 255)] {
+            assert_eq!(ci(&pol, &a, a.ip, edge), Err(DropReason::DestNotAllowed));
+        }
+    }
+
+    #[test]
+    fn subnet_router_refuses_network_and_broadcast_address_of_its_routes() {
+        let a = cert("a", 3, &[], false);
+        let router = cert(
+            "me",
+            2,
+            &[
+                (ip(192, 168, 50, 0), 24),
+                (ip(192, 168, 70, 4), 30),
+                (ip(192, 168, 80, 6), 31),
+                (ip(192, 168, 90, 9), 32),
+                (ip(172, 16, 0, 0), 12),
+            ],
+            false,
+        );
+        let pol = policy(&router, |_| {}, &[]);
+        let to = |d| ci(&pol, &a, a.ip, d);
+        // hosts pass
+        for ok in [
+            ip(192, 168, 50, 1),
+            ip(192, 168, 50, 254),
+            ip(192, 168, 70, 5),
+            ip(192, 168, 70, 6),
+            ip(192, 168, 80, 6),
+            ip(192, 168, 80, 7),
+            ip(192, 168, 90, 9),
+            ip(172, 16, 0, 1),
+            ip(172, 17, 3, 3),
+            // only the very ends of the /12 are special, not those of its /16s
+            ip(172, 16, 255, 255),
+            ip(172, 17, 0, 0),
+        ] {
+            assert_eq!(to(ok), Ok(()), "{ok}");
+        }
+        // network and directed broadcast addresses (prefix <= 30) do not
+        for bad in [
+            ip(192, 168, 50, 0),
+            ip(192, 168, 50, 255),
+            ip(192, 168, 70, 4),
+            ip(192, 168, 70, 7),
+            ip(172, 16, 0, 0),
+            ip(172, 31, 255, 255),
+        ] {
+            assert_eq!(to(bad), Err(DropReason::DestNotAllowed), "{bad}");
+        }
+        // outside its routes nothing passes, and our own address still does
+        assert_eq!(to(ip(8, 8, 8, 8)), Err(DropReason::DestNotAllowed));
+        assert_eq!(ci(&pol, &a, a.ip, ip(10, 77, 0, 2)), Ok(()));
     }
 }
