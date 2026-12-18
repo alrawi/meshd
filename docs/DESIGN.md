@@ -147,6 +147,24 @@ First byte is the packet type.
   packet arrives. Responder caches HS2 per HS1 to answer duplicates and caps
   half-open handshakes at 256 for 10 s.
 - Rekey: the initiator starts a fresh handshake after 1 hour.
+- "5 tries" means five HS1 transmissions in total (the first plus four resends,
+  1 s apart); HS3 is resent every second, at most ten times, until the first
+  authenticated packet from the responder.
+- The responder sends a PING right after accepting HS3 (the lighthouse too).
+  The initiator treats its session as usable, and flushes its queue, only
+  once that first packet has arrived. A repeated HS3 for a session that has
+  not been heard from yet makes the responder send another PING.
+- Handshake packets are only accepted from the lighthouse or from the peer a
+  RELAY names: an HS3 relayed from address X must carry a certificate for X.
+- Sessions are capped per peer (8 on a node, 4 per node on the lighthouse);
+  the oldest go first. A non-current session with no traffic for 60 s is
+  dropped; a peer silent for 60 s loses all its sessions.
+- Enrollment packets (0x10-0x13) are answered by the lighthouse only. The
+  lighthouse limits them per source IP (burst 10, one per second) and overall
+  (burst 100, 20 per second); excess requests get no answer, and the node
+  simply asks again 3 s later. Handshake initiations are limited per source IP
+  too (burst 64, 32 per second). The enrollment disk work runs on its own
+  thread so a busy `ca.lock` cannot stall relaying.
 
 DATA plaintext, first byte is the message type:
 
@@ -158,6 +176,22 @@ DATA plaintext, first byte is the message type:
 13 CRL       | revocation list
 ```
 
+- The lighthouse answers REGISTER with one PEER per other node seen in the
+  last 60 s, the CRL if there is one, and always a final PONG, so a node with
+  no peers and no CRL still hears from it (that is what the node's 35 s
+  silence timer listens for). It also pushes a node's PEER to the others when
+  the node first registers or its endpoints change, and pushes the CRL to
+  everyone when the file changes, so neither waits for the next REGISTER.
+- The `ip` in a RELAY *from* the lighthouse is taken from the sender's
+  authenticated session, never from anything the sender wrote. Inner packets
+  over 1500 bytes, relays to a node that is not online, and relays to oneself
+  are dropped. A RELAY is only honoured inside the node's lighthouse session
+  and only once: what it carries is processed like a UDP packet, with the
+  sender's mesh IP as the path.
+- REGISTER endpoints with port 0 or an unspecified, multicast or broadcast
+  address are ignored. The lighthouse reports the observed address first, then
+  the self-reported ones, at most 32 in total.
+
 ## Paths
 
 - The lighthouse records each node's observed address and its self-reported
@@ -168,7 +202,20 @@ DATA plaintext, first byte is the message type:
   candidates if it has none. A PING is answered by PONG over the path it came on.
   A peer is "direct" for 15 s after a PONG arrives directly from it (proves both
   directions). Otherwise traffic goes inside RELAY through the lighthouse.
-- `relay_only = true` in the config disables direct paths.
+- `relay_only = true` in the config disables direct paths: nothing is sent
+  to a peer's endpoints, and HS1/HS2/HS3 or DATA arriving directly from a peer
+  are ignored.
+- When a peer is not direct, each 5 s round also sends a PING through the
+  relay (sealed separately from the direct ones, so the receiver does not
+  discard one as a replay of the other). Without it a peer reachable only
+  through the lighthouse would fall silent for 60 s and be dropped.
+- A peer's endpoint candidates are the PEER endpoints plus up to four
+  addresses authenticated direct packets arrived from.
+- A peer the lighthouse stops listing keeps its entry (and sessions) until it
+  has had no session for 5 minutes.
+- Packets for a peer with no usable session are queued (16 per peer, extra
+  ones dropped) while a handshake runs; if the handshake fails the queue is
+  discarded. Packets for a mesh address with no known peer are dropped.
 
 ## Routing
 
@@ -178,6 +225,19 @@ DATA plaintext, first byte is the message type:
   (if accepted), or anything if P is my chosen exit node. Destination must be my
   mesh IP, or, when I forward, inside my certified routes or anything outside
   the mesh network if my certificate allows exit.
+- Only well-formed IPv4 packets pass in either direction: version 4, header
+  complete, total length within the buffer, at most 1400 bytes. Multicast,
+  broadcast and unspecified destinations are never routed or forwarded.
+- Equal-length routes advertised by several peers go to the lowest peer IP.
+  A route that overlaps the mesh network itself is skipped like one that
+  overlaps a local subnet.
+- A chosen exit node must carry the exit flag; if it does not (or is not
+  known) there is no exit node and traffic is dropped, not sent in the clear.
+- Tightening of "anything if P is my chosen exit node": the exit node may use
+  any source address *outside the mesh network*. It may not claim another
+  mesh peer's address.
+- `forward = true` cannot grant more than the certificate does: with no routes
+  and no exit flag the destination rules still allow only our own address.
 - Forwarding nodes enable IP forwarding and masquerade mesh traffic leaving any
   other interface: `nft` (fallback `iptables`) on Linux, a `pf` anchor
   (`com.apple/meshd`) on macOS. Forwarding is on when the certificate grants it,
@@ -193,7 +253,14 @@ DATA plaintext, first byte is the message type:
 - Linux: `/dev/net/tun`, `IFF_TUN | IFF_NO_PI`, interface `mesh0`.
 - macOS: `utun` control socket; 4-byte address-family header added and stripped.
 - MTU 1300. Configuration by shelling out to the OS tools.
-- A `Device` trait hides the TUN so tests can use an in-memory device.
+- A `Device` trait hides the TUN so tests can use an in-memory device. Besides
+  `recv`/`send`/`name` it has `close()`, which the engine calls on shutdown to
+  unblock a reader parked in `recv` (a device whose `recv` times out may leave
+  it empty).
+- The engine reports changes through `Hooks`, called on their own thread in
+  order: the set of accepted subnet routes, the exit node, and the set of
+  underlay addresses (the lighthouse and every peer candidate) for which exit
+  routing needs host routes. The platform layer installs OS state from these.
 
 ## Commands and files
 
@@ -207,8 +274,25 @@ meshd join | up | status                                                 (nodes)
   `revoked/`, `expired/`, `crl`, `crl.version`, `ca.lock`. Loading `ca.key` or
   `lighthouse.key` fails if the file has any group or other permission bit set.
 - Node dir (default `/etc/meshd`): `node.key` (0600), `node.cert`, `config.toml`, `crl`.
-- `meshd status` prints a status file the daemon rewrites every few seconds:
-  each peer, direct or relayed, last seen, routes in use.
+  `node.key` is the base64 X25519 private key on one line, like the lighthouse
+  keys; loading it fails if group or others have any access. `join` creates
+  the directory with mode 0700 and the key first, with `write_new`, so an
+  existing key is reused (re-join and renewal keep the key) and never
+  overwritten.
+- `config.toml`: `lighthouse` (`host:port`, resolved again on every handshake
+  attempt), `ca_pubkey` (base64), `listen_port` (default 0, ephemeral),
+  `relay_only` (false), `accept_routes` (true), `exit_node` (none), `forward`
+  (unset: on iff the certificate grants routes or exit), `runtime_dir`
+  (`/var/run/meshd`). Unknown keys are an error. A re-join replaces
+  `lighthouse` and `ca_pubkey` and keeps everything else.
+- `meshd status` prints the status file `<runtime_dir>/status`, which the
+  daemon rewrites atomically every 5 s: own name and address, lighthouse
+  state, the exit node, and per peer its name, address, `direct`, `relayed`
+  or `idle`, endpoint, time since last heard and the routes in use, then
+  packet counters. It warns if the file is more than 30 s old.
+- `meshd lighthouse run [--dir D] [--listen 0.0.0.0:51820]` runs the daemon;
+  it reads `ca.pub`, `lighthouse.key`, `lighthouse.cert` and `crl` and writes
+  `pending/`, never `ca.key`.
 - Ships `packaging/meshd.service`, `packaging/meshd-lighthouse.service` and
   `packaging/com.meshd.plist`.
 
@@ -240,3 +324,15 @@ meshd join | up | status                                                 (nodes)
   (for example `ca.key` root:root 0600 with `lighthouse.key`, `pending/` and the
   lock under a `meshd` group, or a separate directory for the CA) is deferred to
   the daemon change, where it can be settled together with the service units.
+- **Reflection and CPU cost of unauthenticated handshakes.** An HS1 is about
+  40 bytes and the HS2 answer about 280, so a spoofed source can use a node or
+  the lighthouse to reflect traffic at a victim at roughly 7:1, and every HS1
+  costs two Diffie-Hellman operations. Half-open state is capped (256) and the
+  lighthouse limits HS1 per source IP, but nodes do not, and spoofed sources
+  defeat the per-IP limit. A stateless cookie exchange would fix both; it
+  needs a wire change.
+- **Certificate expiry and lighthouse restarts.** A certificate is checked when
+  a session is established (and again at each rekey), not while it runs, so a
+  session outlives its certificate by up to an hour. A restarted lighthouse
+  has no sessions; nodes notice only after 35 s of silence and then
+  re-handshake. An "unknown session" reply would shorten that.
