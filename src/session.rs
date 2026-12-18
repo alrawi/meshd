@@ -1,16 +1,24 @@
 //! Noise XX handshake wrappers and the post-handshake transport session.
 //!
 //! A [`Session`] can only be produced by finishing a handshake in which the
-//! peer's certificate payload decoded and its public key equalled the Noise
-//! remote static key. Verifying the certificate against the CA (and any
-//! expectations about *who* the peer is) is done by the caller through the
-//! `verify` closure, which runs before our final handshake message is sent
-//! (initiator) or before a session is returned (responder).
+//! peer's certificate payload decoded, its public key equalled the Noise
+//! remote static key, and the certificate verified against the caller's
+//! [`TrustAnchor`] (CA signature, validity window, revocation list). That
+//! verification happens inside this module, in that order; the caller's
+//! `expect` closure only adds "is this the peer I wanted" checks (lighthouse
+//! kind, expected mesh IP, ...) and runs last, so it cannot be used to skip
+//! CA verification.
+//!
+//! Handshake steps that read a message take `self` by value. If a step fails
+//! the handshake object is gone: a half-advanced Noise state can never be
+//! reused, and the caller must start over with a fresh `Initiator` or
+//! `Responder`. (Resend the cached msg1 instead of calling `write_msg1`
+//! again.)
 
 use snow::params::NoiseParams;
 use snow::{Builder, HandshakeState, StatelessTransportState};
 
-use crate::cert::Cert;
+use crate::cert::{Cert, Crl};
 use crate::error::{Error, Result};
 use crate::wire::AEAD_TAG_LEN;
 
@@ -53,8 +61,30 @@ pub fn generate_static_keypair() -> Result<StaticKeypair> {
     })
 }
 
-/// The authenticated-by-binding peer: its certificate (not yet checked
-/// against the CA by this module) and the Noise static key it proved.
+/// What a peer's certificate must satisfy to be accepted.
+#[derive(Clone, Copy, Debug)]
+pub struct TrustAnchor<'a> {
+    /// The mesh CA's public key.
+    pub ca_pub: &'a [u8; 32],
+    /// The newest revocation list the caller holds, if any. Its signature is
+    /// checked against `ca_pub` on every handshake.
+    pub crl: Option<&'a Crl>,
+    /// Current time (Unix seconds) used for the validity window.
+    pub now: u64,
+}
+
+impl TrustAnchor<'_> {
+    /// Full certificate verification for a bound peer.
+    fn verify(&self, cert: &Cert) -> Result<()> {
+        if let Some(crl) = self.crl {
+            crl.verify(self.ca_pub)?;
+        }
+        cert.verify(self.ca_pub, self.now, self.crl)
+    }
+}
+
+/// A CA-verified peer: its certificate, which verified against the
+/// [`TrustAnchor`], and the Noise static key the certificate is bound to.
 #[derive(Clone, Debug)]
 pub struct PeerIdentity {
     pub cert: Cert,
@@ -113,11 +143,24 @@ fn into_session(hs: HandshakeState) -> Result<Session> {
     Ok(Session::new(st))
 }
 
-/// Initiator side: `write_msg1`, `read_msg2`, `write_msg3`.
+/// Verify a decoded-and-bound peer, then run the caller's own check.
+fn accept_peer(
+    hs: &HandshakeState,
+    payload: &[u8],
+    anchor: &TrustAnchor<'_>,
+    expect: impl FnOnce(&PeerIdentity) -> Result<()>,
+) -> Result<PeerIdentity> {
+    let peer = bind_peer(hs, payload)?;
+    anchor.verify(&peer.cert)?;
+    expect(&peer)?;
+    Ok(peer)
+}
+
+/// Initiator side: `write_msg1`, `read_msg2`, then `write_msg3` on the
+/// returned [`AcceptedInitiator`].
 pub struct Initiator {
     hs: HandshakeState,
     cert: Vec<u8>,
-    peer: Option<PeerIdentity>,
 }
 
 impl Initiator {
@@ -126,7 +169,6 @@ impl Initiator {
         Ok(Initiator {
             hs: new_state(private, true)?,
             cert,
-            peer: None,
         })
     }
 
@@ -134,30 +176,43 @@ impl Initiator {
         write(&mut self.hs, &[])
     }
 
-    /// Consume msg2. Fails unless the responder's certificate decodes and is
-    /// bound to its static key; then `verify` decides whether to trust it.
+    /// Consume msg2. Succeeds only if the responder's certificate decodes,
+    /// is bound to its static key, verifies against `anchor`, and passes
+    /// `expect`. Takes `self`: on any failure the handshake is dropped and
+    /// must be restarted from scratch.
     pub fn read_msg2(
-        &mut self,
+        mut self,
         msg: &[u8],
-        verify: impl FnOnce(&PeerIdentity) -> Result<()>,
-    ) -> Result<&PeerIdentity> {
-        self.peer = None;
+        anchor: &TrustAnchor<'_>,
+        expect: impl FnOnce(&PeerIdentity) -> Result<()>,
+    ) -> Result<AcceptedInitiator> {
         let payload = read(&mut self.hs, msg)?;
-        let peer = bind_peer(&self.hs, &payload)?;
-        verify(&peer)?;
-        Ok(self.peer.insert(peer))
+        let peer = accept_peer(&self.hs, &payload, anchor, expect)?;
+        Ok(AcceptedInitiator {
+            hs: self.hs,
+            cert: self.cert,
+            peer,
+        })
+    }
+}
+
+/// An initiator that has accepted the responder; the only way to msg3.
+pub struct AcceptedInitiator {
+    hs: HandshakeState,
+    cert: Vec<u8>,
+    peer: PeerIdentity,
+}
+
+impl AcceptedInitiator {
+    pub fn peer(&self) -> &PeerIdentity {
+        &self.peer
     }
 
-    /// Produce msg3 and the session. Only possible after a successful
-    /// `read_msg2`.
+    /// Produce msg3 and the session.
     pub fn write_msg3(mut self) -> Result<(Vec<u8>, Session, PeerIdentity)> {
-        let peer = self
-            .peer
-            .take()
-            .ok_or_else(|| Error::state("msg2 not accepted yet"))?;
         let msg3 = write(&mut self.hs, &self.cert)?;
         let session = into_session(self.hs)?;
-        Ok((msg3, session, peer))
+        Ok((msg3, session, self.peer))
     }
 }
 
@@ -190,15 +245,16 @@ impl Responder {
     }
 
     /// Consume msg3; yields a session only if the initiator's certificate is
-    /// bound to its static key and accepted by `verify`.
+    /// bound to its static key, verifies against `anchor`, and passes
+    /// `expect`.
     pub fn read_msg3(
         mut self,
         msg: &[u8],
-        verify: impl FnOnce(&PeerIdentity) -> Result<()>,
+        anchor: &TrustAnchor<'_>,
+        expect: impl FnOnce(&PeerIdentity) -> Result<()>,
     ) -> Result<(Session, PeerIdentity)> {
         let payload = read(&mut self.hs, msg)?;
-        let peer = bind_peer(&self.hs, &payload)?;
-        verify(&peer)?;
+        let peer = accept_peer(&self.hs, &payload, anchor, expect)?;
         let session = into_session(self.hs)?;
         Ok((session, peer))
     }
@@ -347,24 +403,43 @@ mod tests {
         Party { kp, cert }
     }
 
+    const NOW: u64 = 100;
+
+    fn anchor<'a>(ca_pub: &'a [u8; 32], crl: Option<&'a Crl>) -> TrustAnchor<'a> {
+        TrustAnchor {
+            ca_pub,
+            crl,
+            now: NOW,
+        }
+    }
+
+    fn ok(_: &PeerIdentity) -> Result<()> {
+        Ok(())
+    }
+
+    /// Run msgs 1-2 between `i` and a responder presenting `r`'s cert.
+    fn run_to_msg2(i: &mut Initiator, r: &mut Responder) -> Vec<u8> {
+        let m1 = i.write_msg1().unwrap();
+        r.read_msg1(&m1).unwrap();
+        r.write_msg2().unwrap()
+    }
+
     fn pair() -> (Session, Session, SigningKey) {
         let ca = SigningKey::generate(&mut OsRng);
         let capub = ca.verifying_key().to_bytes();
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
-        let ok = |p: &PeerIdentity| p.cert.verify(&capub, 100, None);
+        let tr = anchor(&capub, None);
 
         let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
         let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
-        let m1 = i.write_msg1().unwrap();
-        r.read_msg1(&m1).unwrap();
-        let m2 = r.write_msg2().unwrap();
-        let peer_b = i.read_msg2(&m2, ok).unwrap().clone();
-        assert_eq!(peer_b.cert.name, "beta");
-        assert_eq!(peer_b.static_key, b.kp.public);
-        let (m3, si, peer_b2) = i.write_msg3().unwrap();
+        let m2 = run_to_msg2(&mut i, &mut r);
+        let acc = i.read_msg2(&m2, &tr, ok).unwrap();
+        assert_eq!(acc.peer().cert.name, "beta");
+        assert_eq!(acc.peer().static_key, b.kp.public);
+        let (m3, si, peer_b2) = acc.write_msg3().unwrap();
         assert_eq!(peer_b2.cert_bytes, b.cert.encode().unwrap());
-        let (sr, peer_a) = r.read_msg3(&m3, ok).unwrap();
+        let (sr, peer_a) = r.read_msg3(&m3, &tr, ok).unwrap();
         assert_eq!(peer_a.cert.name, "alpha");
         assert_eq!(peer_a.static_key, a.kp.public);
         (si, sr, ca)
@@ -436,73 +511,178 @@ mod tests {
     #[test]
     fn pubkey_mismatch_rejected_by_initiator() {
         let ca = SigningKey::generate(&mut OsRng);
+        let capub = ca.verifying_key().to_bytes();
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
         let other = party(&ca, "gamma", 4);
         // responder presents gamma's cert while using beta's static key
         let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
         let mut r = Responder::new(&b.kp.private, other.cert.encode().unwrap()).unwrap();
-        let m1 = i.write_msg1().unwrap();
-        r.read_msg1(&m1).unwrap();
-        let m2 = r.write_msg2().unwrap();
+        let m2 = run_to_msg2(&mut i, &mut r);
         let mut called = false;
-        let res = i.read_msg2(&m2, |_| {
+        let res = i.read_msg2(&m2, &anchor(&capub, None), |_| {
             called = true;
             Ok(())
         });
         assert!(matches!(res, Err(Error::KeyMismatch)));
-        assert!(!called, "verify must not run for an unbound cert");
-        assert!(i.write_msg3().is_err());
+        assert!(!called, "expect must not run for an unbound cert");
     }
 
     #[test]
     fn pubkey_mismatch_rejected_by_responder() {
         let ca = SigningKey::generate(&mut OsRng);
+        let capub = ca.verifying_key().to_bytes();
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
         let other = party(&ca, "gamma", 4);
+        let tr = anchor(&capub, None);
         let mut i = Initiator::new(&a.kp.private, other.cert.encode().unwrap()).unwrap();
         let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
-        let m1 = i.write_msg1().unwrap();
-        r.read_msg1(&m1).unwrap();
-        let m2 = r.write_msg2().unwrap();
-        i.read_msg2(&m2, |_| Ok(())).unwrap();
-        let (m3, _, _) = i.write_msg3().unwrap();
-        assert!(matches!(
-            r.read_msg3(&m3, |_| Ok(())),
-            Err(Error::KeyMismatch)
-        ));
+        let m2 = run_to_msg2(&mut i, &mut r);
+        let (m3, _, _) = i.read_msg2(&m2, &tr, ok).unwrap().write_msg3().unwrap();
+        assert!(matches!(r.read_msg3(&m3, &tr, ok), Err(Error::KeyMismatch)));
     }
 
     #[test]
     fn garbage_cert_payload_rejected() {
         let ca = SigningKey::generate(&mut OsRng);
+        let capub = ca.verifying_key().to_bytes();
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
         let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
         let mut r = Responder::new(&b.kp.private, vec![1, 2, 3]).unwrap();
-        let m1 = i.write_msg1().unwrap();
-        r.read_msg1(&m1).unwrap();
-        let m2 = r.write_msg2().unwrap();
-        assert!(i.read_msg2(&m2, |_| Ok(())).is_err());
+        let m2 = run_to_msg2(&mut i, &mut r);
+        assert!(i.read_msg2(&m2, &anchor(&capub, None), ok).is_err());
+    }
+
+    /// Run two full handshakes between A (initiator) and B (responder).
+    /// Returns `(A's verdict on B's cert, B's verdict on A's cert)`, both
+    /// judged under `tr`.
+    fn handshake_with(
+        a_cert: &Cert,
+        a_kp: &StaticKeypair,
+        b_cert: &Cert,
+        b_kp: &StaticKeypair,
+        tr: &TrustAnchor<'_>,
+    ) -> (Result<()>, Result<()>) {
+        // initiator checks responder
+        let mut i = Initiator::new(&a_kp.private, a_cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b_kp.private, b_cert.encode().unwrap()).unwrap();
+        let m2 = run_to_msg2(&mut i, &mut r);
+        let init_side = i.read_msg2(&m2, tr, ok).map(|_| ());
+        // responder checks initiator (fresh handshake so the initiator proceeds)
+        let tr_permissive = TrustAnchor {
+            ca_pub: tr.ca_pub,
+            crl: None,
+            now: 0,
+        };
+        let mut i = Initiator::new(&a_kp.private, a_cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b_kp.private, b_cert.encode().unwrap()).unwrap();
+        let m2 = run_to_msg2(&mut i, &mut r);
+        let resp_side = match i.read_msg2(&m2, &tr_permissive, ok) {
+            Ok(acc) => {
+                let (m3, _, _) = acc.write_msg3().unwrap();
+                r.read_msg3(&m3, tr, ok).map(|_| ())
+            }
+            Err(e) => Err(e),
+        };
+        (init_side, resp_side)
     }
 
     #[test]
-    fn verify_closure_can_reject() {
+    fn ca_verification_cannot_be_skipped() {
+        // A "peer" with a perfectly bound cert that a different (attacker)
+        // CA signed. An always-OK `expect` closure must not let it through.
+        let ca = SigningKey::generate(&mut OsRng);
+        let capub = ca.verifying_key().to_bytes();
+        let evil = SigningKey::generate(&mut OsRng);
+        let good = party(&ca, "alpha", 2);
+        let forged = party(&evil, "beta", 3);
+        let tr = anchor(&capub, None);
+        // forged responder, honest initiator
+        let (verdict_on_responder, _) =
+            handshake_with(&good.cert, &good.kp, &forged.cert, &forged.kp, &tr);
+        assert!(matches!(verdict_on_responder, Err(Error::BadSignature)));
+        // forged initiator, honest responder
+        let (_, forged_initiator) =
+            handshake_with(&forged.cert, &forged.kp, &good.cert, &good.kp, &tr);
+        assert!(matches!(forged_initiator, Err(Error::BadSignature)));
+    }
+
+    #[test]
+    fn revoked_expired_and_not_yet_valid_peers_rejected() {
         let ca = SigningKey::generate(&mut OsRng);
         let capub = ca.verifying_key().to_bytes();
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
         let mut crl = Crl::new(1, vec![3]);
         crl.sign(&ca).unwrap();
+        let (r1, r2) = handshake_with(&a.cert, &a.kp, &b.cert, &b.kp, &anchor(&capub, Some(&crl)));
+        assert!(matches!(r1, Err(Error::Revoked)));
+        // alpha (serial 2) is not revoked, so the responder accepts it
+        assert!(r2.is_ok());
+        let mut crl2 = Crl::new(2, vec![2]);
+        crl2.sign(&ca).unwrap();
+        let (_, r2) = handshake_with(&a.cert, &a.kp, &b.cert, &b.kp, &anchor(&capub, Some(&crl2)));
+        assert!(matches!(r2, Err(Error::Revoked)));
+
+        let mut short = party(&ca, "gamma", 4);
+        short.cert.not_after = 50;
+        short.cert.sign(&ca).unwrap();
+        let (r1, _) = handshake_with(
+            &a.cert,
+            &a.kp,
+            &short.cert,
+            &short.kp,
+            &anchor(&capub, None),
+        );
+        assert!(matches!(r1, Err(Error::Expired)));
+        let mut future = party(&ca, "delta", 5);
+        future.cert.not_before = 500;
+        future.cert.sign(&ca).unwrap();
+        let (r1, _) = handshake_with(
+            &a.cert,
+            &a.kp,
+            &future.cert,
+            &future.kp,
+            &anchor(&capub, None),
+        );
+        assert!(matches!(r1, Err(Error::NotYetValid)));
+    }
+
+    #[test]
+    fn crl_with_bad_signature_is_rejected() {
+        let ca = SigningKey::generate(&mut OsRng);
+        let capub = ca.verifying_key().to_bytes();
+        let evil = SigningKey::generate(&mut OsRng);
+        let a = party(&ca, "alpha", 2);
+        let b = party(&ca, "beta", 3);
+        let mut forged = Crl::new(9, vec![]);
+        forged.sign(&evil).unwrap();
         let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
         let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
-        let m1 = i.write_msg1().unwrap();
-        r.read_msg1(&m1).unwrap();
-        let m2 = r.write_msg2().unwrap();
-        let res = i.read_msg2(&m2, |p| p.cert.verify(&capub, 100, Some(&crl)));
-        assert!(matches!(res, Err(Error::Revoked)));
-        assert!(i.write_msg3().is_err());
+        let m2 = run_to_msg2(&mut i, &mut r);
+        let res = i.read_msg2(&m2, &anchor(&capub, Some(&forged)), ok);
+        assert!(matches!(res, Err(Error::BadSignature)));
+    }
+
+    #[test]
+    fn expect_closure_can_still_reject() {
+        let ca = SigningKey::generate(&mut OsRng);
+        let capub = ca.verifying_key().to_bytes();
+        let a = party(&ca, "alpha", 2);
+        let b = party(&ca, "beta", 3);
+        let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
+        let m2 = run_to_msg2(&mut i, &mut r);
+        let res = i.read_msg2(&m2, &anchor(&capub, None), |p| {
+            if p.cert.kind == Kind::Lighthouse {
+                Ok(())
+            } else {
+                Err(Error::invalid("expected the lighthouse"))
+            }
+        });
+        assert!(matches!(res, Err(Error::Invalid(_))));
     }
 
     #[test]
@@ -510,6 +690,7 @@ mod tests {
         let ca = SigningKey::generate(&mut OsRng);
         let a = party(&ca, "alpha", 2);
         let b = party(&ca, "beta", 3);
+        let capub = ca.verifying_key().to_bytes();
         let mut i = Initiator::new(&a.kp.private, a.cert.encode().unwrap()).unwrap();
         let mut r = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         let m1 = i.write_msg1().unwrap();
@@ -517,7 +698,7 @@ mod tests {
         let mut m2 = r.write_msg2().unwrap();
         let last = m2.len() - 1;
         m2[last] ^= 1;
-        assert!(i.read_msg2(&m2, |_| Ok(())).is_err());
+        assert!(i.read_msg2(&m2, &anchor(&capub, None), ok).is_err());
         // truncated msg1
         let mut r2 = Responder::new(&b.kp.private, b.cert.encode().unwrap()).unwrap();
         assert!(r2.read_msg1(&m1[..10]).is_err());
