@@ -6,6 +6,8 @@ mod common;
 use std::fs;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -327,4 +329,50 @@ fn lighthouse_answers_enrollment_without_the_ca_key() {
         }
     );
     let _: SocketAddr = lh.local_addr();
+}
+
+/// A forged "name taken" (from anyone able to spoof the lighthouse's address)
+/// must not end a join on its own; a real lighthouse repeats it every poll.
+#[test]
+fn name_taken_must_repeat_on_three_polls_in_a_row() {
+    let tmp = TempDir::new();
+    let ca_pub = [7u8; 32];
+    let fake = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = fake.local_addr().unwrap().port();
+    fake.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // one answer per request: a lone Taken, Taken split by Pending, then three
+    // in a row
+    let script = [
+        Packet::EnrollTaken,
+        Packet::EnrollPending,
+        Packet::EnrollTaken,
+        Packet::EnrollTaken,
+        Packet::EnrollPending,
+        Packet::EnrollTaken,
+        Packet::EnrollTaken,
+        Packet::EnrollTaken,
+    ];
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen2 = seen.clone();
+    thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while let Ok((_, from)) = fake.recv_from(&mut buf) {
+            let n = seen2.fetch_add(1, Ordering::SeqCst);
+            let reply = script.get(n).cloned().unwrap_or(Packet::EnrollTaken);
+            fake.send_to(&reply.encode().unwrap(), from).unwrap();
+        }
+    });
+    let mut o = JoinOpts::new(
+        &ca::make_join_string(&format!("127.0.0.1:{port}"), &ca_pub),
+        "spoofed",
+        tmp.join("node"),
+    );
+    o.poll_interval = Duration::from_millis(100);
+    o.timeout = Duration::from_secs(20);
+    let (res, _) = spawn_join(o).join().unwrap();
+    let err = res.expect_err("three Taken in a row end the join");
+    assert!(err.to_string().contains("taken"), "{err}");
+    // it gave up exactly at the third Taken of the final run, not before
+    assert_eq!(seen.load(Ordering::SeqCst), 8);
 }

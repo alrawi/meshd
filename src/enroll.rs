@@ -87,6 +87,9 @@ fn check_issued(bytes: &[u8], ca_pub: &[u8; 32], pubkey: &[u8; 32], name: &str) 
     Ok(cert)
 }
 
+/// Polls in a row that must answer "name taken" before `join` gives up.
+const TAKEN_POLLS: u32 = 3;
+
 /// Enroll this machine.
 ///
 /// The static key is created first (an existing `node.key` is reused, so a
@@ -126,6 +129,10 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
 
     let deadline = Instant::now() + opts.timeout;
     let mut announced_pending = false;
+    // An unauthenticated "name taken" must not end the join on one packet:
+    // whoever can spoof the lighthouse's address could. It takes this many
+    // polls in a row (a real lighthouse repeats it every poll).
+    let mut taken_streak = 0u32;
     let mut buf = vec![0u8; 2048];
     while Instant::now() < deadline {
         match sock.send(&request) {
@@ -140,6 +147,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
             Err(e) => return Err(e.into()),
         }
         let round_end = (Instant::now() + opts.poll_interval).min(deadline);
+        let (mut taken_this_poll, mut pending_this_poll) = (false, false);
         loop {
             let now = Instant::now();
             if now >= round_end {
@@ -163,18 +171,13 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
             };
             match Packet::decode(&buf[..n]) {
                 Ok(Packet::EnrollPending) => {
+                    pending_this_poll = true;
                     if !announced_pending {
                         announced_pending = true;
                         progress(JoinEvent::Pending);
                     }
                 }
-                Ok(Packet::EnrollTaken) => {
-                    return Err(Error::state(format!(
-                        "the name {:?} is already taken by another machine; choose a different \
-                         --name, or have the operator `meshd deny` the old request",
-                        opts.name
-                    )));
-                }
+                Ok(Packet::EnrollTaken) => taken_this_poll = true,
                 Ok(Packet::EnrollIssued { cert }) => {
                     let cert = check_issued(&cert, &info.ca_pub, &public, &opts.name)?;
                     save(opts, &info.endpoint, &info.ca_pub, &cert)?;
@@ -182,6 +185,18 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                 }
                 _ => {}
             }
+        }
+        if taken_this_poll && !pending_this_poll {
+            taken_streak += 1;
+            if taken_streak >= TAKEN_POLLS {
+                return Err(Error::state(format!(
+                    "the name {:?} is already taken by another machine; choose a different \
+                     --name, or have the operator `meshd deny` the old request",
+                    opts.name
+                )));
+            }
+        } else {
+            taken_streak = 0;
         }
     }
     Err(Error::state(format!(

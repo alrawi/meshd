@@ -162,8 +162,12 @@ First byte is the packet type.
   The initiator treats its session as usable, and flushes its queue, only
   once that first packet has arrived. A repeated HS3 for a session that has
   not been heard from yet makes the responder send another PING.
-- Handshake packets are only accepted from the lighthouse or from the peer a
-  RELAY names: an HS3 relayed from address X must carry a certificate for X.
+- Handshake packets may arrive directly from any address (a peer reaches us
+  over UDP without the lighthouse) or relayed. A relayed packet is attributed
+  to the mesh IP the lighthouse names, taken from the sender's authenticated
+  session, and an HS3 relayed from X (or answering an HS1 relayed from X) must
+  carry a certificate for X. A direct HS2 is accepted only from an address the
+  HS1 went to; HS2 from the lighthouse only directly.
 - Sessions are capped per peer (8 on a node, 4 per node on the lighthouse);
   the oldest go first. A non-current session with no traffic for 60 s is
   dropped; a peer silent for 60 s loses all its sessions.

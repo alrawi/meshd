@@ -64,20 +64,26 @@ impl IpLimiter {
 
     pub fn allow(&mut self, ip: Ipv4Addr, now: Instant) -> bool {
         if !self.buckets.contains_key(&ip) && self.buckets.len() >= self.max_entries {
-            if let Some(oldest) = self
-                .buckets
-                .iter()
-                .min_by_key(|(_, b)| b.last)
-                .map(|(k, _)| *k)
-            {
-                self.buckets.remove(&oldest);
-            }
+            self.evict_oldest_eighth();
         }
         let limit = self.limit;
         self.buckets
             .entry(ip)
             .or_insert_with(|| TokenBucket::new(limit, now))
             .allow(limit, now)
+    }
+
+    /// Make room by dropping the least recently used eighth of the table in
+    /// one pass, so a flood of new (spoofed) sources pays an O(n) scan once
+    /// per n/8 packets rather than on every packet.
+    fn evict_oldest_eighth(&mut self) {
+        let k = (self.buckets.len() / 8).max(1);
+        let mut by_age: Vec<(Instant, Ipv4Addr)> =
+            self.buckets.iter().map(|(ip, b)| (b.last, *ip)).collect();
+        by_age.select_nth_unstable(k - 1);
+        for (_, ip) in &by_age[..k] {
+            self.buckets.remove(ip);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -136,5 +142,32 @@ mod tests {
             );
         }
         assert!(l.len() <= 4);
+    }
+
+    #[test]
+    fn a_full_table_makes_room_in_batches_and_keeps_the_newest() {
+        let t0 = Instant::now();
+        let mut l = IpLimiter::new(L, 64);
+        let ip = |i: u32| Ipv4Addr::from(0x0a00_0000 + i);
+        for i in 0..64u32 {
+            l.allow(ip(i), t0 + Duration::from_millis(u64::from(i)));
+        }
+        assert_eq!(l.len(), 64);
+        // one more source: the 8 least recently used go at once
+        l.allow(ip(64), t0 + Duration::from_millis(64));
+        assert_eq!(l.len(), 64 - 8 + 1);
+        // those were the oldest; a recently used source kept its bucket
+        // (still limited), an evicted one starts fresh
+        for _ in 0..2 {
+            assert!(l.allow(ip(63), t0 + Duration::from_millis(65)));
+        }
+        assert!(!l.allow(ip(63), t0 + Duration::from_millis(65)));
+        assert!(l.allow(ip(0), t0 + Duration::from_millis(66)));
+        // the following new sources do not scan again until the room is used
+        let len = l.len();
+        for i in 100..103u32 {
+            l.allow(ip(i), t0 + Duration::from_millis(70));
+        }
+        assert!(l.len() <= 64 && l.len() >= len);
     }
 }

@@ -91,7 +91,7 @@ enum Command {
         join_string: String,
         #[arg(long)]
         name: String,
-        /// Seconds between requests (testing)
+        /// Milliseconds between requests (testing)
         #[arg(long, hide = true, default_value_t = 3_000)]
         poll_ms: u64,
         /// Give up after this many seconds
@@ -298,7 +298,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             files.config.validate()?;
             Err(Error::state(format!(
-                "cannot bring the interface up: the TUN device layer arrives in the next                  release (configuration for {} at {} loaded fine)",
+                "cannot bring the interface up: the TUN device layer arrives in the next \
+                 release (configuration for {} at {} loaded fine)",
                 files.cert.name, files.cert.ip
             )))
         }
