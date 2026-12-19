@@ -1197,7 +1197,7 @@ mod tests {
                 }
                 "-C" => {
                     let line = key(&a);
-                    if g.iter().any(|l| *l == line) {
+                    if g.contains(&line) {
                         Some(Ok(Output::success("")))
                     } else {
                         Some(Ok(Output::failure(

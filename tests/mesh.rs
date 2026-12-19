@@ -1214,7 +1214,7 @@ fn a_node_with_a_known_lighthouse_address_connects_without_the_resolver() {
         },
     );
     wait_until("a to connect to the lighthouse", WAIT, || {
-        a.status().lighthouse == LighthouseState::Connected
+        a.status().lighthouse == LighthouseState::Up
     });
     assert!(
         asked.load(Ordering::SeqCst) >= 1,
@@ -1241,7 +1241,7 @@ fn a_hanging_resolver_does_not_keep_a_node_with_a_known_address_from_connecting(
     );
     let t0 = Instant::now();
     wait_until("a to connect while the lookup hangs", WAIT, || {
-        a.status().lighthouse == LighthouseState::Connected
+        a.status().lighthouse == LighthouseState::Up
     });
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
     let TestNode { handle, .. } = a;
@@ -1265,7 +1265,7 @@ fn the_resolved_lighthouse_address_is_remembered_in_the_node_directory() {
         },
     );
     wait_until("a to connect", WAIT, || {
-        a.status().lighthouse == LighthouseState::Connected
+        a.status().lighthouse == LighthouseState::Up
     });
     let path = meshd::config::last_lighthouse_path(&a.dir);
     wait_until("the address to be saved", WAIT, || path.exists());
