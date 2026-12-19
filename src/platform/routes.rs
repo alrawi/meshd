@@ -953,10 +953,16 @@ impl Inner {
             self.read_gateway();
         }
         let subnets = self.effective_subnets();
+        let strict = self.exit_cfg.strict && self.exit_cfg.configured.is_some();
+        // With `exit_strict` and no exit node, the default route into the tunnel
+        // is installed anyway, as a sink: the engine drops what it cannot
+        // route, so nothing leaks, and (unlike the blackhole below it, which is
+        // the fallback after a crash) it is a route the kernel's reverse-path
+        // check can find, so replies to meshd's own packets are not dropped.
         let want = Want {
             subnets,
-            exit: self.exit.is_some(),
-            blackhole: self.exit_cfg.strict && self.exit_cfg.configured.is_some(),
+            exit: self.exit.is_some() || strict,
+            blackhole: strict,
         };
         self.have = self.net.sync(&want);
         self.note_exit_transition();
@@ -967,7 +973,7 @@ impl Inner {
         let Some(name) = self.exit_cfg.configured.clone() else {
             return;
         };
-        let now = if self.have.exit {
+        let now = if self.have.exit && self.exit.is_some() {
             ExitState::Active
         } else {
             ExitState::Inactive
@@ -1012,7 +1018,7 @@ impl Inner {
     fn publish(&self, board: &StatusBoard) {
         let mut lines = Vec::new();
         if let Some(name) = &self.exit_cfg.configured {
-            lines.push(if self.have.exit {
+            lines.push(if self.have.exit && self.exit.is_some() {
                 format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
             } else if self.exit_cfg.strict && self.have.blackhole {
                 "exit: NOT ACTIVE (strict: IPv4 traffic that would use it is blocked)".to_owned()
@@ -1807,7 +1813,10 @@ mod tests {
         let (os, net, board) = os_routes(Some("c"), true);
         os.start();
         let w = net.wants.lock().unwrap().last().unwrap().clone();
-        assert!(w.blackhole && !w.exit);
+        assert!(
+            w.blackhole && w.exit,
+            "the sink route into the tunnel is in, with the blackhole behind it"
+        );
         assert_eq!(
             board.lines(),
             vec!["exit: NOT ACTIVE (strict: IPv4 traffic that would use it is blocked)"]

@@ -72,6 +72,8 @@ dump() {
   echo "----- routes"; netstat -rn -f inet 2>&1 | head -40
   echo "----- pf"; pfctl -s info 2>&1 | head -3; pfctl -a com.apple/meshd -s nat 2>&1
   echo "----- forwarding"; sysctl net.inet.ip.forwarding 2>&1
+  echo "----- route snapshot before"; echo "$BASE_ROUTES"
+  echo "----- route snapshot now"; route_snapshot
 }
 
 cleanup() {
@@ -174,13 +176,18 @@ stop_up() { # waits for a clean exit
   fi
   UP_PID=""
 }
-mesh_routes() { netstat -rn -f inet | grep -c '^10.77.0'; }
+# the routes that matter: the default route, anything through a utun, the mesh
+# and advertised networks and the exit halves (the rest of the table, ARP
+# entries and the like, changes by itself)
+route_snapshot() {
+  netstat -rn -f inet | awk '$1 == "default" || $1 ~ /^(0|128\.0|128)\/1$/ || $1 ~ /^10\.(77|99)\./ || $4 ~ /^utun/ { print $1, $2, $3, $4 }' | sort
+}
 
 echo "lighthouse bound to $LH_BIND (default interface: ${DEFAULT_IF:-none})"
 if [ "$LH_BIND" = 127.0.0.1 ]; then
   echo "WARNING: no primary interface address: the IP_BOUND_IF case below is not exercised"
 fi
-BASE_ROUTES=$(netstat -rn -f inet | sort)
+BASE_ROUTES=$(route_snapshot)
 
 start_up
 eventually "meshd up reports it is up" 20 grep -q " is up as " "$WORK/up.log"
@@ -219,7 +226,7 @@ echo "---- pf anchor com.apple/meshd"
 pfctl -a com.apple/meshd -s nat 2>&1
 pfctl -a com.apple/meshd -s rules 2>&1
 eventually "the pf anchor com.apple/meshd holds the NAT rule" 10 bash -c "pfctl -a com.apple/meshd -s nat 2>&1 | grep -q 'nat on .*10.77.0.0/24 to any -> ('"
-ok "the anchor passes mesh-sourced traffic statefully" bash -c "pfctl -a com.apple/meshd -s rules 2>&1 | grep -q 'pass in quick on $IF inet from 10.77.0.0/24 to any keep state'"
+ok "the anchor passes mesh-sourced traffic statefully" bash -c "pfctl -a com.apple/meshd -s rules 2>&1 | grep -Eq 'pass in quick on $IF inet from 10.77.0.0/24 to any .*keep state'"
 ok "the anchor blocks new connections into the mesh from other interfaces" bash -c "pfctl -a com.apple/meshd -s rules 2>&1 | grep -q 'block drop in quick on ! $IF inet from any to 10.77.0.0/24'"
 ok "the state file records what meshd changed" test -s "$WORK/run/state"
 
@@ -238,7 +245,7 @@ ok "the pf anchor is empty again (nat)" bash -c "[ -z \"\$(pfctl -a com.apple/me
 ok "the pf anchor is empty again (rules)" bash -c "[ -z \"\$(pfctl -a com.apple/meshd -s rules 2>/dev/null)\" ]"
 ok "net.inet.ip.forwarding is back to $PREV_FWD" test "$(sysctl -n net.inet.ip.forwarding)" = "$PREV_FWD"
 ok "pf is back to $PREV_PF" test "$(pf_status)" = "$PREV_PF"
-ok "the routing table is as it was" test "$(netstat -rn -f inet | sort)" = "$BASE_ROUTES"
+ok "the routing table is as it was" test "$(route_snapshot)" = "$BASE_ROUTES"
 ok "no state file is left" bash -c "[ ! -e '$WORK/run/state' ]"
 
 # ---- an exit node that never comes online -------------------------------------
@@ -255,7 +262,7 @@ ok "the daemon is still running" kill -0 "$UP_PID"
 ok "no exit route was installed" bash -c "! netstat -rn -f inet | awk '\$1 == \"0/1\" || \$1 == \"128.0/1\"' | grep -q ."
 ok "the default route is unchanged" test "$(route_iface 8.8.8.8)" = "$DEFAULT_IF"
 stop_up
-ok "the routing table is as it was after the exit-node run" test "$(netstat -rn -f inet | sort)" = "$BASE_ROUTES"
+ok "the routing table is as it was after the exit-node run" test "$(route_snapshot)" = "$BASE_ROUTES"
 
 # ---- kill -9 ------------------------------------------------------------------
 echo "---- kill -9, then a restart"
@@ -275,7 +282,7 @@ stop_up
 ok "after a clean stop forwarding is back to $PREV_FWD" test "$(sysctl -n net.inet.ip.forwarding)" = "$PREV_FWD"
 ok "after a clean stop pf is back to $PREV_PF" test "$(pf_status)" = "$PREV_PF"
 ok "after a clean stop the pf anchor is empty" bash -c "[ -z \"\$(pfctl -a com.apple/meshd -s nat 2>/dev/null)\$(pfctl -a com.apple/meshd -s rules 2>/dev/null)\" ]"
-ok "after a clean stop the routing table is as it was" test "$(netstat -rn -f inet | sort)" = "$BASE_ROUTES"
+ok "after a clean stop the routing table is as it was" test "$(route_snapshot)" = "$BASE_ROUTES"
 
 echo
 echo "$PASSES passed, $FAILS failed"

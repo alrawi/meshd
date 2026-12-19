@@ -141,6 +141,9 @@ for ns in inet nat1 nat2 a b c lan; do
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
   ip -n "$P-$ns" link set lo up
   nsx "$ns" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
+  # loose reverse-path filtering, as on Ubuntu (and the CI runner): a new
+  # namespace would otherwise have it off, which hides real problems
+  nsx "$ns" sh -c 'echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter'
 done
 
 link() { # ns1 if1 addr1 ns2 if2 addr2
@@ -563,6 +566,8 @@ sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
 start_node a --exit-node c
 eventually "a is connected again" 30 lh_up a
 eventually "the exit is active again" 60 status_has a '^exit: ACTIVE'
+
+[ "${STOP_AFTER:-}" = 3 ] && { echo "stopping after phase 3 (STOP_AFTER=3)"; exit 0; }   # for development
 
 # ---------------------------------------------------------------------------
 # phase 4: the iptables fallback when nft is not available
