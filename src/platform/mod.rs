@@ -7,6 +7,7 @@
 //! * [`routes`]: [`routes::OsRoutes`], the [`Hooks`](crate::node::Hooks)
 //!   implementation that installs subnet routes and the exit route;
 //! * [`nat`]: IP forwarding and masquerading (`nft`/`iptables`, `pf`);
+//! * [`loopback`]: macOS delivery of packets for our own mesh address;
 //! * [`cmd`], [`iface`]: running the OS tools, configuring the interface;
 //! * [`signals`], [`teardown`], [`up`]: `meshd up` and clean shutdown.
 //!
@@ -16,6 +17,7 @@
 pub mod cmd;
 pub mod iface;
 pub mod ifaddrs;
+pub mod loopback;
 pub mod nat;
 pub mod net;
 pub mod routes;

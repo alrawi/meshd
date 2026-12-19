@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 
 use crate::cert::Cert;
 use crate::config::{self, NodeFiles};
+use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::lighthouse::{self, LighthouseOpts};
 use crate::node::{Node, NodeOpts};
 use crate::platform::cmd::{Runner, SystemRunner};
 use crate::platform::iface::configure_interface;
 use crate::platform::ifaddrs::list_interfaces;
+use crate::platform::loopback::SelfLoop;
 use crate::platform::nat::{Forwarding, Os};
 use crate::platform::net::{local_nets, network_of, LocalNets};
 use crate::platform::routes::{LinuxNet, MacNet, OsRoutes, Route, RouteNet};
@@ -79,7 +81,7 @@ fn run_node(
     let NodeFiles { config, cert, key } = files;
     // Dropped last: closing the descriptor removes the Linux interface.
     let tun = Arc::new(TunDevice::open(&config.interface)?);
-    let ifname = crate::device::Device::name(&*tun);
+    let ifname = tun.name();
     // Cleanup steps registered below run in reverse order, on success, on a
     // startup error and on a panic alike.
     let mut td = Teardown::new();
@@ -114,7 +116,13 @@ fn run_node(
         forwarding = Some(fw);
     }
 
-    let mut opts = NodeOpts::new(dir.to_path_buf(), config, cert.clone(), key, tun.clone());
+    // macOS routes our own mesh address into the interface; Linux does not
+    let device: Arc<dyn Device> = if os == Os::MacOs {
+        Arc::new(SelfLoop::new(tun.clone(), cert.ip))
+    } else {
+        tun.clone()
+    };
+    let mut opts = NodeOpts::new(dir.to_path_buf(), config, cert.clone(), key, device);
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
     opts.local_subnets = local.subnets.clone();
