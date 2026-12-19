@@ -2,8 +2,12 @@
 //! UDP socket.
 //!
 //! The lighthouse reads `ca.pub`, `lighthouse.key`, `lighthouse.cert` and
-//! `crl`, and writes `pending/` through [`ca::write_pending`]. It never opens
-//! `ca.key`.
+//! `crl`, and writes `pending/` through [`ca::write_pending`]. It also reads
+//! `mesh.secret`, the key of the obfuscation layer. It never opens `ca.key`.
+//!
+//! Every datagram goes through [`crate::obfs`] on the way in and out: one that
+//! does not carry a valid tag is dropped before anything else sees it (no
+//! rate limiter, no half-open table, no parsing) and is only counted.
 //!
 //! Threads: one runs the socket loop (handshakes, sessions, REGISTER, RELAY,
 //! CRL reload); a second does the enrollment disk work so a slow disk or a
@@ -28,11 +32,15 @@ use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF_OPEN_PER_SOURCE};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
+use crate::obfs::{Drops, Obfs};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS, PKT_DATA};
 
-/// Largest inner packet the lighthouse will relay.
-pub const MAX_RELAY_INNER: usize = 1500;
+/// Largest inner packet the lighthouse will relay: a DATA packet carrying an
+/// IP packet of [`crate::routing::MAX_IP_PACKET`] bytes (13 header + 16 tag +
+/// 1 message type + 1370). Wrapped in RELAY and sealed again by the obfuscation
+/// layer it is exactly one maximum-size datagram.
+pub const MAX_RELAY_INNER: usize = 1400;
 /// Sessions kept per node (a node re-handshaking leaves older ones behind
 /// until they idle out).
 const MAX_SESSIONS_PER_NODE: usize = 4;
@@ -146,6 +154,9 @@ struct Counters {
     relay_limited: AtomicU64,
     crl_reloads: AtomicU64,
     nodes_online: AtomicUsize,
+    /// Gauges, refreshed every housekeeping tick.
+    half_open: AtomicUsize,
+    limiter_entries: AtomicUsize,
 }
 
 fn bump(c: &AtomicU64) {
@@ -182,11 +193,22 @@ pub struct Stats {
     pub crl_reloads: u64,
     /// Nodes with a live session.
     pub nodes_online: usize,
+    /// Datagrams dropped by the obfuscation layer for lack of a valid tag
+    /// (or for being malformed): port scans, garbage, other meshes, noise.
+    pub obfs_invalid: u64,
+    /// Authentic HS1 / enrollment requests dropped for a `ts` outside the
+    /// window (replays, or a clock that is off).
+    pub obfs_stale: u64,
+    /// Half-open handshakes held now.
+    pub half_open: usize,
+    /// Source addresses tracked by the rate limiters now.
+    pub limiter_entries: usize,
 }
 
 pub struct LighthouseHandle {
     addr: SocketAddr,
     counters: Arc<Counters>,
+    drops: Arc<Drops>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -217,6 +239,10 @@ impl LighthouseHandle {
             relay_limited: get(&c.relay_limited),
             crl_reloads: get(&c.crl_reloads),
             nodes_online: c.nodes_online.load(Ordering::Relaxed),
+            obfs_invalid: self.drops.invalid(),
+            obfs_stale: self.drops.stale(),
+            half_open: c.half_open.load(Ordering::Relaxed),
+            limiter_entries: c.limiter_entries.load(Ordering::Relaxed),
         }
     }
 
@@ -293,6 +319,7 @@ fn file_key(path: &Path) -> Option<FileKey> {
 
 struct Core {
     sock: Arc<UdpSocket>,
+    obfs: Arc<Obfs>,
     dir: PathBuf,
     key: [u8; 32],
     cert: Cert,
@@ -361,6 +388,9 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
             "lighthouse.key does not match lighthouse.cert",
         ));
     }
+    let secret = ca::load_mesh_secret(&dir)?;
+    let obfs = Arc::new(Obfs::new(&secret));
+    let drops = Arc::new(Drops::default());
     let crl = ca::load_crl(&dir)?;
     let crl_msg = crl.as_ref().map(Crl::encode).transpose()?;
     let sock = UdpSocket::bind(opts.listen)?;
@@ -375,6 +405,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let (cert_ip, cert_prefix) = (cert.ip, cert.prefix);
     let core = Core {
         sock: sock.clone(),
+        obfs: obfs.clone(),
         key,
         cert_bytes: cert.encode()?,
         cert,
@@ -400,27 +431,38 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     };
     let worker_sock = sock.try_clone()?;
     let worker_ctr = ctr.clone();
+    let worker_obfs = obfs.clone();
     let worker = thread::Builder::new()
         .name("meshd-enroll".into())
-        .spawn(move || enroll_worker(rx, worker_sock, dir, worker_ctr))?;
+        .spawn(move || enroll_worker(rx, worker_sock, worker_obfs, dir, worker_ctr))?;
     let stop2 = stop.clone();
+    let drops2 = drops.clone();
     let main = thread::Builder::new()
         .name("meshd-lighthouse".into())
-        .spawn(move || run(core, sock, stop2))?;
+        .spawn(move || run(core, sock, drops2, stop2))?;
     Ok(LighthouseHandle {
         addr,
         counters: ctr,
+        drops,
         stop,
         threads: vec![main, worker],
     })
 }
 
-fn run(mut core: Core, sock: Arc<UdpSocket>, stop: Arc<AtomicBool>) {
+fn run(mut core: Core, sock: Arc<UdpSocket>, drops: Arc<Drops>, stop: Arc<AtomicBool>) {
     let mut buf = vec![0u8; 4096];
     let mut next_housekeeping = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
-            Ok((n, SocketAddr::V4(src))) => core.handle(Instant::now(), src, &buf[..n]),
+            Ok((n, SocketAddr::V4(src))) => {
+                // The tag is checked before anything else looks at the
+                // datagram: a stranger's packet reaches no limiter, no table
+                // and no parser, and is not answered.
+                match core.obfs.open_at(&buf[..n], now_unix()) {
+                    Ok(o) => core.handle(Instant::now(), src, &o.packet),
+                    Err(r) => drops.count(r),
+                }
+            }
             Ok(_) => {}
             Err(e) => match e.kind() {
                 io::ErrorKind::WouldBlock
@@ -442,7 +484,13 @@ fn run(mut core: Core, sock: Arc<UdpSocket>, stop: Arc<AtomicBool>) {
     // worker; the socket closes once both threads let go of it.
 }
 
-fn enroll_worker(rx: Receiver<EnrollJob>, sock: UdpSocket, dir: PathBuf, ctr: Arc<Counters>) {
+fn enroll_worker(
+    rx: Receiver<EnrollJob>,
+    sock: UdpSocket,
+    obfs: Arc<Obfs>,
+    dir: PathBuf,
+    ctr: Arc<Counters>,
+) {
     let mut last_log: Option<Instant> = None;
     for job in rx {
         let reply = match ca::write_pending(&dir, &job.name, &job.pubkey, SocketAddr::V4(job.src)) {
@@ -461,8 +509,12 @@ fn enroll_worker(rx: Receiver<EnrollJob>, sock: UdpSocket, dir: PathBuf, ctr: Ar
                 continue;
             }
         };
-        if let Ok(bytes) = reply.encode() {
-            let _ = sock.send_to(&bytes, job.src);
+        if let Some(datagram) = reply
+            .encode()
+            .ok()
+            .and_then(|bytes| obfs.seal_packet(&bytes, 0))
+        {
+            let _ = sock.send_to(&datagram, job.src);
         }
     }
 }
@@ -486,8 +538,11 @@ impl Core {
         v
     }
 
-    fn send(&self, to: SocketAddrV4, bytes: &[u8]) {
-        let _ = self.sock.send_to(bytes, to);
+    /// Wrap a packet in the obfuscation layer and send it.
+    fn send(&self, to: SocketAddrV4, packet: &[u8]) {
+        if let Some(datagram) = self.obfs.seal_packet(packet, 0) {
+            let _ = self.sock.send_to(&datagram, to);
+        }
     }
 
     fn alloc_idx(&self) -> u32 {
@@ -588,7 +643,7 @@ impl Core {
                     s.hs_src
                 });
             if let Some(to) = dup {
-                self.send_on(resp_idx, to, &Message::Ping);
+                self.send_on(resp_idx, to, &Message::Ping(rand::random()));
             }
             return;
         };
@@ -700,7 +755,7 @@ impl Core {
         self.update_online(now);
         // Confirms the session to the initiator (which resends HS3 until it
         // hears from us).
-        self.send_on(idx, src, &Message::Ping);
+        self.send_on(idx, src, &Message::Ping(rand::random()));
     }
 
     /// Keep at most [`MAX_SESSIONS_PER_NODE`] sessions per node, dropping the
@@ -778,8 +833,8 @@ impl Core {
             return;
         };
         match msg {
-            Message::Ping => {
-                self.send_on(idx, src, &Message::Pong);
+            Message::Ping(nonce) => {
+                self.send_on(idx, src, &Message::Pong(nonce));
             }
             Message::Register { endpoints } => self.on_register(now, ip, idx, src, endpoints),
             Message::Relay { ip: dst, inner } => self.on_relay(now, ip, dst, inner),
@@ -846,7 +901,7 @@ impl Core {
         if let Some(crl) = &self.crl_msg {
             replies.push(Message::Crl(crl.clone()));
         }
-        replies.push(Message::Pong);
+        replies.push(Message::Pong(0));
         for m in &replies {
             self.send_on(idx, src, m);
         }
@@ -984,6 +1039,11 @@ impl Core {
         self.check_crl(now);
         self.flush_pushes(now);
         self.update_online(now);
+        self.ctr.half_open.store(self.half.len(), Ordering::Relaxed);
+        self.ctr.limiter_entries.store(
+            self.hs_limiter.len() + self.relay_hs_limiter.len() + self.enroll_ip.len(),
+            Ordering::Relaxed,
+        );
     }
 
     fn check_crl(&mut self, now: Instant) {

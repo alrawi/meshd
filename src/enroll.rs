@@ -12,6 +12,8 @@ use crate::ca::parse_join_string;
 use crate::cert::{now_unix, validate_name, verification_code, Cert, Kind};
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
+use crate::jitter::{Jitter, DEFAULT_FRACTION};
+use crate::obfs::{Obfs, PacketKind, PadPolicy};
 use crate::session::generate_static_keypair;
 use crate::wire::Packet;
 
@@ -20,14 +22,27 @@ pub const DEFAULT_POLL: Duration = Duration::from_secs(3);
 /// How long `join` waits for approval before giving up.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3600);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JoinOpts {
+    /// `meshd://host:port/<CA key>/<mesh secret>`; a secret, see DESIGN.md.
     pub join_string: String,
     pub name: String,
     /// Node directory (`node.key`, `node.cert`, `config.toml` go here).
     pub dir: PathBuf,
     pub poll_interval: Duration,
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for JoinOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinOpts")
+            .field("join_string", &"<redacted>")
+            .field("name", &self.name)
+            .field("dir", &self.dir)
+            .field("poll_interval", &self.poll_interval)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl JoinOpts {
@@ -101,6 +116,8 @@ const TAKEN_POLLS: u32 = 3;
 pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert> {
     validate_name(&opts.name)?;
     let info = parse_join_string(&opts.join_string)?;
+    let obfs = Obfs::new(&info.secret);
+    let mut jitter = Jitter::new(DEFAULT_FRACTION, None);
 
     let mut dirb = fs::DirBuilder::new();
     dirb.recursive(true).mode(0o700);
@@ -135,7 +152,15 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     let mut taken_streak = 0u32;
     let mut buf = vec![0u8; 2048];
     while Instant::now() < deadline {
-        match sock.send(&request) {
+        // sealed afresh every time: new nonce, timestamp and padding
+        let datagram = obfs
+            .seal(
+                PacketKind::Enroll,
+                &request,
+                PadPolicy::Auto { pad_data: 0 },
+            )
+            .ok_or_else(|| Error::state("enrollment request too large to send"))?;
+        match sock.send(&datagram) {
             Ok(_) => {}
             // an ICMP "port unreachable" from the previous round: the
             // lighthouse is not up yet, keep trying until the deadline
@@ -146,7 +171,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                 ) => {}
             Err(e) => return Err(e.into()),
         }
-        let round_end = (Instant::now() + opts.poll_interval).min(deadline);
+        let round_end = (Instant::now() + jitter.apply(opts.poll_interval)).min(deadline);
         let (mut taken_this_poll, mut pending_this_poll) = (false, false);
         loop {
             let now = Instant::now();
@@ -169,7 +194,12 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                     _ => return Err(e.into()),
                 },
             };
-            match Packet::decode(&buf[..n]) {
+            // Anything that is not from a holder of the mesh secret (an
+            // attacker's reply, noise) is dropped here, unread.
+            let Ok(opened) = obfs.open_at(&buf[..n], now_unix()) else {
+                continue;
+            };
+            match Packet::decode(&opened.packet) {
                 Ok(Packet::EnrollPending) => {
                     pending_this_poll = true;
                     if !announced_pending {
@@ -180,7 +210,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                 Ok(Packet::EnrollTaken) => taken_this_poll = true,
                 Ok(Packet::EnrollIssued { cert }) => {
                     let cert = check_issued(&cert, &info.ca_pub, &public, &opts.name)?;
-                    save(opts, &info.endpoint, &info.ca_pub, &cert)?;
+                    save(opts, &info, &cert)?;
                     return Ok(cert);
                 }
                 _ => {}
@@ -206,9 +236,11 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     )))
 }
 
-/// Write `node.cert` and `config.toml`. An existing configuration keeps its
-/// settings; only the lighthouse and CA key are replaced.
-fn save(opts: &JoinOpts, endpoint: &str, ca_pub: &[u8; 32], cert: &Cert) -> Result<()> {
+/// Write `mesh.secret`, `node.cert` and `config.toml`. An existing
+/// configuration keeps its settings; only the lighthouse and CA key are
+/// replaced.
+fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> {
+    let (endpoint, ca_pub) = (info.endpoint.as_str(), &info.ca_pub);
     let cfg_path = config::config_path(&opts.dir);
     let cfg = match fs::read_to_string(&cfg_path) {
         Ok(_) => {
@@ -220,6 +252,9 @@ fn save(opts: &JoinOpts, endpoint: &str, ca_pub: &[u8; 32], cert: &Cert) -> Resu
         Err(e) if e.kind() == io::ErrorKind::NotFound => Config::new(endpoint, ca_pub),
         Err(e) => return Err(e.into()),
     };
+    // secret first, config last: a half-finished join leaves no config that
+    // names a lighthouse the node cannot talk to
+    config::write_mesh_secret(&opts.dir, &info.secret)?;
     config::write_node_cert(&opts.dir, cert)?;
     cfg.save(&cfg_path)
 }

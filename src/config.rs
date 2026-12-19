@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! <dir>/node.key     base64 X25519 private key, mode 0600
+//! <dir>/mesh.secret  base64 mesh secret of the obfuscation layer, mode 0600
 //! <dir>/node.cert    certificate issued by the CA
 //! <dir>/config.toml  settings below
 //! <dir>/crl          newest revocation list seen (written by the daemon)
@@ -160,6 +161,11 @@ pub struct Config {
     /// that would use it instead of letting it go out directly (Linux only).
     #[serde(default)]
     pub exit_strict: bool,
+    /// Round the size of every DATA datagram this node sends up to a multiple
+    /// of this many bytes (never beyond 1472), so packet sizes say less about
+    /// the traffic. 0 (the default) adds no padding.
+    #[serde(default)]
+    pub pad_data: u32,
 }
 
 impl Config {
@@ -180,6 +186,7 @@ impl Config {
             rule_priority: DEFAULT_RULE_PRIORITY,
             refresh_secs: DEFAULT_REFRESH_SECS,
             exit_strict: false,
+            pad_data: 0,
         }
     }
 
@@ -209,6 +216,12 @@ impl Config {
         if !(1..=3600).contains(&self.refresh_secs) {
             return Err(Error::state("config: refresh_secs must be 1 to 3600"));
         }
+        if self.pad_data > crate::obfs::MAX_PAD_DATA {
+            return Err(Error::state(format!(
+                "config: pad_data must be 0 (off) to {}",
+                crate::obfs::MAX_PAD_DATA
+            )));
+        }
         if let Some(n) = &self.exit_node {
             validate_name(n).map_err(|e| Error::state(format!("config: exit_node: {e}")))?;
         }
@@ -236,6 +249,10 @@ fn io_ctx(path: &Path, e: io::Error) -> Error {
 
 pub fn key_path(dir: &Path) -> PathBuf {
     dir.join("node.key")
+}
+
+pub fn secret_path(dir: &Path) -> PathBuf {
+    dir.join("mesh.secret")
 }
 
 pub fn cert_path(dir: &Path) -> PathBuf {
@@ -291,6 +308,18 @@ pub fn create_node_key(dir: &Path, private: &[u8; 32]) -> io::Result<()> {
     crate::fsutil::write_new(&key_path(dir), &key_text(private), MODE_PRIVATE)
 }
 
+/// Load `mesh.secret`, refusing a file that group or others can access.
+pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
+    read_private_key32(&secret_path(dir))
+}
+
+/// Write `mesh.secret` (mode 0600 from the first byte, atomically), replacing
+/// an older one.
+pub fn write_mesh_secret(dir: &Path, secret: &[u8; 32]) -> Result<()> {
+    let path = secret_path(dir);
+    atomic_write(&path, &key_text(secret), MODE_PRIVATE).map_err(|e| io_ctx(&path, e))
+}
+
 pub fn load_node_cert(dir: &Path) -> Result<Cert> {
     let path = cert_path(dir);
     let bytes = fs::read(&path).map_err(|e| io_ctx(&path, e))?;
@@ -307,6 +336,7 @@ pub struct NodeFiles {
     pub config: Config,
     pub cert: Cert,
     pub key: [u8; 32],
+    pub secret: [u8; 32],
 }
 
 pub fn load_node(dir: &Path) -> Result<NodeFiles> {
@@ -314,6 +344,7 @@ pub fn load_node(dir: &Path) -> Result<NodeFiles> {
         config: Config::load(&config_path(dir))?,
         cert: load_node_cert(dir)?,
         key: load_node_key(dir)?,
+        secret: load_mesh_secret(dir)?,
     })
 }
 

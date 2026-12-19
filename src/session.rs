@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::wire::AEAD_TAG_LEN;
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-const PROLOGUE: &[u8] = b"meshd-v1";
+const PROLOGUE: &[u8] = b"meshd-v2";
 const MAX_NOISE_MSG: usize = 65535;
 
 /// X25519 static key pair.

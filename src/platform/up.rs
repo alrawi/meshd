@@ -172,7 +172,12 @@ fn run_node(
     runner: Arc<dyn Runner>,
     os: Os,
 ) -> Result<()> {
-    let NodeFiles { config, cert, key } = files;
+    let NodeFiles {
+        config,
+        cert,
+        key,
+        secret,
+    } = files;
     let runtime_dir: PathBuf = config.runtime_dir.clone();
     // One instance per runtime directory: a second one would remove the
     // first one's rules as "stale".
@@ -320,7 +325,14 @@ fn run_node(
     // The lighthouse's address, before any route can keep the resolver from
     // answering (its server may only be reachable through the tunnel).
     let lighthouse_hint = initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
-    let mut opts = NodeOpts::new(dir.to_path_buf(), config.clone(), cert.clone(), key, device);
+    let mut opts = NodeOpts::new(
+        dir.to_path_buf(),
+        config.clone(),
+        cert.clone(),
+        key,
+        secret,
+        device,
+    );
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
     opts.local_subnets = local.subnets.clone();

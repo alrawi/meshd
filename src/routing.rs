@@ -195,7 +195,10 @@ pub struct Ipv4Info {
 }
 
 /// Largest IP packet carried (the mesh MTU is 1300; this leaves headroom).
-pub const MAX_IP_PACKET: usize = 1400;
+/// It is the largest for which a relayed DATA packet, with the obfuscation
+/// layer around it, still fits one 1472-byte datagram: 102 bytes of headers
+/// and tags surround an IP packet that went through the lighthouse.
+pub const MAX_IP_PACKET: usize = 1370;
 
 /// Accept only a plausible IPv4 packet: version 4, header at least 20 bytes
 /// and fully present, total length covering the header and not beyond the

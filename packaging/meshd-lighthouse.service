@@ -16,6 +16,9 @@ TimeoutStopSec=15
 # The daemon runs as root, but it is boxed in so that it cannot read the CA
 # private key (only `meshd approve` and `meshd revoke`, run by hand, do):
 # the key file is hidden from the service by the kernel, not by file modes.
+# The daemon does need the mesh secret (mesh.secret, mode 0600, root): it is
+# what makes the port answer nobody who is not a member. It is read-only here
+# like the rest of the state directory and is not the CA key.
 NoNewPrivileges=yes
 ProtectSystem=strict
 # The daemon writes only enrollment requests (pending/, including the temporary

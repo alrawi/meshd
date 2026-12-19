@@ -419,6 +419,8 @@ name = "meshd"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "blake2",
+ "chacha20",
  "clap",
  "ed25519-dalek",
  "libc",
@@ -428,6 +430,7 @@ dependencies = [
  "signal-hook",
  "snow",
  "socket2",
+ "subtle",
  "toml",
 ]
 

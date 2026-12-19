@@ -3,7 +3,7 @@
 //! Layout of the state directory:
 //!
 //! ```text
-//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.toml  crl  crl.version  ca.lock
+//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.secret  mesh.toml  crl  crl.version  ca.lock
 //! pending/<name>.req   issued/<name>.cert
 //! revoked/<name>.<serial>.cert   expired/<name>.<serial>.cert
 //! ```
@@ -103,10 +103,23 @@ pub fn load_mesh(dir: &Path) -> Result<MeshConfig> {
     toml::from_str(&s).map_err(|e| Error::state(format!("bad mesh.toml: {e}")))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JoinInfo {
     pub endpoint: String,
     pub ca_pub: [u8; 32],
+    /// The mesh secret of the obfuscation layer (see `obfs`). Whoever holds
+    /// the join string holds it.
+    pub secret: [u8; 32],
+}
+
+impl std::fmt::Debug for JoinInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinInfo")
+            .field("endpoint", &self.endpoint)
+            .field("ca_pub", &self.ca_pub)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 pub(crate) fn validate_endpoint(ep: &str) -> Result<()> {
@@ -126,28 +139,47 @@ pub(crate) fn validate_endpoint(ep: &str) -> Result<()> {
     }
 }
 
-pub fn make_join_string(endpoint: &str, ca_pub: &[u8; 32]) -> String {
-    format!("meshd://{endpoint}/{}", URL_SAFE_NO_PAD.encode(ca_pub))
+/// `meshd://host:port/<base64url CA public key>/<base64url mesh secret>`.
+/// The string is a secret: see DESIGN.md, "Obfuscation".
+pub fn make_join_string(endpoint: &str, ca_pub: &[u8; 32], secret: &[u8; 32]) -> String {
+    format!(
+        "meshd://{endpoint}/{}/{}",
+        URL_SAFE_NO_PAD.encode(ca_pub),
+        URL_SAFE_NO_PAD.encode(secret)
+    )
 }
 
-/// Parse `meshd://host:port/<base64url CA public key>`.
+fn decode_key_part(part: &str, what: &str) -> Result<[u8; 32]> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(part)
+        .map_err(|_| Error::invalid(format!("{what} in join string is not valid base64url")))?;
+    raw.try_into()
+        .map_err(|_| Error::invalid(format!("{what} in join string has the wrong length")))
+}
+
+/// Parse `meshd://host:port/<base64url CA public key>/<base64url secret>`.
 pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     let rest = s
         .strip_prefix("meshd://")
         .ok_or_else(|| Error::invalid("join string must start with meshd://"))?;
-    let (endpoint, key) = rest
-        .split_once('/')
+    let mut parts = rest.split('/');
+    let endpoint = parts.next().unwrap_or_default();
+    let ca = parts
+        .next()
         .ok_or_else(|| Error::invalid("join string is missing the CA key"))?;
+    let secret = parts.next().ok_or_else(|| {
+        Error::invalid(
+            "join string is missing the mesh secret (it should end in /<secret>; get a new one              from `meshd lighthouse join-string` on the lighthouse)",
+        )
+    })?;
+    if parts.next().is_some() {
+        return Err(Error::invalid("join string has trailing parts"));
+    }
     validate_endpoint(endpoint)?;
-    let raw = URL_SAFE_NO_PAD
-        .decode(key)
-        .map_err(|_| Error::invalid("CA key in join string is not valid base64url"))?;
-    let ca_pub: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| Error::invalid("CA key in join string has the wrong length"))?;
     Ok(JoinInfo {
         endpoint: endpoint.to_owned(),
-        ca_pub,
+        ca_pub: decode_key_part(ca, "CA key")?,
+        secret: decode_key_part(secret, "mesh secret")?,
     })
 }
 
@@ -237,6 +269,23 @@ pub fn load_lighthouse_key(dir: &Path) -> Result<[u8; 32]> {
     read_private_key32(&p(dir, "lighthouse.key"))
 }
 
+/// Load the mesh secret (`mesh.secret`). The lighthouse daemon needs it; it
+/// is not the CA key. Refuses a file that group or others can access.
+pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
+    read_private_key32(&p(dir, "mesh.secret"))
+}
+
+/// The join string of an initialised lighthouse directory (reads
+/// `mesh.toml`, `ca.pub` and `mesh.secret`, never `ca.key`).
+pub fn join_string(dir: &Path) -> Result<String> {
+    let mesh = load_mesh(dir)?;
+    Ok(make_join_string(
+        &mesh.endpoint,
+        &load_ca_pub(dir)?,
+        &load_mesh_secret(dir)?,
+    ))
+}
+
 pub fn load_ca_pub(dir: &Path) -> Result<[u8; 32]> {
     read_key32(&p(dir, "ca.pub"))
 }
@@ -306,6 +355,10 @@ fn init_staged(
     )?;
     atomic_write(&stage.join("ca.pub"), &key_text(&ca_pub), MODE_PUBLIC)?;
 
+    let mut secret = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut OsRng, &mut secret);
+    atomic_write(&stage.join("mesh.secret"), &key_text(&secret), MODE_PRIVATE)?;
+
     let kp = generate_static_keypair()?;
     atomic_write(
         &stage.join("lighthouse.key"),
@@ -344,6 +397,7 @@ fn init_staged(
         "ca.pub",
         "lighthouse.key",
         "lighthouse.cert",
+        "mesh.secret",
         "mesh.toml",
         "pending",
         "issued",
@@ -367,7 +421,7 @@ fn init_staged(
         }
         Err(e) => return Err(io_ctx(&to, e)),
     }
-    Ok(make_join_string(endpoint, &ca_pub))
+    Ok(make_join_string(endpoint, &ca_pub, &secret))
 }
 
 // ---------- pending requests ----------
@@ -932,6 +986,7 @@ mod tests {
             "ca.pub",
             "lighthouse.key",
             "lighthouse.cert",
+            "mesh.secret",
             "mesh.toml",
             "ca.lock",
         ] {
@@ -942,9 +997,16 @@ mod tests {
         }
         assert_eq!(mode(&d.join("ca.key")), 0o600);
         assert_eq!(mode(&d.join("lighthouse.key")), 0o600);
+        assert_eq!(mode(&d.join("mesh.secret")), 0o600);
         let info = parse_join_string(&js).unwrap();
         assert_eq!(info.endpoint, "vps.example.com:4242");
         assert_eq!(info.ca_pub, load_ca_pub(&d).unwrap());
+        assert_eq!(info.secret, load_mesh_secret(&d).unwrap());
+        assert_ne!(info.secret, [0u8; 32]);
+        assert_eq!(join_string(&d).unwrap(), js);
+        // a second lighthouse gets another secret
+        let (_, js2) = setup();
+        assert_ne!(parse_join_string(&js2).unwrap().secret, info.secret);
         let lh = load_lighthouse_cert(&d).unwrap();
         assert_eq!(lh.kind, Kind::Lighthouse);
         assert_eq!(lh.ip, Ipv4Addr::new(10, 77, 0, 1));
@@ -978,25 +1040,42 @@ mod tests {
     #[test]
     fn join_string_parsing() {
         let key = [7u8; 32];
-        let s = make_join_string("1.2.3.4:99", &key);
+        let secret = [9u8; 32];
+        let s = make_join_string("1.2.3.4:99", &key, &secret);
         assert_eq!(
             parse_join_string(&s).unwrap(),
             JoinInfo {
                 endpoint: "1.2.3.4:99".into(),
-                ca_pub: key
+                ca_pub: key,
+                secret,
             }
         );
+        // the secret does not show up when the parsed string is printed
+        let shown = format!("{:?}", parse_join_string(&s).unwrap());
+        assert!(!shown.contains("9, 9"), "{shown}");
+        let ca = URL_SAFE_NO_PAD.encode(key);
+        let sec = URL_SAFE_NO_PAD.encode(secret);
+        let short = URL_SAFE_NO_PAD.encode([1u8; 31]);
         for bad in [
-            "",
-            "http://x:1/AAAA",
-            "meshd://x:1",
-            "meshd://x/AAAA",
-            "meshd://x:1/AAAA",
-            "meshd://x:1/!!!",
-            "meshd://:1/AAAA",
+            "".to_owned(),
+            "http://x:1/AAAA".to_owned(),
+            "meshd://x:1".to_owned(),
+            "meshd://x/AAAA".to_owned(),
+            "meshd://x:1/AAAA".to_owned(),
+            "meshd://x:1/!!!".to_owned(),
+            "meshd://:1/AAAA".to_owned(),
+            // the old two-part form, without a secret
+            format!("meshd://x:1/{ca}"),
+            format!("meshd://x:1/{ca}/"),
+            format!("meshd://x:1/{ca}/!!!"),
+            format!("meshd://x:1/{ca}/{short}"),
+            format!("meshd://x:1/{ca}/{sec}/extra"),
+            format!("meshd://x:1/{sec}"),
+            format!("meshd://:1/{ca}/{sec}"),
         ] {
-            assert!(parse_join_string(bad).is_err(), "{bad}");
+            assert!(parse_join_string(&bad).is_err(), "{bad}");
         }
+        assert!(parse_join_string(&format!("meshd://x:1/{ca}/{sec}")).is_ok());
     }
 
     #[test]
@@ -1475,7 +1554,16 @@ mod tests {
             let err = load_lighthouse_key(&d).unwrap_err().to_string();
             assert!(err.contains("lighthouse.key"), "{err}");
             set("lighthouse.key", 0o600);
+            set("mesh.secret", bad);
+            let err = load_mesh_secret(&d).unwrap_err().to_string();
+            assert!(
+                err.contains("mesh.secret") && err.contains("chmod 600"),
+                "{err}"
+            );
+            assert!(join_string(&d).is_err());
+            set("mesh.secret", 0o600);
         }
+        assert!(load_mesh_secret(&d).is_ok() && join_string(&d).is_ok());
         assert_eq!(list_pending(&d).unwrap().len(), 1, "nothing was signed");
         set("ca.key", 0o600);
         approve(&d, "x", ApproveOpts::default()).unwrap();
