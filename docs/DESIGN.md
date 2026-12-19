@@ -38,8 +38,9 @@ Targets: macOS (arm64, x86_64) and Ubuntu Linux (x86_64, arm64). Language: Rust.
 2. **CA on the VPS, manual approval (chosen).** Clients send a signing request;
    the owner approves on the VPS with a command. A VPS compromise lets the
    attacker join the mesh. Mitigation: the CA key is read only by the `approve`
-   and `revoke` commands, never by the long-running lighthouse daemon, which can
-   therefore run unprivileged.
+   and `revoke` commands, never by the long-running lighthouse daemon, and the
+   shipped systemd unit makes the key file invisible to the daemon (see
+   "Lighthouse service").
 3. **Existing X.509 PKI.** Owner has none; heavier parser. Rejected.
 
 Transport alternatives: true raw IP sockets (do not cross NAT) and TCP (poor
@@ -294,21 +295,96 @@ DATA plaintext, first byte is the message type:
 
 ## Platform layer
 
-- Linux: `/dev/net/tun`, `IFF_TUN | IFF_NO_PI`, interface `mesh0`.
-- macOS: `utun` control socket; 4-byte address-family header added and stripped.
-- MTU 1300. Configuration by shelling out to the OS tools.
+Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
+`#![deny(unsafe_code)]`), only in three small modules that carry
+`#![allow(unsafe_code)]` (`tun`, `ifaddrs`, and `sys`, which holds the single
+`geteuid` call), and every block has a SAFETY comment. Signals use
+`signal-hook`'s safe flag API: the handler only sets an atomic flag.
+
+- Linux: `/dev/net/tun`, `TUNSETIFF` with `IFF_TUN | IFF_NO_PI`, interface name
+  from `config.toml` (`interface`, default `mesh0`; 1 to 15 characters of
+  `[A-Za-z0-9_.-]`).
+- macOS: a `utun` control socket (`com.apple.net.utun_control`, `sc_unit = 0`
+  so the kernel picks the number, name read with `UTUN_OPT_IFNAME`). Every
+  packet carries a 4-byte address-family header, added (`AF_INET`, network
+  byte order) and stripped with `readv`/`writev`; anything that is not IPv4 is
+  dropped. `interface` is ignored there.
+- MTU 1300. Configuration is done by running the OS tools (`ip`, `ifconfig`,
+  `route`, `nft`, `iptables`, `sysctl`, `pfctl`): never through a shell,
+  explicit arguments, exit status checked, the command line logged on failure.
 - A `Device` trait hides the TUN so tests can use an in-memory device. Besides
   `recv`/`send`/`name` it has `close()`, which the engine calls on shutdown to
-  unblock a reader parked in `recv` (a device whose `recv` times out may leave
-  it empty).
+  unblock a reader parked in `recv`. The real device's descriptor is
+  non-blocking; `recv` waits in `poll(2)` for 200 ms, returns `TimedOut` when
+  nothing came, and checks the closed flag that `close()` sets, so shutdown
+  never waits on a blocked `read(2)`. The descriptor is closed (and the Linux
+  interface removed by the kernel) when the last reference is dropped.
 - The engine reports changes through `Hooks`, called on their own thread in
   order: the set of accepted subnet routes, the exit node, and the set of
   underlay addresses for which exit routing needs host routes: the resolved
   lighthouse address plus the endpoints of peers that are proven direct (a
-  PONG sealed under the peer's session arrived from that address within the
+  PONG sealed under the peer's session key arrived from that address within the
   direct window). Unproven candidates are never reported, so what a hostile
-  node registers cannot reach the host-route set. The platform layer installs
-  OS state from these.
+  node registers cannot reach the host-route set.
+- `OsRoutes` implements `Hooks`. It keeps a *desired* state (last events, the
+  machine's local subnets, its default gateway) and an *installed* state, and a
+  pure function turns the difference into an ordered list of operations. So
+  every event is idempotent, a failed operation is retried at the next event
+  or refresh, and cleanup removes exactly what was installed.
+  - subnet routes: `ip route replace NET dev mesh0` / `route -n add -net NET
+    -interface utunN` (macOS falls back to `route change` if the route exists).
+    A peer advertising a default route (prefix 0) is refused: that is what exit
+    nodes are for.
+  - exit node: host routes via the original default gateway for the lighthouse
+    and every reported endpoint go in first, then `0.0.0.0/1` and `128.0.0.0/1`
+    via the mesh interface; removal is the reverse. The real default route is
+    never touched. With no default gateway the exit route is refused and the
+    reason logged (it is tried again at the next refresh, so a machine that
+    comes online later gets it). An endpoint inside one of the machine's own
+    subnets gets no host route (the connected route already wins); one that
+    becomes local later loses it.
+  - every 30 s `meshd up` re-reads the interface addresses (calling
+    `NodeHandle::set_local` when they changed), the default gateway (host routes
+    are re-installed via a new gateway) and retries failed operations.
+- Interface enumeration is `getifaddrs`: IPv4 addresses and subnets of up,
+  non-loopback interfaces other than the mesh interface, sorted so snapshots
+  compare equal. A `/0` or non-contiguous netmask yields an address but no
+  subnet.
+- Forwarding, for a node whose certificate grants routes or exit unless
+  `forward = false`: IPv4 forwarding is enabled (Linux `/proc/sys/net/ipv4/
+  ip_forward`, macOS `sysctl net.inet.ip.forwarding`) with the previous value
+  remembered and restored, and mesh-network traffic leaving any other
+  interface is masqueraded.
+  - Linux: table `ip meshd` loaded with `nft -f -`: a postrouting `nat` chain
+    (`ip saddr <mesh net> oifname != "<mesh if>" masquerade`) and a `forward`
+    chain accepting mesh-interface traffic (and established/related return
+    traffic); removed with `nft delete table ip meshd`. If `nft` is missing or
+    fails, `iptables` rules tagged `--comment meshd` (a MASQUERADE rule in
+    `nat` POSTROUTING and two ACCEPT rules appended to FORWARD) are used and
+    deleted on shutdown.
+  - macOS: `nat on <egress if> from <mesh net> to any -> (<egress if>)` in pf
+    anchor `com.apple/meshd` (which the stock `pf.conf` already evaluates),
+    loaded with `pfctl -a com.apple/meshd -f -`; then `pfctl -E`, whose token is
+    kept and released with `pfctl -X <token>` on shutdown, after the anchor is
+    flushed. The egress interface is the default route's; if it changes
+    (Wi-Fi to Ethernet) the rule is reloaded at the next refresh.
+  - Before installing, leftovers of a crashed earlier run are removed: the nft
+    table, any iptables rule whose comment is exactly `meshd` (found by listing
+    the chains, whatever interface it names), the pf anchor's rules.
+  - Docker (and other firewalls) with a `DROP` policy in `FORWARD` still win
+    over an accept in another chain: see INSTALL.md, Troubleshooting.
+- Startup and shutdown order. `meshd up` (root only) installs the signal
+  handlers first, creates the TUN, configures the address, starts forwarding,
+  then the engine. Every step registers its undo in a LIFO `Teardown` that runs
+  on normal exit, on an error half-way through startup and on a panic. On
+  SIGINT/SIGTERM the engine is stopped first (its hook thread is drained, so
+  no route is installed afterwards), then routes, NAT and forwarding are
+  undone, then the interface goes away. `meshd lighthouse run` stops its
+  threads the same way. A `SIGKILL` or power loss skips all this: the Linux
+  interface (and routes through it) vanish with the process, NAT leftovers are
+  removed by the next start, but host routes installed for an exit node stay
+  until reboot or until removed by hand (they point at the real gateway and are
+  harmless).
 - The engine never does file or network I/O under its lock: datagrams, device
   writes and the CRL file are written after the lock is released (the CRL
   writer never replaces a file with an older version), the lighthouse name is
@@ -319,7 +395,25 @@ DATA plaintext, first byte is the message type:
   the lighthouse in a REGISTER at once, and a changed subnet list rebuilds the
   route table (peer routes that now overlap a local subnet are skipped, ones
   that no longer do are installed), with `on_routes_changed` reporting the
-  difference. The platform layer calls it when the OS reports a network change.
+  difference. The platform layer calls it from the 30 s refresh.
+
+## Lighthouse service
+
+The lighthouse daemon runs as root but cannot read the CA key. The unit
+`packaging/meshd-lighthouse.service` sets `InaccessiblePaths=/var/lib/meshd/
+ca.key` (the file is overmounted with an inaccessible node for this service
+only), `ProtectSystem=strict` with `ReadWritePaths=/var/lib/meshd`,
+`CapabilityBoundingSet=` (empty), `NoNewPrivileges=yes`, `PrivateTmp=yes` and
+`ProtectHome=yes`. The daemon needs `lighthouse.key`, `lighthouse.cert`,
+`ca.pub` and `crl` (read), and `pending/` and `ca.lock` (write); all are owned
+by root, so the owner permission bits suffice without `CAP_DAC_OVERRIDE`.
+`ca::write_pending` opens neither `ca.key` nor anything outside those files;
+the integration tests cover a `ca.key` that is missing and one that cannot be
+opened by anyone (root included), with `ca.lock` present and absent.
+`meshd approve` and `revoke`, which need the key, are run by hand outside the
+service. There is no separate `meshd` user and no group-ownership scheme:
+the key is hidden from the daemon by systemd instead of by file modes, so a
+bug in the daemon cannot leak it.
 
 ## Commands and files
 
@@ -343,7 +437,8 @@ meshd join | up | status                                                 (nodes)
   shutdown), `ca_pubkey` (base64), `listen_port` (default 0, ephemeral),
   `relay_only` (false), `accept_routes` (true), `exit_node` (none), `forward`
   (unset: on iff the certificate grants routes or exit), `runtime_dir`
-  (`/var/run/meshd`). Unknown keys are an error. A re-join replaces
+  (`/var/run/meshd`), `interface` (`mesh0`; Linux only). Unknown keys are an
+  error. A re-join replaces
   `lighthouse` and `ca_pubkey` and keeps everything else.
 - `meshd status` prints the status file `<runtime_dir>/status`, which the
   daemon rewrites atomically every 5 s: own name and address, lighthouse
@@ -352,16 +447,20 @@ meshd join | up | status                                                 (nodes)
   packet counters. It warns if the file is more than 30 s old.
 - `meshd lighthouse run [--dir D] [--listen 0.0.0.0:51820]` runs the daemon;
   it reads `ca.pub`, `lighthouse.key`, `lighthouse.cert` and `crl` and writes
-  `pending/`, never `ca.key`.
+  `pending/`, never `ca.key`. It stops cleanly on SIGINT/SIGTERM.
+- `meshd up [--dir D] [--exit-node NAME] [--relay-only]` (root) brings the
+  mesh up and runs until signalled, logging to stderr. `--exit-node` and
+  `--relay-only` override `config.toml` for this run.
 - Ships `packaging/meshd.service`, `packaging/meshd-lighthouse.service` and
-  `packaging/com.meshd.plist`.
+  `packaging/com.meshd.plist`; `docs/INSTALL.md` covers installation (there is
+  no install script).
 
 ## Build stages
 
 1. Core mesh: certificates, CA commands, enrollment, sessions, lighthouse,
-   relay, direct paths, TUN on both platforms, status.
-2. Subnet routes.
-3. Exit nodes.
+   relay, direct paths, status.
+2. Platform layer (this document's "Platform layer"): TUN on both platforms,
+   OS routes, subnet routers, exit nodes, forwarding/NAT, packaging.
 
 ## Testing
 
@@ -376,21 +475,29 @@ meshd join | up | status                                                 (nodes)
   on a directly arrived PONG and what the endpoint hook then reports; HS3
   retransmission, give-up and duplicates; half-open caps and the separate
   direct and relayed pools; `relay_only`; garbage and misplaced HS2/HS3.
-- Linux end-to-end where the environment allows: network namespaces and real TUN.
-- macOS: `cargo check --target aarch64-apple-darwin` in CI plus a macOS CI build;
-  first real-hardware run is the owner's.
+- Platform unit tests (any OS): the `ip route show default` and `route -n get
+  default` parsers on real outputs (no default route, several defaults, `dev`
+  without `via`, `gateway: link#N`), route diffing, the `OsRoutes` state machine
+  over a fake routing table, nft/iptables/pf rule text and the stale-rule
+  finder, `Forwarding` start/stop on a fake command runner, netmask
+  conversions, interface filtering, the TUN device (timeouts, `close()`, utun
+  framing) over a socket pair.
+- Linux end-to-end, `tests/e2e/netns.sh` (root, run in CI): three nodes in
+  network namespaces, two behind stateful masquerading NATs (so hole punching
+  is real), a subnet router with a LAN and an exit node on the internet side,
+  enrolled through the real CLI; checks direct and relay-only paths, the subnet
+  route, the exit node (the web target sees the exit node's address), the
+  iptables fallback, revocation, and that shutdown leaves no interface, route,
+  firewall rule or sysctl change.
+- macOS end-to-end, `tests/e2e/macos-smoke.sh` (root, run on the macOS CI
+  runner): a real utun with the mesh address, routes, forwarding and the pf
+  anchor, then SIGTERM and a check that everything is gone. It has one node and
+  a loopback lighthouse, so it does not exercise peer paths or an exit route on
+  macOS; those first run on the owner's Mac. `cargo check` for both
+  `aarch64-apple-darwin` and `x86_64-apple-darwin` runs in CI.
 
 ## Open questions
 
-- **File ownership and the unprivileged lighthouse daemon.** The daemon is meant
-  to run without access to `ca.key`, but today `init` creates every file owned by
-  whoever ran it (normally root), with `lighthouse.key` at 0600 and `pending/`,
-  `ca.lock` and the rest using the default umask. An unprivileged daemon could
-  therefore neither read its own key nor write `pending/` or take `ca.lock`.
-  Only the permission check on key files is done so far. The ownership model
-  (for example `ca.key` root:root 0600 with `lighthouse.key`, `pending/` and the
-  lock under a `meshd` group, or a separate directory for the CA) is deferred to
-  the daemon change, where it can be settled together with the service units.
 - **Reflection and CPU cost of unauthenticated handshakes.** An HS1 is about
   40 bytes and the HS2 answer about 280, so a spoofed source can use a node or
   the lighthouse to reflect traffic at a victim at roughly 7:1, and every HS1
@@ -416,12 +523,26 @@ meshd join | up | status                                                 (nodes)
   not-yet-proven candidates follow the default route into the tunnel; the
   platform layer should keep the underlay socket off the tunnel (see the
   socket-marking item below) instead of relying on per-endpoint host routes.
-- **Platform layer: blocking TUN reads and socket marking (next PR).**
-  Closing a TUN file descriptor on Linux does not wake a thread blocked in
-  `read(2)`, so the real `Device::recv` must poll with a timeout (or use an
-  eventfd/self-pipe) and return `TimedOut` periodically, as the `Device` docs
-  already require. And instead of one host route per proven endpoint, the
-  underlay UDP socket should be kept off the tunnel by marking it: `SO_MARK`
-  plus an `ip rule` on Linux, `IP_BOUND_IF` on macOS. That removes most of the
-  surface `Hooks::on_endpoints_changed` exposes and lets unproven candidates be
-  probed safely while an exit route is up.
+- **Socket marking instead of host routes.** While an exit route is up, the
+  underlay UDP socket relies on host routes via the original gateway for the
+  lighthouse and each *proven* peer endpoint. Probes to candidates that are
+  not proven yet follow the default route into the tunnel (a direct path to a
+  new peer is therefore slow to appear while an exit node is in use; relayed
+  traffic is unaffected), and a changing set of host routes is state to keep in
+  sync. Marking the socket (`SO_MARK` plus an `ip rule` on Linux,
+  `IP_BOUND_IF` on macOS) would keep all underlay traffic off the tunnel,
+  remove `Hooks::on_endpoints_changed` from the platform layer and let
+  unproven candidates be probed safely. It needs `unsafe` for the socket
+  options and a policy-routing table to manage, so it is deferred.
+- **IPv6.** Neither the overlay nor the underlay: the TUN drops IPv6 packets, a
+  node with an IPv6-only default route has no gateway for the exit route, and
+  IPv6 traffic bypasses an exit node (a leak, not a failure). Dual-stack needs
+  a wire change (16-byte addresses in the certificate and PEER) and a second
+  family in every routing step.
+- **Routes left by a killed process.** Exit-node host routes survive a
+  `SIGKILL` (see "Platform layer"). A small state file under the runtime
+  directory listing what was installed would let the next start remove them.
+- **Interference of the iptables fallback with iptables-nft.** Listing rules
+  with iptables-nft creates its empty base tables as a side effect; cleaning up
+  stale `meshd` rules therefore touches a machine that only uses nft. It is
+  harmless but untidy.

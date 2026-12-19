@@ -6,27 +6,33 @@ private mesh IP and talks to the others over UDP using meshd's own protocol
 "lighthouse"). Direct paths are preferred; the lighthouse relays ciphertext
 when NAT gets in the way. Targets macOS and Ubuntu Linux.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+See [docs/DESIGN.md](docs/DESIGN.md) for the full design and
+[docs/INSTALL.md](docs/INSTALL.md) for installing and running it.
 
 ## Status
 
-Early development. Working today, on loopback and in tests:
+Early development, but usable: `meshd up` creates the interface and runs the
+mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
 
 - certificates and revocation lists (`cert`), the file-backed CA and
   `lighthouse init`, `pending`, `approve`, `deny`, `revoke`, `list` (`ca`)
 - UDP wire codecs (`wire`) and Noise sessions with replay protection (`session`)
-- the protocol engine over real UDP sockets: the lighthouse daemon
-  (`lighthouse`: enrollment, introductions, relay, CRL distribution), the node
-  engine (`node`: lighthouse and peer sessions, direct and relayed paths,
-  rekeying, routing and filtering from `routing`), and enrollment (`enroll`,
-  `meshd join`)
-- the TUN is hidden behind the `Device` trait (`device`), with an in-memory
-  implementation for tests
+- the protocol engine: the lighthouse daemon (`lighthouse`: enrollment,
+  introductions, relay, CRL distribution), the node engine (`node`: lighthouse
+  and peer sessions, direct and relayed paths, rekeying, routing and filtering
+  from `routing`), and enrollment (`enroll`, `meshd join`)
+- the platform layer (`platform`): the real TUN (`/dev/net/tun`, macOS `utun`),
+  interface enumeration, OS routes for subnet routes and the exit node,
+  forwarding and NAT (`nft`/`iptables`, `pf`), clean shutdown on SIGINT/SIGTERM
+- packaging: systemd units for the node and the lighthouse, a launchd plist
+  ([docs/INSTALL.md](docs/INSTALL.md))
 
-Not there yet: the real TUN device, OS routes, forwarding/NAT setup and
-interface enumeration (the platform layer, next). `meshd up` loads the node's
-configuration and then reports that. Until then the engine runs only inside
-tests (`tests/mesh.rs`).
+The Linux end-to-end test (`tests/e2e/netns.sh`: three nodes behind two NATs,
+a subnet router and an exit node, in network namespaces) and a macOS smoke test
+(`tests/e2e/macos-smoke.sh`) run in CI. The Linux path has been exercised end to
+end; on macOS the single-node smoke test is what has run so far, so expect rough
+edges with peers and exit nodes there. Not supported: IPv6, Windows, DNS
+management, automatic certificate renewal.
 
 ## Build
 
@@ -37,12 +43,17 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-All dependencies are pure Rust, so macOS can be checked from Linux:
+All dependencies are pure Rust (plus `libc`), so macOS can be checked from Linux:
 
 ```sh
-rustup target add aarch64-apple-darwin
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo check --target aarch64-apple-darwin
+cargo check --target x86_64-apple-darwin
 ```
+
+The end-to-end scripts need root: `sudo -E env "PATH=$PATH" tests/e2e/netns.sh`
+on Linux (needs `ip`, `nft`, `ping`, `curl`, `python3`), `sudo
+tests/e2e/macos-smoke.sh` on macOS. Build first (`cargo build`).
 
 ## Try the CA commands
 
@@ -90,8 +101,20 @@ directory (default `/etc/meshd`). To cut a machine off: `meshd revoke studio`
 on the VPS. The lighthouse reloads the list within seconds, drops the node and
 sends the list to everyone.
 
-Once a node is running (`meshd up`, when the platform layer lands) the daemon
-writes its status every 5 seconds, and
+Bring the machine onto the mesh (as root; Ctrl-C or SIGTERM undoes everything):
+
+```sh
+sudo meshd up [--exit-node NAME] [--relay-only]
+```
+
+`--exit-node` sends all internet traffic through that peer (its certificate
+must have been approved with `--exit`); `--relay-only` never uses direct paths.
+A machine whose certificate has `--routes` or `--exit` also forwards and
+masquerades for the mesh. To run at boot see [docs/INSTALL.md](docs/INSTALL.md)
+(`packaging/meshd.service`, `packaging/com.meshd.plist`; the lighthouse has
+`packaging/meshd-lighthouse.service`).
+
+While a node runs the daemon writes its status every 5 seconds, and
 
 ```sh
 meshd status
@@ -103,4 +126,4 @@ endpoint, when it was last heard and the subnet routes or exit role in use.
 
 Node settings live in `config.toml` (see DESIGN.md, "Commands and files"):
 `relay_only`, `accept_routes`, `exit_node`, `forward`, `listen_port`,
-`runtime_dir`.
+`runtime_dir`, `interface` (Linux; default `mesh0`).
