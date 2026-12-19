@@ -131,6 +131,12 @@ case "$IF" in
 esac
 ok "the interface MTU is 1300" bash -c "ifconfig '$IF' | grep -q 'mtu 1300'"
 ok "the mesh network is routed through $IF" test "$(route_iface "$MESH_GW")" = "$IF"
+echo "---- routing state, for the record"
+ifconfig "$IF"
+netstat -rn -f inet | grep -E '^(Destination|10\.77|10\.99|127|default)'
+route -n get "$MESH_IP"
+echo "---- ping of our own mesh address"
+ping -c1 -t3 "$MESH_IP"; echo "ping exit status: $?"
 eventually "ping -c1 of our own mesh address works" 10 ping -c1 -t3 "$MESH_IP"
 eventually "meshd status shows the lighthouse connected" 30 lighthouse_up
 ok "the node did not leave routes of its own to the lighthouse (no exit node)" bash -c "! netstat -rn -f inet | grep -q '^0/1 '"
