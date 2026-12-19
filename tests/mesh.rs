@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -1000,6 +1000,85 @@ fn a_hostile_node_cannot_steer_endpoint_candidates_or_the_endpoint_hook() {
             "only the lighthouse (127.0.0.1 here) is reported, not unproven candidates"
         );
     }
+}
+
+/// A hostile mesh member lists an address it does not control (A) next to
+/// its real one (R) and answers the victim's PINGs, read at R, with PONGs
+/// sent from A. A PING carries a nonce per destination address, so the echo
+/// proves nothing about A: the victim must never mark A direct.
+#[test]
+fn a_hostile_member_cannot_get_an_address_it_does_not_control_marked_direct() {
+    let mesh = Mesh::new();
+    let e = mesh.node("e", NodeCfg::default());
+    mesh.wait_peers(&[&e]);
+    let (xcert, xkey) = issue(&mesh.ca_dir, "x", &[], false);
+    // X talks to E from its real socket, R
+    let mut xe = Raw::connect(
+        e.addr(),
+        &mesh.secret,
+        &xcert,
+        &xkey,
+        &mesh.ca_pub,
+        Kind::Node,
+    )
+    .expect("handshake with e");
+    let SocketAddr::V4(r) = xe.sock.local_addr().unwrap() else {
+        unreachable!()
+    };
+    // A: a socket the attacker uses only to send from; nothing reads it
+    let sock_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(a) = sock_a.local_addr().unwrap() else {
+        unreachable!()
+    };
+    assert_ne!(a, r);
+    let mut xl = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &xcert,
+        &xkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .expect("handshake with the lighthouse");
+    xl.send(&Message::Register {
+        endpoints: vec![r, a],
+    });
+    wait_until("e to learn x", WAIT, || e.status().peer("x").is_some());
+
+    let mut seen = BTreeSet::new();
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Some(Message::Ping(n)) = xe.recv(Duration::from_millis(50)) {
+            seen.insert(n);
+            // the PONG for a PING read at R, sent from A
+            let wire = xe.wire_packet(&Message::Pong(n));
+            let datagram = xe.datagram(&wire);
+            send_to(&sock_a, &datagram, e.addr());
+        }
+        let status = e.status();
+        let st = status.peer("x").unwrap();
+        assert!(
+            st.path != PathState::Direct && st.endpoint != Some(a),
+            "an address x does not control was marked direct: {st:?}"
+        );
+    }
+    assert!(seen.len() >= 3, "e pinged x only {} times", seen.len());
+
+    // the positive control: answering from R, the address the PING went to,
+    // does make x direct (so the loop above really watched a working peer)
+    let end = Instant::now() + WAIT;
+    while Instant::now() < end {
+        if let Some(Message::Ping(n)) = xe.recv(Duration::from_millis(50)) {
+            xe.send(&Message::Pong(n));
+        }
+        let status = e.status();
+        let st = status.peer("x").unwrap();
+        if st.path == PathState::Direct {
+            assert_eq!(st.endpoint, Some(r));
+            return;
+        }
+    }
+    panic!("x never became direct at R");
 }
 
 /// B1: a stream of unauthenticated HS1s from one socket used to fill the

@@ -532,21 +532,31 @@ impl Raw {
         })
     }
 
-    pub fn send(&mut self, msg: &Message) {
+    /// The wire packet for `msg` on this session (a fresh counter each call).
+    pub fn wire_packet(&mut self, msg: &Message) -> Vec<u8> {
         let (counter, ct) = self.sess.seal(&msg.encode().unwrap()).unwrap();
-        let wire = Packet::Data {
+        Packet::Data {
             receiver_idx: self.remote_idx,
             counter,
             ciphertext: ct,
         }
         .encode()
-        .unwrap();
+        .unwrap()
+    }
+
+    pub fn send(&mut self, msg: &Message) {
+        let wire = self.wire_packet(msg);
         self.send_packet(&wire);
+    }
+
+    /// The datagram for an already encoded packet.
+    pub fn datagram(&self, pkt: &[u8]) -> Vec<u8> {
+        self.obfs.seal_packet(pkt, 0).unwrap()
     }
 
     /// Send an already encoded packet, wrapped in the obfuscation layer.
     pub fn send_packet(&self, pkt: &[u8]) {
-        let d = self.obfs.seal_packet(pkt, 0).unwrap();
+        let d = self.datagram(pkt);
         send_to(&self.sock, &d, self.peer);
         self.capture.borrow_mut().push(d);
     }

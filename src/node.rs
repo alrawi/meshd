@@ -641,19 +641,20 @@ struct Peer {
     sessions: Vec<u32>,
 }
 
-/// A PING sent straight to some addresses (not through the relay): a PONG
-/// proves a path only by echoing its nonce from one of those addresses.
+/// A PING sent straight to one address (not through the relay): a PONG proves
+/// a path only by echoing this nonce from exactly this address. Every
+/// address gets a PING and a nonce of its own, so an echo from anywhere else
+/// proves nothing about this one.
 struct SentPing {
     nonce: u64,
     at: Instant,
-    to: Vec<SocketAddrV4>,
+    to: SocketAddrV4,
 }
 
-/// PINGs remembered per peer; older ones are forgotten (a few rounds' worth:
-/// a PONG that arrives later than that is stale anyway).
-const MAX_PENDING_PINGS: usize = 8;
-/// Addresses remembered per PING (a peer has at most 32 + 4 candidates).
-const MAX_PING_TARGETS: usize = 64;
+/// PINGs remembered per peer, one per address: a few rounds' worth of the
+/// most a peer can have (32 listed endpoints and a few learned ones); older
+/// ones are forgotten (a PONG that arrives later than that is stale anyway).
+const MAX_PENDING_PINGS: usize = 256;
 
 impl Peer {
     fn new(cert: Cert, now: Instant) -> Peer {
@@ -673,10 +674,9 @@ impl Peer {
         }
     }
 
-    /// Remember a direct PING.
-    fn note_ping(&mut self, nonce: u64, mut to: Vec<SocketAddrV4>, now: Instant, ttl: Duration) {
+    /// Remember a direct PING, sent to `to` alone.
+    fn note_ping(&mut self, nonce: u64, to: SocketAddrV4, now: Instant, ttl: Duration) {
         self.forget_stale_pings(now, ttl);
-        to.truncate(MAX_PING_TARGETS);
         while self.pings.len() >= MAX_PENDING_PINGS {
             self.pings.pop_front();
         }
@@ -693,14 +693,14 @@ impl Peer {
         }
     }
 
-    /// Does a PONG echoing `nonce` that arrived from `from` answer a PING we
-    /// sent there within `ttl`? If so the PING is used up.
+    /// Does a PONG echoing `nonce` that arrived from `from` answer the PING we
+    /// sent to exactly that address within `ttl`? If so the PING is used up.
     fn take_ping(&mut self, nonce: u64, from: SocketAddrV4, now: Instant, ttl: Duration) -> bool {
         self.forget_stale_pings(now, ttl);
         match self
             .pings
             .iter()
-            .position(|p| p.nonce == nonce && p.to.contains(&from))
+            .position(|p| p.nonce == nonce && p.to == from)
         {
             Some(i) => {
                 self.pings.remove(i);
@@ -925,7 +925,7 @@ impl Engine {
         if let NetPath::Direct(a) = path {
             let ttl = self.timing.ping_nonce_ttl;
             if let Some(p) = self.peers.get_mut(&ip) {
-                p.note_ping(nonce, vec![a], now, ttl);
+                p.note_ping(nonce, a, now, ttl);
             }
         }
         self.send_msg(idx, path, &Message::Ping(nonce), out);
@@ -2222,19 +2222,20 @@ impl Engine {
                     .map(Peer::candidates)
                     .unwrap_or_default(),
             };
-            if !targets.is_empty() {
-                // One nonce for the packet, remembered for every address it
-                // goes to: the PONG must come back from one of them.
+            // One PING, with a nonce of its own, per address: a PONG that
+            // echoes it from any other address (a hostile peer registers an
+            // address it does not control, then answers from somewhere else)
+            // proves nothing about this one.
+            for a in targets {
                 let nonce: u64 = rand::random();
-                if let Some(w) = self.seal_wire(idx, &Message::Ping(nonce)) {
-                    let ttl = self.timing.ping_nonce_ttl;
-                    if let Some(p) = self.peers.get_mut(&ip) {
-                        p.note_ping(nonce, targets.clone(), now, ttl);
-                    }
-                    for a in targets {
-                        out.udp.push((a, w.clone()));
-                    }
+                let Some(w) = self.seal_wire(idx, &Message::Ping(nonce)) else {
+                    continue;
+                };
+                let ttl = self.timing.ping_nonce_ttl;
+                if let Some(p) = self.peers.get_mut(&ip) {
+                    p.note_ping(nonce, a, now, ttl);
                 }
+                out.udp.push((a, w));
             }
         }
         if direct.is_none() && self.lh_usable() {
@@ -3927,7 +3928,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ping_to_several_candidates_is_answered_from_any_of_them_and_memory_is_bounded() {
+    fn each_candidate_gets_its_own_nonce_and_only_its_own_address_can_echo_it() {
         let w = World::new();
         let me = w.party("e", 2);
         let mut f = engine_with(
@@ -3943,28 +3944,52 @@ mod tests {
         let out = feed(&mut f.e, w.at(0), NetPath::Direct(cands[0]), &rx.hs1());
         let (hs3, mut xs) = rx.hs3(&w, hs2_of(&sent(&out, None)).unwrap());
         feed(&mut f.e, w.at(0), NetPath::Direct(cands[0]), &hs3);
-        // not direct: the next round pings every candidate with one nonce
+        // not direct: the next round pings every candidate, one sealed PING
+        // and one nonce per address
         let out = tick(&mut f.e, w.at(1000));
-        let mut nonces = Vec::new();
-        for c in cands {
-            let n = pings_to(&mut xs, &out, c);
-            // the same sealed packet goes to both: only the first read opens
-            nonces.push(n);
-        }
-        let nonce = nonces.iter().flatten().copied().next().expect("a PING");
-        // a PONG from the second candidate answers it
-        let pong = xs.seal(&Message::Pong(nonce));
-        feed(&mut f.e, w.at(1010), NetPath::Direct(cands[1]), &pong);
-        assert_eq!(f.e.direct_endpoint(x.ip(), w.at(1010)), Some(cands[1]));
-        // however many rounds go unanswered, only a handful are remembered
-        for round in 0..40u64 {
-            tick(&mut f.e, w.at(2000 + round * 1000));
-        }
-        assert!(f.e.peers[&x.ip()].pings.len() <= MAX_PENDING_PINGS);
-        assert!(f.e.peers[&x.ip()]
-            .pings
+        let nonces: Vec<u64> = cands
             .iter()
-            .all(|p| p.to.len() <= MAX_PING_TARGETS));
+            .map(|c| {
+                let n = pings_to(&mut xs, &out, *c);
+                assert_eq!(n.len(), 1, "exactly one PING to {c}");
+                n[0]
+            })
+            .collect();
+        assert_ne!(nonces[0], nonces[1], "a nonce per address");
+        let wires: Vec<&Vec<u8>> = out
+            .udp
+            .iter()
+            .filter(|(a, _)| cands.contains(a))
+            .map(|(_, w)| w)
+            .collect();
+        assert_ne!(wires[0], wires[1], "not one packet sent twice");
+        // the PONG that echoes B's nonce does not prove A, whoever sends it
+        // from A, and the other way round: the attack in which a hostile
+        // peer lists an address it does not control and answers from it
+        for (nonce, wrong) in [(nonces[1], cands[0]), (nonces[0], cands[1])] {
+            let pong = xs.seal(&Message::Pong(nonce));
+            feed(&mut f.e, w.at(1010), NetPath::Direct(wrong), &pong);
+            assert_eq!(f.e.direct_endpoint(x.ip(), w.at(1010)), None);
+            assert_eq!(f.e.peers[&x.ip()].direct, None);
+        }
+        // from a third address either nonce is worthless as well
+        let pong = xs.seal(&Message::Pong(nonces[0]));
+        feed(&mut f.e, w.at(1010), direct("198.51.100.9:4000"), &pong);
+        assert_eq!(f.e.direct_endpoint(x.ip(), w.at(1010)), None);
+        // the right echo from the right address works, and only that one
+        let pong = xs.seal(&Message::Pong(nonces[1]));
+        feed(&mut f.e, w.at(1020), NetPath::Direct(cands[1]), &pong);
+        assert_eq!(f.e.direct_endpoint(x.ip(), w.at(1020)), Some(cands[1]));
+        // however many rounds go unanswered, only a bounded number of PINGs
+        // is remembered, one address each
+        let mut most = 0;
+        for round in 0..400u64 {
+            tick(&mut f.e, w.at(2000 + round * 1000));
+            if let Some(p) = f.e.peers.get(&x.ip()) {
+                most = most.max(p.pings.len());
+            }
+        }
+        assert!(most > 0 && most <= MAX_PENDING_PINGS, "{most}");
     }
 
     #[test]
@@ -4088,7 +4113,7 @@ mod tests {
         f.e.peers
             .get_mut(&x.ip())
             .unwrap()
-            .note_ping(7, vec![sa(X_ADDR)], w.at(2200), ttl);
+            .note_ping(7, sa(X_ADDR), w.at(2200), ttl);
         let pong = xs.seal(&Message::Pong(7));
         let out = feed(&mut f.e, w.at(2210), direct(X_ADDR), &pong);
         let got: Vec<_> = out
