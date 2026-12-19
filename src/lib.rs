@@ -3,9 +3,10 @@
 //! Layers, bottom up: certificates, the file-backed certificate authority,
 //! wire codecs and Noise sessions; then the protocol engine over UDP
 //! (lighthouse daemon, node engine, enrollment) with the TUN hidden behind
-//! the [`device::Device`] trait. The real TUN and OS route handling arrive
-//! in the platform layer.
-#![forbid(unsafe_code)]
+//! the [`device::Device`] trait. The [`platform`] layer supplies the real TUN
+//! device, OS routes, forwarding/NAT and signal handling; it is the only place
+//! `unsafe` is allowed.
+#![deny(unsafe_code)]
 
 pub mod ca;
 pub mod cert;
@@ -20,6 +21,7 @@ pub mod hs;
 pub mod lighthouse;
 pub mod limiter;
 pub mod node;
+pub mod platform;
 pub mod routing;
 pub mod session;
 pub mod wire;

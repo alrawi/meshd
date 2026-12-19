@@ -9,7 +9,7 @@ use meshd::ca::{self, ApproveOpts, DEFAULT_DAYS, DEFAULT_DIR};
 use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, verification_code, Cert};
 use meshd::config::{self, Config, DEFAULT_NODE_DIR};
 use meshd::enroll::{self, JoinEvent, JoinOpts};
-use meshd::lighthouse::{self, LighthouseOpts};
+use meshd::lighthouse::LighthouseOpts;
 use meshd::{Error, Result};
 
 /// A status file older than this is probably from a daemon that is gone.
@@ -178,14 +178,7 @@ fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
             LighthouseCommand::Run { listen, dir } => {
-                let handle = lighthouse::start(LighthouseOpts::new(dir.dir.clone(), listen))?;
-                println!(
-                    "meshd: lighthouse listening on {} (state in {})",
-                    handle.local_addr(),
-                    dir.dir.display()
-                );
-                handle.wait();
-                Ok(())
+                meshd::platform::run_lighthouse(LighthouseOpts::new(dir.dir.clone(), listen))
             }
         },
         Command::Pending(d) => {
@@ -288,21 +281,7 @@ fn run(cli: Cli) -> Result<()> {
             exit_node,
             relay_only,
             dir,
-        } => {
-            let mut files = config::load_node(&dir.dir)?;
-            if exit_node.is_some() {
-                files.config.exit_node = exit_node;
-            }
-            if relay_only {
-                files.config.relay_only = true;
-            }
-            files.config.validate()?;
-            Err(Error::state(format!(
-                "cannot bring the interface up: the TUN device layer arrives in the next \
-                 release (configuration for {} at {} loaded fine)",
-                files.cert.name, files.cert.ip
-            )))
-        }
+        } => meshd::platform::run_up(&dir.dir, exit_node, relay_only),
         Command::Status(d) => {
             let cfg = Config::load(&config::config_path(&d.dir))?;
             let path = cfg.runtime_dir.join("status");

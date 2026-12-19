@@ -24,6 +24,7 @@ use crate::fsutil::{atomic_write, MODE_PRIVATE, MODE_PUBLIC};
 
 pub const DEFAULT_NODE_DIR: &str = "/etc/meshd";
 pub const DEFAULT_RUNTIME_DIR: &str = "/var/run/meshd";
+pub const DEFAULT_INTERFACE: &str = "mesh0";
 
 fn default_true() -> bool {
     true
@@ -31,6 +32,26 @@ fn default_true() -> bool {
 
 fn default_runtime_dir() -> PathBuf {
     PathBuf::from(DEFAULT_RUNTIME_DIR)
+}
+
+fn default_interface() -> String {
+    DEFAULT_INTERFACE.to_owned()
+}
+
+/// A Linux interface name: 1 to 15 characters of `[A-Za-z0-9_.-]`.
+pub fn validate_interface(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::state(format!(
+            "interface {name:?}: use 1 to 15 characters of letters, digits, '_', '.' or '-'"
+        )))
+    }
 }
 
 /// `config.toml`. Unknown keys are an error so that a typo in a security
@@ -62,6 +83,10 @@ pub struct Config {
     /// Where the daemon keeps its status file.
     #[serde(default = "default_runtime_dir")]
     pub runtime_dir: PathBuf,
+    /// Name of the TUN interface on Linux. Ignored on macOS, where the
+    /// kernel names the interface `utunN`.
+    #[serde(default = "default_interface")]
+    pub interface: String,
 }
 
 impl Config {
@@ -76,6 +101,7 @@ impl Config {
             exit_node: None,
             forward: None,
             runtime_dir: default_runtime_dir(),
+            interface: default_interface(),
         }
     }
 
@@ -91,6 +117,7 @@ impl Config {
         crate::ca::validate_endpoint(&self.lighthouse)
             .map_err(|e| Error::state(format!("config: lighthouse: {e}")))?;
         self.ca_pub()?;
+        validate_interface(&self.interface)?;
         if let Some(n) = &self.exit_node {
             validate_name(n).map_err(|e| Error::state(format!("config: exit_node: {e}")))?;
         }
@@ -232,6 +259,7 @@ mod tests {
         assert_eq!(c.exit_node, None);
         assert_eq!(c.forward, None);
         assert_eq!(c.runtime_dir, PathBuf::from("/var/run/meshd"));
+        assert_eq!(c.interface, "mesh0");
         let p = config_path(&d);
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap(), c);
@@ -256,6 +284,23 @@ mod tests {
         assert_eq!(c.exit_node.as_deref(), Some("c"));
         assert!(c.relay_only && !c.accept_routes);
         assert_eq!(c.listen_port, 4000);
+        assert_eq!(c.interface, "mesh0");
+        fs::write(
+            &p,
+            format!("lighthouse = \"h:1\"\nca_pubkey = \"{ca}\"\ninterface = \"vpn7\"\n"),
+        )
+        .unwrap();
+        assert_eq!(Config::load(&p).unwrap().interface, "vpn7");
+    }
+
+    #[test]
+    fn interface_names_are_checked() {
+        for ok in ["mesh0", "a", "wg-1.x_y", "abcdefghijklmno"] {
+            assert!(validate_interface(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "abcdefghijklmnop", "a b", "a/b", "a\"b", "é"] {
+            assert!(validate_interface(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
