@@ -26,7 +26,10 @@
 # Prints PASS/FAIL per assertion, exits non-zero if any failed, prints the logs
 # on failure, and cleans up after itself. KEEP=1 keeps the work directory.
 
-set -uo pipefail
+# No pipefail: the assertions are pipelines ending in `grep -q`, which exits at
+# the first match; with pipefail the writer's SIGPIPE would then fail an
+# assertion that actually matched.
+set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MESHD=${MESHD:-$HERE/../../target/debug/meshd}

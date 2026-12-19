@@ -41,7 +41,10 @@
 # STOP_AFTER=<phase> ends the run after that phase (2, 2b, 2c, 2d, 3, 3b),
 # for development.
 
-set -uo pipefail
+# No pipefail: the assertions are pipelines ending in `grep -q`, which exits at
+# the first match; with pipefail the writer's SIGPIPE would then fail an
+# assertion that actually matched.
+set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MESHD=${MESHD:-$HERE/../../target/debug/meshd}
