@@ -16,6 +16,7 @@ toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 signal-hook = "0.4.6"
+socket2 = { version = "0.6.7", features = ["all"] }
 
 [profile.release]
 lto = true

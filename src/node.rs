@@ -143,14 +143,22 @@ pub trait Hooks: Send + Sync {
     fn on_routes_changed(&self, _routes: &[RouteEntry]) {}
     /// The exit node was resolved, changed, or went away.
     fn on_exit_changed(&self, _exit: Option<&ExitInfo>) {}
-    /// The set of underlay addresses that exit routing must keep outside the
-    /// tunnel (host routes via the original gateway) changed. It holds the
-    /// resolved lighthouse address and the endpoints of peers that are
-    /// *proven* direct, meaning a PONG sealed under the peer's session key
-    /// arrived from that address within the direct window. Candidate
-    /// endpoints that peers or the lighthouse merely claim are never
-    /// reported: a hostile mesh node chooses what it claims.
+    /// The set of underlay addresses meshd talks to outside the tunnel
+    /// changed. It holds the resolved lighthouse address and the endpoints
+    /// of peers that are *proven* direct, meaning a PONG sealed under the
+    /// peer's session key arrived from that address within the direct
+    /// window. Candidate endpoints that peers or the lighthouse merely claim
+    /// are never reported: a hostile mesh node chooses what it claims. The
+    /// platform layer needs no routes for them (the socket is kept off the
+    /// tunnel by `SO_MARK` / `IP_BOUND_IF`); it uses the list to refuse
+    /// subnet routes that would cover them.
     fn on_endpoints_changed(&self, _ips: &[Ipv4Addr]) {}
+    /// Extra lines for the status file (platform state: exit route, skipped
+    /// routes, warnings). Called from the status writer every few seconds;
+    /// must not block.
+    fn status_lines(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Hooks that do nothing.
@@ -184,6 +192,82 @@ pub struct NodeOpts {
     /// Name resolution for the lighthouse address (default: the system
     /// resolver). Replaceable so tests can make it slow.
     pub resolver: Option<Resolver>,
+    /// How the UDP socket is kept off the tunnel (platform layer).
+    pub socket: SocketOpts,
+}
+
+/// Socket options that keep meshd's own packets out of the tunnel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SocketOpts {
+    /// Linux: `SO_MARK` for the UDP socket (needs `CAP_NET_ADMIN`).
+    pub fwmark: Option<u32>,
+    /// macOS: bind the socket to this interface (`IP_BOUND_IF`).
+    pub bound_if: Option<u32>,
+}
+
+/// Bind the node's UDP socket on `0.0.0.0:port` with `opts` applied.
+fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(mark) = opts.fwmark {
+        s.set_mark(mark)
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot set SO_MARK {mark}: {e}")))?;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(i) = opts.bound_if {
+        s.bind_device_by_index_v4(std::num::NonZeroU32::new(i))
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot bind to interface {i}: {e}")))?;
+    }
+    let _ = opts;
+    s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+    Ok(s.into())
+}
+
+/// Print a message at most once per `every`, counting what was held back.
+struct LogLimit {
+    every: Duration,
+    st: Mutex<(Option<Instant>, u64)>,
+}
+
+impl LogLimit {
+    fn new(every: Duration) -> LogLimit {
+        LogLimit {
+            every,
+            st: Mutex::new((None, 0)),
+        }
+    }
+
+    fn log(&self, msg: impl FnOnce() -> String) {
+        let mut g = self.st.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if g.0.is_some_and(|t| now < t + self.every) {
+            g.1 += 1;
+            return;
+        }
+        let held = std::mem::take(&mut g.1);
+        g.0 = Some(now);
+        drop(g);
+        if held > 0 {
+            eprintln!("{} (and {held} more since the last message)", msg());
+        } else {
+            eprintln!("{}", msg());
+        }
+    }
+}
+
+/// An error that says the network under the socket changed or is gone.
+fn is_network_error(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(
+            libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::EADDRNOTAVAIL
+                | libc::EHOSTDOWN
+        )
+    )
 }
 
 impl NodeOpts {
@@ -206,6 +290,7 @@ impl NodeOpts {
             timing: Timing::default(),
             allow_loopback_endpoints: false,
             resolver: None,
+            socket: SocketOpts::default(),
         }
     }
 }
@@ -295,6 +380,10 @@ pub struct Status {
     pub counters: Counters,
     /// Unix time of the snapshot.
     pub updated: u64,
+    /// The daemon's process id and start time: a status file that does not
+    /// carry the pid of the process you started is an old one.
+    pub pid: u32,
+    pub started: u64,
 }
 
 impl Status {
@@ -306,6 +395,8 @@ impl Status {
     pub fn render(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "updated: {}", self.updated);
+        let _ = writeln!(s, "pid: {}", self.pid);
+        let _ = writeln!(s, "started: {}", self.started);
         let _ = writeln!(s, "node: {} {}/{}", self.name, self.ip, self.prefix);
         if self.relay_only {
             let _ = writeln!(s, "mode: relay only");
@@ -541,6 +632,8 @@ struct LhState {
 
 struct Engine {
     name: String,
+    /// Unix time this engine was created.
+    started: u64,
     creds: Arc<Creds>,
     ca_pub: [u8; 32],
     /// Our listening port, for the endpoints we report.
@@ -621,6 +714,7 @@ impl Engine {
             .collect();
         Ok(Engine {
             name: cert.name.clone(),
+            started: now_unix(),
             creds: Arc::new(Creds {
                 key,
                 cert: cert.encode()?,
@@ -2109,6 +2203,8 @@ impl Engine {
             exit: self.table.exit.clone(),
             counters: self.ctr.clone(),
             updated: now_unix(),
+            pid: std::process::id(),
+            started: self.started,
         }
     }
 }
@@ -2129,7 +2225,15 @@ struct Shared {
     resolving: AtomicBool,
     sock: UdpSocket,
     device: Arc<dyn Device>,
+    hooks: Arc<dyn Hooks>,
     stop: AtomicBool,
+    /// The device failed for good (the interface is gone): the daemon should
+    /// end, not retry.
+    fatal: Mutex<Option<String>>,
+    /// A send failed with "network unreachable" and the like since last asked.
+    net_error: AtomicBool,
+    dev_read_log: LogLimit,
+    dev_write_log: LogLimit,
     runtime_dir: PathBuf,
     timing: Timing,
 }
@@ -2163,11 +2267,16 @@ impl Shared {
             r
         };
         for (to, pkt) in out.udp {
-            let _ = self.sock.send_to(&pkt, to);
+            if let Err(e) = self.sock.send_to(&pkt, to) {
+                if is_network_error(&e) {
+                    self.net_error.store(true, Ordering::Relaxed);
+                }
+            }
         }
         for pkt in out.dev {
             if let Err(e) = self.device.send(&pkt) {
-                eprintln!("meshd: device write failed: {e}");
+                self.dev_write_log
+                    .log(|| format!("meshd: device write failed: {e}"));
             }
         }
         if let Some((version, bytes)) = out.persist_crl.take() {
@@ -2232,11 +2341,14 @@ fn device_loop(sh: Arc<Shared>) {
                 io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => {
                     if !sh.stopping() {
                         eprintln!("meshd: device closed: {e}");
+                        *sh.fatal.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(format!("the packet device failed: {e}"));
                     }
                     break;
                 }
                 _ => {
-                    eprintln!("meshd: device read failed: {e}");
+                    sh.dev_read_log
+                        .log(|| format!("meshd: device read failed: {e}"));
                     thread::sleep(Duration::from_millis(50));
                 }
             },
@@ -2254,10 +2366,14 @@ fn resolve(host: &str) -> Option<SocketAddrV4> {
 }
 
 fn write_status(sh: &Shared, ensured: &mut bool) {
-    let text = {
+    let mut text = {
         let e = lock(&sh.state);
         e.status(Instant::now()).render()
     };
+    for line in sh.hooks.status_lines() {
+        text.push_str(&line);
+        text.push('\n');
+    }
     if !*ensured {
         *ensured = ensure_dir(&sh.runtime_dir).is_ok();
     }
@@ -2368,6 +2484,7 @@ impl Node {
             timing,
             allow_loopback_endpoints: opts_allow_loopback,
             resolver,
+            socket: socket_opts,
         } = opts;
         let engine_dir = dir;
         config.validate()?;
@@ -2389,7 +2506,7 @@ impl Node {
                 ))
             })?;
 
-        let sock = UdpSocket::bind(("0.0.0.0", config.listen_port))?;
+        let sock = bind_udp(config.listen_port, socket_opts)?;
         sock.set_read_timeout(Some(timing.tick))?;
         let addr = sock.local_addr()?;
         let port = addr.port();
@@ -2419,7 +2536,12 @@ impl Node {
             state: Mutex::new(engine),
             sock,
             device,
+            hooks: hooks.clone(),
             stop: AtomicBool::new(false),
+            fatal: Mutex::new(None),
+            net_error: AtomicBool::new(false),
+            dev_read_log: LogLimit::new(Duration::from_secs(5)),
+            dev_write_log: LogLimit::new(Duration::from_secs(5)),
             runtime_dir: config.runtime_dir.clone(),
             timing,
         });
@@ -2498,6 +2620,37 @@ impl NodeHandle {
         self.addr
     }
 
+    /// Why the node can no longer work (its packet device failed for good),
+    /// if it cannot. The owner should shut down and exit with an error.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.shared
+            .fatal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether a send failed with "network unreachable" (or similar) since
+    /// the last call.
+    pub fn take_network_error(&self) -> bool {
+        self.shared.net_error.swap(false, Ordering::Relaxed)
+    }
+
+    /// macOS: bind the UDP socket to the interface with this index (`None`:
+    /// to no interface in particular). A no-op elsewhere.
+    pub fn bind_interface(&self, index: Option<u32>) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            socket2::SockRef::from(&self.shared.sock)
+                .bind_device_by_index_v4(index.and_then(std::num::NonZeroU32::new))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = index;
+            Ok(())
+        }
+    }
+
     /// Stop all threads and release the socket.
     pub fn shutdown(mut self) {
         self.stop();
@@ -2531,6 +2684,66 @@ mod tests {
     //! lighthouse speak the real handshake and session code.
 
     use super::*;
+
+    #[test]
+    fn log_limit_prints_the_first_message_then_counts() {
+        let l = LogLimit::new(Duration::from_secs(3600));
+        let shown = std::cell::Cell::new(0);
+        for _ in 0..5 {
+            l.log(|| {
+                shown.set(shown.get() + 1);
+                "x".into()
+            });
+        }
+        // the message is only built when it is shown
+        assert_eq!(shown.get(), 1);
+        assert_eq!(l.st.lock().unwrap().1, 4);
+        let l = LogLimit::new(Duration::ZERO);
+        for _ in 0..3 {
+            l.log(|| {
+                shown.set(shown.get() + 1);
+                "y".into()
+            });
+        }
+        assert_eq!(shown.get(), 4);
+    }
+
+    #[test]
+    fn network_errors_are_recognised() {
+        for c in [
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::ENETDOWN,
+            libc::EADDRNOTAVAIL,
+        ] {
+            assert!(is_network_error(&io::Error::from_raw_os_error(c)));
+        }
+        assert!(!is_network_error(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!is_network_error(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn the_socket_can_be_marked_when_privileged_and_binds_either_way() {
+        // unprivileged: SO_MARK is refused with a clear error; no mark: fine
+        let s = bind_udp(0, SocketOpts::default()).unwrap();
+        assert!(s.local_addr().unwrap().port() != 0);
+        #[cfg(target_os = "linux")]
+        {
+            let r = bind_udp(
+                0,
+                SocketOpts {
+                    fwmark: Some(51900),
+                    bound_if: None,
+                },
+            );
+            match r {
+                Ok(_) => {} // root
+                Err(e) => assert!(e.to_string().contains("SO_MARK"), "{e}"),
+            }
+        }
+    }
     use crate::session::generate_static_keypair;
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;

@@ -38,10 +38,35 @@ fn default_interface() -> String {
     DEFAULT_INTERFACE.to_owned()
 }
 
-/// A Linux interface name: 1 to 15 characters of `[A-Za-z0-9_.-]`.
+/// Linux policy routing: the routing table that holds every route meshd
+/// installs for destinations outside the mesh (accepted subnet routes and
+/// the exit node's default route).
+pub const DEFAULT_ROUTE_TABLE: u32 = 51900;
+/// Linux: the `SO_MARK` of meshd's own UDP socket. Marked packets never
+/// consult [`DEFAULT_ROUTE_TABLE`], so they cannot enter the tunnel.
+pub const DEFAULT_FWMARK: u32 = 51900;
+/// Seconds between re-reads of the machine's network state, and between
+/// re-assertions of meshd's rules and routes.
+pub const DEFAULT_REFRESH_SECS: u64 = 30;
+
+fn default_route_table() -> u32 {
+    DEFAULT_ROUTE_TABLE
+}
+
+fn default_fwmark() -> u32 {
+    DEFAULT_FWMARK
+}
+
+fn default_refresh_secs() -> u64 {
+    DEFAULT_REFRESH_SECS
+}
+
+/// A Linux interface name: 1 to 15 characters of `[A-Za-z0-9_.-]`, not
+/// starting with `-` (so that no tool can take it for an option).
 pub fn validate_interface(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 15
+        && !name.starts_with('-')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
@@ -49,7 +74,8 @@ pub fn validate_interface(name: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::state(format!(
-            "interface {name:?}: use 1 to 15 characters of letters, digits, '_', '.' or '-'"
+            "interface {name:?}: use 1 to 15 characters of letters, digits, '_', '.' or '-', \
+             not starting with '-'"
         )))
     }
 }
@@ -87,6 +113,22 @@ pub struct Config {
     /// kernel names the interface `utunN`.
     #[serde(default = "default_interface")]
     pub interface: String,
+    /// Linux: routing table for the routes meshd installs for destinations
+    /// outside the mesh (see DESIGN.md, "Routing"). Ignored on macOS.
+    #[serde(default = "default_route_table")]
+    pub route_table: u32,
+    /// Linux: `SO_MARK` of meshd's own UDP socket; packets with this mark
+    /// never use `route_table`. Ignored on macOS.
+    #[serde(default = "default_fwmark")]
+    pub fwmark: u32,
+    /// Seconds between refreshes (interface addresses, default gateway,
+    /// re-assertion of rules and routes).
+    #[serde(default = "default_refresh_secs")]
+    pub refresh_secs: u64,
+    /// With an `exit_node` configured but unavailable, block IPv4 traffic
+    /// that would use it instead of letting it go out directly (Linux only).
+    #[serde(default)]
+    pub exit_strict: bool,
 }
 
 impl Config {
@@ -102,6 +144,10 @@ impl Config {
             forward: None,
             runtime_dir: default_runtime_dir(),
             interface: default_interface(),
+            route_table: DEFAULT_ROUTE_TABLE,
+            fwmark: DEFAULT_FWMARK,
+            refresh_secs: DEFAULT_REFRESH_SECS,
+            exit_strict: false,
         }
     }
 
@@ -118,6 +164,19 @@ impl Config {
             .map_err(|e| Error::state(format!("config: lighthouse: {e}")))?;
         self.ca_pub()?;
         validate_interface(&self.interface)?;
+        // 0 is unspec; 253 to 255 are the kernel's default, main and local
+        if self.route_table == 0 || (253..=255).contains(&self.route_table) {
+            return Err(Error::state(format!(
+                "config: route_table {} is reserved; pick another table id",
+                self.route_table
+            )));
+        }
+        if self.fwmark == 0 {
+            return Err(Error::state("config: fwmark must not be 0"));
+        }
+        if !(1..=3600).contains(&self.refresh_secs) {
+            return Err(Error::state("config: refresh_secs must be 1 to 3600"));
+        }
         if let Some(n) = &self.exit_node {
             validate_name(n).map_err(|e| Error::state(format!("config: exit_node: {e}")))?;
         }
@@ -264,6 +323,57 @@ mod tests {
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap(), c);
         assert_eq!(c.ca_pub().unwrap(), ca);
+    }
+
+    #[test]
+    fn interface_names_are_restricted() {
+        for ok in ["mesh0", "a", "wg-1.x_y", "123456789012345"] {
+            assert!(validate_interface(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-h",
+            "--help",
+            "-",
+            "a b",
+            "a/b",
+            "a;b",
+            "a\"b",
+            "x\n",
+            "ünï",
+            "1234567890123456",
+        ] {
+            assert!(validate_interface(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn routing_settings_default_and_are_validated() {
+        let ca = [7u8; 32];
+        let c = Config::new("vps.example.com:51820", &ca);
+        assert_eq!(
+            (c.route_table, c.fwmark, c.refresh_secs, c.exit_strict),
+            (51900, 51900, 30, false)
+        );
+        let mut bad = c.clone();
+        bad.route_table = 254;
+        assert!(bad.validate().is_err());
+        bad.route_table = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = c.clone();
+        bad.fwmark = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = c.clone();
+        bad.refresh_secs = 0;
+        assert!(bad.validate().is_err());
+        bad.refresh_secs = 3601;
+        assert!(bad.validate().is_err());
+        let mut ok = c;
+        ok.route_table = 100;
+        ok.fwmark = 0x1234;
+        ok.refresh_secs = 2;
+        ok.exit_strict = true;
+        assert!(ok.validate().is_ok());
     }
 
     #[test]

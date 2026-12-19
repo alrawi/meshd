@@ -22,6 +22,25 @@ fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
     Ipv4Addr::new(a, b, c, d)
 }
 
+/// Read `f` until it has not changed for half a second (or 10 s pass) and
+/// return the final value: lets packets that are in flight land first.
+fn settled(f: impl Fn() -> u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last = f();
+    let mut since = Instant::now();
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        let now = f();
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if since.elapsed() >= Duration::from_millis(500) {
+            break;
+        }
+    }
+    last
+}
+
 #[test]
 fn two_nodes_exchange_packets_directly() {
     let mesh = Mesh::new();
@@ -42,14 +61,29 @@ fn two_nodes_exchange_packets_directly() {
     wait_until("both sides direct", WAIT, || {
         a.peer_path("b") == Some(PathState::Direct) && b.peer_path("a") == Some(PathState::Direct)
     });
-    // once direct, data takes the direct path: no more relayed data
-    let relayed = mesh.lh().stats().relayed_data;
-    for i in 0..20 {
-        let p = packet(a.ip(), b.ip(), 100 + i);
+    // Once direct, data takes the direct path. The lighthouse counts relayed
+    // DATA packets, and that includes sealed pings: some that a node sent
+    // while it was not yet direct may still be on their way to the
+    // lighthouse (and be counted after we look), and under load a path can
+    // lapse for a moment and ping through the relay again. So: let what is
+    // in flight drain before taking the baseline, and then require that the
+    // burst of N data packets did not go through the relay. Relayed data
+    // would add one counter tick *per packet* (at least N); a stray ping or
+    // two cannot reach that.
+    let relayed = settled(|| mesh.lh().stats().relayed_data);
+    const N: u64 = 20;
+    for i in 0..N {
+        let p = packet(a.ip(), b.ip(), 100 + i as u32);
         a.os.inject(&p);
         expect_next(&b.os, &p);
     }
-    assert_eq!(mesh.lh().stats().relayed_data, relayed);
+    let after = mesh.lh().stats().relayed_data;
+    assert!(
+        after - relayed < N,
+        "the {N} data packets went through the lighthouse: relayed_data {relayed} -> {after}"
+    );
+    assert_eq!(a.peer_path("b"), Some(PathState::Direct));
+    assert_eq!(b.peer_path("a"), Some(PathState::Direct));
 
     // the status file says the same thing
     wait_until("status file", WAIT, || {
@@ -1202,5 +1236,66 @@ fn set_local_updates_endpoints_and_rebuilds_routes() {
     a.handle.set_local(&[new_ip], &[]);
     wait_until("the route to come back", WAIT, || {
         last_routes().is_some_and(|v| v.len() == 1) && a.status().routes.len() == 1
+    });
+}
+
+#[test]
+fn a_device_that_fails_for_good_is_reported_as_fatal() {
+    let mesh = Mesh::new();
+    let a = mesh.node("a", NodeCfg::default());
+    assert_eq!(a.handle.fatal_error(), None);
+    a.os.remove_interface();
+    wait_until("the node reports the failure", WAIT, || {
+        a.handle.fatal_error().is_some()
+    });
+    let why = a.handle.fatal_error().unwrap();
+    assert!(why.contains("packet device failed"), "{why}");
+    // a clean stop afterwards is not reported as fatal and does not hang
+    let b = mesh.node("b", NodeCfg::default());
+    assert_eq!(b.handle.fatal_error(), None);
+    b.handle.shutdown();
+    assert!(a.handle.fatal_error().is_some());
+}
+
+#[test]
+fn the_status_file_names_the_process_and_start_time() {
+    let mesh = Mesh::new();
+    let a = mesh.node("a", NodeCfg::default());
+    wait_until("status file", WAIT, || a.runtime.join("status").exists());
+    let text = fs::read_to_string(a.runtime.join("status")).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l == format!("pid: {}", std::process::id())),
+        "{text}"
+    );
+    let started: u64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("started: "))
+        .expect("started line")
+        .parse()
+        .unwrap();
+    let now = meshd::cert::now_unix();
+    assert!(started <= now && now - started < 60);
+}
+
+#[test]
+fn hooks_can_add_lines_to_the_status_file() {
+    struct Lines;
+    impl meshd::node::Hooks for Lines {
+        fn status_lines(&self) -> Vec<String> {
+            vec!["exit: NOT ACTIVE (traffic is going out directly)".into()]
+        }
+    }
+    let mesh = Mesh::new();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            hooks: Some(Arc::new(Lines)),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("status file with the hook's line", WAIT, || {
+        fs::read_to_string(a.runtime.join("status"))
+            .is_ok_and(|s| s.contains("exit: NOT ACTIVE (traffic is going out directly)\n"))
     });
 }

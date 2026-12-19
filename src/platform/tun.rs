@@ -35,6 +35,19 @@ pub struct TunDevice {
     framing: bool,
 }
 
+/// Errors from a TUN descriptor that never go away by retrying: the interface
+/// was removed (`EBADFD`/`ENXIO`/`ENODEV`/`EIO`) or the descriptor is closed.
+fn is_gone(e: &io::Error) -> bool {
+    let Some(code) = e.raw_os_error() else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    if code == libc::EBADFD {
+        return true;
+    }
+    matches!(code, libc::EIO | libc::ENXIO | libc::ENODEV | libc::EBADF)
+}
+
 fn os_err(what: &str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{what}: {e}"))
 }
@@ -93,12 +106,8 @@ impl TunDevice {
     /// it, the kernel picks `utunN`.
     #[cfg(target_os = "linux")]
     pub fn open(preferred: &str) -> io::Result<TunDevice> {
-        // `TUNSETIFF` = `_IOW('T', 202, int)`; libc does not export it. This
-        // value is right for every architecture with the generic ioctl
-        // encoding (x86, arm, aarch64, riscv, ...).
-        const TUNSETIFF: u64 = 0x4004_54ca;
         let bytes = preferred.as_bytes();
-        if bytes.is_empty() || bytes.len() >= libc::IFNAMSIZ {
+        if bytes.len() >= libc::IFNAMSIZ || crate::config::validate_interface(preferred).is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("bad interface name {preferred:?}"),
@@ -122,7 +131,7 @@ impl TunDevice {
         ifr.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
         // SAFETY: TUNSETIFF reads a `struct ifreq` through the pointer, which
         // is valid for the whole call, and writes the final name back into it.
-        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &mut ifr) };
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF as _, &mut ifr) };
         if rc < 0 {
             let e = io::Error::last_os_error();
             let hint = if e.raw_os_error() == Some(libc::EBUSY) {
@@ -285,6 +294,15 @@ impl Device for TunDevice {
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) => {}
+                Err(e) if is_gone(&e) => {
+                    // the interface was deleted under us (`ip link del`) or
+                    // the descriptor is otherwise dead: retrying cannot help,
+                    // so say so in a way the engine treats as fatal
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!("the interface is gone: {e}"),
+                    ));
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -357,6 +375,31 @@ mod tests {
         // SAFETY: both descriptors are fresh and owned by nobody else.
         let (a, b) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         (TunDevice::from_fd(a, "t0".into(), framing_a).unwrap(), b)
+    }
+
+    #[test]
+    fn a_dead_descriptor_is_a_fatal_error_but_a_full_queue_is_not() {
+        for code in [libc::EIO, libc::ENXIO, libc::ENODEV, libc::EBADF] {
+            assert!(is_gone(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        #[cfg(target_os = "linux")]
+        assert!(is_gone(&io::Error::from_raw_os_error(libc::EBADFD)));
+        for code in [libc::EAGAIN, libc::EINTR, libc::ENOBUFS, libc::EMSGSIZE] {
+            assert!(!is_gone(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!is_gone(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn interface_names_are_validated_before_the_ioctl() {
+        #[cfg(target_os = "linux")]
+        for bad in ["-h", "", "a b", "0123456789abcdef"] {
+            assert_eq!(
+                TunDevice::open(bad).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput),
+                "{bad:?}"
+            );
+        }
     }
 
     fn write_fd(fd: &OwnedFd, data: &[u8]) {

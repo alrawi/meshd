@@ -114,6 +114,23 @@ pub fn lock_exclusive(path: &Path) -> io::Result<FileLock> {
     Ok(FileLock { _file: file })
 }
 
+/// Like [`lock_exclusive`] but never waits: `Ok(None)` if another file
+/// description (another process, or another call in this one) holds the lock.
+pub fn try_lock_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(MODE_PRIVATE)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Create a directory (and parents) if missing.
 pub fn ensure_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
@@ -158,6 +175,16 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(sync_dir(&d).is_ok());
+    }
+
+    #[test]
+    fn try_lock_refuses_while_held() {
+        let d = tmp();
+        let path = d.join("y.lock");
+        let first = try_lock_exclusive(&path).unwrap().expect("free");
+        assert!(try_lock_exclusive(&path).unwrap().is_none());
+        drop(first);
+        assert!(try_lock_exclusive(&path).unwrap().is_some());
     }
 
     #[test]

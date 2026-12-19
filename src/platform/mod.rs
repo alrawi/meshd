@@ -22,6 +22,7 @@ pub mod nat;
 pub mod net;
 pub mod routes;
 pub mod signals;
+pub mod state;
 pub mod sys;
 pub mod teardown;
 pub mod tun;
