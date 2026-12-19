@@ -569,7 +569,7 @@ nsx a ip -4 rule del priority 31900
 nsx a ip -4 rule del priority 31899
 ok "with the rules gone, traffic leaves directly (as it must)" sees a 198.51.100.2
 eventually "within a few refresh intervals meshd put its rules back: the exit works again" 25 sees a 198.51.100.10
-ok "... all three of them" three_rules a
+eventually "... all three of them (a refresh may have run between the deletions: the next one completes it)" 15 three_rules a
 nsx a ip -4 route flush table $TABLE
 eventually "...and the same after its table was flushed" 25 sees a 198.51.100.10
 stop_a_service
