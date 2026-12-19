@@ -20,17 +20,26 @@
 # certificate also carries the route 203.0.113.0/28, which covers the
 # lighthouse: nodes must refuse to install it.
 #
-# Phases: 1 mesh, routing in meshd's own table; 2 exit node (policy rules,
-# direct paths while the exit is in use, firewall: nothing initiated outside
-# the mesh gets in, uplink flap, rules removed behind meshd's back, a route
-# covering the lighthouse, IPv6 warning); 3 exit node unavailable (fail open,
-# exit_strict); 4 iptables fallback; 5 relay only and a hard NAT; 6 crashes
-# and kills (kill -9 of an exit client and of a router, ip_forward restored,
+# Phases: 1 mesh, routing in meshd's own table, subnet-route precedence;
+# 2 exit node (policy rules, direct paths while the exit is in use, firewall:
+# nothing initiated outside the mesh gets in, uplink flap, rules removed
+# behind meshd's back, a route covering the lighthouse, IPv6 warning);
+# 2b the exit under strict reverse-path filtering (connmark rules, and a
+# refusal when they cannot be installed); 2c the forwarding firewall and the
+# connmark rules deleted behind meshd's back; 2d two meshd instances on one
+# host, a foreign rule at one of meshd's priorities; 3 exit node unavailable
+# (fail open, exit_strict); 3b the lighthouse given by name with DNS off the
+# LAN (exit_strict, remembered address, both sessions lost); 4 iptables
+# fallback (and its re-assertion); 5 relay only and a hard NAT; 6 crashes and
+# kills (kill -9 of an exit client and of a router, ip_forward restored, a
+# corrupt or implausible state file, the runtime directory's ownership,
 # second instance refused, interface deleted, second signal, other
 # firewall's drop policy); 7 revocation; 8 shutdown leaves nothing behind.
 #
 # Prints PASS/FAIL per assertion; exits non-zero if any failed. Everything is
 # cleaned up on exit; KEEP=1 keeps the working directory (state and logs).
+# STOP_AFTER=<phase> ends the run after that phase (2, 2b, 2c, 2d, 3, 3b),
+# for development.
 
 set -uo pipefail
 
@@ -41,12 +50,14 @@ LH_IP=203.0.113.1
 WEB_IP=203.0.113.80
 WEB_PORT=8080
 LAN_HOST=192.168.50.7
+DNS_IP=203.0.113.53        # a resolver on the WAN side, not on any LAN
+LH_NAME=lh.meshd.test
 MESH_NET=10.77.0.0/24
 TABLE=51900                # meshd's routing table and fwmark (the defaults)
 
 if [ "$(id -u)" != 0 ]; then echo "run as root" >&2; exit 2; fi
 if [ ! -x "$MESHD" ]; then echo "no meshd binary at $MESHD (cargo build first, or set MESHD)" >&2; exit 2; fi
-for t in ip nft ping curl python3; do
+for t in ip nft ping curl python3 awk; do
   command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }
 done
 HAVE_IPT=0; command -v iptables >/dev/null && HAVE_IPT=1
@@ -54,6 +65,7 @@ HAVE_IPT=0; command -v iptables >/dev/null && HAVE_IPT=1
 WORK=$(mktemp -d /tmp/meshd-e2e.XXXXXX)
 LOG=$WORK/log
 mkdir -p "$LOG" "$WORK/nodes" "$WORK/run"
+NETNS_ETC_NEW=0; [ -e /etc/netns ] || NETNS_ETC_NEW=1
 declare -A PID
 EXTRA_PIDS=()
 PASSES=0
@@ -128,6 +140,8 @@ cleanup() {
     while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$WORK/hang.pids"
   fi
   for ns in inet nat1 nat2 a b c lan; do ip netns del "$P-$ns" 2>/dev/null; done
+  rm -rf "/etc/netns/$P-a"
+  [ "$NETNS_ETC_NEW" = 1 ] && rmdir /etc/netns 2>/dev/null
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
 }
@@ -306,30 +320,25 @@ exec "$REAL_IP" "\$@"
 EOF
 chmod +x "$HANGBIN/ip"
 
+# a PATH with `ip` and nothing else: no nft, no iptables, so that meshd cannot
+# install connmark rules (or a firewall)
+IPONLY=$WORK/ip-only-bin
+mkdir -p "$IPONLY"
+ln -sf "$(command -v ip)" "$IPONLY/ip"
+
+# second meshd instances run in another node's namespace
+declare -A NS
 declare -A LOGMARK
-start_node() { # name [args...]
-  local n=$1; shift
-  LOGMARK[$n]=$(wc -l <"$LOG/$n.log" 2>/dev/null || echo 0)
+start_node_path() { # PATH name [args...]
+  local path=$1 n=$2; shift 2
+  LOGMARK[$n]=$(cat "$LOG/$n.log" 2>/dev/null | wc -l)
   rm -f "$WORK/run/$n/status"
-  ip netns exec "$P-$n" "$MESHD" up --dir "$WORK/nodes/$n" "$@" >>"$LOG/$n.log" 2>&1 &
+  ip netns exec "$P-${NS[$n]:-$n}" env PATH="$path" "$MESHD" up --dir "$WORK/nodes/$n" "$@" >>"$LOG/$n.log" 2>&1 &
   PID[$n]=$!
 }
-
-start_node_without_nft() { # name [args...]
-  local n=$1; shift
-  LOGMARK[$n]=$(wc -l <"$LOG/$n.log" 2>/dev/null || echo 0)
-  rm -f "$WORK/run/$n/status"
-  ip netns exec "$P-$n" env PATH="$SHADOW" "$MESHD" up --dir "$WORK/nodes/$n" "$@" >>"$LOG/$n.log" 2>&1 &
-  PID[$n]=$!
-}
-
-start_node_hangable() { # name [args...]
-  local n=$1; shift
-  LOGMARK[$n]=$(wc -l <"$LOG/$n.log" 2>/dev/null || echo 0)
-  rm -f "$WORK/run/$n/status"
-  ip netns exec "$P-$n" env PATH="$HANGBIN:$PATH" "$MESHD" up --dir "$WORK/nodes/$n" "$@" >>"$LOG/$n.log" 2>&1 &
-  PID[$n]=$!
-}
+start_node() { start_node_path "$PATH" "$@"; }                   # name [args...]
+start_node_without_nft() { start_node_path "$SHADOW" "$@"; }
+start_node_hangable() { start_node_path "$HANGBIN:$PATH" "$@"; }
 
 # what this run of node $1 has logged
 log_new() { tail -n +$((${LOGMARK[$1]:-0} + 1)) "$LOG/$1.log" 2>/dev/null | grep -q -- "$2"; }
@@ -337,6 +346,7 @@ log_new() { tail -n +$((${LOGMARK[$1]:-0} + 1)) "$LOG/$1.log" 2>/dev/null | grep
 routes_unchanged() { [ "$(ip -n "$P-$1" route show)" = "$(cat "$WORK/routes.$1.before")" ]; }
 rules_unchanged() { [ "$(ip -n "$P-$1" -4 rule show)" = "$(cat "$WORK/rules.$1.before")" ]; }
 no_link() { ! ip -n "$P-$1" link show "$2" >/dev/null 2>&1; }
+no_marks() { [ "$(nsx "$1" cat /proc/sys/net/ipv4/conf/all/src_valid_mark)" = 0 ] && ! nsx "$1" nft list table ip meshd-mark-mesh0 >/dev/null 2>&1; }
 table_empty() { [ -z "$(nsx "$1" ip -4 route show table $TABLE)" ]; }
 
 stop_node() { # name: SIGTERM, then check that it left no trace
@@ -354,6 +364,7 @@ stop_node() { # name: SIGTERM, then check that it left no trace
   ok "after stopping $n its routing table is as before" routes_unchanged "$n"
   ok "after stopping $n its policy rules are as before" rules_unchanged "$n"
   ok "after stopping $n its routing table $TABLE is empty" table_empty "$n"
+  ok "after stopping $n src_valid_mark is back at 0 and no connmark table is left" no_marks "$n"
   ok "after stopping $n there is no status or state file" bash -c "! ls $WORK/run/$n/status $WORK/run/$n/state"
 }
 
@@ -377,8 +388,38 @@ in_table() { nsx "$1" ip -4 route show table $TABLE | grep -q -- "$2"; }
 has_rule() { nsx "$1" ip -4 rule show | grep -q "^$2:"; }
 has_ping() { ping_from "$1" "$2"; }
 curl_ok() { [ "$(nsx "$1" curl -s --max-time 4 -o /dev/null -w '%{http_code}' "$2")" = 200 ]; }
-nft_table_present() { nsx "$1" nft list table ip meshd; }
-ipt_tagged() { nsx "$1" iptables -S 2>/dev/null | grep -q -- '--comment meshd'; nsx "$1" iptables -t nat -S 2>/dev/null | grep -q -- '--comment meshd'; }
+nft_table_present() { nsx "$1" nft list table ip meshd-mesh0; }
+mark_table_present() { nsx "$1" nft list table ip meshd-mark-mesh0; }
+# every table meshd writes iptables rules in: forwarding, NAT and connmark
+ipt_tagged() {
+  nsx "$1" iptables -S FORWARD 2>/dev/null | grep -q -- '--comment meshd:mesh0' \
+    && nsx "$1" iptables -t nat -S POSTROUTING 2>/dev/null | grep -q -- '--comment meshd:mesh0'
+}
+ipt_marks_tagged() {
+  nsx "$1" iptables -t mangle -S PREROUTING 2>/dev/null | grep -q -- '--comment meshd:mesh0' \
+    && nsx "$1" iptables -t mangle -S POSTROUTING 2>/dev/null | grep -q -- '--comment meshd:mesh0'
+}
+ipt_any_tagged() { # no rule tagged meshd in any table
+  (nsx "$1" iptables -S; nsx "$1" iptables -t nat -S; nsx "$1" iptables -t mangle -S) 2>/dev/null | grep -q -- '--comment meshd'
+}
+rp_set() { # ns value: reverse-path filtering for everything that exists and for new interfaces
+  nsx "$1" sh -c "for f in /proc/sys/net/ipv4/conf/*/rp_filter; do echo $2 > \$f; done"
+}
+svm_of() { nsx "$1" cat /proc/sys/net/ipv4/conf/all/src_valid_mark; }
+# packets the reverse-path filter dropped in a namespace (cumulative)
+rpf_drops() { nsx "$1" awk '/^TcpExt:/ { if (!h) { for (i = 1; i <= NF; i++) if ($i == "IPReversePathFilter") c = i; h = 1 } else print $c }' /proc/net/netstat; }
+rule_text() { nsx "$1" ip -4 rule show; }
+three_rules() { # ns: the three rules of the defaults, in order
+  rule_text "$1" | grep -q '^31899:.*not.*fwmark 0xcabc.*lookup 51900 suppress_prefixlength 0' \
+    && rule_text "$1" | grep -q '^31900:.*not.*fwmark 0xcabc.*lookup main suppress_prefixlength 0' \
+    && rule_text "$1" | grep -q '^31901:.*not.*fwmark 0xcabc.*lookup 51900$'
+}
+blackhole_rule() { rule_text "$1" | grep -q '^31902:.*not.*fwmark 0xcabc blackhole'; }
+only_table_rule() { # ns: just the full-table rule
+  rule_text "$1" | grep -q '^31901:.*not.*fwmark 0xcabc.*lookup 51900$' \
+    && ! rule_text "$1" | grep -Eq '^3189[9]:|^31900:'
+}
+note_log() { echo "NOTE: $*"; }
 ip_forward() { nsx "$1" cat /proc/sys/net/ipv4/ip_forward; }
 c_ip_forward() { ip_forward c; }
 route_dev() { nsx "$1" ip -4 route get "${@:2}" | head -1 | sed -n 's/.* dev \([^ ]*\).*/\1/p'; }
@@ -416,14 +457,20 @@ ok "status on A shows C" bash -c "ip netns exec $P-a '$MESHD' status --dir '$WOR
 ok "the status file carries the pid and start time of the daemon" bash -c "grep -q '^pid: ${PID[a]}\$' $WORK/run/a/status && grep -q '^started: [0-9]' $WORK/run/a/status"
 
 ok "C enabled IPv4 forwarding" test "$(c_ip_forward)" = 1
-ok "C installed the nft table 'ip meshd'" nft_table_present c
-ok "C's forward chain ends in an explicit, counted drop into the mesh interface" bash -c "ip netns exec $P-c nft list chain ip meshd forward | grep -q 'oifname \"mesh0\" counter packets [0-9]* bytes [0-9]* drop'"
+ok "C installed the nft table 'ip meshd-mesh0'" nft_table_present c
+ok "C's forward chain ends in an explicit, counted drop into the mesh interface" bash -c "ip netns exec $P-c nft list chain ip meshd-mesh0 forward | grep -q 'oifname \"mesh0\" counter packets [0-9]* bytes [0-9]* drop'"
 eventually "A installed the subnet route 192.168.50.0/24 in meshd's table" 20 in_table a '192.168.50.0/24 dev mesh0'
 ok "A's main routing table has no such route (meshd leaves the main table alone)" bash -c "! ip -n $P-a route show | grep -q '192.168.50.0/24'"
-ok "A has the policy rule 'not fwmark -> table $TABLE' ..." has_rule a 31901
-ok "... and no suppress rule without an exit route" bash -c "! ip netns exec $P-a ip -4 rule show | grep -q '^31900:'"
+ok "A has the policy rule 'not fwmark -> table $TABLE' (and only that: no suppress rules without an exit route)" only_table_rule a
 eventually "A pings 192.168.50.7 through C (subnet route)" 30 has_ping a "$LAN_HOST"
 ok "A's own forwarding stays off (it is no router)" test "$(ip_forward a)" = 0
+ok "no connmark table and src_valid_mark untouched without an exit route" bash -c "! ip netns exec $P-a nft list table ip meshd-mark-mesh0 && [ \"\$(ip netns exec $P-a cat /proc/sys/net/ipv4/conf/all/src_valid_mark)\" = 0 ]"
+
+info "N4: a subnet route beats a less specific route of the main table (no exit)"
+ip -n "$P-a" route add 192.168.0.0/16 via 10.1.0.1 dev a-n1
+ok "N4: 192.168.50.7 (inside the accepted /24, inside main's /16) goes into the mesh" test "$(route_dev a "$LAN_HOST")" = mesh0
+ok "N4: 192.168.9.9 (only inside main's /16) follows the main table" test "$(route_dev a 192.168.9.9)" = a-n1
+ip -n "$P-a" route del 192.168.0.0/16 via 10.1.0.1 dev a-n1
 ok "B also got the subnet route" in_table b '192.168.50.0/24 dev mesh0'
 ok "A's main table has no per-host route for the lighthouse" bash -c "! ip -n $P-a route show | grep -q '^$LH_IP'"
 
@@ -447,10 +494,19 @@ stop_node a
 start_node a --exit-node c
 eventually "a is connected to the lighthouse (exit mode)" 30 lh_up a
 eventually "A put a default route into meshd's table" 30 in_table a '^default dev mesh0'
-ok "A has both policy rules: suppress main's defaults, and unmarked traffic to table $TABLE" bash -c "ip netns exec $P-a ip -4 rule show | grep -q '^31900:.*suppress_prefixlength 0' && ip netns exec $P-a ip -4 rule show | grep -q '^31901:.*not.*fwmark 0xcabc\\|^31901:.*not.*fwmark 0x$(printf '%x' $TABLE)'"
+ok "A has all three rules: meshd's table without its default (subnets first), main without its default (the LAN), meshd's table in full (the exit)" three_rules a
+ok "N1: the connmark table of the client is installed ..." mark_table_present a
+ok "N1: ... and net.ipv4.conf.all.src_valid_mark is 1" test "$(svm_of a)" = 1
+ok "N1: the state file recorded the sysctl's original value" grep -q 'src_valid_mark_orig = "0"' "$WORK/run/a/state"
 ok "A's original default route is untouched" has_route a '^default via 10.1.0.1 dev a-n1'
 ok "the main table has no 0/1 halves and no host route for the lighthouse" bash -c "! ip -n $P-a route show | grep -Eq '^(0.0.0.0/1|128.0.0.0/1|$LH_IP)'"
 ok "unmarked traffic to the internet goes into the tunnel" test "$(route_dev a 8.8.8.8)" = mesh0
+info "N4: the same precedence with the exit in use"
+ip -n "$P-a" route add 192.168.0.0/16 via 10.1.0.1 dev a-n1
+ok "N4: 192.168.50.7 still goes into the mesh (subnet route beats main's /16, with and without an exit)" test "$(route_dev a "$LAN_HOST")" = mesh0
+ok "N4: 192.168.9.9 follows the main table's /16, not the exit" test "$(route_dev a 192.168.9.9)" = a-n1
+ok "N4: 8.8.8.8 goes through the exit" test "$(route_dev a 8.8.8.8)" = mesh0
+ip -n "$P-a" route del 192.168.0.0/16 via 10.1.0.1 dev a-n1
 ok "meshd's own (marked) packets to the lighthouse take the normal path" test "$(route_dev a "$LH_IP" mark $TABLE)" = a-n1
 ok "the LAN-side route of the main table still wins (A's own uplink subnet)" test "$(route_dev a 10.1.0.1)" = a-n1
 eventually "with --exit-node c, A reaches the web target" 40 web_from a
@@ -483,7 +539,7 @@ ok "B1: a host on C's WAN cannot reach A's mesh-only service" bash -c "! ip netn
 ok "B1: a host on C's LAN cannot reach it either" bash -c "! ip netns exec $P-lan curl -s --max-time 4 -o /dev/null http://$A_IP:8081/"
 ok "B1: the WAN host cannot ping A's mesh address through C" bash -c "! ip netns exec $P-inet ping -c1 -W2 $A_IP"
 ok "B1: the LAN host cannot ping A's mesh address through C" bash -c "! ip netns exec $P-lan ping -c1 -W2 $A_IP"
-ok "B1: it was C's drop rule that dropped them (the counter moved)" bash -c "ip netns exec $P-c nft list chain ip meshd forward | grep -Eq 'oifname \"mesh0\" counter packets [1-9][0-9]* '"
+ok "B1: it was C's drop rule that dropped them (the counter moved)" bash -c "ip netns exec $P-c nft list chain ip meshd-mesh0 forward | grep -Eq 'oifname \"mesh0\" counter packets [1-9][0-9]* '"
 ok "B1: A still reaches the web target on C's WAN (initiated from the mesh)" sees a 198.51.100.10
 ok "B1: A still reaches the LAN service (initiated from the mesh)" curl_ok a "http://$LAN_HOST:8082/"
 ok "B1: A still pings the LAN host" has_ping a "$LAN_HOST"
@@ -502,11 +558,195 @@ eventually "B2: the lighthouse session is up" 20 lh_up a
 info "meshd's rules are removed behind its back"
 nsx a ip -4 rule del priority 31901
 nsx a ip -4 rule del priority 31900
+nsx a ip -4 rule del priority 31899
 ok "with the rules gone, traffic leaves directly (as it must)" sees a 198.51.100.2
 eventually "within a few refresh intervals meshd put its rules back: the exit works again" 25 sees a 198.51.100.10
+ok "... all three of them" three_rules a
 nsx a ip -4 route flush table $TABLE
 eventually "...and the same after its table was flushed" 25 sees a 198.51.100.10
 stop_a_service
+
+[ "${STOP_AFTER:-}" = 2 ] && { echo "stopping after phase 2 (STOP_AFTER=2)"; exit 0; }   # for development
+
+# ---------------------------------------------------------------------------
+# phase 2b: N1: strict reverse-path filtering on the exit client
+# ---------------------------------------------------------------------------
+info "phase 2b: N1: the exit under strict reverse-path filtering (rp_filter=1) on the client"
+stop_node a
+rp_set a 1
+ok "setup: A's reverse-path filter is strict (all, default and the uplink)" bash -c "[ \$(ip netns exec $P-a cat /proc/sys/net/ipv4/conf/all/rp_filter) = 1 ] && [ \$(ip netns exec $P-a cat /proc/sys/net/ipv4/conf/a-n1/rp_filter) = 1 ]"
+start_node a --exit-node c
+eventually "N1: a is connected to the lighthouse (strict rp_filter, exit)" 30 lh_up a
+eventually "N1: the exit is ACTIVE" 40 status_has a '^exit: ACTIVE'
+eventually "N1: the web target sees C" 40 sees a 198.51.100.10
+ok "N1: the connmark table and src_valid_mark=1 are in place" bash -c "ip netns exec $P-a nft list table ip meshd-mark-mesh0 >/dev/null && [ \$(ip netns exec $P-a cat /proc/sys/net/ipv4/conf/all/src_valid_mark) = 1 ]"
+eventually "N1: A reaches B directly (peers stay direct)" 60 direct_to a b
+eventually "N1: A reaches C directly" 60 direct_to a c
+RPF0=$(rpf_drops a)
+sleep 40   # longer than lighthouse_dead_after: a session that the filter starves would be gone
+ok "N1: the lighthouse session is still up after 40 s (the replies are not dropped)" lh_up a
+ok "N1: the exit still works" sees a 198.51.100.10
+ok "N1: peers are still direct" is_path a b direct
+RPF1=$(rpf_drops a)
+ok "N1: the reverse-path filter dropped nothing in those 40 s ($RPF0 -> $RPF1)" test "$RPF0" = "$RPF1"
+stop_node a
+
+info "N1: exit_strict with an exit node that does not exist, rp_filter=1: the blackhole has to leave meshd's own packets alone"
+sed -i 's|^exit_strict = .*|exit_strict = true|' "$WORK/nodes/a/config.toml"
+start_node a --exit-node ghost
+eventually "N1: strict, rp_filter=1: a is connected to the lighthouse" 30 lh_up a
+eventually "N1: strict: meshd status says traffic is blocked" 30 status_has a '^exit: NOT ACTIVE (strict'
+ok "N1: strict: the blackhole rule is in" blackhole_rule a
+ok "N1: strict: the web target is unreachable" bash -c "! ip netns exec $P-a curl -s --max-time 4 http://$WEB_IP:$WEB_PORT/"
+sleep 40
+ok "N1: strict: the lighthouse session is still up after 40 s (a bare blackhole, connmark rules in place: no sink route needed)" lh_up a
+stop_node a
+sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
+
+info "N1: no way to mark (no nft, no iptables) and rp_filter=1: the exit is refused, nothing half-way"
+start_node_path "$IPONLY" a --exit-node c
+eventually "N1: refused: a is connected to the lighthouse and stays so" 30 lh_up a
+eventually "N1: refused: meshd status says why" 30 status_has a '^exit: NOT ACTIVE (refused'
+eventually "N1: refused: the log says why" 10 log_new a "not installing the exit route"
+ok "N1: refused: no suppress rules, no blackhole, no default route in meshd's table" bash -c "! ip netns exec $P-a ip -4 rule show | grep -Eq '^(31899|31900|31902):' && ! ip netns exec $P-a ip -4 route show table $TABLE | grep -q default"
+ok "N1: refused: src_valid_mark is still 0" test "$(svm_of a)" = 0
+ok "N1: refused: traffic goes out directly (not into the tunnel)" sees a 198.51.100.2
+sleep 10
+ok "N1: refused: the lighthouse session is up" lh_up a
+stop_node a
+sed -i 's|^exit_strict = .*|exit_strict = true|' "$WORK/nodes/a/config.toml"
+start_node_path "$IPONLY" a --exit-node c
+exits_with a 1 30; ok "N1: exit_strict that cannot be enforced: meshd refuses to start" test $? -eq 0
+ok "N1: ... with a non-zero status ($EXIT_RC)" test "${EXIT_RC:-0}" -ne 0
+ok "N1: ... saying why" log_new a "cannot start"
+ok "N1: ... and leaving nothing behind" bash -c "! ip -n $P-a link show mesh0 >/dev/null 2>&1 && ! ip netns exec $P-a ip -4 rule show | grep -q fwmark"
+sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
+rp_set a 2
+rm -f "$WORK/run/a/state.corrupt"
+[ "${STOP_AFTER:-}" = 2b ] && { echo "stopping after phase 2b (STOP_AFTER=2b)"; exit 0; }
+
+# ---------------------------------------------------------------------------
+# phase 2c: N3: the firewall is re-asserted
+# ---------------------------------------------------------------------------
+info "phase 2c: N3: meshd's firewall rules are put back when somebody removes them"
+start_node a --exit-node c
+eventually "a is connected (exit)" 30 lh_up a
+eventually "the exit is active" 40 status_has a '^exit: ACTIVE'
+start_a_service
+ip -n "$P-inet" route add 10.77.0.0/24 via 198.51.100.10
+eventually "control: C reaches A's mesh-only service" 20 curl_ok c "http://$A_IP:8081/"
+nsx c nft delete table ip meshd-mesh0
+ok "N3: setup: C's forwarding table is gone" bash -c "! ip netns exec $P-c nft list table ip meshd-mesh0"
+eventually "N3: within the refresh interval C installed it again" 15 nft_table_present c
+eventually "N3: meshd status on C counts it" 10 status_has c '^warning: the forwarding firewall was removed'
+ok "N3: the log says so" log_new c "installed it again"
+ok "N3: the WAN host still cannot reach A's mesh-only service" bash -c "! ip netns exec $P-inet curl -s --max-time 4 -o /dev/null http://$A_IP:8081/"
+ok "N3: A still reaches the web target through C" sees a 198.51.100.10
+ok "N3: A still reaches the LAN service through C" curl_ok a "http://$LAN_HOST:8082/"
+nsx c nft flush table ip meshd-mesh0
+eventually "N3: a flushed (not deleted) table is repaired too: its drop rule is back" 15 bash -c "ip netns exec $P-c nft list chain ip meshd-mesh0 forward | grep -q 'oifname \"mesh0\" counter'"
+ok "N3: ... and the WAN host still cannot get in" bash -c "! ip netns exec $P-inet curl -s --max-time 4 -o /dev/null http://$A_IP:8081/"
+# the client's connmark table
+nsx a nft delete table ip meshd-mark-mesh0
+eventually "N3: A's connmark table is installed again" 15 mark_table_present a
+eventually "N3: A's status counts it" 10 status_has a "^warning: meshd's connmark rules were removed"
+ok "N3: A's lighthouse session is fine" lh_up a
+ok "N3: the exit still works" sees a 198.51.100.10
+ip -n "$P-inet" route del 10.77.0.0/24 via 198.51.100.10
+stop_a_service
+[ "${STOP_AFTER:-}" = 2c ] && { echo "stopping after phase 2c (STOP_AFTER=2c)"; exit 0; }
+
+# ---------------------------------------------------------------------------
+# phase 2d: N5: foreign rules and two instances
+# ---------------------------------------------------------------------------
+info "phase 2d: N5: another rule at meshd's priority, and two instances on one host"
+stop_node a
+nsx a ip -4 rule add priority 31900 from 10.99.0.0/16 lookup main
+start_node a --exit-node c
+exits_with a 1 30; ok "N5: a foreign rule at meshd's priority: meshd refuses to start" test $? -eq 0
+ok "N5: ... naming the priority and rule_priority" bash -c "tail -n +$((${LOGMARK[a]} + 1)) $LOG/a.log | grep 'already used' | grep -q 31900 && tail -n +$((${LOGMARK[a]} + 1)) $LOG/a.log | grep -q rule_priority"
+ok "N5: ... and naming what a second instance needs" log_new a "runtime_dir"
+ok "N5: it left no interface behind" no_link a mesh0
+ok "N5: the foreign rule is untouched" bash -c "ip netns exec $P-a ip -4 rule show | grep -q '^31900:.*from 10.99.0.0/16 lookup main'"
+nsx a ip -4 rule del priority 31900 from 10.99.0.0/16 lookup main
+nsx a ip -4 rule add priority 31898 from 10.98.0.0/16 lookup 77
+nsx a ip -4 rule add priority 31903 from 10.97.0.0/16 lookup 78
+nsx a ip -4 rule add priority 31905 not fwmark 0x1 lookup $TABLE
+foreign_rules() { # ns: the three foreign rules are all still there
+  rule_text "$1" | grep -q '^31898:.*from 10.98.0.0/16 lookup 77' \
+    && rule_text "$1" | grep -q '^31903:.*from 10.97.0.0/16 lookup 78' \
+    && rule_text "$1" | grep -q '^31905:.*not.*fwmark 0x1 lookup 51900'
+}
+start_node a --exit-node c
+eventually "N5: rules next to meshd's, and one for the same table with another mark, are no problem" 30 lh_up a
+eventually "N5: the exit is active" 40 status_has a '^exit: ACTIVE'
+ok "N5: all three foreign rules survive the start" foreign_rules a
+ok "N5: ... and meshd has its own rules beside them" three_rules a
+sleep 12
+ok "N5: ... and two refreshes" foreign_rules a
+kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+sleep 1
+ok "N5: after kill -9 the foreign rules are there" foreign_rules a
+start_node a
+eventually "N5: the restart removes the stale rules of the dead run" 20 log_new a "removed stale policy rules"
+eventually "N5: a is connected" 30 lh_up a
+ok "N5: only meshd's own rules were removed: the foreign ones are still there" foreign_rules a
+ok "N5: ... and with no exit the suppress rules are not there, only the table rule" only_table_rule a
+kill -TERM "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+ok "N5: after a clean stop the foreign rules are still there" foreign_rules a
+nsx a ip -4 rule del priority 31898 from 10.98.0.0/16 lookup 77
+nsx a ip -4 rule del priority 31903 from 10.97.0.0/16 lookup 78
+nsx a ip -4 rule del priority 31905 not fwmark 0x1 lookup $TABLE
+ok "N5: with the foreign rules gone, the rules are as before the test" rules_unchanged a
+
+info "N5: a second enrolled instance on A's host (own interface, table, mark, priority, runtime dir)"
+ip netns exec "$P-a" "$MESHD" join "$JOIN" --name a2 --dir "$WORK/nodes/a2" --poll-ms 500 >"$LOG/join-a2.log" 2>&1 &
+JOIN_A2=$!
+eventually "request from a2 is pending" 20 has_pending a2
+code=$(pending_code a2)
+"$MESHD" approve a2 --code "$code" --routes 172.31.7.0/24 --dir "$WORK/lh" >"$LOG/approve-a2.log" 2>&1
+ok "approve a2 succeeded" test $? -eq 0
+wait "$JOIN_A2"; ok "join of a2 completed" test $? -eq 0
+mkdir -p "$WORK/run/a2"
+A2_CFG=$WORK/nodes/a2/config.toml
+sed -i "s|^runtime_dir = .*|runtime_dir = \"$WORK/run/a2\"|; s|^refresh_secs = .*|refresh_secs = 5|; s|^interface = .*|interface = \"mesh1\"|; s|^route_table = .*|route_table = 51901|; s|^fwmark = .*|fwmark = 51901|; s|^rule_priority = .*|rule_priority = 200|" "$A2_CFG"
+ok "a2's config has its own interface, table, mark and priority" bash -c "grep -q '^interface = \"mesh1\"' $A2_CFG && grep -q '^route_table = 51901' $A2_CFG && grep -q '^fwmark = 51901' $A2_CFG && grep -q '^rule_priority = 200' $A2_CFG"
+NS[a2]=a
+start_node a
+start_node a2
+eventually "a is connected" 30 lh_up a
+eventually "a2 is connected" 30 lh_up a2
+eventually "both instances have their rules: a's table rule at 31901 and a2's at 201" 30 bash -c "ip netns exec $P-a ip -4 rule show | grep -q '^31901:.*fwmark 0xcabc lookup 51900\$' && ip netns exec $P-a ip -4 rule show | grep -q '^201:.*fwmark 0xcabd lookup 51901\$'"
+ok "N5: a2 (a router) has its own forwarding table, named after its interface" nsx a nft list table ip meshd-mesh1
+sleep 12
+RULES_A=$(rule_text a | grep -c fwmark)
+ok "N5: after two refreshes both instances still have exactly their rules ($RULES_A fwmark rules)" test "$RULES_A" = 2
+ok "N5: a's routes are in table 51900 and a2's in 51901" bash -c "ip netns exec $P-a ip -4 route show table 51900 | grep -q 'dev mesh0' && ip netns exec $P-a ip -4 route show table 51901 | grep -q 'dev mesh1'"
+ok "N5: a still pings C" has_ping a "$C_IP"
+ip netns exec "$P-a" "$MESHD" up --dir "$WORK/nodes/a2" >"$LOG/a2-second.log" 2>&1
+ok "N5: a third meshd with a2's runtime directory is refused" test $? -ne 0
+ok "N5: ... and it says so" grep -q "already running" "$LOG/a2-second.log"
+ok "N5: ... and a2 did not notice" lh_up a2
+kill -TERM "${PID[a2]}"
+exits_with a2 0 30; ok "a2 exits cleanly on SIGTERM" test "${EXIT_RC:-1}" -eq 0
+ok "N5: stopping a2 left a's rule and routes alone" bash -c "ip netns exec $P-a ip -4 rule show | grep -q '^31901:.*fwmark 0xcabc lookup 51900\$' && ip netns exec $P-a ip -4 route show table 51900 | grep -q 'dev mesh0'"
+ok "N5: ... and removed a2's own: no rule at 201, no mesh1, no meshd-mesh1 table" bash -c "! ip netns exec $P-a ip -4 rule show | grep -q '^201:' && ! ip -n $P-a link show mesh1 >/dev/null 2>&1 && ! ip netns exec $P-a nft list table ip meshd-mesh1 >/dev/null 2>&1"
+ok "N5: a is still connected" lh_up a
+start_node a2
+eventually "a2 is connected again" 30 lh_up a2
+kill -KILL "${PID[a2]}"; wait "${PID[a2]}" 2>/dev/null; unset 'PID[a2]'
+sleep 1
+ok "N5: a2 died hard: its rule is still there" bash -c "ip netns exec $P-a ip -4 rule show | grep -q '^201:'"
+start_node a2
+eventually "N5: a2's restart finds and removes its stale rule" 20 log_new a2 "removed stale policy rules"
+eventually "N5: a2 is connected" 30 lh_up a2
+ok "N5: a's rules and session were not touched by a2's cleanup" bash -c "ip netns exec $P-a ip -4 rule show | grep -q '^31901:.*fwmark 0xcabc' "
+ok "N5: a is still connected" lh_up a
+kill -TERM "${PID[a2]}"; wait "${PID[a2]}" 2>/dev/null; unset 'PID[a2]'
+stop_node a
+start_node a
+eventually "a is connected again (plain)" 30 lh_up a
+[ "${STOP_AFTER:-}" = 2d ] && { echo "stopping after phase 2d (STOP_AFTER=2d)"; exit 0; }
 
 # ---------------------------------------------------------------------------
 # phase 3: the exit node is unavailable
@@ -531,7 +771,8 @@ eventually "S8: meshd status says the exit is NOT ACTIVE, traffic going out dire
 eventually "S8: meshd logged it" 10 log_new a "EXIT NODE NOT ACTIVE"
 ok "S8: fail open: A still reaches the web target, directly (NAT1's address)" sees a 198.51.100.2
 ok "S8: there is no default route in meshd's table" bash -c "! ip netns exec $P-a ip -4 route show table $TABLE | grep -q '^default'"
-ok "S8: and no suppress rule" bash -c "! ip netns exec $P-a ip -4 rule show | grep -q '^31900:'"
+ok "S8: and no suppress rule" bash -c "! ip netns exec $P-a ip -4 rule show | grep -Eq '^(31899|31900):'"
+ok "S8: and no connmark table, src_valid_mark back at 0" bash -c "! ip netns exec $P-a nft list table ip meshd-mark-mesh0 && [ \"\$(ip netns exec $P-a cat /proc/sys/net/ipv4/conf/all/src_valid_mark)\" = 0 ]"
 stop_node a
 
 # exit_strict: the same, but closed
@@ -540,13 +781,14 @@ grep -q '^exit_strict = true' "$WORK/nodes/a/config.toml" || fail "config.toml h
 start_node a --exit-node ghost
 eventually "a is connected to the lighthouse (strict, no exit node)" 30 lh_up a
 eventually "S8: strict: meshd status says traffic is blocked" 30 status_has a '^exit: NOT ACTIVE (strict'
-ok "S8: strict: a blackhole default route is in meshd's table" in_table a '^blackhole default'
+ok "S8: strict: the blackhole is a rule (priority 31902, behind the table's), not a route in the table" blackhole_rule a
+ok "S8: strict: ... and the table has no route at all (a blackhole route would swallow the LAN: the kernel does not suppress it)" table_empty a
 ok "S8: strict: the web target is unreachable (blocked, not leaked)" bash -c "! ip netns exec $P-a curl -s --max-time 4 http://$WEB_IP:$WEB_PORT/"
 ok "S8: strict: the lighthouse session still works (meshd's own packets are marked)" lh_up a
 ok "S8: strict: the uplink's own subnet is still reachable (main's connected route wins)" has_ping a 10.1.0.1
 kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
 sleep 1
-ok "S8: strict: after kill -9 the blackhole is still there (fails closed, not open)" in_table a '^blackhole default'
+ok "S8: strict: after kill -9 the blackhole rule is still there (fails closed, not open)" blackhole_rule a
 ok "S8: strict: after kill -9 the web target is still unreachable" bash -c "! ip netns exec $P-a curl -s --max-time 4 http://$WEB_IP:$WEB_PORT/"
 sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
 start_node a
@@ -570,17 +812,83 @@ eventually "the exit is active again" 60 status_has a '^exit: ACTIVE'
 [ "${STOP_AFTER:-}" = 3 ] && { echo "stopping after phase 3 (STOP_AFTER=3)"; exit 0; }   # for development
 
 # ---------------------------------------------------------------------------
+# phase 3b: N2: the lighthouse is a name, the resolver is out on the WAN
+# ---------------------------------------------------------------------------
+info "phase 3b: N2: lighthouse by name, exit_strict, and a resolver that is only reachable off the LAN"
+stop_node a
+ip -n "$P-inet" addr add "$DNS_IP/32" dev lo
+ip netns exec "$P-inet" python3 "$HERE/dns.py" "$DNS_IP" "$LH_IP" >"$LOG/dns.log" 2>&1 &
+DNS_PID=$!
+EXTRA_PIDS+=($DNS_PID)
+mkdir -p /etc/netns/$P-a
+echo "nameserver $DNS_IP" >/etc/netns/$P-a/resolv.conf
+eventually "setup: A resolves $LH_NAME through the WAN resolver" 10 bash -c "[ \"\$(ip netns exec $P-a getent hosts $LH_NAME | awk '{print \$1}')\" = $LH_IP ]"
+sed -i "s|^lighthouse = .*|lighthouse = \"$LH_NAME:51820\"|" "$WORK/nodes/a/config.toml"
+grep -q "^lighthouse = \"$LH_NAME:51820\"" "$WORK/nodes/a/config.toml" || fail "config.toml has the lighthouse name"
+rm -f "$WORK/nodes/a/lighthouse.addr"
+LHADDR=$WORK/nodes/a/lighthouse.addr
+
+start_node a
+eventually "N2: control: no exit: a connects to the lighthouse by name" 30 lh_up a
+ok "N2: the resolver was asked" grep -q query "$LOG/dns.log"
+ok "N2: the resolved address is kept in the node directory (mode 644, names the setting and the address)" bash -c "[ \"\$(stat -c %a $LHADDR)\" = 644 ] && [ \"\$(sed -n 1p $LHADDR)\" = $LH_NAME:51820 ] && [ \"\$(sed -n 2p $LHADDR)\" = $LH_IP:51820 ]"
+stop_node a
+
+start_node a --exit-node c
+eventually "N2: control: non-strict exit: a connects" 30 lh_up a
+eventually "N2: control: the exit is active" 40 status_has a '^exit: ACTIVE'
+stop_node a
+
+# the reviewer's scenario: strict, a name, a resolver off the LAN, nothing cached
+rm -f "$LHADDR"
+sed -i 's|^exit_strict = .*|exit_strict = true|' "$WORK/nodes/a/config.toml"
+start_node a --exit-node c
+eventually "N2: strict + lighthouse name + off-LAN resolver: a connects (the name was resolved before the routes went in)" 40 lh_up a
+eventually "N2: ... and the exit is active" 40 status_has a '^exit: ACTIVE'
+eventually "N2: ... and the web target sees C" 30 sees a 198.51.100.10
+ok "N2: the log shows the lookup came first" log_new a "lighthouse $LH_NAME:51820 is $LH_IP:51820"
+ok "N2: the address was saved" test "$(sed -n 2p "$LHADDR")" = "$LH_IP:51820"
+stop_node a
+
+# the resolver is gone altogether: the last known address is used
+kill "$DNS_PID" 2>/dev/null; wait "$DNS_PID" 2>/dev/null
+start_node a --exit-node c
+eventually "N2: strict, resolver dead: a connects with the address it had last time" 40 lh_up a
+ok "N2: ... and says so" log_new a "using the address it had last time"
+eventually "N2: ... the exit is active" 40 status_has a '^exit: ACTIVE'
+
+# both sessions lost with the exit routes in (and no resolver): the node must come back
+nsx nat1 nft add table ip blockA
+nsx nat1 nft add chain ip blockA f '{ type filter hook forward priority -50; policy accept; }'
+nsx nat1 nft add rule ip blockA f iifname n1-a drop
+nsx nat1 nft add rule ip blockA f oifname n1-a drop
+eventually "N2: with the network cut, the lighthouse and the exit node are lost: exit NOT ACTIVE (strict)" 130 status_has a '^exit: NOT ACTIVE (strict'
+ok "N2: the lighthouse session is down" bash -c "! grep -q '^lighthouse: .* up' $WORK/run/a/status"
+ok "N2: the exit routes are still in (strict blackhole)" blackhole_rule a
+nsx nat1 nft delete table ip blockA
+eventually "N2: the network is back: the lighthouse session is re-established with no resolver and no exit" 90 lh_up a
+eventually "N2: ... and so is the exit" 90 status_has a '^exit: ACTIVE'
+eventually "N2: ... and the web target sees C" 40 sees a 198.51.100.10
+stop_node a
+sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
+sed -i "s|^lighthouse = .*|lighthouse = \"$LH_IP:51820\"|" "$WORK/nodes/a/config.toml"
+start_node a --exit-node c
+eventually "a is connected again (by address)" 30 lh_up a
+eventually "the exit is active again" 60 status_has a '^exit: ACTIVE'
+[ "${STOP_AFTER:-}" = 3b ] && { echo "stopping after phase 3b (STOP_AFTER=3b)"; exit 0; }
+
+# ---------------------------------------------------------------------------
 # phase 4: the iptables fallback when nft is not available
 # ---------------------------------------------------------------------------
 if [ "$HAVE_IPT" = 1 ]; then
   info "phase 4: iptables fallback on C (nft hidden from PATH)"
   stop_node a
   stop_node c
-  ok "after stopping C no nft table 'ip meshd' remains" bash -c "! ip netns exec $P-c nft list table ip meshd"
+  ok "after stopping C no nft table 'ip meshd-mesh0' remains" bash -c "! ip netns exec $P-c nft list table ip meshd-mesh0"
   start_node_without_nft c
   eventually "c is connected to the lighthouse (no nft)" 30 lh_up c
   eventually "C tagged its iptables rules with the comment meshd" 20 ipt_tagged c
-  ok "C did not create an nft table" bash -c "! ip netns exec $P-c nft list table ip meshd"
+  ok "C did not create an nft table" bash -c "! ip netns exec $P-c nft list table ip meshd-mesh0"
   ok "the FORWARD rules are at the top: accept from mesh0, accept replies, drop the rest into mesh0" bash -c "ip netns exec $P-c iptables -S FORWARD | sed -n '2,4p' | tr '\n' '|' | grep -q -- '-i mesh0 .*ACCEPT|.*-o mesh0 .*ESTABLISHED.*ACCEPT|.*-o mesh0 .*DROP|'"
   start_node a --exit-node c
   eventually "a is connected to the lighthouse (after C restarted)" 30 lh_up a
@@ -594,12 +902,41 @@ if [ "$HAVE_IPT" = 1 ]; then
   ok "B1 (iptables): a host on C's LAN cannot reach it" bash -c "! ip netns exec $P-lan curl -s --max-time 4 -o /dev/null http://$A_IP:8081/"
   ok "B1 (iptables): the DROP rule counted them" bash -c "ip netns exec $P-c iptables -nvxL FORWARD | awk '/DROP/ && /meshd/ { n += \$1 } END { exit !(n > 0) }'"
   ok "B1 (iptables): A still reaches the web target through C" sees a 198.51.100.10
+  info "N3 (iptables): C's rules are flushed behind its back"
+  nsx c iptables -F FORWARD
+  nsx c iptables -t nat -F POSTROUTING
+  ok "N3 (iptables): setup: the tagged rules are gone" bash -c "! ip netns exec $P-c iptables -S FORWARD | grep -q meshd"
+  eventually "N3 (iptables): within the refresh interval they are back" 15 ipt_tagged c
+  ok "N3 (iptables): ... at the top of FORWARD, in order" bash -c "ip netns exec $P-c iptables -S FORWARD | sed -n '2,4p' | tr '\n' '|' | grep -q -- '-i mesh0 .*ACCEPT|.*-o mesh0 .*ESTABLISHED.*ACCEPT|.*-o mesh0 .*DROP|'"
+  eventually "N3 (iptables): meshd status counts it" 10 status_has c '^warning: the forwarding firewall was removed'
+  ok "N3 (iptables): the WAN host still cannot reach A's mesh-only service" bash -c "! ip netns exec $P-inet curl -s --max-time 4 -o /dev/null http://$A_IP:8081/"
+  ok "N3 (iptables): A still reaches the web target through C" sees a 198.51.100.10
   ip -n "$P-inet" route del 10.77.0.0/24 via 198.51.100.10
   ip -n "$P-lan" route del 10.77.0.0/24 via 192.168.50.1
   stop_a_service
   stop_node a
   stop_node c
-  ok "after stopping C no iptables rule tagged meshd remains" bash -c "! (ip netns exec $P-c iptables -S; ip netns exec $P-c iptables -t nat -S) 2>/dev/null | grep -q -- '--comment meshd'"
+  ok "after stopping C no iptables rule tagged meshd remains (any table)" bash -c "! (ip netns exec $P-c iptables -S; ip netns exec $P-c iptables -t nat -S; ip netns exec $P-c iptables -t mangle -S) 2>/dev/null | grep -q -- '--comment meshd'"
+  info "phase 4b: N1 with iptables on the client (connmark through iptables, rp_filter=1)"
+  start_node c
+  eventually "c is connected" 30 lh_up c
+  rp_set a 1
+  start_node_without_nft a --exit-node c
+  eventually "N1 (iptables): a is connected under strict rp_filter" 30 lh_up a
+  eventually "N1 (iptables): the exit is active" 40 status_has a '^exit: ACTIVE'
+  eventually "N1 (iptables): the web target sees C" 30 sees a 198.51.100.10
+  ok "N1 (iptables): the connmark rules are iptables rules, tagged meshd:mesh0, in the mangle table" ipt_marks_tagged a
+  ok "N1 (iptables): no nft table was made, src_valid_mark is 1" bash -c "! ip netns exec $P-a nft list table ip meshd-mark-mesh0 && [ \"\$(ip netns exec $P-a cat /proc/sys/net/ipv4/conf/all/src_valid_mark)\" = 1 ]"
+  nsx a iptables -t mangle -F
+  ok "N3 (iptables): setup: the connmark rules are flushed" bash -c "! ip netns exec $P-a iptables -t mangle -S | grep -q meshd"
+  eventually "N3 (iptables): they are back within the refresh interval" 15 ipt_marks_tagged a
+  eventually "N3 (iptables): A's status counts it" 10 status_has a "^warning: meshd's connmark rules were removed"
+  ok "N1 (iptables): ... the lighthouse" lh_up a
+  ok "N1 (iptables): ... the exit" sees a 198.51.100.10
+  stop_node a
+  stop_node c
+  ok "N13: after stopping, no iptables rule tagged meshd is left in any table (filter, nat, mangle)" bash -c "! (ip netns exec $P-a iptables -S; ip netns exec $P-a iptables -t nat -S; ip netns exec $P-a iptables -t mangle -S; ip netns exec $P-c iptables -S; ip netns exec $P-c iptables -t nat -S; ip netns exec $P-c iptables -t mangle -S) 2>/dev/null | grep -q -- '--comment meshd'"
+  rp_set a 2
   start_node c
   start_node a
   eventually "c is connected again" 30 lh_up c
@@ -664,12 +1001,14 @@ ok "setup: traffic goes through C" sees a 198.51.100.10
 kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
 sleep 1
 ok "kill -9 left the policy rules behind (they cannot be removed by a dead process)" has_rule a 31901
+ok "kill -9 left src_valid_mark at 1 and the state file knows the original" bash -c "[ \"\$(ip netns exec $P-a cat /proc/sys/net/ipv4/conf/all/src_valid_mark)\" = 1 ] && grep -q 'src_valid_mark_orig = \"0\"' $WORK/run/a/state"
 ok "kill -9: the interface and so the routes in meshd's table are gone" bash -c "table_empty() { [ -z \"\$(ip netns exec $P-a ip -4 route show table $TABLE)\" ]; }; table_empty"
 eventually "kill -9: connectivity to the web target recovers by itself, on the normal path (no restart)" 10 sees a 198.51.100.2
 ok "kill -9: the state file of the dead run is there" test -s "$WORK/run/a/state"
 start_node a --exit-node c
 eventually "the next start finds and removes the stale rules" 20 log_new a "removed stale policy rules"
 eventually "... and logs that it restored from the state file" 5 log_new a "ended without cleaning up"
+eventually "... and that it put src_valid_mark back before using it" 5 log_new a "restored src_valid_mark to 0"
 eventually "a is connected after the restart" 30 lh_up a
 eventually "the exit works again after the restart" 40 sees a 198.51.100.10
 stop_node a
@@ -703,11 +1042,68 @@ nsx c sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
 start_node c
 eventually "c is connected again" 30 lh_up c
 
+info "N8: a state file that is garbage is kept, not overwritten"
+kill -KILL "${PID[c]}"; wait "${PID[c]}" 2>/dev/null; unset 'PID[c]'
+sleep 1
+ok "setup: kill -9 left ip_forward at 1 and the nft table" bash -c "[ \"\$(ip netns exec $P-c cat /proc/sys/net/ipv4/ip_forward)\" = 1 ] && ip netns exec $P-c nft list table ip meshd-mesh0 >/dev/null"
+echo 'this is not toml {{{' >"$WORK/run/c/state"
+chmod 600 "$WORK/run/c/state"
+start_node c
+eventually "N8: c starts anyway" 30 lh_up c
+ok "N8: the garbage was kept as state.corrupt" grep -q 'not toml' "$WORK/run/c/state.corrupt"
+ok "N8: the log says the file is unusable" log_new c "state file of an earlier run is unusable"
+ok "N8: ... and that sysctl values are for the operator to check" log_new c "net.ipv4.ip_forward"
+ok "N8: the stale nft table was found by its name and replaced (C is a router again)" nft_table_present c
+stop_node c
+ok "N8: ip_forward was already 1 when this run started, so it stays 1" test "$(c_ip_forward)" = 1
+nsx c sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
+rm -f "$WORK/run/c/state.corrupt"
+start_node c
+eventually "c is connected again" 30 lh_up c
+
+info "N9: a state file with values meshd could not have written"
+kill -KILL "${PID[b]}"; wait "${PID[b]}" 2>/dev/null; unset 'PID[b]'
+sleep 1
+if grep -q '^policy_table' "$WORK/run/b/state"; then
+  sed -i 's|^policy_table = .*|policy_table = 254|' "$WORK/run/b/state"
+else
+  sed -i '1i policy_table = 254' "$WORK/run/b/state"
+fi
+ok "setup: B's state file now says its table is 254 (the main table)" grep -q '^policy_table = 254' "$WORK/run/b/state"
+start_node b
+eventually "N9: b starts" 30 lh_up b
+ok "N9: the file was refused and kept" test -s "$WORK/run/b/state.corrupt"
+ok "N9: B's main table was not flushed" bash -c "ip -n $P-b route show | grep -q '^default via 10.2.0.1' && ip -n $P-b route show | grep -q '^10.2.0.0/24'"
+ok "N9: and its rules are in order" has_rule b 32766
+stop_node b
+rm -f "$WORK/run/b/state.corrupt"
+
+info "N10: the runtime directory must be root's and not writable by others"
+chmod 770 "$WORK/run/b"
+start_node b
+exits_with b 1 20; ok "N10: a group-writable runtime directory: meshd refuses to start" test $? -eq 0
+ok "N10: ... and says why" log_new b "writable by group or others"
+ok "N10: ... without having made an interface" no_link b mesh0
+chmod 700 "$WORK/run/b"
+printf 'x' >"$WORK/run/b/state"; chmod 666 "$WORK/run/b/state"
+start_node b
+exits_with b 1 20; ok "N10: a world-writable state file: meshd refuses to start" test $? -eq 0
+ok "N10: ... and says it is the state file" log_new b "the state file"
+rm -f "$WORK/run/b/state"
+rm -rf "$WORK/run/b"
+start_node b
+eventually "N10: a missing runtime directory is created" 30 lh_up b
+ok "N10: ... with mode 700, owned by root" bash -c "[ \"\$(stat -c '%a %u' $WORK/run/b)\" = '700 0' ]"
+stop_node b
+start_node b
+eventually "b is connected again" 30 lh_up b
+
 info "a second meshd with the same runtime directory is refused"
 ip netns exec "$P-a" "$MESHD" up --dir "$WORK/nodes/a" >"$LOG/a-second.log" 2>&1
 rc=$?
 ok "the second 'meshd up' exits with an error" test "$rc" -ne 0
 ok "... and says that another meshd is running" grep -q "already running" "$LOG/a-second.log"
+ok "... and that a second instance needs its own rule_priority (and the rest)" grep -q "rule_priority" "$LOG/a-second.log"
 ok "the first one did not lose its rules and interface" bash -c "ip netns exec $P-a ip -4 rule show | grep -q '^31901:' && ip -n $P-a link show mesh0 >/dev/null"
 ok "the first one is still connected" lh_up a
 ok "the first one has not logged any cleanup" bash -c "! tail -n +$((${LOGMARK[a]} + 1)) $LOG/a.log | grep -q 'removed stale'"
@@ -718,7 +1114,7 @@ ip -n "$P-c" link del mesh0
 exits_with c 1 15; ok "S5: the daemon ends by itself within 15 s" test $? -eq 0
 ok "S5: with a non-zero exit status ($EXIT_RC)" test "${EXIT_RC:-0}" -ne 0
 ok "S5: it did not spin: the log has only a few read errors" bash -c "[ \$(tail -n +$((${LOGMARK[c]} + 1)) $LOG/c.log | grep -c 'device read failed') -le 3 ]"
-ok "S5: it cleaned up (no nft table)" bash -c "! ip netns exec $P-c nft list table ip meshd"
+ok "S5: it cleaned up (no nft table)" bash -c "! ip netns exec $P-c nft list table ip meshd-mesh0"
 ok "S5: ip_forward is back to 0" test "$(c_ip_forward)" = 0
 ok "S5: no state or status file is left" bash -c "! ls $WORK/run/c/state $WORK/run/c/status"
 ok "S5: the log says why it stopped" log_new c "fatal"
@@ -786,11 +1182,15 @@ info "phase 8: shutdown"
 stop_node a
 stop_node b
 stop_node c
-ok "no nft table 'ip meshd' on C" bash -c "! ip netns exec $P-c nft list table ip meshd"
+ok "no nft table 'ip meshd-mesh0' on C" bash -c "! ip netns exec $P-c nft list table ip meshd-mesh0"
 # (not "as before": listing iptables rules with iptables-nft creates its empty
 # base tables, which is not ours to undo)
 ok "C's nft ruleset has no meshd table or tagged rule" bash -c "! ip netns exec $P-c nft list ruleset | grep -q meshd"
 ok "C's ip_forward is back to 0" test "$(c_ip_forward)" = 0
+for n in a b c; do
+  ok "no meshd nft table, tagged iptables rule, policy rule or fwmark rule is left in $n" bash -c "! ip netns exec $P-$n nft list ruleset | grep -q meshd && ! (ip netns exec $P-$n iptables -S; ip netns exec $P-$n iptables -t nat -S; ip netns exec $P-$n iptables -t mangle -S) 2>/dev/null | grep -q -- '--comment meshd' && ! ip netns exec $P-$n ip -4 rule show | grep -q fwmark"
+  ok "src_valid_mark is back to 0 in $n" test "$(svm_of $n)" = 0
+done
 
 echo
 echo "$PASSES passed, $FAILS failed"

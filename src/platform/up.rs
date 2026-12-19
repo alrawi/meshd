@@ -9,13 +9,14 @@ use crate::cert::Cert;
 use crate::config::{self, NodeFiles};
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::fsutil::{ensure_dir, try_lock_exclusive, FileLock};
+use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
-use crate::node::{Node, NodeOpts, SocketOpts};
+use crate::node::{bind_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
 use crate::platform::cmd::{Runner, SystemRunner};
 use crate::platform::iface::configure_interface;
 use crate::platform::ifaddrs::list_interfaces;
 use crate::platform::loopback::SelfLoop;
+use crate::platform::marks;
 use crate::platform::nat::{
     release_saved_pf, remove_stale_firewall, restore_saved_forwarding, Forwarding, Os,
     LINUX_IP_FORWARD,
@@ -23,7 +24,9 @@ use crate::platform::nat::{
 use crate::platform::net::{local_nets, network_of, LocalNets};
 use crate::platform::routes::{ExitConfig, LinuxNet, MacNet, OsRoutes, RouteNet};
 use crate::platform::signals::Shutdown;
-use crate::platform::state::{Changes, StateFile, StatusBoard, LOCK_FILE, STATE_FILE, STATUS_FILE};
+use crate::platform::state::{
+    quarantine, Changes, StateFile, StatusBoard, LOCK_FILE, STATE_FILE, STATUS_FILE,
+};
 use crate::platform::sys;
 use crate::platform::teardown::Teardown;
 use crate::platform::tun::TunDevice;
@@ -46,6 +49,7 @@ pub fn os_net(
             mesh_if,
             config.route_table,
             config.fwmark,
+            config.rule_priority,
             state,
         )),
         Os::MacOs => Arc::new(MacNet::new(runner, mesh_if, state)),
@@ -60,8 +64,13 @@ fn enumerate(mesh_if: &str) -> Result<LocalNets> {
 /// Take the instance lock of this runtime directory, or say who has it. The
 /// lock is released by the kernel when the process ends, however it ends.
 fn acquire_lock(runtime_dir: &Path) -> Result<FileLock> {
-    ensure_dir(runtime_dir)
-        .map_err(|e| Error::state(format!("cannot create {}: {e}", runtime_dir.display())))?;
+    // the state file in it is acted on as root at the next start
+    prepare_runtime_dir(runtime_dir, sys::euid(), STATE_FILE).map_err(|e| {
+        Error::state(format!(
+            "the runtime directory {} cannot be used: {e}",
+            runtime_dir.display()
+        ))
+    })?;
     let path = runtime_dir.join(LOCK_FILE);
     match try_lock_exclusive(&path)? {
         Some(l) => {
@@ -72,8 +81,9 @@ fn acquire_lock(runtime_dir: &Path) -> Result<FileLock> {
             let pid = std::fs::read_to_string(&path).unwrap_or_default();
             Err(Error::state(format!(
                 "another meshd is already running with the runtime directory {} (pid {}); \
-                 two instances would delete each other's rules. Stop it first, or give this one \
-                 its own `runtime_dir`, `interface`, `route_table` and `fwmark`",
+                 two instances would delete each other's rules. Stop it first. To run two \
+                 meshd on one host, give each its own `runtime_dir`, `interface`, `route_table`, \
+                 `fwmark` and `rule_priority` (and its own node directory)",
                 runtime_dir.display(),
                 pid.trim()
             )))
@@ -90,12 +100,26 @@ fn recover(runner: &dyn Runner, os: Os, prev: &Changes) {
         prev.pid
     );
     restore_saved_forwarding(runner, os, Path::new(LINUX_IP_FORWARD), prev);
+    if os == Os::Linux {
+        marks::recover(runner, Path::new("/proc"), prev, &prev.interface);
+    }
     if os == Os::MacOs {
         release_saved_pf(runner, prev);
     }
-    if prev.nft_table || prev.iptables || prev.pf_anchor {
-        remove_stale_firewall(runner, os);
+    let firewall =
+        prev.nft_table || prev.iptables || prev.iptables_marks || prev.nft_marks || prev.pf_anchor;
+    if firewall && !prev.interface.is_empty() {
+        remove_stale_firewall(runner, os, &prev.interface);
     }
+}
+
+/// The state file could not be used: remove what is recognisably this
+/// instance's (named after its interface), best effort.
+fn recover_unidentified(runner: &dyn Runner, os: Os, ifname: &str) {
+    if os == Os::Linux {
+        marks::remove_stale_marks(runner, ifname);
+    }
+    remove_stale_firewall(runner, os, ifname);
 }
 
 /// Bring the mesh up and run until SIGINT/SIGTERM. Requires root.
@@ -155,11 +179,30 @@ fn run_node(
     let _lock = acquire_lock(&runtime_dir)?;
     let state_path = runtime_dir.join(STATE_FILE);
     let status_path = runtime_dir.join(STATUS_FILE);
-    let prev = match StateFile::read(&state_path) {
-        Ok(p) => p,
+    // A state file that cannot be used is kept (as `state.corrupt`), never
+    // overwritten; what is recognisably ours is cleaned up below.
+    let (prev, unusable) = match StateFile::read(&state_path) {
+        Ok(p) => (p, false),
         Err(e) => {
-            eprintln!("meshd: ignoring an unreadable state file: {e}");
-            None
+            eprintln!("meshd: WARNING: the state file of an earlier run is unusable: {e}");
+            match quarantine(&state_path) {
+                Ok(to) => eprintln!(
+                    "meshd: kept it as {}. meshd cannot tell what that run changed, so it \
+                     removes what it can recognise as its own (its nft tables, tagged iptables \
+                     rules and policy rules) and cannot put sysctl values back: if the earlier \
+                     run was a router or an exit client, check net.ipv4.ip_forward and \
+                     net.ipv4.conf.all.src_valid_mark yourself",
+                    to.display()
+                ),
+                Err(e2) => {
+                    return Err(Error::state(format!(
+                        "the state file {} is unusable and cannot be moved away ({e2}); remove \
+                         it by hand after checking what an earlier meshd left behind",
+                        state_path.display()
+                    )))
+                }
+            }
+            (None, true)
         }
     };
     // a status file that is still here is from a run that is gone
@@ -177,7 +220,13 @@ fn run_node(
     if let Some(prev) = &prev {
         recover(&*runner, os, prev);
     }
+    if unusable {
+        recover_unidentified(&*runner, os, &ifname);
+    }
     net.remove_stale(prev.as_ref());
+    // another rule at one of our priorities: not ours to remove, so not ours
+    // to run beside
+    net.preflight()?;
     if prev.is_some() {
         // everything it listed is handled; from here the new run's own file
         let _ = std::fs::remove_file(&state_path);
@@ -188,6 +237,10 @@ fn run_node(
     td.push("state file", move || {
         s.finish();
     });
+    if os == Os::MacOs {
+        let ip = cert.ip.to_string();
+        saved.update(|c| c.interface_ip = Some(ip.clone()))?;
+    }
 
     configure_interface(&*runner, os, &ifname, cert.ip, cert.prefix)?;
     let mesh_net = (network_of(cert.ip, cert.prefix), cert.prefix);
@@ -198,6 +251,7 @@ fn run_node(
         ExitConfig {
             configured: config.exit_node.clone(),
             strict: config.exit_strict,
+            needs_bound: os == Os::MacOs,
         },
         board.clone(),
     );
@@ -223,15 +277,17 @@ fn run_node(
         td.push("forwarding", move || f.stop());
         forwarding = Some(fw);
     }
-    // a second signal while one of the steps above hangs: do what can be done
+    // A second signal while one of the steps above hangs: do what can be
+    // done, without waiting for any lock the hung thread may hold. The
+    // routes go first (a stranded machine is worse than a stray firewall).
     {
         let r = routes.clone();
         let f = forwarding.clone();
         shutdown.on_force(move || {
+            r.cleanup_forced();
             if let Some(f) = &f {
-                f.stop();
+                f.stop_forced();
             }
-            r.cleanup();
         });
     }
 
@@ -241,25 +297,39 @@ fn run_node(
     } else {
         tun.clone()
     };
+    // Bind the UDP socket before any route is installed: a route that
+    // exists while the socket is not yet kept off the tunnel would carry
+    // meshd's own packets into it.
     let mut bound_if = if os == Os::MacOs {
         default_if_index(&*net)
     } else {
         None
     };
+    let socket_opts = SocketOpts {
+        fwmark: (os == Os::Linux).then_some(config.fwmark),
+        bound_if,
+    };
+    let sock = bind_socket(config.listen_port, socket_opts)
+        .map_err(|e| Error::state(format!("cannot bind the UDP socket: {e}")))?;
+    let port = sock.local_addr()?.port();
+    net.set_socket_port(port);
+    // The lighthouse's address, before any route can keep the resolver from
+    // answering (its server may only be reachable through the tunnel).
+    let lighthouse_hint = initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
     let mut opts = NodeOpts::new(dir.to_path_buf(), config.clone(), cert.clone(), key, device);
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
     opts.local_subnets = local.subnets.clone();
-    opts.socket = SocketOpts {
-        fwmark: (os == Os::Linux).then_some(config.fwmark),
-        bound_if,
-    };
+    opts.socket = socket_opts;
+    opts.bound_socket = Some(sock);
+    opts.lighthouse_hint = lighthouse_hint;
     // what the configuration asks for before any peer is known (the mesh
     // network route on macOS, the blackhole of `exit_strict`)
     if os == Os::MacOs {
         routes.add_base_route(mesh_net);
+        routes.set_bound(bound_if.is_some());
     }
-    routes.start();
+    routes.start()?;
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
     eprintln!(
@@ -314,14 +384,15 @@ fn run_node(
             }
             Err(e) => eprintln!("meshd: cannot list network interfaces: {e}"),
         }
-        // re-assert rules and routes, whatever the interfaces did
-        routes.refresh();
-        if let Some(fw) = &forwarding {
-            fw.refresh(&*net);
-        }
+        // macOS: follow the default interface. The exit route goes out
+        // *before* the socket is unbound and comes back only after it is
+        // bound again.
         if os == Os::MacOs {
             let idx = default_if_index(&*net);
             if idx != bound_if {
+                if idx.is_none() {
+                    routes.set_bound(false);
+                }
                 match handle.bind_interface(idx) {
                     Ok(()) => {
                         eprintln!("meshd: now sending through interface index {idx:?}");
@@ -330,6 +401,12 @@ fn run_node(
                     Err(e) => eprintln!("meshd: cannot bind to interface {idx:?}: {e}"),
                 }
             }
+            routes.set_bound(bound_if.is_some());
+        }
+        // re-assert rules and routes, whatever the interfaces did
+        routes.refresh();
+        if let Some(fw) = &forwarding {
+            fw.refresh(&*net);
         }
     }
 

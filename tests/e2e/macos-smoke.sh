@@ -229,6 +229,8 @@ eventually "the pf anchor com.apple/meshd holds the NAT rule" 10 bash -c "pfctl 
 ok "the anchor passes mesh-sourced traffic statefully" bash -c "pfctl -a com.apple/meshd -s rules 2>&1 | grep -Eq 'pass in quick on $IF inet from 10.77.0.0/24 to any .*keep state'"
 ok "the anchor blocks new connections into the mesh from other interfaces" bash -c "pfctl -a com.apple/meshd -s rules 2>&1 | grep -q 'block drop in quick on ! $IF inet from any to 10.77.0.0/24'"
 ok "the state file records what meshd changed" test -s "$WORK/run/state"
+ok "N12: ... including the interface and the address it had (so that a reused utun name is not mistaken for ours)" bash -c "grep -q '^interface = \"$IF\"' '$WORK/run/state' && grep -q '^interface_ip = \"$MESH_IP\"' '$WORK/run/state'"
+ok "N10: the runtime directory is private (mode 700)" test "$(stat -f %Lp "$WORK/run")" = 700
 
 echo "---- a second meshd with the same runtime directory"
 "$MESHD" up --dir "$WORK/node" >"$WORK/second.log" 2>&1
@@ -283,6 +285,42 @@ ok "after a clean stop forwarding is back to $PREV_FWD" test "$(sysctl -n net.in
 ok "after a clean stop pf is back to $PREV_PF" test "$(pf_status)" = "$PREV_PF"
 ok "after a clean stop the pf anchor is empty" bash -c "[ -z \"\$(pfctl -a com.apple/meshd -s nat 2>/dev/null)\$(pfctl -a com.apple/meshd -s rules 2>/dev/null)\" ]"
 ok "after a clean stop the routing table is as it was" test "$(route_snapshot)" = "$BASE_ROUTES"
+
+# ---- a state file that is not meshd's (N8, N9, N10) -----------------------------
+echo "---- a corrupt state file, then values that meshd could not have written"
+start_up
+eventually "the node reaches the lighthouse (state file to be corrupted)" 30 lighthouse_up
+kill -KILL "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
+sleep 1
+echo 'this is not toml {{{' >"$WORK/run/state"
+chmod 600 "$WORK/run/state"
+start_up
+eventually "N8: the node starts with a corrupt state file" 30 lighthouse_up
+ok "N8: the garbage was kept as state.corrupt" grep -q 'not toml' "$WORK/run/state.corrupt"
+ok "N8: the log says the file is unusable" log_has "state file of an earlier run is unusable"
+ok "N8: ... and that forwarding is for the operator to check" log_has "net.inet.ip.forwarding"
+stop_up
+ok "N8: after a clean stop forwarding is back to $PREV_FWD" test "$(sysctl -n net.inet.ip.forwarding)" = "$PREV_FWD"
+rm -f "$WORK/run/state.corrupt"
+start_up
+eventually "the node reaches the lighthouse (state file to be edited)" 30 lighthouse_up
+kill -KILL "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
+sleep 1
+sed -i.bak 's|^interface = .*|interface = "bad name; rm"|' "$WORK/run/state"
+rm -f "$WORK/run/state.bak"
+start_up
+eventually "N9: the node starts with an implausible state file" 30 lighthouse_up
+ok "N9: the file was refused and kept" test -s "$WORK/run/state.corrupt"
+stop_up
+rm -f "$WORK/run/state.corrupt"
+ok "after N8/N9 the routing table is as it was" test "$(route_snapshot)" = "$BASE_ROUTES"
+chmod 777 "$WORK/run"
+start_up
+sleep 3
+ok "N10: a group/world-writable runtime directory: meshd up exits with an error" bash -c "! kill -0 $UP_PID 2>/dev/null"
+ok "N10: ... and says why" log_has "writable by group or others"
+wait "$UP_PID" 2>/dev/null; UP_PID=""
+chmod 700 "$WORK/run"
 
 echo
 echo "$PASSES passed, $FAILS failed"

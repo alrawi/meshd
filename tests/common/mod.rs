@@ -171,6 +171,9 @@ pub struct NodeCfg {
     /// Run with the production endpoint rules (loopback endpoints refused).
     pub strict_endpoints: bool,
     pub resolver: Option<meshd::node::Resolver>,
+    /// The lighthouse address the node already knows at start (resolved
+    /// just before, or remembered from an earlier run).
+    pub lighthouse_hint: Option<std::net::SocketAddrV4>,
     pub local_ips: Vec<Ipv4Addr>,
 }
 
@@ -299,6 +302,7 @@ impl Mesh {
         opts.local_subnets = cfg.local_subnets;
         opts.local_ips = cfg.local_ips;
         opts.resolver = cfg.resolver;
+        opts.lighthouse_hint = cfg.lighthouse_hint;
         opts.allow_loopback_endpoints = !(cfg.strict_endpoints || self.strict);
         if let Some(h) = cfg.hooks {
             opts.hooks = h;

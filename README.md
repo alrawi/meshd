@@ -137,5 +137,5 @@ endpoint, when it was last heard and the subnet routes or exit role in use.
 Node settings live in `config.toml` (see DESIGN.md, "Commands and files"):
 `relay_only`, `accept_routes`, `exit_node`, `exit_strict`, `forward`,
 `listen_port`, `runtime_dir`, `interface` (Linux; default `mesh0`),
-`route_table` and `fwmark` (Linux policy routing; both 51900) and
-`refresh_secs` (how often routes and rules are re-checked; 30).
+`route_table`, `fwmark` and `rule_priority` (Linux policy routing; 51900,
+51900 and 31900) and `refresh_secs` (how often routes and rules are re-checked; 30).

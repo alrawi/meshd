@@ -132,7 +132,10 @@ SIGINT makes it give up the cleanup after a short best effort and exit at once
 (what is left is removed by the next start, see
 [Leftovers after a crash](#leftovers-after-a-crash)). Only one meshd can run
 per runtime directory (`/run/meshd`): a second `meshd up` is refused, because
-two daemons would delete each other's rules.
+two daemons would delete each other's rules. To run two meshes on one host, give
+each its own `runtime_dir`, `interface`, `route_table`, `fwmark` and
+`rule_priority` (see [An exit node](#an-exit-node)); only one of them can use an
+exit node.
 
 The interface is called `mesh0`. To use another name, set `interface = "..."` in
 `/etc/meshd/config.toml`.
@@ -198,8 +201,11 @@ sudo meshd approve nas --code ... --routes 192.168.50.0/24
 (Several: `--routes 192.168.50.0/24,10.9.0.0/16`.) On that machine nothing
 else is needed: when its certificate grants routes, `meshd up` turns on IPv4
 forwarding and masquerades mesh traffic leaving its other interfaces
-(Linux: an `nft` table `ip meshd`, or tagged `iptables` rules; macOS: the pf
-anchor `com.apple/meshd`), and undoes all of it on exit. Hosts on the LAN need
+(Linux: an `nft` table `ip meshd-mesh0`, named after the interface, or
+`iptables` rules tagged `meshd:mesh0`; macOS: the pf anchor `com.apple/meshd`),
+and undoes all of it on exit. meshd checks its firewall rules on every refresh
+and installs them again, with a warning in the log and a count in `meshd
+status`, if something (a firewall reload, `nft flush ruleset`) removed them. Hosts on the LAN need
 no route back, because their replies go to the router's own address.
 
 The router only forwards connections that are started from the mesh (or from
@@ -251,32 +257,68 @@ the machine's real address (see [IPv6 leak](#ipv6-leak)).
 
 What meshd changes on the machine using the exit node (Linux): it puts the exit
 route and the routes of accepted subnets into a routing table of its own
-(`route_table`, default 51900) and adds two policy rules, so that
+(`route_table`, default 51900) and adds policy rules, all of the form `not
+fwmark <fwmark>` (so that they say whose they are), at the priorities
+`rule_priority - 1`, `rule_priority`, `rule_priority + 1` (default 31899, 31900,
+31901) and, with `exit_strict`, `rule_priority + 2` (31902):
+
+| priority | rule | what it does |
+| --- | --- | --- |
+| 31899 | `not fwmark 0xcabc lookup 51900 suppress_prefixlength 0` | the accepted subnet routes come first, even before a wider route of the main table (a `192.168.0.0/16` in main does not hide a mesh `192.168.50.0/24`) |
+| 31900 | `not fwmark 0xcabc lookup main suppress_prefixlength 0` | the main table without its default route: the machine's own LAN and other connected networks keep working |
+| 31901 | `not fwmark 0xcabc lookup 51900` | the table in full: the exit route (`default dev mesh0`) |
+| 31902 | `not fwmark 0xcabc blackhole` | `exit_strict` only: what nothing above took is dropped |
 
 - packets meshd itself sends (the mesh's UDP socket is marked with the firewall
-  mark `fwmark`, default 51900) never consult that table: they use the normal
+  mark `fwmark`, default 51900) match none of these rules: they use the normal
   routing table and the real default route, so the tunnel cannot swallow its own
   packets, and the lighthouse and direct peers, including the exit node itself,
   stay reachable on the normal path with no per-host routes;
-- everything else is looked up in that table first (`default dev mesh0`), after
-  the main table's non-default routes (a rule with `suppress_prefixlength 0`),
-  so the machine's own LAN and its other connected networks keep working.
+- with no exit node in use only the table rule (31901) exists, and only if
+  there are subnet routes; the suppress rules are there while an exit route is
+  wanted.
 
 The main routing table is never modified, which is why a flap of the uplink
 (address flushed, default route re-added) cannot strand the machine: the real
-default route is where it always was, and meshd re-checks its table and rules
-every `refresh_secs` seconds (default 30) and puts back what someone removed.
-The rules exist only while an exit route is in use; they are removed when meshd
-stops and, if meshd was killed, by the next start (they are identified by their
-priorities, 31900 and 31901, and by the table number). On macOS the socket is
-bound to the default interface (`IP_BOUND_IF`) instead of marked, and meshd
-adds `0.0.0.0/1` and `128.0.0.0/1` through the mesh interface with
-`route add` (never `route change`; a route that already exists and is not
+default route is where it always was, and meshd re-checks its table, rules and
+firewall every `refresh_secs` seconds (default 30) and puts back what someone
+removed. The rules are removed when meshd stops and, if meshd was killed, by the
+next start. They are recognised by their table and mark together, never by the
+priority alone: a rule of another program at the same priority is not touched,
+and meshd refuses to start if one occupies a priority it needs (`the policy rule
+priority 31900 is already used by another rule`: set another `rule_priority`).
+On macOS the socket is bound to the default interface (`IP_BOUND_IF`) instead of
+marked, and meshd adds `0.0.0.0/1` and `128.0.0.0/1` through the mesh interface
+with `route add` (never `route change`; a route that already exists and is not
 meshd's is left alone with a warning), recording each in its state file.
 
-The settings, all in `config.toml`: `route_table` and `fwmark` (both default to
-51900; change them if something else on the machine uses that table number or
-mark), `refresh_secs` (30), and `exit_strict` (false, below).
+The settings, all in `config.toml`: `route_table`, `fwmark` and `rule_priority`
+(defaults 51900, 51900 and 31900; change them if something else on the machine
+uses that table, mark or priority), `refresh_secs` (30), and `exit_strict`
+(false, below). Two meshes on one host need distinct `runtime_dir`, `interface`,
+`route_table`, `fwmark` and `rule_priority`. A second mesh can have subnet
+routes or be a router, but not use an exit node as well: each one's table rule
+would catch the other's tunnel packets.
+
+**Strict reverse-path filtering.** With an exit route in, the replies of the
+lighthouse and of direct peers arrive unmarked, and a reverse-path check of the
+source address (`net.ipv4.conf.*.rp_filter = 1`, the default on some
+distributions) would look for the route back to them in meshd's table, find the
+tunnel, and drop them. The way `wg-quick` solves this is what meshd does while
+an exit route is in use: it sets `net.ipv4.conf.all.src_valid_mark = 1` (the
+original value goes into the state file and is put back when meshd stops, like
+`ip_forward`) and installs connmark rules, in an nft table `ip meshd-mark-mesh0`
+(or `iptables -t mangle` rules tagged `meshd:mesh0`), that copy the mark of
+meshd's own UDP flows onto the replies. `rp_filter = 1` therefore works, and
+meshd does not change `rp_filter`. If the connmark rules cannot be installed
+(no `nft`, no `iptables`) and the effective filter (the larger of `all` and the
+uplink's) is 1, meshd does not install the exit route at all: it says so in the
+log and in `meshd status` (`exit: NOT ACTIVE (refused: ...)`), traffic goes out
+directly, and nothing is half-installed; with `exit_strict` it refuses to start.
+With a loose filter (`2`) and no way to install the rules the exit works, with a
+warning. One limit remains with `rp_filter = 1`: the first packet from a peer
+that this machine has never sent anything to (and so has no connection entry)
+is dropped; the peer's next attempt, after this machine has sent to it, gets in.
 
 If the exit node is not available the machine **fails open**: when the
 configured exit node is unknown, has no exit permission, or its route cannot be
@@ -291,21 +333,33 @@ exit: NOT ACTIVE (traffic is going out directly)
 offline is different: the route is in, and traffic has nowhere to go until the
 node is back, so nothing leaks. If you would rather have no connectivity than
 direct connectivity whenever the exit is not active, set `exit_strict = true`
-(Linux only): meshd then keeps a `blackhole default` route in its table while
-no exit route is up, status says `exit: NOT ACTIVE (strict: ...)`, and a
-`kill -9` of meshd leaves the machine blocked, not open, until the next start
-or until you remove the rules (see below). Local-network traffic and meshd's
-own packets are unaffected. macOS refuses `exit_strict` with an error.
+(Linux only): meshd then keeps the `blackhole` rule (priority 31902) while no
+exit route is up, status says `exit: NOT ACTIVE (strict: ...)`, and a `kill -9`
+of meshd leaves the machine blocked, not open, until the next start or until
+you remove the rules (see below). Local-network traffic and meshd's own packets
+are unaffected. meshd refuses to start `exit_strict` if it cannot also install
+the connmark rules (see above). macOS refuses `exit_strict` with an error.
+
+The lighthouse may be given by name. meshd resolves it **before** it installs
+any exit route, and keeps the last address in `lighthouse.addr` in the node
+directory. Whenever the name cannot be resolved (for example because the
+resolver is only reachable through the exit node, and the exit node needs the
+lighthouse), the handshake goes on with the last known address, and meshd keeps
+trying to resolve the name in the background; the node always finds its way back
+to the lighthouse, even after both the lighthouse and the exit node were lost
+with the exit routes in. A node that never resolved the name and cannot now
+needs the name to resolve once, before the exit routes go in.
+
+On macOS the exit routes are only installed while the UDP socket is bound to a
+default interface. With no network at all `meshd status` says `exit: waiting for
+network`, and meshd installs them when there is one; if the bound interface is
+lost, they are removed until the socket is bound again.
 
 Other limits: IPv4 only; DNS is not managed, so lookups go wherever the
 machine's resolver is reachable (through the exit node, if the resolver is on
 the internet); the exit node needs its own working internet connection; and
 `net.ipv4.ip_forward` is turned on only while meshd runs, and turned off again
-only if it was off before and meshd was the one that enabled it. The kernel's
-reverse-path filter in strict mode (`net.ipv4.conf.all.rp_filter = 1`, the
-default on some distributions) drops the replies of direct peers while an exit
-node is in use; meshd warns about it when the exit goes active; use `2`
-(loose).
+only if it was off before and meshd was the one that enabled it.
 
 ### IPv6 leak
 
@@ -393,7 +447,8 @@ port for every destination) and no firewall dropping the probes. Things to try:
   data to peers, including to the exit node itself) never go into the tunnel
   (Linux: firewall mark; macOS: interface binding), so they are proven direct
   like any other. If they stay `relayed` with an exit in use, check
-  `rp_filter` (see [An exit node](#an-exit-node)).
+  `meshd status` for `exit: NOT ACTIVE (refused ...)` and read
+  [An exit node](#an-exit-node) on reverse-path filtering.
 - To compare, `relay_only = true` in `config.toml` (or `meshd up --relay-only`)
   forces the relay path.
 
@@ -403,14 +458,15 @@ port for every destination) and no firewall dropping the probes. Things to try:
 
    ```sh
    cat /proc/sys/net/ipv4/ip_forward        # 1 while meshd runs
-   sudo nft list table ip meshd             # or: sudo iptables -t nat -S | grep meshd
+   sudo nft list table ip meshd-mesh0       # or: sudo iptables -t nat -S | grep meshd
    ```
 
    If the table is missing, look in the log for why: meshd refuses to start
    a router whose NAT it could not set up.
 2. On the client, `ip route show table 51900` and `ip rule` (Linux; the table
    number is `route_table`) should show the subnets and, for an exit node,
-   `default dev mesh0`; on macOS `netstat -rn -f inet` should show the subnet,
+   `default dev mesh0`, and the rules `not from all fwmark 0xcabc ...` at 31899
+   to 31901 (31902 with `exit_strict`); on macOS `netstat -rn -f inet` should show the subnet,
    or `0/1` and `128.0/1`, through the mesh interface. `meshd status` lists
    `skipped route` lines for routes meshd refused, and `exit: ...`.
 3. `ping` the router's mesh address first; if that fails the problem is the
@@ -475,10 +531,12 @@ nothing behind. After a `kill -9`, an out-of-memory kill, a power loss or a
 panic, the interface and the routes through it are gone with the process, but
 other things stay until the next start:
 
-- Linux: the policy rules (`ip rule`: priorities 31900 and 31901) and, with
-  `exit_strict`, the blackhole route in table 51900; the `ip meshd` nft table
-  or the tagged iptables rules on a router; `net.ipv4.ip_forward = 1` if meshd
-  had turned it on.
+- Linux: the policy rules (`ip rule`, the ones that say `not fwmark 0xcabc`)
+  and, with `exit_strict`, the blackhole rule among them, which is what keeps
+  the machine blocked; the connmark rules (`ip meshd-mark-mesh0` or the tagged
+  iptables mangle rules) and `net.ipv4.conf.all.src_valid_mark = 1` if meshd
+  had turned it on; the `ip meshd-mesh0` nft table or the tagged iptables rules
+  on a router; `net.ipv4.ip_forward = 1` if meshd had turned it on.
 - macOS: the pf anchor rules and meshd's reference on pf (pf stays enabled),
   `net.inet.ip.forwarding = 1` if meshd had turned it on, and, with an exit
   node, the `0/1` and `128.0/1` routes if they were not removed with the
@@ -487,8 +545,17 @@ other things stay until the next start:
 meshd writes what it is about to change to a state file in its runtime directory
 (`/run/meshd/state`, or `runtime_dir` in `config.toml`) before it changes it,
 and the next `meshd up` undoes all of it first: it removes the stale rules and
-tables, releases pf, and restores forwarding to the value it had before the
-dead run, and only if that run had enabled it. It says so in the log (`a
+tables, releases pf, and restores `ip_forward` and `src_valid_mark` to the value
+they had before the dead run, and only if that run had changed them. A policy
+rule is removed only if it is meshd's (its table *and* mark); a rule of another
+program, even at one of meshd's priorities, is never deleted. The runtime
+directory is created `0700` if it is missing, and meshd refuses to start if it
+or the state file is not owned by root or is writable by group or others. A
+state file that cannot be read, or that holds values meshd could not have
+written, is never overwritten: it is moved to `state.corrupt`, meshd removes
+what it can recognise as its own (its nft tables, tagged iptables rules, policy
+rules) and logs that it cannot put the sysctl values back, so check
+`net.ipv4.ip_forward` and `net.ipv4.conf.all.src_valid_mark` yourself. It says so in the log (`a
 previous run ... ended without cleaning up`). Under systemd,
 `RuntimeDirectoryPreserve=yes` keeps the file across restarts of the unit; if
 the machine rebooted, nothing is left to undo.
@@ -496,9 +563,15 @@ the machine rebooted, nothing is left to undo.
 If you cannot or do not want to start meshd again, undo it by hand:
 
 ```sh
-sudo ip rule del priority 31900; sudo ip rule del priority 31901    # Linux
+sudo ip rule show | grep 'not.*fwmark 0xcabc'                        # Linux: meshd's rules
+sudo ip rule del priority 31899 not fwmark 0xcabc lookup 51900 suppress_prefixlength 0
+sudo ip rule del priority 31900 not fwmark 0xcabc lookup main suppress_prefixlength 0
+sudo ip rule del priority 31901 not fwmark 0xcabc lookup 51900
+sudo ip rule del priority 31902 not fwmark 0xcabc blackhole         # exit_strict
 sudo ip route flush table 51900
-sudo nft delete table ip meshd                                      # router
+sudo nft delete table ip meshd-mark-mesh0                           # exit client
+sudo sysctl -w net.ipv4.conf.all.src_valid_mark=0                   # if it was 0 before
+sudo nft delete table ip meshd-mesh0                                # router
 sudo sysctl -w net.ipv4.ip_forward=0                                # if it was 0 before
 sudo pfctl -a com.apple/meshd -F all; sudo sysctl -w net.inet.ip.forwarding=0   # macOS router
 ```

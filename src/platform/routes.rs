@@ -13,18 +13,25 @@
 //!
 //! * **Linux** (like `wg-quick`): the socket carries `SO_MARK`; every route
 //!   meshd installs for a destination outside the mesh (accepted subnet
-//!   routes, the exit node's default route) lives in a table of its own;
-//!   `ip rule not fwmark <mark> lookup <table>` sends *unmarked* traffic
-//!   through it, so marked traffic never consults it. While an exit route is
-//!   active, `ip rule lookup main suppress_prefixlength 0` runs first, so
-//!   the more specific routes of the main table (the LAN) still win over the
-//!   exit's default route. Every route points at the mesh interface, so they
-//!   disappear with it if the process is killed; the rules then fall
-//!   through to the main table and the machine is back on its normal path.
+//!   routes, the exit node's default route) lives in a table of its own, and
+//!   three policy rules, all `not fwmark <mark>`, decide who consults it:
+//!   `rule_priority - 1` looks in that table but ignores its default route
+//!   (`suppress_prefixlength 0`), `rule_priority` looks in the main table
+//!   but ignores *its* default route, and `rule_priority + 1` looks in
+//!   meshd's table in full. So the subnet routes of the mesh come first, the
+//!   more specific routes of the main table (the LAN) second, and the exit
+//!   route last, and marked traffic (meshd's own packets) never consults any
+//!   of them. Without an exit only the last rule is installed. Every route
+//!   points at the mesh interface, so they disappear with it if the process
+//!   is killed; the rules then fall through to the main table and the
+//!   machine is back on its normal path. The replies to meshd's marked
+//!   packets are unmarked, so connmark rules and `src_valid_mark` make the
+//!   reverse-path filter see them as marked (see [`crate::platform::marks`]).
 //! * **macOS**: the socket is bound to the default-route interface
 //!   (`IP_BOUND_IF`, see `up.rs`), and the exit route is the usual pair of
 //!   `0/1` and `128/1` routes through the interface, added with `route add`
-//!   only. A route that already exists and is not ours is left alone.
+//!   only. A route that already exists and is not ours is left alone. The
+//!   exit route is never installed while the socket is unbound.
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -32,9 +39,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::cert::{format_cidr, net_contains};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::node::{ExitInfo, Hooks, RouteEntry};
 use crate::platform::cmd::{failure_text, Cmd, Runner};
+use crate::platform::marks::Marks;
 use crate::platform::net::{parse_linux_default, parse_macos_default, prefix_to_netmask, Gateway};
 use crate::platform::state::{Changes, StateFile, StatusBoard};
 
@@ -43,17 +51,6 @@ pub const EXIT_HALVES: [(Ipv4Addr, u8); 2] = [
     (Ipv4Addr::new(0, 0, 0, 0), 1),
     (Ipv4Addr::new(128, 0, 0, 0), 1),
 ];
-
-/// Linux policy rule priorities that belong to meshd. Both are below the
-/// main table's 32766, so they are consulted first; the first suppresses the
-/// default routes of the main table, the second sends unmarked traffic to
-/// meshd's table. Anything at these priorities is ours: it is replaced if it
-/// differs and removed at shutdown and at the next start after a crash.
-pub const RULE_PRIO_SUPPRESS: u32 = 31900;
-pub const RULE_PRIO_TABLE: u32 = 31901;
-/// Metric of the blackhole default route of `exit_strict`; the exit node's
-/// own default route has metric 0 and wins while it exists.
-pub const BLACKHOLE_METRIC: u32 = 4096;
 
 /// What should be installed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -75,6 +72,9 @@ pub struct Installed {
     /// Wanted routes that were not installed on purpose, with the reason
     /// (macOS: the route exists and is not ours).
     pub skipped: Vec<(String, String)>,
+    /// The exit route (and the blackhole) were wanted and were *not*
+    /// installed, because installing them would strand the machine: why.
+    pub refused: Option<String>,
 }
 
 /// The operating system side. Implementations keep no important state of
@@ -90,18 +90,32 @@ pub trait RouteNet: Send + Sync {
     /// Must be safe to call at any time, any number of times.
     fn sync(&self, want: &Want) -> Installed;
     /// At start: remove what a crashed earlier run left (`prev` is its state
-    /// file, if any). Returns whether something was found.
+    /// file, if any; without one, what is recognisably ours is removed).
+    /// Returns whether something was found.
     fn remove_stale(&self, prev: Option<&Changes>) -> bool;
+    /// After `remove_stale`: can this instance run here? (Linux: none of
+    /// its rule priorities is taken by somebody else's rule.)
+    fn preflight(&self) -> Result<()> {
+        Ok(())
+    }
     /// At shutdown: remove everything installed. Returns whether the
     /// machine is clean afterwards.
     fn remove_all(&self) -> bool;
-    /// Things worth warning about when an exit route goes up.
-    fn exit_warnings(&self, _gateway: Option<&Gateway>) -> Vec<String> {
-        Vec::new()
+    /// The same on the second signal's emergency path: takes no lock that
+    /// another thread might hold for good.
+    fn remove_all_forced(&self) -> bool {
+        self.remove_all()
     }
     /// A route that must always be there, in addition to the wanted ones
     /// (macOS: the whole mesh network through the interface).
     fn set_base_route(&self, _net: (Ipv4Addr, u8)) {}
+    /// The port of meshd's bound UDP socket (Linux: for the connmark rules).
+    fn set_socket_port(&self, _port: u16) {}
+    /// How many times the backend had to install its own firewall rules
+    /// again because something removed them.
+    fn repairs(&self) -> u32 {
+        0
+    }
 }
 
 fn cidr_text(net: Ipv4Addr, p: u8) -> String {
@@ -118,8 +132,6 @@ pub enum Entry {
     Subnet(Ipv4Addr, u8),
     /// `default dev <mesh>`
     Default,
-    /// `blackhole default metric 4096`
-    Blackhole,
 }
 
 /// `ip -4 route add|del ... table T` for an entry.
@@ -128,55 +140,84 @@ pub fn linux_route_cmd(action: &str, e: &Entry, mesh_if: &str, table: u32) -> Cm
     match e {
         Entry::Subnet(n, p) => a.extend([cidr_text(*n, *p), "dev".into(), mesh_if.into()]),
         Entry::Default => a.extend(["default".into(), "dev".into(), mesh_if.into()]),
-        Entry::Blackhole => a.extend([
-            "blackhole".into(),
-            "default".into(),
-            "metric".into(),
-            BLACKHOLE_METRIC.to_string(),
-        ]),
     }
     a.extend(["table".into(), table.to_string()]);
     Cmd::with_args("ip", a)
 }
 
-pub fn linux_rule_add_cmd(prio: u32, fwmark: u32, table: u32) -> Cmd {
-    let p = prio.to_string();
-    if prio == RULE_PRIO_SUPPRESS {
-        Cmd::new(
-            "ip",
-            &[
-                "-4",
-                "rule",
-                "add",
-                "priority",
-                &p,
-                "table",
-                "main",
-                "suppress_prefixlength",
-                "0",
-            ],
-        )
-    } else {
-        Cmd::new(
-            "ip",
-            &[
-                "-4",
-                "rule",
-                "add",
-                "priority",
-                &p,
-                "not",
-                "fwmark",
-                &format!("{fwmark:#x}"),
-                "table",
-                &table.to_string(),
-            ],
-        )
+/// The policy rules, in the order they are consulted. All are
+/// `not fwmark <mark>`: that, with the table, is what says a rule is ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuleKind {
+    /// `rule_priority - 1`: meshd's table without its default route (the
+    /// subnet routes), so that they win against the main table.
+    TableSuppress,
+    /// `rule_priority`: the main table without its default route, so that
+    /// its specific routes (the LAN) win against the exit route.
+    MainSuppress,
+    /// `rule_priority + 1`: meshd's table in full.
+    Table,
+    /// `rule_priority + 2` (`exit_strict` only): `blackhole`, for what
+    /// the table has no route for. It is a rule, not a route in the table:
+    /// the kernel does not apply `suppress_prefixlength` to a blackhole
+    /// route (the lookup ends with an error, which is not a result that
+    /// can be suppressed), so a blackhole default route in the table would
+    /// swallow everything at the first rule, the LAN included.
+    Blackhole,
+}
+
+impl RuleKind {
+    pub const ALL: [RuleKind; 4] = [
+        RuleKind::TableSuppress,
+        RuleKind::MainSuppress,
+        RuleKind::Table,
+        RuleKind::Blackhole,
+    ];
+
+    pub fn priority(self, base: u32) -> u32 {
+        match self {
+            RuleKind::TableSuppress => base - 1,
+            RuleKind::MainSuppress => base,
+            RuleKind::Table => base + 1,
+            RuleKind::Blackhole => base + 2,
+        }
+    }
+
+    fn suppresses(self) -> bool {
+        matches!(self, RuleKind::TableSuppress | RuleKind::MainSuppress)
     }
 }
 
-pub fn linux_rule_del_cmd(prio: u32) -> Cmd {
-    Cmd::new("ip", &["-4", "rule", "del", "priority", &prio.to_string()])
+/// `ip -4 rule add|del priority P not fwmark M table T [suppress_prefixlength
+/// 0]`. Deleting names every selector, so that it can only ever remove the
+/// rule that was added, never another one at the same priority.
+pub fn linux_rule_cmd(action: &str, kind: RuleKind, prio: u32, fwmark: u32, table: u32) -> Cmd {
+    let mut a: Vec<String> = vec![
+        "-4".into(),
+        "rule".into(),
+        action.into(),
+        "priority".into(),
+        prio.to_string(),
+        "not".into(),
+        "fwmark".into(),
+        format!("{fwmark:#x}"),
+    ];
+    if kind == RuleKind::Blackhole {
+        a.push("blackhole".into());
+        return Cmd::with_args("ip", a);
+    }
+    a.extend([
+        "table".into(),
+        if kind == RuleKind::MainSuppress {
+            "main".into()
+        } else {
+            table.to_string()
+        },
+    ]);
+    if kind.suppresses() {
+        a.extend(["suppress_prefixlength".into(), "0".into()]);
+    }
+    Cmd::with_args("ip", a)
 }
 
 /// The rules of `ip -4 rule show` as `(priority, rest of the line)`.
@@ -189,14 +230,62 @@ pub fn parse_rules(text: &str) -> Vec<(u32, String)> {
         .collect()
 }
 
-/// Is `text` (a rule at one of our priorities) the rule we want there?
-pub fn rule_matches(prio: u32, text: &str, fwmark: u32, table: u32) -> bool {
-    if prio == RULE_PRIO_SUPPRESS {
-        text.contains("lookup main") && text.contains("suppress_prefixlength 0")
-    } else {
-        text.starts_with("not ")
-            && text.contains(&format!("fwmark {fwmark:#x}"))
-            && text.contains(&format!("lookup {table}"))
+/// Which of meshd's rules is `text` (a line of `ip rule show` after the
+/// priority), for this table and mark? `None`: it is somebody else's. A rule
+/// is ours when it says `not ... fwmark <our mark>`, looks in our table (or,
+/// for the main-table rule, in `main` with `suppress_prefixlength 0`), and
+/// has nothing else to it.
+pub fn classify_rule(text: &str, fwmark: u32, table: u32) -> Option<RuleKind> {
+    let tok: Vec<&str> = text.split_whitespace().collect();
+    if tok.first() != Some(&"not") {
+        return None;
+    }
+    let after = |key: &str| -> Option<&str> {
+        let i = tok.iter().position(|t| *t == key)?;
+        tok.get(i + 1).copied()
+    };
+    let mark = after("fwmark")?;
+    let mark = mark.split('/').next()?;
+    let mark = u32::from_str_radix(mark.strip_prefix("0x")?, 16).ok()?;
+    if mark != fwmark {
+        return None;
+    }
+    // nothing but these words: `from all`, no `iif`, `to`, `ipproto`...
+    let known = [
+        "not",
+        "from",
+        "all",
+        "fwmark",
+        "lookup",
+        "suppress_prefixlength",
+        "blackhole",
+    ];
+    let mut i = 0;
+    while i < tok.len() {
+        let t = tok[i];
+        if t == "fwmark" || t == "lookup" || t == "suppress_prefixlength" {
+            i += 2;
+            continue;
+        }
+        if !known.contains(&t) {
+            return None;
+        }
+        i += 1;
+    }
+    if tok.contains(&"blackhole") {
+        return (tok.len() == 6 && !tok.contains(&"lookup")).then_some(RuleKind::Blackhole);
+    }
+    let lookup = after("lookup")?;
+    let suppressed = match after("suppress_prefixlength") {
+        None => false,
+        Some("0") => true,
+        Some(_) => return None,
+    };
+    match (lookup, suppressed) {
+        ("main", true) => Some(RuleKind::MainSuppress),
+        (t, true) if t == table.to_string() => Some(RuleKind::TableSuppress),
+        (t, false) if t == table.to_string() => Some(RuleKind::Table),
+        _ => None,
     }
 }
 
@@ -215,9 +304,7 @@ pub fn parse_table(text: &str, mesh_if: &str) -> (Vec<Entry>, bool) {
             .position(|t| *t == "dev")
             .and_then(|i| tok.get(i + 1))
             .copied();
-        let entry = if first == "blackhole" && tok.get(1) == Some(&"default") {
-            Some(Entry::Blackhole)
-        } else if first == "default" && dev == Some(mesh_if) {
+        let entry = if first == "default" && dev == Some(mesh_if) {
             Some(Entry::Default)
         } else if dev == Some(mesh_if) {
             crate::cert::parse_cidr(first)
@@ -234,14 +321,33 @@ pub fn parse_table(text: &str, mesh_if: &str) -> (Vec<Entry>, bool) {
     (out, foreign)
 }
 
+/// The reverse-path filter value that applies to replies arriving on the
+/// uplink: the larger of `all` and the interface's own value.
+pub fn effective_rp_filter(proc_root: &std::path::Path, uplink: Option<&str>) -> u32 {
+    let read = |p: String| -> u32 {
+        std::fs::read_to_string(proc_root.join(p))
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let all = read("sys/net/ipv4/conf/all/rp_filter".into());
+    let dev = uplink.map_or(0, |i| read(format!("sys/net/ipv4/conf/{i}/rp_filter")));
+    all.max(dev)
+}
+
 pub struct LinuxNet {
     pub runner: Arc<dyn Runner>,
     pub mesh_if: String,
     pub table: u32,
     pub fwmark: u32,
+    /// Base priority of the rules (`rule_priority` in the configuration).
+    pub rule_priority: u32,
     pub state: Arc<StateFile>,
     /// `/proc`, replaceable in tests.
     pub proc_root: PathBuf,
+    marks: Marks,
+    /// Things already said, so that a refresh does not say them again.
+    said: Mutex<BTreeSet<String>>,
 }
 
 impl LinuxNet {
@@ -250,16 +356,26 @@ impl LinuxNet {
         mesh_if: &str,
         table: u32,
         fwmark: u32,
+        rule_priority: u32,
         state: Arc<StateFile>,
     ) -> LinuxNet {
         LinuxNet {
+            marks: Marks::new(runner.clone(), mesh_if, fwmark, state.clone()),
             runner,
             mesh_if: mesh_if.to_owned(),
             table,
             fwmark,
+            rule_priority,
             state,
             proc_root: PathBuf::from("/proc"),
+            said: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Where the connmark rules and the sysctl are read from (tests).
+    pub fn set_proc_root(&mut self, p: PathBuf) {
+        self.marks.proc_root = p.clone();
+        self.proc_root = p;
     }
 
     /// Run, logging a failure.
@@ -279,6 +395,14 @@ impl LinuxNet {
 
     fn quiet(&self, cmd: &Cmd) -> Option<crate::platform::cmd::Output> {
         self.runner.run(cmd).ok().filter(|o| o.ok)
+    }
+
+    /// Say something once.
+    fn say_once(&self, key: &str, msg: impl FnOnce() -> String) {
+        let mut g = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.insert(key.to_owned()) {
+            eprintln!("meshd: {}", msg());
+        }
     }
 
     fn rules(&self) -> Option<Vec<(u32, String)>> {
@@ -303,24 +427,35 @@ impl LinuxNet {
             .is_some()
     }
 
-    /// Delete the rules at `prio` (there may be several if someone added
-    /// duplicates). Returns how many were removed.
-    fn delete_rules_at(&self, prio: u32, count: usize) -> usize {
-        let mut n = 0;
-        for _ in 0..count.max(1) {
-            if self.quiet(&linux_rule_del_cmd(prio)).is_some() {
-                n += 1;
-            } else {
-                break;
-            }
-        }
-        n
+    /// Delete one rule of ours, naming all of its selectors.
+    fn delete_rule(&self, prio: u32, kind: RuleKind, fwmark: u32, table: u32) -> bool {
+        self.quiet(&linux_rule_cmd("del", kind, prio, fwmark, table))
+            .is_some()
     }
 
-    /// Note in the state file that our table is in use (before it is).
+    /// Delete every rule that is ours (this table and mark, whatever its
+    /// priority) from `rules`. Returns (found, failed to delete).
+    fn delete_own_rules(&self, rules: &[(u32, String)], fwmark: u32, table: u32) -> (usize, usize) {
+        let (mut found, mut failed) = (0, 0);
+        for (prio, text) in rules {
+            if let Some(kind) = classify_rule(text, fwmark, table) {
+                found += 1;
+                if !self.delete_rule(*prio, kind, fwmark, table) {
+                    failed += 1;
+                }
+            }
+        }
+        (found, failed)
+    }
+
+    /// Note in the state file that our table and mark are in use (before
+    /// they are).
     fn record_table(&self) -> bool {
-        let t = self.table;
-        match self.state.update(|c| c.policy_table = Some(t)) {
+        let (t, m) = (self.table, self.fwmark);
+        match self.state.update(|c| {
+            c.policy_table = Some(t);
+            c.policy_fwmark = Some(m);
+        }) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("meshd: not installing routes: {e}");
@@ -329,25 +464,81 @@ impl LinuxNet {
         }
     }
 
-    /// Make sure the rule at `prio` is present exactly when `wanted`.
-    fn ensure_rule(&self, rules: &[(u32, String)], prio: u32, wanted: bool) -> bool {
-        let here: Vec<&String> = rules
-            .iter()
-            .filter(|(p, _)| *p == prio)
-            .map(|(_, t)| t)
-            .collect();
-        let good = here.len() == 1 && rule_matches(prio, here[0], self.fwmark, self.table);
-        if wanted && good {
-            return true;
+    /// Make sure the rule of `kind` is present exactly when `wanted`. Only
+    /// rules that are ours are ever deleted; a rule of somebody else at the
+    /// priority is left alone, and then ours is not installed.
+    fn ensure_rule(&self, rules: &[(u32, String)], kind: RuleKind, wanted: bool) -> bool {
+        let prio = kind.priority(self.rule_priority);
+        let mut ours = 0;
+        let mut foreign: Vec<&str> = Vec::new();
+        for (_, t) in rules.iter().filter(|(p, _)| *p == prio) {
+            if classify_rule(t, self.fwmark, self.table) == Some(kind) {
+                ours += 1;
+            } else {
+                foreign.push(t);
+            }
         }
-        if !here.is_empty() {
-            self.delete_rules_at(prio, here.len());
-        }
-        if !wanted || !self.record_table() {
+        if !wanted {
+            for _ in 0..ours {
+                self.delete_rule(prio, kind, self.fwmark, self.table);
+            }
             return false;
         }
-        self.run(&linux_rule_add_cmd(prio, self.fwmark, self.table))
+        if let Some(t) = foreign.first() {
+            self.say_once(&format!("foreign-rule-{prio}"), || {
+                format!(
+                    "WARNING: not installing the policy rule at priority {prio}: another rule \
+                     is there (`{t}`). Give this meshd another `rule_priority`"
+                )
+            });
+            return false;
+        }
+        if ours == 1 {
+            return true;
+        }
+        for _ in 0..ours {
+            self.delete_rule(prio, kind, self.fwmark, self.table);
+        }
+        if !self.record_table() {
+            return false;
+        }
+        self.run(&linux_rule_cmd("add", kind, prio, self.fwmark, self.table))
             .is_some()
+    }
+
+    fn uplink(&self) -> Option<String> {
+        self.default_gateway().ok().flatten().map(|g| g.iface)
+    }
+
+    /// Connmark rules and `src_valid_mark` for an exit route. `Err(why)`: the
+    /// routes must not go in.
+    fn marks_ready(&self, want: &Want) -> std::result::Result<(), String> {
+        let Err(e) = self.marks.ensure() else {
+            return Ok(());
+        };
+        let rp = effective_rp_filter(&self.proc_root, self.uplink().as_deref());
+        if want.blackhole {
+            Err(format!(
+                "exit_strict cannot be enforced: its blackhole route needs the connmark rules \
+                 (without them the replies to meshd's own packets are dropped by the \
+                 reverse-path filter), and they could not be installed: {e}"
+            ))
+        } else if rp == 1 {
+            Err(format!(
+                "the reverse-path filter is strict (rp_filter=1) and would drop the replies to \
+                 meshd's own packets once the exit route is in, and the connmark rules that \
+                 prevent that could not be installed: {e}. Install nftables or iptables, or set \
+                 net.ipv4.conf.all.rp_filter and the uplink's to 2"
+            ))
+        } else {
+            self.say_once("marks-unavailable", || {
+                format!(
+                    "WARNING: the connmark rules could not be installed ({e}); continuing, \
+                     because the reverse-path filter is not strict"
+                )
+            });
+            Ok(())
+        }
     }
 }
 
@@ -369,8 +560,32 @@ impl RouteNet for LinuxNet {
             || nonempty(&["-6", "addr", "show", "scope", "global"])
     }
 
+    fn set_socket_port(&self, port: u16) {
+        self.marks.set_port(port);
+    }
+
+    fn repairs(&self) -> u32 {
+        self.marks.repairs()
+    }
+
     fn sync(&self, want: &Want) -> Installed {
         let mut have = Installed::default();
+        // ---- the connmark rules come first: with an exit route in, the
+        // replies to meshd's packets need them
+        let exit_routes = want.exit || want.blackhole;
+        let mut want = want.clone();
+        if exit_routes {
+            if let Err(why) = self.marks_ready(&want) {
+                self.say_once(&format!("refused-{why}"), || {
+                    format!("WARNING: not installing the exit route: {why}")
+                });
+                // nothing half-way: the sysctl goes back too
+                self.marks.remove();
+                have.refused = Some(why);
+                want.exit = false;
+                want.blackhole = false;
+            }
+        }
         let routes_wanted = !want.subnets.is_empty() || want.exit || want.blackhole;
         let suppress_wanted = want.exit || want.blackhole;
 
@@ -382,9 +597,6 @@ impl RouteNet for LinuxNet {
             .collect();
         if want.exit {
             wanted.insert(Entry::Default);
-        }
-        if want.blackhole {
-            wanted.insert(Entry::Blackhole);
         }
         let Some(text) = self.table_text(self.table) else {
             return have;
@@ -401,6 +613,8 @@ impl RouteNet for LinuxNet {
                 present.clear();
             }
         }
+        // what is no longer wanted goes first: a default route must never
+        // outlive the rules that keep the LAN out of it
         for e in present.difference(&wanted).cloned().collect::<Vec<_>>() {
             if self
                 .run(&linux_route_cmd("del", &e, &self.mesh_if, self.table))
@@ -409,7 +623,35 @@ impl RouteNet for LinuxNet {
                 present.remove(&e);
             }
         }
+
+        // ---- the rules, suppressing ones first
+        let Some(rules) = self.rules() else {
+            return have;
+        };
+        let mut ok = [false; 4];
+        for (i, kind) in RuleKind::ALL.into_iter().enumerate() {
+            let wanted = match kind {
+                RuleKind::Table => routes_wanted,
+                RuleKind::Blackhole => want.blackhole,
+                _ => suppress_wanted,
+            };
+            // the blackhole goes in last, and only behind the rules that
+            // keep the LAN and the subnet routes ahead of it
+            let wanted_now = wanted && (kind != RuleKind::Blackhole || (ok[0] && ok[1] && ok[2]));
+            ok[i] = self.ensure_rule(&rules, kind, wanted_now);
+        }
+        let table_rule = ok[2];
+        let suppress = ok[0] && ok[1];
+        have.blackhole = ok[3];
+
+        // ---- add the routes. The exit route only goes in
+        // behind the rules that keep the LAN and the subnet routes ahead of
+        // them: if those are not in place, nothing is steered into the
+        // tunnel and the machine stays on its normal path.
         for e in wanted.difference(&present).cloned().collect::<Vec<_>>() {
+            if matches!(e, Entry::Default) && !(suppress && table_rule) {
+                continue;
+            }
             if !self.record_table() {
                 break;
             }
@@ -420,13 +662,6 @@ impl RouteNet for LinuxNet {
                 present.insert(e);
             }
         }
-
-        // ---- the rules, by priority
-        let Some(rules) = self.rules() else {
-            return have;
-        };
-        let table_rule = self.ensure_rule(&rules, RULE_PRIO_TABLE, routes_wanted);
-        let suppress = self.ensure_rule(&rules, RULE_PRIO_SUPPRESS, suppress_wanted);
         // Without the table rule nothing sends traffic to the routes.
         for e in &present {
             match e {
@@ -434,32 +669,44 @@ impl RouteNet for LinuxNet {
                     have.subnets.insert((*n, *p));
                 }
                 Entry::Default => have.exit = table_rule && suppress,
-                Entry::Blackhole => have.blackhole = table_rule && suppress,
                 Entry::Subnet(..) => {}
             }
+        }
+        // ---- no exit route any more: the connmark rules can go
+        if !exit_routes {
+            self.marks.remove();
         }
         have
     }
 
     fn remove_stale(&self, prev: Option<&Changes>) -> bool {
         let mut found = false;
-        if let Some(t) = prev.and_then(|c| c.policy_table) {
-            if t != self.table {
-                if let Some(text) = self.table_text(t) {
-                    if !text.trim().is_empty() {
-                        found = true;
-                        self.flush_table(t);
+        // an earlier run's leftovers, found by what it recorded: its
+        // connmark objects and its table
+        let mut pairs = vec![(self.table, self.fwmark)];
+        if let Some(c) = prev {
+            if let (Some(t), Some(m)) = (c.policy_table, c.policy_fwmark) {
+                if (t, m) != (self.table, self.fwmark) {
+                    pairs.push((t, m));
+                }
+            }
+            if let Some(t) = c.policy_table {
+                if t != self.table {
+                    if let Some(text) = self.table_text(t) {
+                        if !text.trim().is_empty() {
+                            found = true;
+                            self.flush_table(t);
+                        }
                     }
                 }
             }
         }
+        // rules: ours by table and mark, at whatever priority; nobody
+        // else's, even at one of our priorities
         if let Some(rules) = self.rules() {
-            for prio in [RULE_PRIO_SUPPRESS, RULE_PRIO_TABLE] {
-                let n = rules.iter().filter(|(p, _)| *p == prio).count();
-                if n > 0 {
-                    found = true;
-                    self.delete_rules_at(prio, n);
-                }
+            for (t, m) in pairs {
+                let (n, _) = self.delete_own_rules(&rules, m, t);
+                found |= n > 0;
             }
         }
         if let Some(text) = self.table_text(self.table) {
@@ -477,15 +724,35 @@ impl RouteNet for LinuxNet {
         found
     }
 
+    fn preflight(&self) -> Result<()> {
+        let Some(rules) = self.rules() else {
+            return Ok(());
+        };
+        for kind in RuleKind::ALL {
+            let prio = kind.priority(self.rule_priority);
+            if let Some((_, text)) = rules.iter().find(|(p, _)| *p == prio) {
+                return Err(Error::state(format!(
+                    "the policy rule priority {prio} is already used by another rule (`{prio}: \
+                     {text}`); meshd needs {}, {}, {} and {}. Set another `rule_priority` in \
+                     config.toml. (Two meshd instances on one host need their own runtime_dir, \
+                     interface, route_table, fwmark and rule_priority.)",
+                    RuleKind::TableSuppress.priority(self.rule_priority),
+                    RuleKind::MainSuppress.priority(self.rule_priority),
+                    RuleKind::Table.priority(self.rule_priority),
+                    RuleKind::Blackhole.priority(self.rule_priority),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn remove_all(&self) -> bool {
         let mut clean = true;
         match self.rules() {
             Some(rules) => {
-                for prio in [RULE_PRIO_SUPPRESS, RULE_PRIO_TABLE] {
-                    let n = rules.iter().filter(|(p, _)| *p == prio).count();
-                    if n > 0 && self.delete_rules_at(prio, n) != n {
-                        clean = false;
-                    }
+                let (_, failed) = self.delete_own_rules(&rules, self.fwmark, self.table);
+                if failed > 0 {
+                    clean = false;
                 }
             }
             None => clean = false,
@@ -495,32 +762,8 @@ impl RouteNet for LinuxNet {
             Some(_) => clean &= self.flush_table(self.table),
             None => clean = false,
         }
+        clean &= self.marks.remove();
         clean
-    }
-
-    fn exit_warnings(&self, gateway: Option<&Gateway>) -> Vec<String> {
-        // Strict reverse-path filtering drops the replies of peers on the
-        // uplink once the default route is in meshd's table.
-        let read = |p: String| -> u32 {
-            std::fs::read_to_string(self.proc_root.join(p))
-                .ok()
-                .and_then(|t| t.trim().parse().ok())
-                .unwrap_or(0)
-        };
-        let all = read("sys/net/ipv4/conf/all/rp_filter".into());
-        let dev = gateway.map_or(0, |g| {
-            read(format!("sys/net/ipv4/conf/{}/rp_filter", g.iface))
-        });
-        if all.max(dev) == 1 {
-            vec![
-                "warning: strict reverse-path filtering (rp_filter=1) is on for the uplink; \
-                 direct paths to peers may not work while an exit node is in use. Set \
-                 net.ipv4.conf.all.rp_filter and the uplink's to 2 (see INSTALL.md)"
-                    .to_owned(),
-            ]
-        } else {
-            Vec::new()
-        }
     }
 }
 
@@ -578,7 +821,28 @@ fn lock_set<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Does the output of `ifconfig <if>` list the address `ip`?
+pub fn macos_interface_has_addr(text: &str, ip: &str) -> bool {
+    text.lines().any(|l| {
+        let mut w = l.split_whitespace();
+        w.next() == Some("inet") && w.next() == Some(ip)
+    })
+}
+
 impl MacNet {
+    /// Delete every route in `mine`, the exit halves first, and record that.
+    fn delete_all(&self, mine: &mut BTreeSet<(Ipv4Addr, u8)>) -> bool {
+        let mut all: Vec<(Ipv4Addr, u8)> = mine.iter().copied().collect();
+        all.sort_by_key(|r| u8::from(!EXIT_HALVES.contains(r)));
+        for (n, p) in all {
+            let _ = self
+                .runner
+                .run(&macos_route_cmd("delete", n, p, &self.mesh_if));
+            mine.remove(&(n, p));
+        }
+        self.record(mine)
+    }
+
     pub fn new(runner: Arc<dyn Runner>, mesh_if: &str, state: Arc<StateFile>) -> MacNet {
         MacNet {
             runner,
@@ -712,6 +976,7 @@ impl RouteNet for MacNet {
             exit: EXIT_HALVES.iter().all(|h| mine.contains(h)),
             blackhole: false,
             skipped,
+            refused: None,
         }
     }
 
@@ -723,6 +988,30 @@ impl RouteNet for MacNet {
         let Some(prev) = prev else {
             return false;
         };
+        if prev.mac_routes.is_empty() {
+            return false;
+        }
+        // A `utunN` name is reused, and other VPNs add the same `0/1` routes
+        // through their own interface. Routes are only ours if the interface
+        // still carries the address meshd gave it.
+        let ifc = Cmd::new("ifconfig", &[&prev.interface]);
+        let Some(out) = self.runner.run(&ifc).ok().filter(|o| o.ok) else {
+            // the interface is gone, and the kernel took its routes along
+            return false;
+        };
+        let ours = prev
+            .interface_ip
+            .as_deref()
+            .is_some_and(|ip| macos_interface_has_addr(&out.combined(), ip));
+        if !ours {
+            eprintln!(
+                "meshd: not removing the routes an earlier run left: {} is not that run's \
+                 interface any more (it does not carry the address the run recorded), so the \
+                 routes through it belong to somebody else",
+                prev.interface
+            );
+            return false;
+        }
         let mut found = false;
         for r in &prev.mac_routes {
             let Ok((n, p)) = crate::cert::parse_cidr(r) else {
@@ -744,16 +1033,30 @@ impl RouteNet for MacNet {
 
     fn remove_all(&self) -> bool {
         let mut mine = lock_set(&self.mine);
-        // the exit halves first
-        let mut all: Vec<(Ipv4Addr, u8)> = mine.iter().copied().collect();
-        all.sort_by_key(|r| u8::from(!EXIT_HALVES.contains(r)));
-        for (n, p) in all {
-            let _ = self
-                .runner
-                .run(&macos_route_cmd("delete", n, p, &self.mesh_if));
-            mine.remove(&(n, p));
+        self.delete_all(&mut mine)
+    }
+
+    fn remove_all_forced(&self) -> bool {
+        match self.mine.try_lock() {
+            Ok(mut mine) => self.delete_all(&mut mine),
+            Err(std::sync::TryLockError::Poisoned(p)) => self.delete_all(&mut p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // another thread is in the middle of changing routes: go by
+                // what the state file says we added
+                let routes = self.state.snapshot().mac_routes;
+                let mut all: Vec<(Ipv4Addr, u8)> = routes
+                    .iter()
+                    .filter_map(|r| crate::cert::parse_cidr(r).ok())
+                    .collect();
+                all.sort_by_key(|r| u8::from(!EXIT_HALVES.contains(r)));
+                for (n, p) in all {
+                    let _ = self
+                        .runner
+                        .run(&macos_route_cmd("delete", n, p, &self.mesh_if));
+                }
+                false
+            }
         }
-        self.record(&mine)
     }
 }
 
@@ -768,6 +1071,10 @@ pub struct ExitConfig {
     pub configured: Option<String>,
     /// `exit_strict`.
     pub strict: bool,
+    /// macOS: the exit route may only be installed while the UDP socket is
+    /// bound to the default interface (`set_bound(true)`); otherwise meshd's
+    /// own packets would follow the route into the tunnel and loop.
+    pub needs_bound: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -792,6 +1099,10 @@ struct Inner {
     gateway: Option<Gateway>,
     have: Installed,
     closed: bool,
+    /// The UDP socket is bound to the default interface (macOS; always true
+    /// where that is not needed).
+    bound: bool,
+    waiting_logged: bool,
     exit_state: ExitState,
     /// Routes already reported as refused, so that each is logged once.
     refused_logged: BTreeSet<(Ipv4Addr, u8)>,
@@ -803,6 +1114,8 @@ struct Inner {
 pub struct OsRoutes {
     inner: Mutex<Inner>,
     board: Arc<StatusBoard>,
+    /// The same backend as in `inner`, reachable without its lock.
+    net: Arc<dyn RouteNet>,
 }
 
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -820,7 +1133,9 @@ impl OsRoutes {
         } else {
             ExitState::NotConfigured
         };
+        let bound = !exit_cfg.needs_bound;
         let os = Arc::new(OsRoutes {
+            net: net.clone(),
             inner: Mutex::new(Inner {
                 net,
                 exit_cfg,
@@ -831,6 +1146,8 @@ impl OsRoutes {
                 gateway: None,
                 have: Installed::default(),
                 closed: false,
+                bound,
+                waiting_logged: false,
                 exit_state,
                 refused_logged: BTreeSet::new(),
                 refused: Vec::new(),
@@ -848,9 +1165,36 @@ impl OsRoutes {
     }
 
     /// Install what is wanted before the engine has said anything: with
-    /// `exit_strict` the blackhole goes in at start.
-    pub fn start(&self) {
-        lock(&self.inner).reconcile(&self.board);
+    /// `exit_strict` the blackhole goes in at start. An error if
+    /// `exit_strict` cannot be enforced on this machine (meshd then refuses
+    /// to run rather than run unprotected).
+    pub fn start(&self) -> Result<()> {
+        let mut g = lock(&self.inner);
+        g.reconcile(&self.board);
+        if g.exit_cfg.strict && g.exit_cfg.configured.is_some() {
+            if let Some(why) = &g.have.refused {
+                return Err(Error::state(format!("cannot start: {why}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// macOS: the UDP socket is (not) bound to the default interface. The
+    /// exit route is only installed while it is; losing the binding removes
+    /// it at once, before anything else can loop.
+    pub fn set_bound(&self, bound: bool) {
+        let mut g = lock(&self.inner);
+        if g.closed || g.bound == bound || !g.exit_cfg.needs_bound {
+            return;
+        }
+        g.bound = bound;
+        if !bound {
+            eprintln!(
+                "meshd: the UDP socket is no longer bound to a default interface; removing the \
+                 exit route until it is"
+            );
+        }
+        g.reconcile(&self.board);
     }
 
     /// Called every refresh interval (and whenever the network changed):
@@ -872,6 +1216,21 @@ impl OsRoutes {
         g.closed = true;
         let clean = g.net.remove_all();
         g.have = Installed::default();
+        if !clean {
+            eprintln!("meshd: some routes or rules could not be removed");
+        }
+        clean
+    }
+
+    /// [`cleanup`](OsRoutes::cleanup) for the second signal's emergency path:
+    /// it takes no lock that a hung thread may hold (a state it cannot get
+    /// is skipped; the backend removes what it can without it).
+    pub fn cleanup_forced(&self) -> bool {
+        if let Ok(mut g) = self.inner.try_lock() {
+            g.closed = true;
+            g.have = Installed::default();
+        }
+        let clean = self.net.remove_all_forced();
         if !clean {
             eprintln!("meshd: some routes or rules could not be removed");
         }
@@ -954,15 +1313,22 @@ impl Inner {
         }
         let subnets = self.effective_subnets();
         let strict = self.exit_cfg.strict && self.exit_cfg.configured.is_some();
-        // With `exit_strict` and no exit node, the default route into the tunnel
-        // is installed anyway, as a sink: the engine drops what it cannot
-        // route, so nothing leaks, and (unlike the blackhole below it, which is
-        // the fallback after a crash) it is a route the kernel's reverse-path
-        // check can find, so replies to meshd's own packets are not dropped.
+        // macOS: never an exit route while the socket is unbound
+        let can_exit = self.bound;
+        if !can_exit && self.exit_cfg.configured.is_some() && !self.waiting_logged {
+            self.waiting_logged = true;
+            eprintln!(
+                "meshd: exit: waiting for network (the UDP socket is not bound to a default \
+                 interface yet); the exit route goes in once it is"
+            );
+        }
+        if can_exit {
+            self.waiting_logged = false;
+        }
         let want = Want {
             subnets,
-            exit: self.exit.is_some() || strict,
-            blackhole: strict,
+            exit: self.exit.is_some() && can_exit,
+            blackhole: strict && can_exit,
         };
         self.have = self.net.sync(&want);
         self.note_exit_transition();
@@ -993,13 +1359,16 @@ impl Inner {
                     eprintln!("meshd: WARNING: {w}");
                     self.warnings.push(w.to_owned());
                 }
-                for w in self.net.exit_warnings(self.gateway.as_ref()) {
-                    eprintln!("meshd: WARNING: {w}");
-                    self.warnings.push(w);
-                }
             }
             ExitState::Inactive => {
-                if self.exit_cfg.strict && self.have.blackhole {
+                if let Some(why) = &self.have.refused {
+                    eprintln!(
+                        "meshd: EXIT NODE NOT ACTIVE (refused: {why}): traffic is going out \
+                         DIRECTLY, not through the tunnel"
+                    );
+                } else if !self.bound {
+                    // already said: waiting for network
+                } else if self.exit_cfg.strict && self.have.blackhole {
                     eprintln!(
                         "meshd: EXIT NODE NOT ACTIVE ({name} is unavailable): exit_strict is \
                          on, so IPv4 traffic that would use it is BLOCKED"
@@ -1020,6 +1389,11 @@ impl Inner {
         if let Some(name) = &self.exit_cfg.configured {
             lines.push(if self.have.exit && self.exit.is_some() {
                 format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
+            } else if let Some(why) = &self.have.refused {
+                format!("exit: NOT ACTIVE (refused: {why})")
+            } else if !self.bound {
+                "exit: waiting for network (the socket is not bound to a default interface yet)"
+                    .to_owned()
             } else if self.exit_cfg.strict && self.have.blackhole {
                 "exit: NOT ACTIVE (strict: IPv4 traffic that would use it is blocked)".to_owned()
             } else {
@@ -1033,6 +1407,13 @@ impl Inner {
             lines.push(format!("skipped route {r}: {why}"));
         }
         lines.extend(self.warnings.iter().cloned());
+        let repairs = self.net.repairs();
+        if repairs > 0 {
+            lines.push(format!(
+                "warning: meshd's connmark rules were removed behind its back and had to be \
+                 installed again {repairs} time(s) (a firewall reload or flush?)"
+            ));
+        }
         board.set("routes", lines);
     }
 }
@@ -1096,6 +1477,7 @@ mod tests {
     use super::*;
     use crate::platform::cmd::{FakeRunner, Output};
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     fn ip(s: &str) -> Ipv4Addr {
         s.parse().unwrap()
@@ -1118,63 +1500,106 @@ mod tests {
             t(Entry::Default, "add"),
             "ip -4 route add default dev mesh0 table 51900"
         );
+        let r = |a: &str, k: RuleKind, p: u32| linux_rule_cmd(a, k, p, 0xca6c, 51900).to_string();
         assert_eq!(
-            t(Entry::Blackhole, "del"),
-            "ip -4 route del blackhole default metric 4096 table 51900"
+            r("add", RuleKind::TableSuppress, 31899),
+            "ip -4 rule add priority 31899 not fwmark 0xca6c table 51900 suppress_prefixlength 0"
         );
         assert_eq!(
-            linux_rule_add_cmd(RULE_PRIO_SUPPRESS, 0xca6c, 51900).to_string(),
-            "ip -4 rule add priority 31900 table main suppress_prefixlength 0"
+            r("add", RuleKind::MainSuppress, 31900),
+            "ip -4 rule add priority 31900 not fwmark 0xca6c table main suppress_prefixlength 0"
         );
         assert_eq!(
-            linux_rule_add_cmd(RULE_PRIO_TABLE, 0xca6c, 51900).to_string(),
+            r("add", RuleKind::Table, 31901),
             "ip -4 rule add priority 31901 not fwmark 0xca6c table 51900"
         );
         assert_eq!(
-            linux_rule_del_cmd(31901).to_string(),
-            "ip -4 rule del priority 31901"
+            r("add", RuleKind::Blackhole, 31902),
+            "ip -4 rule add priority 31902 not fwmark 0xca6c blackhole"
         );
+        // deleting names every selector, never just the priority
+        assert_eq!(
+            r("del", RuleKind::Table, 31901),
+            "ip -4 rule del priority 31901 not fwmark 0xca6c table 51900"
+        );
+        assert_eq!(
+            r("del", RuleKind::MainSuppress, 31900),
+            "ip -4 rule del priority 31900 not fwmark 0xca6c table main suppress_prefixlength 0"
+        );
+        // priorities derive from the base
+        assert_eq!(
+            RuleKind::ALL.map(|k| k.priority(31900)),
+            [31899, 31900, 31901, 31902]
+        );
+        assert_eq!(RuleKind::ALL.map(|k| k.priority(100)), [99, 100, 101, 102]);
         // never `replace`: a route that is there is somebody's
         assert!(!t(Entry::Default, "add").contains("replace"));
     }
 
     #[test]
-    fn rules_and_table_text_are_parsed() {
+    fn rules_are_ours_only_by_table_and_mark() {
         let text = "0:\tfrom all lookup local\n\
-                    31900:\tfrom all lookup main suppress_prefixlength 0\n\
+                    31899:\tnot from all fwmark 0xca6c lookup 51900 suppress_prefixlength 0\n\
+                    31900:\tnot from all fwmark 0xca6c lookup main suppress_prefixlength 0\n\
                     31901:\tnot from all fwmark 0xca6c lookup 51900\n\
+                    31902:\tnot from all fwmark 0xca6c blackhole\n\
                     32766:\tfrom all lookup main\n\
                     32767:\tfrom all lookup default\n";
         let rules = parse_rules(text);
-        assert_eq!(rules.len(), 5);
-        assert!(rule_matches(31900, &rules[1].1, 0xca6c, 51900));
-        assert!(rule_matches(31901, &rules[2].1, 0xca6c, 51900));
-        // a rule at our priority with another mark or table is not ours to keep
-        assert!(!rule_matches(31901, &rules[2].1, 0x1234, 51900));
-        assert!(!rule_matches(31901, &rules[2].1, 0xca6c, 100));
-        assert!(!rule_matches(
-            31901,
-            "from all fwmark 0xca6c lookup 51900",
-            0xca6c,
-            51900
-        ));
-        assert!(!rule_matches(31900, "from all lookup main", 0, 1));
+        assert_eq!(rules.len(), 7);
+        let k = |i: usize, m: u32, t: u32| classify_rule(&rules[i].1, m, t);
+        assert_eq!(k(1, 0xca6c, 51900), Some(RuleKind::TableSuppress));
+        assert_eq!(k(2, 0xca6c, 51900), Some(RuleKind::MainSuppress));
+        assert_eq!(k(3, 0xca6c, 51900), Some(RuleKind::Table));
+        // another mark or another table: not ours
+        assert_eq!(k(3, 0x1234, 51900), None);
+        assert_eq!(k(3, 0xca6c, 100), None);
+        assert_eq!(k(1, 0xca6c, 100), None);
+        // whole words only: table 5190 is not table 51900
+        assert_eq!(k(3, 0xca6c, 5190), None);
+        // the main table's own rule and the system's are never ours
+        assert_eq!(k(0, 0xca6c, 51900), None);
+        assert_eq!(k(4, 0xca6c, 51900), Some(RuleKind::Blackhole));
+        assert_eq!(k(4, 0x1234, 51900), None);
+        assert_eq!(k(5, 0xca6c, 51900), None);
+        assert_eq!(k(6, 0xca6c, 51900), None);
+        let c = |t: &str| classify_rule(t, 0xca6c, 51900);
+        assert_eq!(c("not from all iif eth0 fwmark 0xca6c blackhole"), None);
+        assert_eq!(c("from all fwmark 0xca6c blackhole"), None, "no `not`");
+        // the unmarked suppress rule of wg-quick and friends is not ours
+        assert_eq!(c("from all lookup main suppress_prefixlength 0"), None);
+        assert_eq!(c("from all fwmark 0xca6c lookup 51900"), None, "no `not`");
+        // extra selectors make it somebody else's rule
+        assert_eq!(c("not from all iif eth0 fwmark 0xca6c lookup 51900"), None);
+        assert_eq!(c("not from 10.0.0.0/8 fwmark 0xca6c lookup 51900"), None);
+        assert_eq!(
+            c("not from all fwmark 0xca6c lookup 51900 suppress_prefixlength 3"),
+            None
+        );
+        // a mask on the mark is how some iproute2 versions print it
+        assert_eq!(
+            c("not from all fwmark 0xca6c/0xffffffff lookup 51900"),
+            Some(RuleKind::Table)
+        );
+    }
 
+    #[test]
+    fn table_text_is_parsed() {
         let table = "default dev mesh0 scope link \n\
-                     blackhole default metric 4096 \n\
                      192.168.50.0/24 dev mesh0 scope link \n";
         let (e, foreign) = parse_table(table, "mesh0");
         assert!(!foreign);
         assert_eq!(
             e,
-            vec![
-                Entry::Default,
-                Entry::Blackhole,
-                Entry::Subnet(ip("192.168.50.0"), 24)
-            ]
+            vec![Entry::Default, Entry::Subnet(ip("192.168.50.0"), 24)]
         );
         let (_, foreign) = parse_table("10.0.0.0/8 via 192.0.2.1 dev eth0\n", "mesh0");
         assert!(foreign, "a route out of another device is not ours");
+        let (_, foreign) = parse_table("blackhole default metric 4096 \n", "mesh0");
+        assert!(
+            foreign,
+            "the blackhole route of an older meshd is a leftover"
+        );
         let (_, foreign) = parse_table("default dev oldmesh0 scope link\n", "mesh0");
         assert!(foreign);
         assert_eq!(parse_table("", "mesh0"), (vec![], false));
@@ -1205,11 +1630,19 @@ mod tests {
     struct Kernel {
         rules: Arc<Mutex<Vec<(u32, String)>>>,
         tables: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+        /// The connmark nft table, as `nft list table` would show it.
+        nft_marks: Arc<Mutex<Option<String>>>,
+        /// nft and iptables refuse to install the connmark rules.
+        marks_broken: Arc<Mutex<bool>>,
+        /// `ip rule add` of a rule for this priority fails.
+        fail_rule_prio: Arc<Mutex<Option<u32>>>,
     }
 
     impl Kernel {
         fn rules(&self) -> Vec<(u32, String)> {
-            self.rules.lock().unwrap().clone()
+            let mut r = self.rules.lock().unwrap().clone();
+            r.sort();
+            r
         }
         fn table(&self, t: &str) -> Vec<String> {
             self.tables
@@ -1224,18 +1657,61 @@ mod tests {
         ) -> impl Fn(&Cmd) -> Option<std::io::Result<Output>> + Send + Sync + 'static {
             let k = self.clone();
             move |c| {
-                if c.prog != "ip" {
-                    return None;
-                }
                 let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
                 let ok = |s: &str| Some(Ok(Output::success(s)));
                 let err = |s: &str| Some(Ok(Output::failure(s)));
+                if c.prog == "iptables" {
+                    return if *k.marks_broken.lock().unwrap() {
+                        err("iptables: no such table")
+                    } else {
+                        None
+                    };
+                }
+                if c.prog == "nft" {
+                    return match a.as_slice() {
+                        ["-f", "-"] => {
+                            if *k.marks_broken.lock().unwrap() {
+                                return err("nft: not available");
+                            }
+                            let text = c.stdin.clone().unwrap_or_default();
+                            let body: Vec<&str> = text
+                                .lines()
+                                .filter(|l| {
+                                    !l.starts_with("add table") && !l.starts_with("delete table")
+                                })
+                                .collect();
+                            *k.nft_marks.lock().unwrap() = Some(body.join("\n"));
+                            ok("")
+                        }
+                        ["list", "table", "ip", _] => match &*k.nft_marks.lock().unwrap() {
+                            Some(t) => ok(t),
+                            None => err("Error: No such file or directory"),
+                        },
+                        ["delete", "table", "ip", _] => match k.nft_marks.lock().unwrap().take() {
+                            Some(_) => ok(""),
+                            None => err("Error: No such file or directory"),
+                        },
+                        _ => None,
+                    };
+                }
+                if c.prog != "ip" {
+                    return None;
+                }
+                // `rule add|del priority P not fwmark M table T [suppress_prefixlength 0]`
+                let rule_text = |m: &str, t: &str, tail: &[&str]| {
+                    format!(
+                        "not from all fwmark {m} lookup {t}{}",
+                        if tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", tail.join(" "))
+                        }
+                    )
+                };
                 match a.as_slice() {
                     ["-4", "rule", "show"] => {
                         let mut out = String::from("0:\tfrom all lookup local\n");
-                        let mut rs = k.rules.lock().unwrap().clone();
-                        rs.sort();
-                        for (p, t) in rs {
+                        for (p, t) in k.rules() {
                             out.push_str(&format!("{p}:\t{t}\n"));
                         }
                         out.push_str(
@@ -1243,29 +1719,54 @@ mod tests {
                         );
                         ok(&out)
                     }
-                    ["-4", "rule", "add", "priority", p, rest @ ..] => {
-                        let text = match rest {
-                            ["table", "main", "suppress_prefixlength", "0"] => {
-                                "from all lookup main suppress_prefixlength 0".to_owned()
-                            }
-                            ["not", "fwmark", m, "table", t] => {
-                                format!("not from all fwmark {m} lookup {t}")
-                            }
-                            _ => return err("bad rule"),
-                        };
-                        k.rules.lock().unwrap().push((p.parse().unwrap(), text));
+                    ["-4", "rule", "add", "priority", p, "not", "fwmark", m, "blackhole"] => {
+                        let p: u32 = p.parse().unwrap();
+                        if *k.fail_rule_prio.lock().unwrap() == Some(p) {
+                            return err("RTNETLINK answers: Invalid argument");
+                        }
+                        k.rules
+                            .lock()
+                            .unwrap()
+                            .push((p, format!("not from all fwmark {m} blackhole")));
                         ok("")
                     }
-                    ["-4", "rule", "del", "priority", p] => {
-                        let p: u32 = p.parse().unwrap();
+                    ["-4", "rule", "del", "priority", p, "not", "fwmark", m, "blackhole"] => {
+                        let want = (
+                            p.parse::<u32>().unwrap(),
+                            format!("not from all fwmark {m} blackhole"),
+                        );
                         let mut g = k.rules.lock().unwrap();
-                        match g.iter().position(|(q, _)| *q == p) {
+                        match g.iter().position(|r| *r == want) {
                             Some(i) => {
                                 g.remove(i);
                                 ok("")
                             }
                             None => err("RTNETLINK answers: No such file or directory"),
                         }
+                    }
+                    ["-4", "rule", "add", "priority", p, "not", "fwmark", m, "table", t, tail @ ..] =>
+                    {
+                        let p: u32 = p.parse().unwrap();
+                        if *k.fail_rule_prio.lock().unwrap() == Some(p) {
+                            return err("RTNETLINK answers: Invalid argument");
+                        }
+                        k.rules.lock().unwrap().push((p, rule_text(m, t, tail)));
+                        ok("")
+                    }
+                    ["-4", "rule", "del", "priority", p, "not", "fwmark", m, "table", t, tail @ ..] =>
+                    {
+                        let want = (p.parse::<u32>().unwrap(), rule_text(m, t, tail));
+                        let mut g = k.rules.lock().unwrap();
+                        match g.iter().position(|r| *r == want) {
+                            Some(i) => {
+                                g.remove(i);
+                                ok("")
+                            }
+                            None => err("RTNETLINK answers: No such file or directory"),
+                        }
+                    }
+                    ["-4", "rule", "del", ..] => {
+                        err("RTNETLINK answers: No such file or directory")
                     }
                     ["-4", "route", "show", "table", t] => {
                         let mut out = k.table(t).join("\n");
@@ -1322,18 +1823,61 @@ mod tests {
         }
     }
 
-    fn linux() -> (LinuxNet, Kernel, Arc<FakeRunner>) {
-        let runner = Arc::new(FakeRunner::new());
-        let k = Kernel::default();
+    const MARK: u32 = 0xca6c;
+
+    /// A fake `/proc` with the reverse-path filter and `src_valid_mark`.
+    fn proc_with(rp_all: &str, rp_eth0: &str, svm: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("meshd-proc-{:016x}", rand::random::<u64>()));
+        let conf = d.join("sys/net/ipv4/conf");
+        for (dir, v) in [("all", rp_all), ("eth0", rp_eth0)] {
+            std::fs::create_dir_all(conf.join(dir)).unwrap();
+            std::fs::write(conf.join(dir).join("rp_filter"), v).unwrap();
+        }
+        std::fs::write(conf.join("all/src_valid_mark"), svm).unwrap();
+        d
+    }
+
+    fn svm(proc: &std::path::Path) -> String {
+        std::fs::read_to_string(proc.join("sys/net/ipv4/conf/all/src_valid_mark"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn linux_on(
+        k: &Kernel,
+        runner: &Arc<FakeRunner>,
+        proc: &std::path::Path,
+        table: u32,
+        mark: u32,
+        prio: u32,
+        mesh_if: &str,
+    ) -> LinuxNet {
         runner.on(k.handler());
-        let net = LinuxNet::new(
+        let mut net = LinuxNet::new(
             runner.clone(),
-            "mesh0",
-            51900,
-            0xca6c,
+            mesh_if,
+            table,
+            mark,
+            prio,
             Arc::new(StateFile::memory()),
         );
-        (net, k, runner)
+        net.set_proc_root(proc.to_path_buf());
+        net.set_socket_port(41000);
+        net
+    }
+
+    fn linux() -> (LinuxNet, Kernel, Arc<FakeRunner>) {
+        let (net, k, r, _) = linux_rp("2", "2");
+        (net, k, r)
+    }
+
+    fn linux_rp(rp_all: &str, rp_eth0: &str) -> (LinuxNet, Kernel, Arc<FakeRunner>, PathBuf) {
+        let runner = Arc::new(FakeRunner::new());
+        let k = Kernel::default();
+        let proc = proc_with(rp_all, rp_eth0, "0\n");
+        let net = linux_on(&k, &runner, &proc, 51900, MARK, 31900, "mesh0");
+        (net, k, runner, proc)
     }
 
     fn want(subnets: &[&str], exit: bool, blackhole: bool) -> Want {
@@ -1359,17 +1903,29 @@ mod tests {
             "mesh0",
             51900,
             0xca6c,
+            31900,
             Arc::new(StateFile::memory()),
         );
         assert_eq!(net.table_text(51900).as_deref(), Some(""));
     }
 
-    const SUPPRESS: &str = "from all lookup main suppress_prefixlength 0";
+    const TABLE_SUPPRESS: &str = "not from all fwmark 0xca6c lookup 51900 suppress_prefixlength 0";
+    const MAIN_SUPPRESS: &str = "not from all fwmark 0xca6c lookup main suppress_prefixlength 0";
     const TABLE_RULE: &str = "not from all fwmark 0xca6c lookup 51900";
+
+    const BLACKHOLE_RULE: &str = "not from all fwmark 0xca6c blackhole";
+
+    fn all_three() -> Vec<(u32, String)> {
+        vec![
+            (31899, TABLE_SUPPRESS.to_owned()),
+            (31900, MAIN_SUPPRESS.to_owned()),
+            (31901, TABLE_RULE.to_owned()),
+        ]
+    }
 
     #[test]
     fn linux_subnet_routes_go_in_meshds_table_behind_one_rule() {
-        let (net, k, _) = linux();
+        let (net, k, runner) = linux();
         let have = net.sync(&want(&["192.168.50.0/24"], false, false));
         assert_eq!(have.subnets.len(), 1);
         assert!(!have.exit);
@@ -1377,17 +1933,19 @@ mod tests {
             k.table("51900"),
             vec!["192.168.50.0/24 dev mesh0 scope link "]
         );
-        // only the table rule: no suppress rule without an exit route, and
+        // only the table rule: no suppress rules without an exit route, and
         // nothing is added to the main table
         assert_eq!(k.rules(), vec![(31901, TABLE_RULE.to_owned())]);
         assert!(k.table("main").is_empty());
+        // and no connmark rules or sysctl: those are for the exit route
+        assert!(!runner.lines().iter().any(|l| l.starts_with("nft ")));
     }
 
     #[test]
-    fn linux_exit_adds_the_default_route_and_both_rules_in_order() {
-        let (net, k, runner) = linux();
+    fn linux_exit_adds_marks_then_three_rules_then_the_default_route() {
+        let (net, k, runner, proc) = linux_rp("2", "2");
         let have = net.sync(&want(&["192.168.50.0/24"], true, false));
-        assert!(have.exit);
+        assert!(have.exit && have.refused.is_none());
         assert_eq!(
             k.table("51900"),
             vec![
@@ -1395,17 +1953,19 @@ mod tests {
                 "default dev mesh0 scope link "
             ]
         );
-        let mut rules = k.rules();
-        rules.sort();
-        assert_eq!(
-            rules,
-            vec![(31900, SUPPRESS.to_owned()), (31901, TABLE_RULE.to_owned())]
-        );
-        // routes first, rules after: nothing is steered into an empty table
+        assert_eq!(k.rules(), all_three());
+        // the sysctl and the connmark rules are in
+        assert_eq!(svm(&proc), "1");
+        assert!(k.nft_marks.lock().unwrap().is_some());
         let lines = runner.lines();
-        let last_route = lines.iter().rposition(|l| l.contains("route add")).unwrap();
-        let first_rule = lines.iter().position(|l| l.contains("rule add")).unwrap();
-        assert!(last_route < first_rule, "{lines:?}");
+        let pos = |pat: &str| lines.iter().position(|l| l.contains(pat)).unwrap();
+        let rpos = |pat: &str| lines.iter().rposition(|l| l.contains(pat)).unwrap();
+        // order: connmark, then the rules (both suppressing ones before the
+        // full table), then the default route (N10)
+        assert!(pos("nft -f -") < pos("rule add"), "{lines:?}");
+        assert!(pos("priority 31899") < pos("priority 31900"));
+        assert!(pos("priority 31900") < pos("priority 31901"));
+        assert!(rpos("rule add") < pos("route add default"), "{lines:?}");
         // never a bypass route, never a route in the main table
         assert!(!lines
             .iter()
@@ -1426,11 +1986,12 @@ mod tests {
         assert!(have.exit);
         let lines = runner.lines();
         assert!(
-            lines
-                .iter()
-                .all(|l| l.ends_with(" show") || l.contains(" show ")),
+            lines.iter().all(|l| l.ends_with(" show")
+                || l.contains(" show ")
+                || l.starts_with("nft list ")),
             "no changes expected: {lines:?}"
         );
+        assert_eq!(net.repairs(), 0);
     }
 
     #[test]
@@ -1443,31 +2004,41 @@ mod tests {
         k.rules.lock().unwrap().clear(); // `ip rule flush`
         let have = net.sync(&w);
         assert!(have.exit);
-        assert_eq!(k.rules().len(), 2);
+        assert_eq!(k.rules(), all_three());
         k.tables.lock().unwrap().clear(); // `ip route flush table all`
         let have = net.sync(&w);
         assert!(have.exit && have.subnets.len() == 1);
         assert_eq!(k.table("51900").len(), 2);
-        // a rule at our priority that says something else is replaced
-        k.rules.lock().unwrap().retain(|(p, _)| *p != 31901);
+        // a duplicate of ours is cleaned up
         k.rules
             .lock()
             .unwrap()
-            .push((31901, "from all lookup 77".to_owned()));
+            .push((31900, MAIN_SUPPRESS.to_owned()));
         net.sync(&w);
-        let r = k.rules();
-        assert!(r.contains(&(31901, TABLE_RULE.to_owned())), "{r:?}");
-        assert_eq!(r.iter().filter(|(p, _)| *p == 31901).count(), 1);
-        // a duplicate is cleaned up too
-        k.rules.lock().unwrap().push((31900, SUPPRESS.to_owned()));
-        net.sync(&w);
-        assert_eq!(k.rules().iter().filter(|(p, _)| *p == 31900).count(), 1);
+        assert_eq!(k.rules(), all_three());
     }
 
     #[test]
-    fn linux_exit_off_removes_the_default_and_the_suppress_rule_but_keeps_subnets() {
+    fn a_rule_of_somebody_else_at_our_priority_is_never_deleted() {
         let (net, k, _) = linux();
+        let theirs = "from all lookup main suppress_prefixlength 0".to_owned();
+        k.rules.lock().unwrap().push((31900, theirs.clone()));
+        let w = want(&[], true, false);
+        let have = net.sync(&w);
+        assert!(!have.exit, "ours is not installed next to theirs");
+        assert!(k.rules().contains(&(31900, theirs.clone())));
+        assert!(!k.table("51900").iter().any(|l| l.starts_with("default")));
+        // nor by the stale cleanup, nor at shutdown
+        net.remove_stale(None);
+        net.remove_all();
+        assert_eq!(k.rules(), vec![(31900, theirs)]);
+    }
+
+    #[test]
+    fn linux_exit_off_removes_the_default_the_suppress_rules_and_the_marks() {
+        let (net, k, _, proc) = linux_rp("2", "2");
         net.sync(&want(&["192.168.50.0/24"], true, false));
+        assert_eq!(svm(&proc), "1");
         let have = net.sync(&want(&["192.168.50.0/24"], false, false));
         assert!(!have.exit && have.subnets.len() == 1);
         assert_eq!(k.rules(), vec![(31901, TABLE_RULE.to_owned())]);
@@ -1475,6 +2046,8 @@ mod tests {
             k.table("51900"),
             vec!["192.168.50.0/24 dev mesh0 scope link "]
         );
+        assert!(k.nft_marks.lock().unwrap().is_none(), "connmark table gone");
+        assert_eq!(svm(&proc), "0", "the sysctl is back to what it was");
         let have = net.sync(&want(&[], false, false));
         assert_eq!(have, Installed::default());
         assert!(k.rules().is_empty() && k.table("51900").is_empty());
@@ -1482,20 +2055,25 @@ mod tests {
 
     #[test]
     fn linux_strict_mode_blackholes_until_the_exit_route_is_up() {
+        // the blackhole is a rule behind the table's, not a route in it: the
+        // kernel does not suppress a blackhole route (see RuleKind::Blackhole)
         let (net, k, _) = linux();
         let have = net.sync(&want(&[], false, true));
         assert!(have.blackhole && !have.exit);
-        assert_eq!(k.table("51900"), vec!["blackhole default metric 4096 "]);
-        assert_eq!(k.rules().len(), 2, "suppress + table rule");
+        assert!(k.table("51900").is_empty(), "no route in the table at all");
+        let mut four = all_three();
+        four.push((31902, BLACKHOLE_RULE.to_owned()));
+        assert_eq!(k.rules(), four);
+        assert!(k.nft_marks.lock().unwrap().is_some());
         let have = net.sync(&want(&[], true, true));
         assert!(have.exit && have.blackhole);
-        assert_eq!(
-            k.table("51900").len(),
-            2,
-            "the exit route has the lower metric"
-        );
+        assert_eq!(k.table("51900").len(), 1, "the exit route");
         let have = net.sync(&want(&[], false, true));
         assert!(!have.exit && have.blackhole);
+        // strict off again: the blackhole goes, nothing else is needed
+        let have = net.sync(&want(&[], false, false));
+        assert!(!have.blackhole);
+        assert!(k.rules().is_empty());
     }
 
     #[test]
@@ -1513,30 +2091,45 @@ mod tests {
     }
 
     #[test]
-    fn linux_remove_all_and_stale_cleanup() {
+    fn linux_remove_all_and_stale_cleanup_go_by_table_and_mark() {
         let (net, k, _) = linux();
         net.sync(&want(&["192.168.50.0/24"], true, false));
         assert!(net.remove_all());
         assert!(k.rules().is_empty() && k.table("51900").is_empty());
+        assert!(k.nft_marks.lock().unwrap().is_none());
         // a crash leaves the rules (the routes died with the interface)
         net.sync(&want(&["192.168.50.0/24"], true, false));
         k.tables.lock().unwrap().clear();
-        let before = k.rules();
-        assert_eq!(before.len(), 2);
+        assert_eq!(k.rules().len(), 3);
+        // at a priority this run would not use: found all the same
+        k.rules.lock().unwrap().push((12345, TABLE_RULE.to_owned()));
+        // and a rule with our table but another mark, and one with our mark
+        // and another table, are left alone
+        let other_mark = "not from all fwmark 0x1234 lookup 51900".to_owned();
+        let other_table = "not from all fwmark 0xca6c lookup 777".to_owned();
+        k.rules.lock().unwrap().push((31902, other_mark.clone()));
+        k.rules.lock().unwrap().push((31903, other_table.clone()));
         assert!(net.remove_stale(None));
-        assert!(k.rules().is_empty());
-        assert!(!net.remove_stale(None), "nothing left: nothing found");
-        // the table of a run with another configuration is flushed as well
+        assert_eq!(k.rules(), vec![(31902, other_mark), (31903, other_table)]);
+        assert!(!net.remove_stale(None), "nothing left of ours");
+        // the table and mark of a run with another configuration are cleaned
+        // up from what it recorded
         k.tables.lock().unwrap().insert(
             "777".into(),
             vec!["192.168.9.0/24 dev mesh0 scope link ".into()],
         );
+        k.rules
+            .lock()
+            .unwrap()
+            .push((500, "not from all fwmark 0x777 lookup 777".to_owned()));
         let prev = Changes {
             policy_table: Some(777),
+            policy_fwmark: Some(0x777),
             ..Changes::default()
         };
         assert!(net.remove_stale(Some(&prev)));
         assert!(k.table("777").is_empty());
+        assert!(!k.rules().iter().any(|(p, _)| *p == 500));
     }
 
     #[test]
@@ -1565,15 +2158,83 @@ mod tests {
     }
 
     #[test]
-    fn linux_records_its_table_in_the_state_file_before_the_first_change() {
+    fn preflight_refuses_a_priority_that_somebody_else_uses() {
+        let (net, k, _) = linux();
+        assert!(net.preflight().is_ok());
+        for (prio, text) in [
+            (31899, "from all lookup 4711"),
+            (31900, "from all lookup main suppress_prefixlength 0"),
+            (31901, "not from all fwmark 0x1 lookup 51900"),
+            (31902, "not from all fwmark 0x1 blackhole"),
+        ] {
+            k.rules.lock().unwrap().clear();
+            k.rules.lock().unwrap().push((prio, text.to_owned()));
+            let e = net.preflight().unwrap_err().to_string();
+            assert!(
+                e.contains(&format!("priority {prio}")) && e.contains("rule_priority"),
+                "{e}"
+            );
+            assert!(
+                e.contains("runtime_dir"),
+                "the advice names what a second one needs: {e}"
+            );
+        }
+        // a rule nearby is no problem
+        k.rules.lock().unwrap().clear();
+        k.rules
+            .lock()
+            .unwrap()
+            .push((31898, "from all lookup 1".into()));
+        k.rules
+            .lock()
+            .unwrap()
+            .push((31903, "from all lookup 2".into()));
+        assert!(net.preflight().is_ok());
+    }
+
+    #[test]
+    fn two_instances_with_their_own_settings_coexist() {
+        let k = Kernel::default();
+        let r1 = Arc::new(FakeRunner::new());
+        let r2 = Arc::new(FakeRunner::new());
+        let proc = proc_with("2", "2", "0");
+        let one = linux_on(&k, &r1, &proc, 51900, 0xca6c, 31900, "mesh0");
+        let two = linux_on(&k, &r2, &proc, 51901, 0xcabd, 200, "mesh1");
+        // the second one starts while the first one runs
+        assert!(two.preflight().is_ok());
+        one.sync(&want(&["192.168.50.0/24"], true, false));
+        assert!(two.preflight().is_ok(), "different priorities");
+        assert!(
+            !two.remove_stale(None),
+            "it does not find the first one's rules"
+        );
+        two.sync(&want(&["192.168.60.0/24"], true, false));
+        assert_eq!(k.rules().len(), 6);
+        // each one refreshes: nothing flips
+        for _ in 0..2 {
+            assert!(one.sync(&want(&["192.168.50.0/24"], true, false)).exit);
+            assert!(two.sync(&want(&["192.168.60.0/24"], true, false)).exit);
+        }
+        assert_eq!(k.rules().len(), 6);
+        assert_eq!(k.table("51900").len(), 2);
+        assert_eq!(k.table("51901").len(), 2);
+        // one leaves: the other is untouched
+        assert!(one.remove_all());
+        assert_eq!(k.rules().len(), 3);
+        assert!(k.rules().iter().all(|(_, t)| t.contains("0xcabd")));
+        assert_eq!(k.table("51901").len(), 2);
+        assert!(two.sync(&want(&["192.168.60.0/24"], true, false)).exit);
+    }
+
+    #[test]
+    fn linux_records_its_table_and_mark_in_the_state_file_before_the_first_change() {
         let dir = std::env::temp_dir().join(format!("meshd-rt-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let sp = dir.join("state");
         let state = Arc::new(StateFile::new(sp.clone(), "mesh0"));
         let runner = Arc::new(FakeRunner::new());
         let k = Kernel::default();
-        // the first `ip route add` finds the state file already written
-        let k2 = k.clone();
+        // the first `ip ... add` finds the state file already written
         let sp2 = sp.clone();
         let seen = Arc::new(Mutex::new(None));
         let seen2 = seen.clone();
@@ -1582,13 +2243,13 @@ mod tests {
             if c.args.iter().any(|a| a == "add") && seen2.lock().unwrap().is_none() {
                 *seen2.lock().unwrap() = Some(StateFile::read(&sp2).unwrap());
             }
-            let _ = &k2;
             inner(c)
         });
-        let net = LinuxNet::new(runner, "mesh0", 51900, 0xca6c, state);
+        let net = LinuxNet::new(runner, "mesh0", 51900, 0xca6c, 31900, state);
         net.sync(&want(&["192.168.50.0/24"], false, false));
-        let at_first_change = seen.lock().unwrap().clone().unwrap();
-        assert_eq!(at_first_change.unwrap().policy_table, Some(51900));
+        let at_first_change = seen.lock().unwrap().clone().unwrap().unwrap();
+        assert_eq!(at_first_change.policy_table, Some(51900));
+        assert_eq!(at_first_change.policy_fwmark, Some(0xca6c));
     }
 
     #[test]
@@ -1600,14 +2261,14 @@ mod tests {
             PathBuf::from("/nonexistent-dir/state"),
             "mesh0",
         ));
-        let net = LinuxNet::new(runner, "mesh0", 51900, 0xca6c, state);
+        let net = LinuxNet::new(runner, "mesh0", 51900, 0xca6c, 31900, state);
         let have = net.sync(&want(&["192.168.50.0/24"], true, false));
-        assert_eq!(have, Installed::default());
+        assert!(!have.exit && have.subnets.is_empty());
         assert!(k.rules().is_empty() && k.table("51900").is_empty());
     }
 
     #[test]
-    fn linux_ipv6_and_rp_filter_detection() {
+    fn linux_ipv6_detection() {
         let (net, _, runner) = linux();
         assert!(!net.has_ipv6());
         runner.on({
@@ -1625,30 +2286,131 @@ mod tests {
             }
         });
         assert!(net.has_ipv6());
-        // rp_filter
-        let proc = std::env::temp_dir().join(format!("meshd-proc-{:016x}", rand::random::<u64>()));
-        let conf = proc.join("sys/net/ipv4/conf");
-        std::fs::create_dir_all(conf.join("all")).unwrap();
-        std::fs::create_dir_all(conf.join("eth0")).unwrap();
-        std::fs::write(conf.join("all/rp_filter"), "0\n").unwrap();
-        std::fs::write(conf.join("eth0/rp_filter"), "1\n").unwrap();
-        let mut net = net;
-        net.proc_root = proc.clone();
-        let gw = Gateway {
-            ip: Some(ip("192.168.1.1")),
-            iface: "eth0".into(),
-        };
-        assert_eq!(net.exit_warnings(Some(&gw)).len(), 1);
-        std::fs::write(conf.join("eth0/rp_filter"), "2\n").unwrap();
-        assert!(net.exit_warnings(Some(&gw)).is_empty());
+    }
+
+    #[test]
+    fn the_effective_rp_filter_is_the_larger_of_all_and_the_uplink() {
+        let proc = proc_with("0\n", "1\n", "0");
+        assert_eq!(effective_rp_filter(&proc, Some("eth0")), 1);
+        assert_eq!(effective_rp_filter(&proc, None), 0);
+        std::fs::write(proc.join("sys/net/ipv4/conf/eth0/rp_filter"), "2\n").unwrap();
+        assert_eq!(effective_rp_filter(&proc, Some("eth0")), 2);
         // the kernel uses the larger of "all" and the interface's value
-        std::fs::write(conf.join("all/rp_filter"), "1\n").unwrap();
+        std::fs::write(proc.join("sys/net/ipv4/conf/all/rp_filter"), "1\n").unwrap();
+        assert_eq!(effective_rp_filter(&proc, Some("eth0")), 2, "max(1, 2)");
+        std::fs::write(proc.join("sys/net/ipv4/conf/eth0/rp_filter"), "0\n").unwrap();
+        assert_eq!(effective_rp_filter(&proc, Some("eth0")), 1, "max(1, 0)");
+    }
+
+    #[test]
+    fn strict_rp_filter_with_connmark_rules_is_fine() {
+        // N1: the exit goes in under rp_filter=1, with the replies marked
+        let (net, k, _, proc) = linux_rp("1", "1");
+        let have = net.sync(&want(&[], true, false));
+        assert!(have.exit && have.refused.is_none());
+        assert!(k.nft_marks.lock().unwrap().is_some());
+        assert_eq!(svm(&proc), "1");
+    }
+
+    #[test]
+    fn strict_rp_filter_without_a_way_to_mark_refuses_the_exit() {
+        let (net, k, _, proc) = linux_rp("1", "1");
+        *k.marks_broken.lock().unwrap() = true;
+        let have = net.sync(&want(&["192.168.50.0/24"], true, false));
+        assert!(!have.exit);
+        let why = have.refused.expect("refused, not half-way");
         assert!(
-            net.exit_warnings(Some(&gw)).is_empty(),
-            "max(1, 2) is loose"
+            why.contains("rp_filter=1") && why.contains("connmark"),
+            "{why}"
         );
-        std::fs::write(conf.join("eth0/rp_filter"), "0\n").unwrap();
-        assert_eq!(net.exit_warnings(Some(&gw)).len(), 1, "max(1, 0) is strict");
+        // nothing of the exit is in: no default route, no suppress rules; the
+        // subnet route still is
+        assert_eq!(k.rules(), vec![(31901, TABLE_RULE.to_owned())]);
+        assert_eq!(
+            k.table("51900"),
+            vec!["192.168.50.0/24 dev mesh0 scope link "]
+        );
+        assert_eq!(have.subnets.len(), 1);
+        assert_eq!(
+            svm(&proc),
+            "0",
+            "the sysctl it had set is put back: nothing half-way"
+        );
+        // `all` loose but the uplink strict is strict, too
+        let (net, k, _, _) = linux_rp("0", "1");
+        *k.marks_broken.lock().unwrap() = true;
+        assert!(net.sync(&want(&[], true, false)).refused.is_some());
+    }
+
+    #[test]
+    fn loose_rp_filter_without_marks_still_installs_the_exit_with_a_warning() {
+        let (net, k, _) = linux();
+        *k.marks_broken.lock().unwrap() = true;
+        let have = net.sync(&want(&[], true, false));
+        assert!(have.exit && have.refused.is_none());
+    }
+
+    #[test]
+    fn exit_strict_without_connmark_rules_is_refused_whatever_the_rp_filter() {
+        // a bare blackhole is not a route the reverse-path check accepts:
+        // without the marks, meshd's own replies would be dropped
+        let (net, k, _) = linux();
+        *k.marks_broken.lock().unwrap() = true;
+        let have = net.sync(&want(&[], false, true));
+        assert!(!have.blackhole);
+        assert!(have.refused.unwrap().contains("exit_strict"));
+        assert!(k.table("51900").is_empty() && k.rules().is_empty());
+    }
+
+    #[test]
+    fn connmark_rules_that_were_removed_are_installed_again_and_counted() {
+        // N3 for the client side
+        let (net, k, _) = linux();
+        let w = want(&[], true, false);
+        net.sync(&w);
+        assert_eq!(net.repairs(), 0);
+        *k.nft_marks.lock().unwrap() = None; // `nft flush ruleset`
+        let have = net.sync(&w);
+        assert!(have.exit);
+        assert!(k.nft_marks.lock().unwrap().is_some());
+        assert_eq!(net.repairs(), 1);
+        net.sync(&w);
+        assert_eq!(net.repairs(), 1, "only when something had to be repaired");
+    }
+
+    #[test]
+    fn the_default_route_never_goes_in_without_the_rules_that_hold_the_lan_back() {
+        // N10
+        let (net, k, _) = linux();
+        *k.fail_rule_prio.lock().unwrap() = Some(31900);
+        let have = net.sync(&want(&["192.168.50.0/24"], true, false));
+        assert!(!have.exit, "the suppress rule could not be added");
+        assert!(
+            !k.table("51900").iter().any(|l| l.starts_with("default")),
+            "{:?}",
+            k.table("51900")
+        );
+        // heals when the rule can be added
+        *k.fail_rule_prio.lock().unwrap() = None;
+        assert!(net.sync(&want(&["192.168.50.0/24"], true, false)).exit);
+    }
+
+    #[test]
+    fn subnet_routes_have_the_same_precedence_with_and_without_an_exit() {
+        // N4: the rule that consults the subnet routes before the main
+        // table is there whenever the main-table suppress rule is
+        let (net, k, _) = linux();
+        net.sync(&want(&["10.5.0.0/16"], false, false));
+        let before: Vec<u32> = k.rules().iter().map(|r| r.0).collect();
+        assert_eq!(before, vec![31901]);
+        net.sync(&want(&["10.5.0.0/16"], true, false));
+        let after = k.rules();
+        assert_eq!(after, all_three());
+        // order of consultation: subnets (table without default), the main
+        // table's specifics, then the exit's default
+        assert!(after[0].1.contains("lookup 51900 suppress_prefixlength 0"));
+        assert!(after[1].1.contains("lookup main suppress_prefixlength 0"));
+        assert!(after[2].1.ends_with("lookup 51900"));
     }
 
     // ---- OsRoutes over a recording backend ----
@@ -1660,7 +2422,10 @@ mod tests {
         ipv6: Mutex<bool>,
         /// What `sync` reports as installed: exit works unless this is set.
         fail_exit: Mutex<bool>,
+        /// `sync` refuses the exit route and the blackhole with this reason.
+        refuse: Mutex<Option<String>>,
         cleaned: Mutex<u32>,
+        forced: Mutex<u32>,
     }
 
     impl RouteNet for FakeNet {
@@ -1673,11 +2438,14 @@ mod tests {
         fn sync(&self, want: &Want) -> Installed {
             self.wants.lock().unwrap().push(want.clone());
             let fail = *self.fail_exit.lock().unwrap();
+            let refuse = self.refuse.lock().unwrap().clone();
+            let refused = refuse.is_some() && (want.exit || want.blackhole);
             Installed {
                 subnets: want.subnets.clone(),
-                exit: want.exit && !fail,
-                blackhole: want.blackhole,
+                exit: want.exit && !fail && !refused,
+                blackhole: want.blackhole && !refused,
                 skipped: Vec::new(),
+                refused: refuse.filter(|_| refused),
             }
         }
         fn remove_stale(&self, _: Option<&Changes>) -> bool {
@@ -1687,11 +2455,24 @@ mod tests {
             *self.cleaned.lock().unwrap() += 1;
             true
         }
+        fn remove_all_forced(&self) -> bool {
+            *self.forced.lock().unwrap() += 1;
+            true
+        }
     }
 
     fn os_routes(
         exit: Option<&str>,
         strict: bool,
+    ) -> (Arc<OsRoutes>, Arc<FakeNet>, Arc<StatusBoard>) {
+        os_routes_bound(exit, strict, false)
+    }
+
+    /// `needs_bound`: the macOS rule that the socket must be bound first.
+    fn os_routes_bound(
+        exit: Option<&str>,
+        strict: bool,
+        needs_bound: bool,
     ) -> (Arc<OsRoutes>, Arc<FakeNet>, Arc<StatusBoard>) {
         let net = Arc::new(FakeNet::default());
         *net.gateway.lock().unwrap() = Some(Gateway {
@@ -1704,6 +2485,7 @@ mod tests {
             ExitConfig {
                 configured: exit.map(str::to_owned),
                 strict,
+                needs_bound,
             },
             board.clone(),
         );
@@ -1811,11 +2593,11 @@ mod tests {
     #[test]
     fn os_routes_strict_blackholes_from_the_start() {
         let (os, net, board) = os_routes(Some("c"), true);
-        os.start();
+        os.start().unwrap();
         let w = net.wants.lock().unwrap().last().unwrap().clone();
         assert!(
-            w.blackhole && w.exit,
-            "the sink route into the tunnel is in, with the blackhole behind it"
+            w.blackhole && !w.exit,
+            "the blackhole stands alone (no sink route into the tunnel)"
         );
         assert_eq!(
             board.lines(),
@@ -1825,8 +2607,97 @@ mod tests {
         assert!(board.lines()[0].starts_with("exit: ACTIVE"));
         // without a configured exit, strict means nothing
         let (os, net, _) = os_routes(None, true);
-        os.start();
+        os.start().unwrap();
         assert!(!net.wants.lock().unwrap().last().unwrap().blackhole);
+    }
+
+    #[test]
+    fn a_refused_exit_is_said_in_the_status_and_strict_will_not_start() {
+        // N1: never half-way
+        let (os, net, board) = os_routes(Some("c"), false);
+        *net.refuse.lock().unwrap() = Some("rp_filter=1 and no connmark".into());
+        os.on_exit_changed(Some(&exit_info()));
+        assert_eq!(
+            board.lines(),
+            vec!["exit: NOT ACTIVE (refused: rp_filter=1 and no connmark)"]
+        );
+        assert!(!os.installed().exit);
+        // when it can be done, it is
+        *net.refuse.lock().unwrap() = None;
+        os.refresh();
+        assert!(board.lines()[0].starts_with("exit: ACTIVE"));
+        // strict: the daemon refuses to run unprotected
+        let (os, net, _) = os_routes(Some("c"), true);
+        *net.refuse.lock().unwrap() = Some("cannot mark".into());
+        let e = os.start().unwrap_err().to_string();
+        assert!(
+            e.contains("cannot start") && e.contains("cannot mark"),
+            "{e}"
+        );
+        // not strict: no complaint at start
+        let (os, net, _) = os_routes(Some("c"), false);
+        *net.refuse.lock().unwrap() = Some("cannot mark".into());
+        assert!(os.start().is_ok());
+    }
+
+    #[test]
+    fn the_exit_route_waits_for_the_socket_to_be_bound() {
+        // N7 (macOS): a state machine, tested without a Mac
+        let (os, net, board) = os_routes_bound(Some("c"), false, true);
+        let last = |net: &FakeNet| net.wants.lock().unwrap().last().unwrap().clone();
+        os.add_base_route((ip("10.77.0.0"), 24));
+        os.start().unwrap();
+        assert_eq!(
+            board.lines(),
+            vec!["exit: waiting for network (the socket is not bound to a default interface yet)"]
+        );
+        // the exit node is known, but the socket is not bound: no exit route
+        os.on_exit_changed(Some(&exit_info()));
+        assert!(!last(&net).exit, "{:?}", last(&net));
+        assert!(board.lines()[0].starts_with("exit: waiting for network"));
+        os.refresh();
+        assert!(!last(&net).exit, "still waiting at the refresh");
+        // the socket gets bound: the route goes in
+        os.set_bound(true);
+        assert!(last(&net).exit);
+        assert!(board.lines()[0].starts_with("exit: ACTIVE"));
+        // the default interface is lost: the route goes out at once
+        os.set_bound(false);
+        assert!(!last(&net).exit);
+        assert!(board.lines()[0].starts_with("exit: waiting for network"));
+        os.refresh();
+        assert!(!last(&net).exit);
+        // and comes back with the binding
+        os.set_bound(true);
+        assert!(last(&net).exit);
+        // saying the same twice changes nothing
+        let n = net.wants.lock().unwrap().len();
+        os.set_bound(true);
+        assert_eq!(net.wants.lock().unwrap().len(), n);
+        // where binding is not needed (Linux) `set_bound` is not a thing
+        let (os, net, _) = os_routes(Some("c"), false);
+        os.on_exit_changed(Some(&exit_info()));
+        os.set_bound(false);
+        assert!(last(&net).exit);
+    }
+
+    #[test]
+    fn the_forced_cleanup_does_not_wait_for_the_lock() {
+        // N11
+        let (os, net, _) = os_routes(Some("c"), false);
+        os.on_exit_changed(Some(&exit_info()));
+        // a hung thread holds the lock
+        let guard = os.inner.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(os.cleanup_forced());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(*net.forced.lock().unwrap(), 1);
+        assert_eq!(*net.cleaned.lock().unwrap(), 0, "no lock, no ordinary path");
+        drop(guard);
+        // and it works as the normal cleanup does when nobody holds it
+        os.cleanup_forced();
+        assert_eq!(*net.forced.lock().unwrap(), 2);
+        assert_eq!(os.installed(), Installed::default());
     }
 
     #[test]
@@ -1998,14 +2869,85 @@ mod tests {
         table.lock().unwrap().insert("10.99.0.0/24".into());
         let prev = Changes {
             interface: "utun4".into(),
+            interface_ip: Some("10.77.0.2".into()),
             mac_routes: vec!["10.99.0.0/24".into(), "10.98.0.0/24".into()],
             ..Changes::default()
         };
+        // the interface still has the address the dead run gave it
+        runner.script(
+            "ifconfig utun4",
+            Output::success("utun4: flags=8051<UP,POINTOPOINT> mtu 1380\n\tinet 10.77.0.2 --> 10.77.0.2 netmask 0xffffff00\n"),
+        );
         assert!(net.remove_stale(Some(&prev)));
         let lines = runner.lines();
         assert!(lines.contains(&"route -n delete -net 10.99.0.0/24 -interface utun4".to_owned()));
         assert!(!lines.iter().any(|l| l.contains("delete -net 10.98.0.0/24")));
         assert!(!net.remove_stale(None));
+    }
+
+    #[test]
+    fn macos_recovery_leaves_the_routes_of_another_vpn_on_a_reused_utun_name() {
+        // N12: WireGuard or OpenVPN took `utun4` and added the same 0/1
+        let (net, runner, table) = mac();
+        table.lock().unwrap().insert("0.0.0.0/1".into());
+        let prev = Changes {
+            interface: "utun4".into(),
+            interface_ip: Some("10.77.0.2".into()),
+            mac_routes: vec!["0.0.0.0/1".into()],
+            ..Changes::default()
+        };
+        runner.script(
+            "ifconfig utun4",
+            Output::success("utun4: flags=8051<UP,POINTOPOINT> mtu 1420\n\tinet 10.66.66.2 --> 10.66.66.2 netmask 0xffffffff\n"),
+        );
+        assert!(!net.remove_stale(Some(&prev)));
+        assert!(!runner.lines().iter().any(|l| l.contains("delete")));
+        // a state file that does not say which address it was: not provably ours
+        let prev = Changes {
+            interface_ip: None,
+            ..prev
+        };
+        runner.script(
+            "ifconfig utun4",
+            Output::success(
+                "utun4: flags=8051\n\tinet 10.77.0.2 --> 10.77.0.2 netmask 0xffffff00\n",
+            ),
+        );
+        assert!(!net.remove_stale(Some(&prev)));
+        assert!(!runner.lines().iter().any(|l| l.contains("delete")));
+        // the interface is gone: its routes went with it, nothing to delete
+        runner.script(
+            "ifconfig utun4",
+            Output::failure("ifconfig: interface utun4 does not exist"),
+        );
+        let prev = Changes {
+            interface_ip: Some("10.77.0.2".into()),
+            ..prev
+        };
+        assert!(!net.remove_stale(Some(&prev)));
+        assert!(!runner.lines().iter().any(|l| l.contains("delete")));
+    }
+
+    #[test]
+    fn macos_forced_removal_goes_by_the_state_file_when_the_routes_are_busy() {
+        // N11
+        let dir = std::env::temp_dir().join(format!("meshd-mac-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(StateFile::new(dir.join("state"), "utun4"));
+        state
+            .update(|c| c.mac_routes = vec!["0.0.0.0/1".into(), "10.9.0.0/16".into()])
+            .unwrap();
+        let runner = Arc::new(FakeRunner::new());
+        let net = MacNet::new(runner.clone(), "utun4", state);
+        let guard = net.mine.lock().unwrap();
+        net.remove_all_forced();
+        drop(guard);
+        let lines = runner.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0], "route -n delete -net 0.0.0.0/1 -interface utun4",
+            "exit halves first"
+        );
     }
 
     #[test]

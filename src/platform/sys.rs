@@ -8,6 +8,12 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// The effective user id.
+pub fn euid() -> u32 {
+    // SAFETY: as for `geteuid` above.
+    unsafe { libc::geteuid() }
+}
+
 /// The kernel's index of the interface called `name`, if there is one.
 pub fn if_index(name: &str) -> Option<u32> {
     let c = std::ffi::CString::new(name).ok()?;

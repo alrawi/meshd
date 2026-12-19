@@ -1184,6 +1184,109 @@ fn a_slow_lighthouse_lookup_does_not_stall_the_timer_or_shutdown() {
     );
 }
 
+fn v4(a: std::net::SocketAddr) -> std::net::SocketAddrV4 {
+    match a {
+        std::net::SocketAddr::V4(a) => a,
+        std::net::SocketAddr::V6(_) => unreachable!("the test lighthouse is IPv4"),
+    }
+}
+
+/// N2: the resolver can be unable to answer (its server is reachable only
+/// through the tunnel, which needs the lighthouse first). A node that knows
+/// the lighthouse's address from before connects with it, never waiting for
+/// a lookup that cannot succeed; and keeps asking in the background.
+#[test]
+fn a_node_with_a_known_lighthouse_address_connects_without_the_resolver() {
+    let mesh = Mesh::new();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a2 = asked.clone();
+    let resolver: meshd::node::Resolver = Arc::new(move |_| {
+        a2.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            resolver: Some(resolver),
+            lighthouse_host: Some("lh.meshd.test:51820".into()),
+            lighthouse_hint: Some(v4(mesh.lh_addr)),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("a to connect to the lighthouse", WAIT, || {
+        a.status().lighthouse == LighthouseState::Connected
+    });
+    assert!(
+        asked.load(Ordering::SeqCst) >= 1,
+        "it still asks, in the background"
+    );
+}
+
+/// ... and a resolver that hangs delays nothing either.
+#[test]
+fn a_hanging_resolver_does_not_keep_a_node_with_a_known_address_from_connecting() {
+    let mesh = Mesh::new();
+    let resolver: meshd::node::Resolver = Arc::new(|_| {
+        thread::sleep(Duration::from_secs(30));
+        None
+    });
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            resolver: Some(resolver),
+            lighthouse_host: Some("lh.meshd.test:51820".into()),
+            lighthouse_hint: Some(v4(mesh.lh_addr)),
+            ..NodeCfg::default()
+        },
+    );
+    let t0 = Instant::now();
+    wait_until("a to connect while the lookup hangs", WAIT, || {
+        a.status().lighthouse == LighthouseState::Connected
+    });
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    let TestNode { handle, .. } = a;
+    handle.shutdown();
+}
+
+/// Without a hint the node still needs the lookup, as before; what the
+/// lookup finds is remembered in the node directory.
+#[test]
+fn the_resolved_lighthouse_address_is_remembered_in_the_node_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let mesh = Mesh::new();
+    let lh = v4(mesh.lh_addr);
+    let resolver: meshd::node::Resolver = Arc::new(move |_| Some(lh));
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            resolver: Some(resolver),
+            lighthouse_host: Some("lh.meshd.test:51820".into()),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("a to connect", WAIT, || {
+        a.status().lighthouse == LighthouseState::Connected
+    });
+    let path = meshd::config::last_lighthouse_path(&a.dir);
+    wait_until("the address to be saved", WAIT, || path.exists());
+    assert_eq!(
+        meshd::config::load_last_lighthouse(&a.dir, "lh.meshd.test:51820"),
+        Some(lh)
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(
+        !a.dir.read_dir().unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp")),
+        "written atomically, nothing left over"
+    );
+}
+
 /// S6: `set_local` replaces the local addresses and subnets on a running
 /// node: endpoints go to the lighthouse, and routes are re-evaluated.
 #[test]

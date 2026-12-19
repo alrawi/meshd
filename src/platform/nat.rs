@@ -1,7 +1,10 @@
 //! IP forwarding and masquerading for subnet routers and exit nodes.
 //!
-//! Linux: `/proc/sys/net/ipv4/ip_forward` plus an `nft` table `ip meshd`
-//! (fallback: `iptables` rules tagged with the comment `meshd`). macOS:
+//! Linux: `/proc/sys/net/ipv4/ip_forward` plus an `nft` table
+//! `ip meshd-<interface>` (fallback: `iptables` rules tagged with the comment
+//! `meshd:<interface>`). The interface name is part of every name, so that
+//! two meshd instances on one host (each with its own interface) never
+//! delete each other's firewall. macOS:
 //! `sysctl net.inet.ip.forwarding` plus a `pf` anchor `com.apple/meshd`.
 //!
 //! Everything is undone by [`Forwarding::stop`], and anything a crashed
@@ -31,8 +34,17 @@ use crate::platform::net::network_of;
 use crate::platform::routes::RouteNet;
 use crate::platform::state::{Changes, StateFile, StatusBoard};
 
-pub const NFT_TABLE: &str = "meshd";
-pub const IPT_COMMENT: &str = "meshd";
+/// The nft table of the forwarding firewall of the instance that owns
+/// `mesh_if`.
+pub fn nft_table(mesh_if: &str) -> String {
+    format!("meshd-{mesh_if}")
+}
+
+/// The comment that tags every iptables rule of that instance.
+pub fn ipt_tag(mesh_if: &str) -> String {
+    format!("meshd:{mesh_if}")
+}
+
 pub const PF_ANCHOR: &str = "com.apple/meshd";
 pub const LINUX_IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
 
@@ -60,11 +72,16 @@ fn cidr(net: (Ipv4Addr, u8)) -> String {
 /// The nft script: masquerade the mesh network's traffic leaving any other
 /// interface; forward what comes from the mesh, let replies back in, and drop
 /// every other packet that would leave through the mesh interface (the drop
-/// is explicit, whatever the chain policy).
+/// is explicit, whatever the chain policy). The first two lines make the
+/// script replace a table that is already there, in one transaction, so that
+/// installing is also how a damaged table is repaired.
 pub fn nft_script(mesh_net: (Ipv4Addr, u8), mesh_if: &str) -> String {
     let net = cidr(mesh_net);
+    let table = nft_table(mesh_if);
     format!(
-        "table ip {NFT_TABLE} {{\n\
+        "add table ip {table}\n\
+         delete table ip {table}\n\
+         table ip {table} {{\n\
          \tchain postrouting {{\n\
          \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
          \t\tip saddr {net} oifname != \"{mesh_if}\" masquerade\n\
@@ -83,8 +100,21 @@ pub fn nft_install_cmd(script: &str) -> Cmd {
     Cmd::new("nft", &["-f", "-"]).stdin(script)
 }
 
-pub fn nft_delete_cmd() -> Cmd {
-    Cmd::new("nft", &["delete", "table", "ip", NFT_TABLE])
+pub fn nft_delete_cmd(mesh_if: &str) -> Cmd {
+    Cmd::new("nft", &["delete", "table", "ip", &nft_table(mesh_if)])
+}
+
+pub fn nft_list_cmd(mesh_if: &str) -> Cmd {
+    Cmd::new("nft", &["list", "table", "ip", &nft_table(mesh_if)])
+}
+
+/// Does the output of `nft list table` show all of the forwarding rules?
+pub fn nft_table_intact(listing: &str, mesh_if: &str) -> bool {
+    listing.contains("masquerade")
+        && listing.contains(&format!("iifname \"{mesh_if}\" accept"))
+        && listing.contains("ct state established,related accept")
+        && listing.contains(&format!("oifname \"{mesh_if}\" counter"))
+        && listing.contains("drop")
 }
 
 /// One iptables rule: the table (`nat` or the default filter table), the
@@ -102,13 +132,14 @@ fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// The fallback rules, all tagged `--comment meshd`. The FORWARD rules are
+/// The fallback rules, all tagged `--comment meshd:<interface>`. The FORWARD rules are
 /// inserted at the top (positions 1, 2, 3, in this order), ahead of whatever
 /// the admin or Docker keep there: accept what comes from the mesh, accept
 /// replies going into it, drop the rest going into it.
 pub fn iptables_rules(mesh_net: (Ipv4Addr, u8), mesh_if: &str) -> Vec<IptRule> {
     let net = cidr(mesh_net);
-    let tag = ["-m", "comment", "--comment", IPT_COMMENT];
+    let comment = ipt_tag(mesh_if);
+    let tag = ["-m", "comment", "--comment", comment.as_str()];
     let fwd = |pos: u32, head: &[&str], target: &str| {
         let mut spec = strs(head);
         spec.extend(strs(&tag));
@@ -134,7 +165,7 @@ pub fn iptables_rules(mesh_net: (Ipv4Addr, u8), mesh_if: &str) -> Vec<IptRule> {
                 "-m",
                 "comment",
                 "--comment",
-                IPT_COMMENT,
+                &comment,
                 "-j",
                 "MASQUERADE",
             ]),
@@ -205,19 +236,17 @@ fn split_words(line: &str) -> Vec<String> {
 }
 
 /// From the output of `iptables -S [chain]` (for `table`), the delete
-/// commands for every rule tagged with the comment `meshd`, whatever
-/// interface and network it names. A previous run on another configuration
-/// is thus cleaned up too.
-pub fn stale_iptables_deletes(save: &str, table: Option<&'static str>) -> Vec<Cmd> {
+/// commands for every rule tagged with the comment `tag` (`meshd:<interface>`),
+/// whatever network it names. Rules of another meshd instance carry another
+/// tag and are not touched.
+pub fn stale_iptables_deletes(save: &str, table: Option<&'static str>, tag: &str) -> Vec<Cmd> {
     let mut out = Vec::new();
     for line in save.lines() {
         let words = split_words(line);
         if words.first().map(String::as_str) != Some("-A") {
             continue;
         }
-        let tagged = words
-            .windows(2)
-            .any(|w| w[0] == "--comment" && w[1] == IPT_COMMENT);
+        let tagged = words.windows(2).any(|w| w[0] == "--comment" && w[1] == tag);
         if !tagged {
             continue;
         }
@@ -285,7 +314,7 @@ pub fn forward_drop_policies(nft_ruleset: &str, iptables_forward: &str) -> Vec<S
             chain = rest.trim_end_matches('{').trim().to_owned();
         } else if l.contains("hook forward")
             && l.contains("policy drop")
-            && table != format!("ip {NFT_TABLE}")
+            && !table.starts_with("ip meshd-")
         {
             out.push(format!("nft table `{table}`, chain `{chain}`"));
         }
@@ -325,6 +354,9 @@ struct State {
     pf_token: Option<String>,
     /// The drop-policy warning currently shown, if any.
     warned: Option<String>,
+    /// How often the firewall had to be installed again because something
+    /// removed it (a firewall reload, `iptables-restore`).
+    repairs: u32,
     stopped: bool,
 }
 
@@ -401,15 +433,23 @@ pub fn release_saved_pf(runner: &dyn Runner, prev: &Changes) -> bool {
     did
 }
 
-/// Remove the firewall objects of an earlier run (nft table, tagged
-/// iptables rules, the pf anchor). Returns whether a removal failed.
-pub fn remove_stale_firewall(runner: &dyn Runner, os: Os) -> bool {
+/// Remove the firewall objects of an earlier run on `mesh_if` (nft table,
+/// tagged iptables rules, the pf anchor). Returns whether a removal failed.
+/// Only objects named after that interface are touched.
+pub fn remove_stale_firewall(runner: &dyn Runner, os: Os, mesh_if: &str) -> bool {
     match os {
         Os::Linux => {
-            if runner.run(&nft_delete_cmd()).ok().is_some_and(|o| o.ok) {
-                eprintln!("meshd: removed a stale nft table `ip {NFT_TABLE}` from an earlier run");
+            if runner
+                .run(&nft_delete_cmd(mesh_if))
+                .ok()
+                .is_some_and(|o| o.ok)
+            {
+                eprintln!(
+                    "meshd: removed a stale nft table `ip {}` from an earlier run",
+                    nft_table(mesh_if)
+                );
             }
-            remove_tagged_iptables(runner, "stale")
+            remove_tagged_iptables(runner, "stale", &ipt_tag(mesh_if))
         }
         Os::MacOs => {
             let flush = Cmd::new("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
@@ -419,11 +459,20 @@ pub fn remove_stale_firewall(runner: &dyn Runner, os: Os) -> bool {
     }
 }
 
-/// Delete every iptables rule tagged `meshd`. Returns whether one could not
+/// The (table, chain) pairs in which meshd writes iptables rules: the NAT
+/// and forwarding rules, and the connmark rules of an exit client.
+pub const IPT_PLACES: [(Option<&str>, &str); 4] = [
+    (Some("nat"), "POSTROUTING"),
+    (None, "FORWARD"),
+    (Some("mangle"), "PREROUTING"),
+    (Some("mangle"), "POSTROUTING"),
+];
+
+/// Delete every iptables rule tagged `tag`. Returns whether one could not
 /// be deleted.
-fn remove_tagged_iptables(runner: &dyn Runner, what: &str) -> bool {
+pub fn remove_tagged_iptables(runner: &dyn Runner, what: &str, tag: &str) -> bool {
     let mut failed = false;
-    for (table, chain) in [(Some("nat"), "POSTROUTING"), (None, "FORWARD")] {
+    for (table, chain) in IPT_PLACES {
         let mut args = vec!["-w", IPT_WAIT];
         if let Some(t) = table {
             args.extend(["-t", t]);
@@ -436,7 +485,7 @@ fn remove_tagged_iptables(runner: &dyn Runner, what: &str) -> bool {
         else {
             continue;
         };
-        for del in stale_iptables_deletes(&list.stdout, table) {
+        for del in stale_iptables_deletes(&list.stdout, table, tag) {
             if runner.run(&del).ok().is_some_and(|o| o.ok) {
                 eprintln!("meshd: removed {what} iptables rule: {del}");
             } else {
@@ -498,6 +547,7 @@ impl Forwarding {
                 egress: None,
                 pf_token: None,
                 warned: None,
+                repairs: 0,
                 stopped: false,
             }),
         };
@@ -511,16 +561,36 @@ impl Forwarding {
         }
     }
 
-    /// Every refresh: macOS reloads the NAT rule if the default route moved
-    /// to another interface (Wi-Fi to Ethernet); everywhere the other
-    /// firewalls are looked at again. Returns after cheap checks only.
+    /// Every refresh: our own firewall is checked and installed again if it
+    /// is gone or damaged (and that is logged and counted in the status);
+    /// macOS reloads the NAT rule if the default route moved to another
+    /// interface (Wi-Fi to Ethernet); everywhere the other firewalls are
+    /// looked at again. Returns after cheap checks only.
     pub fn refresh(&self, net: &dyn RouteNet) {
         lock(&self.st).refresh(net);
+    }
+
+    /// How many times the firewall had to be installed again.
+    pub fn repairs(&self) -> u32 {
+        lock(&self.st).repairs
     }
 
     /// Remove the NAT rules and restore forwarding. Safe to call twice.
     pub fn stop(&self) {
         lock(&self.st).stop();
+    }
+
+    /// The same for the second signal's emergency path: it must not wait for
+    /// a lock that a hung main thread holds. If the state is busy nothing is
+    /// done (the state file stays for the next start).
+    pub fn stop_forced(&self) {
+        match self.st.try_lock() {
+            Ok(mut g) => g.stop(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().stop(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                eprintln!("meshd: the firewall is busy; leaving it for the next start to remove");
+            }
+        }
     }
 }
 
@@ -532,6 +602,7 @@ impl State {
             Os::MacOs => self.start_macos(net)?,
         }
         self.check_other_firewalls();
+        self.publish();
         Ok(())
     }
 
@@ -545,13 +616,13 @@ impl State {
     }
 
     fn remove_stale(&mut self) {
-        if remove_stale_firewall(&*self.runner, self.os) {
+        if remove_stale_firewall(&*self.runner, self.os, &self.mesh_if) {
             self.saved.mark_dirty();
         }
     }
 
     fn remove_iptables(&self, what: &str) {
-        if remove_tagged_iptables(&*self.runner, what) {
+        if remove_tagged_iptables(&*self.runner, what, &ipt_tag(&self.mesh_if)) {
             self.saved.mark_dirty();
         }
     }
@@ -581,11 +652,18 @@ impl State {
         }
         // a half-applied nft script is not possible (nft -f is atomic), but
         // be sure no table of ours remains before switching backends
-        let _ = self.runner.run(&nft_delete_cmd());
+        let _ = self.runner.run(&nft_delete_cmd(&self.mesh_if));
         self.saved.update(|c| {
             c.nft_table = false;
             c.iptables = true;
         })?;
+        self.install_iptables()?;
+        self.nat = Nat::Iptables;
+        Ok(())
+    }
+
+    /// Insert the iptables rules; on failure the ones already in are removed.
+    fn install_iptables(&self) -> Result<()> {
         let rules = iptables_rules(self.mesh_net, &self.mesh_if);
         for (i, rule) in rules.iter().enumerate() {
             let action = if rule.pos.is_some() { "-I" } else { "-A" };
@@ -599,8 +677,88 @@ impl State {
                 )));
             }
         }
-        self.nat = Nat::Iptables;
         Ok(())
+    }
+
+    /// Is every iptables rule of ours there (`-C`)?
+    fn iptables_intact(&self) -> bool {
+        iptables_rules(self.mesh_net, &self.mesh_if)
+            .iter()
+            .all(|r| {
+                self.runner
+                    .run(&iptables_cmd("-C", r))
+                    .ok()
+                    .is_some_and(|o| o.ok)
+            })
+    }
+
+    /// Make sure our own firewall is still there; install it again if
+    /// something removed it. Returns whether it had to.
+    fn reassert_firewall(&mut self, net: &dyn RouteNet) -> bool {
+        let reinstalled = match self.nat {
+            Nat::Nft => {
+                let intact = self
+                    .run_quiet(&nft_list_cmd(&self.mesh_if))
+                    .is_some_and(|o| nft_table_intact(&o.stdout, &self.mesh_if));
+                if intact {
+                    return false;
+                }
+                let script = nft_script(self.mesh_net, &self.mesh_if);
+                match self.run(&nft_install_cmd(&script)) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        eprintln!("meshd: cannot install the forwarding firewall again: {e}");
+                        return false;
+                    }
+                }
+            }
+            Nat::Iptables => {
+                if self.iptables_intact() {
+                    return false;
+                }
+                // by tag, then all of them again, so that the order is right
+                self.remove_iptables("damaged");
+                match self.install_iptables() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("meshd: cannot install the forwarding firewall again: {e}");
+                        return false;
+                    }
+                }
+            }
+            Nat::Pf => {
+                let sr = self
+                    .run_quiet(&Cmd::new("pfctl", &["-a", PF_ANCHOR, "-s", "rules"]))
+                    .map(|o| o.combined())
+                    .unwrap_or_default();
+                if sr.contains(&format!("! {}", self.mesh_if)) {
+                    return false;
+                }
+                let egress = match self.egress.clone() {
+                    Some(e) => e,
+                    None => match net.default_gateway() {
+                        Ok(Some(g)) => g.iface,
+                        _ => return false,
+                    },
+                };
+                if self.load_pf(&egress).is_err() {
+                    eprintln!("meshd: cannot load the pf rules again");
+                    return false;
+                }
+                self.egress = Some(egress);
+                true
+            }
+            Nat::None => return false,
+        };
+        if reinstalled {
+            self.repairs += 1;
+            eprintln!(
+                "meshd: WARNING: the forwarding firewall was gone or damaged (something \
+                 reloaded or flushed the firewall); installed it again ({} time(s) so far)",
+                self.repairs
+            );
+        }
+        reinstalled
     }
 
     fn start_macos(&mut self, net: &dyn RouteNet) -> Result<()> {
@@ -670,17 +828,29 @@ impl State {
                 }
                 None => {}
             }
-            self.board
-                .set("forwarding", warning.iter().cloned().collect());
             self.warned = warning;
         }
+    }
+
+    fn publish(&self) {
+        let mut lines: Vec<String> = self.warned.iter().cloned().collect();
+        if self.repairs > 0 {
+            lines.push(format!(
+                "warning: the forwarding firewall was removed behind meshd's back and had \
+                 to be installed again {} time(s) (a firewall reload or flush?)",
+                self.repairs
+            ));
+        }
+        self.board.set("forwarding", lines);
     }
 
     fn refresh(&mut self, net: &dyn RouteNet) {
         if self.stopped {
             return;
         }
+        self.reassert_firewall(net);
         self.check_other_firewalls();
+        self.publish();
         if self.nat != Nat::Pf {
             return;
         }
@@ -704,7 +874,12 @@ impl State {
         let mut failed = false;
         match self.nat {
             Nat::Nft => {
-                failed |= run_checked(&*self.runner, &nft_delete_cmd()).is_err();
+                // a table that is already gone is as good as deleted
+                if run_checked(&*self.runner, &nft_delete_cmd(&self.mesh_if)).is_err()
+                    && self.run_quiet(&nft_list_cmd(&self.mesh_if)).is_some()
+                {
+                    failed = true;
+                }
             }
             Nat::Iptables => {
                 // by tag, so that a rule someone moved or re-added goes too
@@ -760,7 +935,9 @@ mod tests {
     fn nft_script_text() {
         assert_eq!(
             nft_script(NET, "mesh0"),
-            "table ip meshd {\n\
+            "add table ip meshd-mesh0\n\
+             delete table ip meshd-mesh0\n\
+             table ip meshd-mesh0 {\n\
              \tchain postrouting {\n\
              \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
              \t\tip saddr 10.77.0.0/24 oifname != \"mesh0\" masquerade\n\
@@ -775,7 +952,17 @@ mod tests {
         );
         // a host address in the mesh network is reduced to the network
         assert!(nft_script((Ipv4Addr::new(10, 77, 0, 9), 24), "m").contains("saddr 10.77.0.0/24"));
-        assert_eq!(nft_delete_cmd().to_string(), "nft delete table ip meshd");
+        assert_eq!(
+            nft_delete_cmd("mesh0").to_string(),
+            "nft delete table ip meshd-mesh0"
+        );
+        // two instances never share a table or a tag
+        assert_ne!(nft_table("mesh0"), nft_table("mesh1"));
+        assert_ne!(ipt_tag("mesh0"), ipt_tag("mesh1"));
+        let other = nft_script(NET, "mesh1");
+        assert!(other.contains("table ip meshd-mesh1 {") && !other.contains("meshd-mesh0"));
+        assert!(nft_table_intact(&nft_script(NET, "mesh0"), "mesh0"));
+        assert!(!nft_table_intact("table ip meshd-mesh0 {\n}\n", "mesh0"));
         assert_eq!(nft_install_cmd("x").to_string(), "nft -f - <stdin>");
     }
 
@@ -789,15 +976,19 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "iptables -w 5 -t nat -A POSTROUTING -s 10.77.0.0/24 ! -o mesh0 -m comment --comment meshd -j MASQUERADE",
-                "iptables -w 5 -I FORWARD 1 -i mesh0 -m comment --comment meshd -j ACCEPT",
-                "iptables -w 5 -I FORWARD 2 -o mesh0 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment meshd -j ACCEPT",
-                "iptables -w 5 -I FORWARD 3 -o mesh0 -m comment --comment meshd -j DROP",
+                "iptables -w 5 -t nat -A POSTROUTING -s 10.77.0.0/24 ! -o mesh0 -m comment --comment meshd:mesh0 -j MASQUERADE",
+                "iptables -w 5 -I FORWARD 1 -i mesh0 -m comment --comment meshd:mesh0 -j ACCEPT",
+                "iptables -w 5 -I FORWARD 2 -o mesh0 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment meshd:mesh0 -j ACCEPT",
+                "iptables -w 5 -I FORWARD 3 -o mesh0 -m comment --comment meshd:mesh0 -j DROP",
             ]
         );
         assert_eq!(
             iptables_cmd("-D", &rules[1]).to_string(),
-            "iptables -w 5 -D FORWARD -i mesh0 -m comment --comment meshd -j ACCEPT"
+            "iptables -w 5 -D FORWARD -i mesh0 -m comment --comment meshd:mesh0 -j ACCEPT"
+        );
+        assert_eq!(
+            iptables_cmd("-C", &rules[1]).to_string(),
+            "iptables -w 5 -C FORWARD -i mesh0 -m comment --comment meshd:mesh0 -j ACCEPT"
         );
     }
 
@@ -805,25 +996,28 @@ mod tests {
     fn stale_iptables_rules_are_found_by_their_comment() {
         let save = "-P FORWARD DROP\n\
 -A FORWARD -j DOCKER-USER\n\
--A FORWARD -i mesh9 -m comment --comment \"meshd\" -j ACCEPT\n\
--A FORWARD -o mesh9 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment meshd -j ACCEPT\n\
--A FORWARD -i other -m comment --comment \"not meshd\" -j ACCEPT\n\
--A FORWARD -i other -m comment --comment meshd2 -j ACCEPT\n";
-        let dels = stale_iptables_deletes(save, None);
+-A FORWARD -i mesh9 -m comment --comment \"meshd:mesh9\" -j ACCEPT\n\
+-A FORWARD -o mesh9 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment meshd:mesh9 -j ACCEPT\n\
+-A FORWARD -i other -m comment --comment \"not meshd:mesh9\" -j ACCEPT\n\
+-A FORWARD -i other -m comment --comment meshd:mesh90 -j ACCEPT\n\
+-A FORWARD -i mesh8 -m comment --comment meshd:mesh8 -j ACCEPT\n\
+-A FORWARD -i old -m comment --comment meshd -j ACCEPT\n";
+        let dels = stale_iptables_deletes(save, None, "meshd:mesh9");
         let lines: Vec<String> = dels.iter().map(Cmd::to_string).collect();
         assert_eq!(
             lines,
             vec![
-                "iptables -w 5 -D FORWARD -i mesh9 -m comment --comment meshd -j ACCEPT",
-                "iptables -w 5 -D FORWARD -o mesh9 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment meshd -j ACCEPT",
-            ]
+                "iptables -w 5 -D FORWARD -i mesh9 -m comment --comment meshd:mesh9 -j ACCEPT",
+                "iptables -w 5 -D FORWARD -o mesh9 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment meshd:mesh9 -j ACCEPT",
+            ],
+            "only this instance's tag: not another instance's, not an untagged one"
         );
-        let nat = "-P POSTROUTING ACCEPT\n-A POSTROUTING -s 10.1.0.0/24 ! -o mesh9 -m comment --comment \"meshd\" -j MASQUERADE\n";
+        let nat = "-P POSTROUTING ACCEPT\n-A POSTROUTING -s 10.1.0.0/24 ! -o mesh9 -m comment --comment \"meshd:mesh9\" -j MASQUERADE\n";
         assert_eq!(
-            stale_iptables_deletes(nat, Some("nat"))[0].to_string(),
-            "iptables -w 5 -t nat -D POSTROUTING -s 10.1.0.0/24 ! -o mesh9 -m comment --comment meshd -j MASQUERADE"
+            stale_iptables_deletes(nat, Some("nat"), "meshd:mesh9")[0].to_string(),
+            "iptables -w 5 -t nat -D POSTROUTING -s 10.1.0.0/24 ! -o mesh9 -m comment --comment meshd:mesh9 -j MASQUERADE"
         );
-        assert!(stale_iptables_deletes("", None).is_empty());
+        assert!(stale_iptables_deletes("", None, "meshd:mesh9").is_empty());
     }
 
     #[test]
@@ -912,7 +1106,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&f).unwrap(), "1");
         let lines = runner.lines();
         // stale cleanup first, then the real install
-        assert_eq!(lines[0], "nft delete table ip meshd");
+        assert_eq!(lines[0], "nft delete table ip meshd-mesh0");
         assert!(lines.contains(&"nft -f - <stdin>".to_owned()));
         let install = runner
             .log
@@ -929,7 +1123,7 @@ mod tests {
         runner.clear();
         fw.stop();
         fw.stop();
-        assert_eq!(runner.lines(), vec!["nft delete table ip meshd"]);
+        assert_eq!(runner.lines(), vec!["nft delete table ip meshd-mesh0"]);
         assert_eq!(fs::read_to_string(&f).unwrap(), "0");
     }
 
@@ -1000,6 +1194,16 @@ mod tests {
                     let at = at.min(g.len());
                     g.insert(at, line);
                     Some(Ok(Output::success("")))
+                }
+                "-C" => {
+                    let line = key(&a);
+                    if g.iter().any(|l| *l == line) {
+                        Some(Ok(Output::success("")))
+                    } else {
+                        Some(Ok(Output::failure(
+                            "Bad rule (does a matching rule exist in that chain?)",
+                        )))
+                    }
                 }
                 "-D" => {
                     let line = key(&a);
@@ -1093,7 +1297,7 @@ mod tests {
         let runner = Arc::new(FakeRunner::new());
         runner.script(
             "iptables -w 5 -S FORWARD",
-            Output::success("-A FORWARD -i old0 -m comment --comment \"meshd\" -j ACCEPT\n"),
+            Output::success("-A FORWARD -i old0 -m comment --comment \"meshd:mesh0\" -j ACCEPT\n"),
         );
         let f = tmpfile("0");
         let fw = start_with(runner.clone(), Os::Linux, "mesh0", NET, &FixedNet(None), f).unwrap();
@@ -1101,7 +1305,7 @@ mod tests {
         let del = lines
             .iter()
             .position(|l| {
-                l == "iptables -w 5 -D FORWARD -i old0 -m comment --comment meshd -j ACCEPT"
+                l == "iptables -w 5 -D FORWARD -i old0 -m comment --comment meshd:mesh0 -j ACCEPT"
             })
             .expect("stale rule deleted");
         let install = lines.iter().position(|l| l == "nft -f - <stdin>").unwrap();
@@ -1170,6 +1374,7 @@ mod tests {
     fn macos_follows_the_egress_interface() {
         let runner = Arc::new(FakeRunner::new());
         runner.script("sysctl -n", Output::success("1\n"));
+        runner.on(pf_sim());
         let fw = start_with(
             runner.clone(),
             Os::MacOs,
@@ -1181,7 +1386,12 @@ mod tests {
         .unwrap();
         runner.clear();
         fw.refresh(&en0());
-        assert!(runner.lines().is_empty(), "same interface: nothing to do");
+        assert_eq!(
+            runner.lines(),
+            vec!["pfctl -a com.apple/meshd -s rules"],
+            "same interface, rules in place: only a look"
+        );
+        assert_eq!(fw.repairs(), 0);
         let en1 = FixedNet(Some(Gateway {
             ip: None,
             iface: "en1".into(),
@@ -1318,7 +1528,7 @@ mod tests {
 \t\ttype filter hook forward priority filter; policy drop;\n\
 \t}\n\
 }\n\
-table ip meshd {\n\
+table ip meshd-mesh0 {\n\
 \tchain forward {\n\
 \t\ttype filter hook forward priority filter; policy drop;\n\
 \t}\n\
@@ -1366,5 +1576,218 @@ table ip filter {\n\
         assert!(lines[0].contains("inet fw"));
         fw.stop();
         assert!(board.lines().is_empty());
+    }
+
+    /// A fake pf anchor: `-f -` loads rules, `-F all` empties it, `-s rules`
+    /// shows them.
+    fn pf_sim() -> impl Fn(&Cmd) -> Option<std::io::Result<Output>> + Send + Sync + 'static {
+        let rules: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        move |c| {
+            if c.prog != "pfctl" {
+                return None;
+            }
+            let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            match a.as_slice() {
+                ["-a", _, "-f", "-"] => {
+                    *rules.lock().unwrap() = c.stdin.clone().unwrap_or_default();
+                    Some(Ok(Output::success("")))
+                }
+                ["-a", _, "-F", "all"] => {
+                    rules.lock().unwrap().clear();
+                    Some(Ok(Output::success("")))
+                }
+                ["-a", _, "-s", "rules"] => {
+                    let r = rules.lock().unwrap().clone();
+                    let shown: String = r
+                        .lines()
+                        .filter(|l| !l.starts_with("nat "))
+                        .map(|l| format!("{l}\n"))
+                        .collect();
+                    Some(Ok(Output::success(&shown)))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// A fake nft that keeps one table of ours.
+    fn nft_sim(runner: &FakeRunner) -> Arc<Mutex<Option<String>>> {
+        let table: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let t = table.clone();
+        runner.on(move |c| {
+            if c.prog != "nft" {
+                return None;
+            }
+            let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            match a.as_slice() {
+                ["-f", "-"] => {
+                    *t.lock().unwrap() = c.stdin.clone();
+                    Some(Ok(Output::success("")))
+                }
+                ["list", "table", "ip", _] => Some(match &*t.lock().unwrap() {
+                    Some(s) => Ok(Output::success(s)),
+                    None => Ok(Output::failure("Error: No such file or directory")),
+                }),
+                ["delete", "table", "ip", _] => Some(match t.lock().unwrap().take() {
+                    Some(_) => Ok(Output::success("")),
+                    None => Ok(Output::failure("Error: No such file or directory")),
+                }),
+                _ => None,
+            }
+        });
+        table
+    }
+
+    #[test]
+    fn a_firewall_that_was_removed_is_installed_again_counted_and_shown() {
+        // N3, nft
+        let runner = Arc::new(FakeRunner::new());
+        let table = nft_sim(&runner);
+        let board = Arc::new(StatusBoard::new());
+        let fw = Forwarding::start_with(
+            runner.clone(),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            Arc::new(StateFile::memory()),
+            board.clone(),
+            tmpfile("1"),
+        )
+        .unwrap();
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fw.repairs(), 0, "intact: left alone");
+        assert!(board.lines().is_empty());
+        *table.lock().unwrap() = None; // `systemctl reload nftables`
+        runner.clear();
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fw.repairs(), 1);
+        assert!(table.lock().unwrap().is_some(), "back");
+        assert!(runner.lines().contains(&"nft -f - <stdin>".to_owned()));
+        let lines = board.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("installed again 1 time(s)"), "{lines:?}");
+        // a damaged one (the drop rule is gone) is repaired as well
+        *table.lock().unwrap() = Some(
+            "table ip meshd-mesh0 {\n chain forward {\n  iifname \"mesh0\" accept\n }\n}\n".into(),
+        );
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fw.repairs(), 2);
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fw.repairs(), 2, "and then it stays quiet");
+        fw.stop();
+        assert!(table.lock().unwrap().is_none());
+        assert!(board.lines().is_empty());
+    }
+
+    #[test]
+    fn iptables_rules_that_were_removed_are_installed_again_in_order() {
+        let runner = Arc::new(FakeRunner::new());
+        let ipt = iptables_sim(&runner, false);
+        ipt.lock()
+            .unwrap()
+            .push("filter -A FORWARD -j DOCKER-USER".to_owned());
+        let fw = start_with(
+            runner.clone(),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            tmpfile("1"),
+        )
+        .unwrap();
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fw.repairs(), 0);
+        // `iptables-restore` replaced the tables with a saved copy
+        ipt.lock().unwrap().retain(|l| !l.contains("meshd:mesh0"));
+        ipt.lock()
+            .unwrap()
+            .push("filter -A FORWARD -j LOG".to_owned());
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fw.repairs(), 1);
+        let rules = ipt.lock().unwrap().clone();
+        let fwd: Vec<&String> = rules.iter().filter(|l| l.starts_with("filter ")).collect();
+        assert_eq!(fwd.len(), 5, "{rules:?}");
+        assert!(
+            fwd[0].contains("-i mesh0") && fwd[2].ends_with("-j DROP"),
+            "{fwd:?}"
+        );
+        assert!(rules.iter().any(|l| l.starts_with("nat -A POSTROUTING")));
+        // just the DROP rule missing: all of ours are put back, none twice
+        ipt.lock()
+            .unwrap()
+            .retain(|l| !(l.contains("meshd:mesh0") && l.ends_with("-j DROP")));
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fw.repairs(), 2);
+        let rules = ipt.lock().unwrap().clone();
+        assert_eq!(
+            rules.iter().filter(|l| l.contains("meshd:mesh0")).count(),
+            4,
+            "{rules:?}"
+        );
+        fw.stop();
+        assert_eq!(ipt.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_pf_anchor_is_loaded_again_when_it_was_flushed() {
+        let runner = Arc::new(FakeRunner::new());
+        runner.script("sysctl -n", Output::success("1\n"));
+        runner.on(pf_sim());
+        let fw = start_with(
+            runner.clone(),
+            Os::MacOs,
+            "utun4",
+            NET,
+            &en0(),
+            PathBuf::from("/nonexistent"),
+        )
+        .unwrap();
+        fw.refresh(&en0());
+        assert_eq!(fw.repairs(), 0);
+        let _ = runner.run(&Cmd::new("pfctl", &["-a", PF_ANCHOR, "-F", "all"]));
+        runner.clear();
+        fw.refresh(&en0());
+        assert_eq!(fw.repairs(), 1);
+        let load = runner
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.args.contains(&"-f".to_owned()))
+            .cloned()
+            .expect("rules loaded again");
+        assert_eq!(
+            load.stdin.as_deref(),
+            Some(pf_rules("en0", "utun4", NET).as_str())
+        );
+    }
+
+    #[test]
+    fn the_forced_stop_does_not_wait_for_a_busy_firewall() {
+        // N11
+        let runner = Arc::new(FakeRunner::new());
+        let fw = start_with(
+            runner.clone(),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            tmpfile("1"),
+        )
+        .unwrap();
+        runner.clear();
+        {
+            let _busy = fw.st.lock().unwrap();
+            let t0 = std::time::Instant::now();
+            fw.stop_forced();
+            assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+            assert!(
+                runner.lines().is_empty(),
+                "nothing was run while it was busy"
+            );
+        }
+        fw.stop_forced();
+        assert_eq!(runner.lines(), vec!["nft delete table ip meshd-mesh0"]);
     }
 }

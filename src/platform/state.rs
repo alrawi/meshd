@@ -19,6 +19,8 @@ use crate::error::{Error, Result};
 use crate::fsutil::{atomic_write, MODE_PUBLIC};
 
 pub const STATE_FILE: &str = "state";
+/// Where an unusable state file is kept (never silently overwritten).
+pub const CORRUPT_FILE: &str = "state.corrupt";
 pub const LOCK_FILE: &str = "lock";
 pub const STATUS_FILE: &str = "status";
 
@@ -28,25 +30,47 @@ pub const STATUS_FILE: &str = "status";
 pub struct Changes {
     /// Process that made them (informational).
     pub pid: u32,
-    /// The mesh interface (informational; leftovers are found by tag).
+    /// The mesh interface. It names the nft tables and the iptables tag of
+    /// this run, so it is what a later start needs to find them.
     pub interface: String,
+    /// macOS: the mesh address the interface was given. A `utunN` name is
+    /// reused by other VPNs; only an interface that still carries this
+    /// address is ours.
+    pub interface_ip: Option<String>,
     /// The value of `/proc/sys/net/ipv4/ip_forward` or
     /// `net.inet.ip.forwarding` before meshd enabled it. `None`: meshd did
     /// not change it, so nobody must restore it.
     pub forwarding_orig: Option<String>,
-    /// An nft table `ip meshd` was (about to be) installed.
+    /// The nft forwarding table `ip meshd-<interface>` was (about to be)
+    /// installed.
     pub nft_table: bool,
-    /// iptables rules tagged `meshd` were (about to be) installed.
+    /// iptables forwarding rules tagged `meshd:<interface>` were (about to
+    /// be) installed.
     pub iptables: bool,
+    /// Linux: the value of `net.ipv4.conf.all.src_valid_mark` before meshd
+    /// set it to 1 for an exit route. `None`: meshd did not change it.
+    pub src_valid_mark_orig: Option<String>,
+    /// Linux: the nft connmark table `ip meshd-mark-<interface>` was (about
+    /// to be) installed.
+    pub nft_marks: bool,
+    /// Linux: iptables `mangle` CONNMARK rules tagged `meshd:<interface>`
+    /// were (about to be) installed.
+    pub iptables_marks: bool,
     /// macOS: rules were (about to be) loaded into the pf anchor.
     pub pf_anchor: bool,
     /// macOS: the `pfctl -E` token to release.
     pub pf_token: Option<String>,
-    /// Linux: the policy routing table that holds our routes. The rules are
-    /// found by their priorities.
+    /// Linux: the policy routing table that holds our routes, and the mark
+    /// of the rules that send traffic to it. The rules are found by this
+    /// pair (and never by their priority alone).
     pub policy_table: Option<u32>,
+    pub policy_fwmark: Option<u32>,
     /// macOS: routes (`net/prefix`) added through the mesh interface.
     pub mac_routes: Vec<String>,
+}
+
+fn sysctl_ok(v: &Option<String>) -> bool {
+    v.as_deref().is_none_or(|v| v == "0" || v == "1")
 }
 
 impl Changes {
@@ -54,9 +78,52 @@ impl Changes {
         let blank = Changes {
             pid: self.pid,
             interface: self.interface.clone(),
+            interface_ip: self.interface_ip.clone(),
             ..Changes::default()
         };
         *self == blank
+    }
+
+    /// Is every value one that meshd could have written? The file is root's
+    /// and only meshd writes it, but it is acted on at the next start (it
+    /// names tables to flush and values to put back), so it is checked
+    /// first: a damaged or planted value must not turn into a command.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.interface.is_empty() {
+            crate::config::validate_interface(&self.interface).map_err(|e| e.to_string())?;
+        }
+        if let Some(ip) = &self.interface_ip {
+            ip.parse::<std::net::Ipv4Addr>()
+                .map_err(|_| format!("interface_ip {ip:?} is not an IPv4 address"))?;
+        }
+        if !sysctl_ok(&self.forwarding_orig) {
+            return Err(format!(
+                "forwarding_orig {:?} is not 0 or 1",
+                self.forwarding_orig
+            ));
+        }
+        if !sysctl_ok(&self.src_valid_mark_orig) {
+            return Err(format!(
+                "src_valid_mark_orig {:?} is not 0 or 1",
+                self.src_valid_mark_orig
+            ));
+        }
+        if let Some(t) = self.policy_table {
+            crate::config::validate_route_table(t)?;
+        }
+        if self.policy_fwmark == Some(0) {
+            return Err("policy_fwmark is 0".to_owned());
+        }
+        if let Some(tok) = &self.pf_token {
+            if tok.is_empty() || tok.len() > 40 || !tok.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("pf_token {tok:?} is not a number"));
+            }
+        }
+        for r in &self.mac_routes {
+            crate::cert::parse_cidr(r)
+                .map_err(|_| format!("mac_routes entry {r:?} is not a network"))?;
+        }
+        Ok(())
     }
 }
 
@@ -97,17 +164,20 @@ impl StateFile {
         self.cur.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Read the file a dead run left. `Ok(None)` if there is none; a file
-    /// that cannot be parsed is an error (and is not deleted).
+    /// Read the file a dead run left. `Ok(None)` if there is none. A file
+    /// that cannot be parsed, or holds a value meshd could not have
+    /// written, is an error (and is not deleted; see [`quarantine`]).
     pub fn read(path: &Path) -> Result<Option<Changes>> {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::Io(e)),
         };
-        toml::from_str(&text)
-            .map(Some)
-            .map_err(|e| Error::state(format!("{}: {e}", path.display())))
+        let c: Changes =
+            toml::from_str(&text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+        c.validate()
+            .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+        Ok(Some(c))
     }
 
     /// Change the record and write it to disk; the caller changes the system
@@ -158,6 +228,14 @@ impl StateFile {
         }
         true
     }
+}
+
+/// Move an unusable state file out of the way, so that the new run's file
+/// does not overwrite it. Returns where it went.
+pub fn quarantine(path: &Path) -> std::io::Result<PathBuf> {
+    let to = path.with_file_name(CORRUPT_FILE);
+    std::fs::rename(path, &to)?;
+    Ok(to)
 }
 
 /// Lines for `meshd status` contributed by the platform components, each
@@ -241,6 +319,50 @@ mod tests {
         std::fs::write(&p, "this is [ not toml").unwrap();
         assert!(StateFile::read(&p).is_err());
         assert!(p.exists());
+    }
+
+    #[test]
+    fn values_meshd_could_not_have_written_are_refused() {
+        let ok = Changes {
+            interface: "mesh0".into(),
+            interface_ip: Some("10.77.0.2".into()),
+            forwarding_orig: Some("0".into()),
+            src_valid_mark_orig: Some("1".into()),
+            policy_table: Some(51900),
+            policy_fwmark: Some(51900),
+            pf_token: Some("123456".into()),
+            mac_routes: vec!["0.0.0.0/1".into()],
+            ..Changes::default()
+        };
+        assert!(ok.validate().is_ok());
+        let bad = |f: &dyn Fn(&mut Changes)| {
+            let mut c = ok.clone();
+            f(&mut c);
+            c.validate().is_err()
+        };
+        for t in [0, 253, 254, 255] {
+            assert!(bad(&|c| c.policy_table = Some(t)), "table {t}");
+        }
+        assert!(bad(&|c| c.policy_fwmark = Some(0)));
+        assert!(bad(&|c| c.interface = "-h".into()));
+        assert!(bad(&|c| c.interface = "a b".into()));
+        assert!(bad(&|c| c.interface = "x;y".into()));
+        assert!(bad(&|c| c.interface_ip = Some("nope".into())));
+        assert!(bad(&|c| c.forwarding_orig = Some("2".into())));
+        assert!(bad(&|c| c.forwarding_orig = Some("".into())));
+        assert!(bad(&|c| c.src_valid_mark_orig = Some("yes".into())));
+        assert!(bad(&|c| c.pf_token = Some("12 -X".into())));
+        assert!(bad(&|c| c.mac_routes = vec!["default".into()]));
+        // and through the file: a bad value is an error, not a default
+        let d = tmp();
+        let p = d.join(STATE_FILE);
+        std::fs::write(&p, "pid = 1\ninterface = \"mesh0\"\npolicy_table = 254\n").unwrap();
+        let e = StateFile::read(&p).unwrap_err().to_string();
+        assert!(e.contains("reserved"), "{e}");
+        assert!(p.exists());
+        let to = quarantine(&p).unwrap();
+        assert!(!p.exists() && to.exists());
+        assert!(StateFile::read(&p).unwrap().is_none());
     }
 
     #[test]
