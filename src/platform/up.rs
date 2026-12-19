@@ -190,9 +190,13 @@ fn run_node(
                     "meshd: kept it as {}. meshd cannot tell what that run changed, so it \
                      removes what it can recognise as its own (its nft tables, tagged iptables \
                      rules and policy rules) and cannot put sysctl values back: if the earlier \
-                     run was a router or an exit client, check net.ipv4.ip_forward and \
-                     net.ipv4.conf.all.src_valid_mark yourself",
-                    to.display()
+                     run was a router or an exit client, check {} yourself",
+                    to.display(),
+                    if os == Os::MacOs {
+                        "net.inet.ip.forwarding"
+                    } else {
+                        "net.ipv4.ip_forward and net.ipv4.conf.all.src_valid_mark"
+                    }
                 ),
                 Err(e2) => {
                     return Err(Error::state(format!(

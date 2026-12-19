@@ -43,7 +43,6 @@ if [ "$(id -u)" != 0 ]; then echo "run as root (sudo)" >&2; exit 2; fi
 if [ ! -x "$MESHD" ]; then echo "no meshd binary at $MESHD (cargo build first, or set MESHD)" >&2; exit 2; fi
 
 WORK=$(mktemp -d /tmp/meshd-smoke.XXXXXX)
-mkdir -p "$WORK/run"
 PASSES=0
 FAILS=0
 LH_PID=""
@@ -300,7 +299,8 @@ ok "N8: the garbage was kept as state.corrupt" grep -q 'not toml' "$WORK/run/sta
 ok "N8: the log says the file is unusable" log_has "state file of an earlier run is unusable"
 ok "N8: ... and that forwarding is for the operator to check" log_has "net.inet.ip.forwarding"
 stop_up
-ok "N8: after a clean stop forwarding is back to $PREV_FWD" test "$(sysctl -n net.inet.ip.forwarding)" = "$PREV_FWD"
+ok "N8: forwarding was already on when this run started, so it stays on (meshd cannot know the original)" test "$(sysctl -n net.inet.ip.forwarding)" = 1
+sysctl -w net.inet.ip.forwarding="$PREV_FWD" >/dev/null
 rm -f "$WORK/run/state.corrupt"
 start_up
 eventually "the node reaches the lighthouse (state file to be edited)" 30 lighthouse_up
