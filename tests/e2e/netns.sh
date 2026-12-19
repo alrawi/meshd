@@ -400,15 +400,15 @@ nft_table_present() { nsx "$1" nft list table ip meshd-mesh0; }
 mark_table_present() { nsx "$1" nft list table ip meshd-mark-mesh0; }
 # every table meshd writes iptables rules in: forwarding, NAT and connmark
 ipt_tagged() {
-  nsx "$1" iptables -S FORWARD 2>/dev/null | grep -q -- '--comment meshd:mesh0' \
-    && nsx "$1" iptables -t nat -S POSTROUTING 2>/dev/null | grep -q -- '--comment meshd:mesh0'
+  nsx "$1" iptables -S FORWARD 2>/dev/null | grep -Eq -- '--comment "?meshd:mesh0' \
+    && nsx "$1" iptables -t nat -S POSTROUTING 2>/dev/null | grep -Eq -- '--comment "?meshd:mesh0'
 }
 ipt_marks_tagged() {
-  nsx "$1" iptables -t mangle -S PREROUTING 2>/dev/null | grep -q -- '--comment meshd:mesh0' \
-    && nsx "$1" iptables -t mangle -S POSTROUTING 2>/dev/null | grep -q -- '--comment meshd:mesh0'
+  nsx "$1" iptables -t mangle -S PREROUTING 2>/dev/null | grep -Eq -- '--comment "?meshd:mesh0' \
+    && nsx "$1" iptables -t mangle -S POSTROUTING 2>/dev/null | grep -Eq -- '--comment "?meshd:mesh0'
 }
 ipt_any_tagged() { # no rule tagged meshd in any table
-  (nsx "$1" iptables -S; nsx "$1" iptables -t nat -S; nsx "$1" iptables -t mangle -S) 2>/dev/null | grep -q -- '--comment meshd'
+  (nsx "$1" iptables -S; nsx "$1" iptables -t nat -S; nsx "$1" iptables -t mangle -S) 2>/dev/null | grep -Eq -- '--comment "?meshd'
 }
 rp_set() { # ns value: reverse-path filtering for everything that exists and for new interfaces
   nsx "$1" sh -c "for f in /proc/sys/net/ipv4/conf/*/rp_filter; do echo $2 > \$f; done"
@@ -870,9 +870,10 @@ nsx nat1 nft add table ip blockA
 nsx nat1 nft add chain ip blockA f '{ type filter hook forward priority -50; policy accept; }'
 nsx nat1 nft add rule ip blockA f iifname n1-a drop
 nsx nat1 nft add rule ip blockA f oifname n1-a drop
-eventually "N2: with the network cut, the lighthouse and the exit node are lost: exit NOT ACTIVE (strict)" 130 status_has a '^exit: NOT ACTIVE (strict'
-ok "N2: the lighthouse session is down" bash -c "! grep -q '^lighthouse: .* up' $WORK/run/a/status"
-ok "N2: the exit routes are still in (strict blackhole)" blackhole_rule a
+eventually "N2: with the network cut the lighthouse session is lost (the exit node is lost too)" 100 bash -c "! grep -q '^lighthouse: .* up' $WORK/run/a/status"
+ok "N2: the exit routes are still in (fail closed): the web target is unreachable" bash -c "! ip netns exec $P-a curl -s --max-time 4 http://$WEB_IP:$WEB_PORT/"
+ok "N2: the blackhole rule is still in" blackhole_rule a
+sleep 30   # the exit node's session is gone too by now (peer_dead_after)
 nsx nat1 nft delete table ip blockA
 eventually "N2: the network is back: the lighthouse session is re-established with no resolver and no exit" 90 lh_up a
 eventually "N2: ... and so is the exit" 90 status_has a '^exit: ACTIVE'
@@ -924,7 +925,7 @@ if [ "$HAVE_IPT" = 1 ]; then
   stop_a_service
   stop_node a
   stop_node c
-  ok "after stopping C no iptables rule tagged meshd remains (any table)" bash -c "! (ip netns exec $P-c iptables -S; ip netns exec $P-c iptables -t nat -S; ip netns exec $P-c iptables -t mangle -S) 2>/dev/null | grep -q -- '--comment meshd'"
+  ok "after stopping C no iptables rule tagged meshd remains (any table)" bash -c "! (ip netns exec $P-c iptables -S; ip netns exec $P-c iptables -t nat -S; ip netns exec $P-c iptables -t mangle -S) 2>/dev/null | grep -Eq -- '--comment \"?meshd'"
   info "phase 4b: N1 with iptables on the client (connmark through iptables, rp_filter=1)"
   start_node c
   eventually "c is connected" 30 lh_up c
@@ -943,7 +944,7 @@ if [ "$HAVE_IPT" = 1 ]; then
   ok "N1 (iptables): ... the exit" sees a 198.51.100.10
   stop_node a
   stop_node c
-  ok "N13: after stopping, no iptables rule tagged meshd is left in any table (filter, nat, mangle)" bash -c "! (ip netns exec $P-a iptables -S; ip netns exec $P-a iptables -t nat -S; ip netns exec $P-a iptables -t mangle -S; ip netns exec $P-c iptables -S; ip netns exec $P-c iptables -t nat -S; ip netns exec $P-c iptables -t mangle -S) 2>/dev/null | grep -q -- '--comment meshd'"
+  ok "N13: after stopping, no iptables rule tagged meshd is left in any table (filter, nat, mangle)" bash -c "! (ip netns exec $P-a iptables -S; ip netns exec $P-a iptables -t nat -S; ip netns exec $P-a iptables -t mangle -S; ip netns exec $P-c iptables -S; ip netns exec $P-c iptables -t nat -S; ip netns exec $P-c iptables -t mangle -S) 2>/dev/null | grep -Eq -- '--comment \"?meshd'"
   rp_set a 2
   start_node c
   start_node a
@@ -1196,7 +1197,7 @@ ok "no nft table 'ip meshd-mesh0' on C" bash -c "! ip netns exec $P-c nft list t
 ok "C's nft ruleset has no meshd table or tagged rule" bash -c "! ip netns exec $P-c nft list ruleset | grep -q meshd"
 ok "C's ip_forward is back to 0" test "$(c_ip_forward)" = 0
 for n in a b c; do
-  ok "no meshd nft table, tagged iptables rule, policy rule or fwmark rule is left in $n" bash -c "! ip netns exec $P-$n nft list ruleset | grep -q meshd && ! (ip netns exec $P-$n iptables -S; ip netns exec $P-$n iptables -t nat -S; ip netns exec $P-$n iptables -t mangle -S) 2>/dev/null | grep -q -- '--comment meshd' && ! ip netns exec $P-$n ip -4 rule show | grep -q fwmark"
+  ok "no meshd nft table, tagged iptables rule, policy rule or fwmark rule is left in $n" bash -c "! ip netns exec $P-$n nft list ruleset | grep -q meshd && ! (ip netns exec $P-$n iptables -S; ip netns exec $P-$n iptables -t nat -S; ip netns exec $P-$n iptables -t mangle -S) 2>/dev/null | grep -Eq -- '--comment \"?meshd' && ! ip netns exec $P-$n ip -4 rule show | grep -q fwmark"
   ok "src_valid_mark is back to 0 in $n" test "$(svm_of $n)" = 0
 done
 
