@@ -76,6 +76,56 @@ fn approve_with_code_and_prints_signed_code() {
     );
 }
 
+/// `init` prints a join string with the mesh secret in it and says it is a
+/// secret; `lighthouse join-string` prints the same string again, and refuses
+/// a secret file that others can read; `join` refuses the old two-part form.
+#[test]
+fn the_join_string_carries_the_secret_and_can_be_printed_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp();
+    let out = meshd(
+        &[
+            "lighthouse",
+            "init",
+            "--network",
+            "10.77.0.0/24",
+            "--endpoint",
+            "h.example:4242",
+        ],
+        &d,
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let shown = text(&out);
+    let join = ca::join_string(&d).unwrap();
+    assert!(shown.contains(&join), "{shown}");
+    assert!(shown.contains("SECRET"), "{shown}");
+    let info = ca::parse_join_string(&join).unwrap();
+    assert_eq!(info.secret, ca::load_mesh_secret(&d).unwrap());
+    assert_eq!(info.ca_pub, ca::load_ca_pub(&d).unwrap());
+    assert_eq!(join.matches('/').count(), 4, "meshd://host:port/ca/secret");
+
+    let again = meshd(&["lighthouse", "join-string"], &d);
+    assert!(again.status.success(), "{}", text(&again));
+    assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), join);
+
+    // the old form, without the secret, is refused with a pointer
+    let old = join.rsplit_once('/').unwrap().0.to_owned();
+    let out = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(["join", &old, "--name", "x", "--dir"])
+        .arg(tmp())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out).contains("mesh secret"), "{}", text(&out));
+
+    // a secret file that group or others can read is refused
+    let path = d.join("mesh.secret");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = meshd(&["lighthouse", "join-string"], &d);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("chmod 600"), "{}", text(&out));
+}
+
 mod daemon_cli {
     use std::fs;
     use std::io::{BufRead, BufReader};
@@ -131,7 +181,7 @@ mod daemon_cli {
             .and_then(|r| r.split_whitespace().next())
             .unwrap_or_else(|| panic!("unexpected first line {line:?}"))
             .to_owned();
-        let join = ca::make_join_string(&addr, &ca_pub);
+        let join = ca::make_join_string(&addr, &ca_pub, &ca::load_mesh_secret(&lh_dir).unwrap());
 
         let joiner = Command::new(env!("CARGO_BIN_EXE_meshd"))
             .args([
@@ -186,6 +236,15 @@ mod daemon_cli {
         let files = config::load_node(&node_dir).unwrap();
         assert_eq!(files.cert.name, "studio");
         assert_eq!(files.config.lighthouse, addr);
+        assert_eq!(files.secret, ca::load_mesh_secret(&lh_dir).unwrap());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(config::secret_path(&node_dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // `up` needs root (it makes an interface and routes). Unprivileged it
         // says so, before touching anything; the privileged path is covered

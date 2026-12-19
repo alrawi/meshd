@@ -23,6 +23,7 @@ struct Env {
     tmp: TempDir,
     ca_dir: std::path::PathBuf,
     ca_pub: [u8; 32],
+    secret: [u8; 32],
     lh: lighthouse::LighthouseHandle,
 }
 
@@ -30,11 +31,13 @@ fn env() -> Env {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
     Env {
         tmp,
         ca_dir,
         ca_pub,
+        secret,
         lh,
     }
 }
@@ -44,6 +47,7 @@ impl Env {
         ca::make_join_string(
             &format!("127.0.0.1:{}", self.lh.local_addr().port()),
             ca_pub,
+            &self.secret,
         )
     }
 
@@ -129,6 +133,30 @@ fn join_then_approve_writes_key_cert_and_config() {
         format!("127.0.0.1:{}", e.lh.local_addr().port())
     );
     assert!(files.config.accept_routes && !files.config.relay_only);
+    // the mesh secret from the join string is stored beside the key, 0600,
+    // and not in config.toml
+    assert_eq!(files.secret, e.secret);
+    let secret_mode = fs::metadata(config::secret_path(&dir))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(secret_mode, 0o600);
+    let toml_text = fs::read_to_string(config::config_path(&dir)).unwrap();
+    assert!(!toml_text.contains("secret"), "{toml_text}");
+    for enc in [
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, e.secret),
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, e.secret),
+    ] {
+        assert!(
+            !toml_text.contains(&enc),
+            "the secret is not in config.toml"
+        );
+    }
+    // a secret file that others can read is refused like a key file
+    fs::set_permissions(config::secret_path(&dir), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(config::load_node(&dir).is_err());
+    fs::set_permissions(config::secret_path(&dir), fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
         config::public_from_private(&files.key).unwrap(),
         files.cert.pubkey
@@ -222,6 +250,7 @@ fn join_survives_a_lighthouse_that_is_not_up_yet() {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     // find a free port, leave it closed
     let port = UdpSocket::bind("127.0.0.1:0")
         .unwrap()
@@ -229,7 +258,7 @@ fn join_survives_a_lighthouse_that_is_not_up_yet() {
         .unwrap()
         .port();
     let mut o = JoinOpts::new(
-        &ca::make_join_string(&format!("127.0.0.1:{port}"), &ca_pub),
+        &ca::make_join_string(&format!("127.0.0.1:{port}"), &ca_pub, &secret),
         "late",
         tmp.join("node"),
     );
@@ -251,11 +280,12 @@ fn enrollment_is_rate_limited_per_source_and_never_floods_the_disk() {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     let mut t = fast_lh_timing();
     t.enroll_per_ip.burst = 5.0;
     t.enroll_per_ip.per_sec = 0.01;
     let lh = start_lighthouse(&ca_dir, 0, t);
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wire = Wire::bind(&secret);
     let req = Packet::EnrollRequest {
         pubkey: [9; 32],
         name: "flood".into(),
@@ -265,7 +295,7 @@ fn enrollment_is_rate_limited_per_source_and_never_floods_the_disk() {
     // (some datagrams may be lost in the kernel's receive buffer; that only
     // makes the flood smaller)
     for _ in 0..300 {
-        send_to(&sock, &req, lh.local_addr());
+        wire.send_to(&req, lh.local_addr());
     }
     wait_until("the flood to be rate limited", WAIT, || {
         lh.stats().enroll_limited >= 150
@@ -283,8 +313,11 @@ fn enrollment_is_rate_limited_per_source_and_never_floods_the_disk() {
     // in `limiter`.
     #[cfg(target_os = "linux")]
     {
-        let other = UdpSocket::bind("127.0.0.2:0").expect("Linux routes all of 127/8 to lo");
-        send_to(&other, &req, lh.local_addr());
+        let other = Wire::on(
+            UdpSocket::bind("127.0.0.2:0").expect("Linux routes all of 127/8 to lo"),
+            &secret,
+        );
+        other.send_to(&req, lh.local_addr());
         wait_until("second source accepted", WAIT, || {
             lh.stats().enroll_accepted == 6
         });
@@ -296,6 +329,7 @@ fn lighthouse_answers_enrollment_without_the_ca_key() {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     let (cert, _) = issue(&ca_dir, "known", &[], false);
     // The lighthouse daemon must not need ca.key at all (and `ca.lock`, which
     // `init` created, is the only other file enrollment takes).
@@ -303,10 +337,12 @@ fn lighthouse_answers_enrollment_without_the_ca_key() {
     fs::rename(ca_dir.join("ca.key"), tmp.join("ca.key.away")).unwrap();
     let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
 
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let wire = Wire::bind(&secret);
+    wire.sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let ask = |name: &str, key: [u8; 32]| -> Packet {
-        sock.send_to(
+        wire.send_to(
             &Packet::EnrollRequest {
                 pubkey: key,
                 name: name.into(),
@@ -314,12 +350,10 @@ fn lighthouse_answers_enrollment_without_the_ca_key() {
             .encode()
             .unwrap(),
             lh.local_addr(),
-        )
-        .unwrap();
-        let mut buf = [0u8; 2048];
-        let (n, from) = sock.recv_from(&mut buf).unwrap();
+        );
+        let (pkt, from) = wire.recv().unwrap();
         assert_eq!(from, lh.local_addr());
-        Packet::decode(&buf[..n]).unwrap()
+        Packet::decode(&pkt).unwrap()
     };
     assert_eq!(ask("fresh", [3; 32]), Packet::EnrollPending);
     assert_eq!(ask("fresh", [4; 32]), Packet::EnrollTaken);
@@ -344,6 +378,7 @@ fn lighthouse_enrolls_with_an_unopenable_ca_key_and_a_fresh_lock_file() {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     let key = ca_dir.join("ca.key");
     fs::remove_file(&key).unwrap();
     std::os::unix::fs::symlink("ca.key", &key).unwrap();
@@ -356,9 +391,11 @@ fn lighthouse_enrolls_with_an_unopenable_ca_key_and_a_fresh_lock_file() {
     fs::remove_file(ca_dir.join("ca.lock")).unwrap();
     let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
 
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    sock.send_to(
+    let wire = Wire::bind(&secret);
+    wire.sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    wire.send_to(
         &Packet::EnrollRequest {
             pubkey: [3; 32],
             name: "fresh".into(),
@@ -366,11 +403,9 @@ fn lighthouse_enrolls_with_an_unopenable_ca_key_and_a_fresh_lock_file() {
         .encode()
         .unwrap(),
         lh.local_addr(),
-    )
-    .unwrap();
-    let mut buf = [0u8; 2048];
-    let (n, _) = sock.recv_from(&mut buf).unwrap();
-    assert_eq!(Packet::decode(&buf[..n]).unwrap(), Packet::EnrollPending);
+    );
+    let (reply, _) = wire.recv().unwrap();
+    assert_eq!(Packet::decode(&reply).unwrap(), Packet::EnrollPending);
     assert!(ca_dir.join("pending/fresh.req").is_file());
     let lock = ca_dir.join("ca.lock");
     assert!(lock.is_file(), "the daemon creates the lock itself");
@@ -392,10 +427,12 @@ fn lighthouse_enrolls_with_an_unopenable_ca_key_and_a_fresh_lock_file() {
 fn name_taken_must_repeat_on_three_polls_in_a_row() {
     let tmp = TempDir::new();
     let ca_pub = [7u8; 32];
+    let secret = [8u8; 32];
     let fake = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = fake.local_addr().unwrap().port();
     fake.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let fake = Wire::on(fake, &secret);
     // one answer per request: a lone Taken, Taken split by Pending, then three
     // in a row
     let script = [
@@ -411,15 +448,14 @@ fn name_taken_must_repeat_on_three_polls_in_a_row() {
     let seen = Arc::new(AtomicUsize::new(0));
     let seen2 = seen.clone();
     thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        while let Ok((_, from)) = fake.recv_from(&mut buf) {
+        while let Some((_, from)) = fake.recv() {
             let n = seen2.fetch_add(1, Ordering::SeqCst);
             let reply = script.get(n).cloned().unwrap_or(Packet::EnrollTaken);
-            fake.send_to(&reply.encode().unwrap(), from).unwrap();
+            fake.send_to(&reply.encode().unwrap(), from);
         }
     });
     let mut o = JoinOpts::new(
-        &ca::make_join_string(&format!("127.0.0.1:{port}"), &ca_pub),
+        &ca::make_join_string(&format!("127.0.0.1:{port}"), &ca_pub, &secret),
         "spoofed",
         tmp.join("node"),
     );
@@ -430,4 +466,44 @@ fn name_taken_must_repeat_on_three_polls_in_a_row() {
     assert!(err.to_string().contains("taken"), "{err}");
     // it gave up exactly at the third Taken of the final run, not before
     assert_eq!(seen.load(Ordering::SeqCst), 8);
+}
+
+/// A join string with the wrong mesh secret gets no answer at all, and the
+/// lighthouse learns of it only as datagrams it could not authenticate: no
+/// request is queued, nothing is written to `pending/`.
+#[test]
+fn join_with_the_wrong_secret_gets_no_answer_and_leaves_no_request() {
+    let e = env();
+    let wrong = ca::make_join_string(
+        &format!("127.0.0.1:{}", e.lh.local_addr().port()),
+        &e.ca_pub,
+        &[0x55; 32],
+    );
+    let mut o = JoinOpts::new(&wrong, "stranger", e.tmp.join("node-stranger"));
+    o.poll_interval = Duration::from_millis(50);
+    o.timeout = Duration::from_millis(800);
+    let err = enroll::join(&o, |_| {}).expect_err("no answer without the secret");
+    assert!(err.to_string().contains("gave up"), "{err}");
+    wait_until("the lighthouse to count the datagrams", WAIT, || {
+        e.lh.stats().obfs_invalid >= 5
+    });
+    let s = e.lh.stats();
+    assert_eq!((s.enroll_accepted, s.enroll_limited), (0, 0), "{s:?}");
+    assert!(ca::list_pending(&e.ca_dir).unwrap().is_empty());
+    assert!(!config::cert_path(&o.dir).exists());
+    assert!(!config::secret_path(&o.dir).exists());
+}
+
+/// Debug output of the options never shows the join string, which holds the
+/// mesh secret.
+#[test]
+fn join_options_do_not_print_the_secret() {
+    let e = env();
+    let o = e.opts("x", "node-x", &e.ca_pub);
+    let shown = format!("{o:?}");
+    assert!(!shown.contains("meshd://"), "{shown}");
+    assert!(
+        !shown.contains(&o.join_string[o.join_string.len() - 20..]),
+        "{shown}"
+    );
 }

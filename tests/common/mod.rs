@@ -14,6 +14,7 @@ use meshd::config::Config;
 use meshd::device::{mem_pair, MemOs};
 use meshd::lighthouse::{self, LighthouseHandle, LighthouseOpts};
 use meshd::node::{ExitInfo, Hooks, Node, NodeHandle, NodeOpts, RouteEntry, Timing};
+use meshd::obfs::Obfs;
 use meshd::session::{generate_static_keypair, Initiator, Session, TrustAnchor};
 use meshd::wire::{Message, Packet};
 
@@ -99,10 +100,57 @@ pub fn fast_lh_timing() -> lighthouse::Timing {
     }
 }
 
-/// Create a CA in `dir` for 10.77.0.0/24; returns its public key.
+/// Create a CA in `dir` for 10.77.0.0/24; returns its public key. The mesh
+/// secret is made by `init` like any other (see [`secret_of`]).
 pub fn init_ca(dir: &Path) -> [u8; 32] {
     ca::init(dir, "10.77.0.0/24", "127.0.0.1:1").unwrap();
     ca::load_ca_pub(dir).unwrap()
+}
+
+/// The mesh secret of the lighthouse directory `ca_dir`.
+pub fn secret_of(ca_dir: &Path) -> [u8; 32] {
+    ca::load_mesh_secret(ca_dir).unwrap()
+}
+
+/// A socket that speaks the obfuscation layer: what a mesh member's raw
+/// client does. `send_to` wraps, `recv` unwraps (skipping what does not
+/// verify).
+pub struct Wire {
+    pub sock: UdpSocket,
+    pub obfs: Obfs,
+}
+
+impl Wire {
+    pub fn bind(secret: &[u8; 32]) -> Wire {
+        Wire::on(UdpSocket::bind("127.0.0.1:0").unwrap(), secret)
+    }
+
+    pub fn on(sock: UdpSocket, secret: &[u8; 32]) -> Wire {
+        Wire {
+            sock,
+            obfs: Obfs::new(secret),
+        }
+    }
+
+    /// The datagram for `pkt` (a fresh one every call).
+    pub fn seal(&self, pkt: &[u8]) -> Vec<u8> {
+        self.obfs.seal_packet(pkt, 0).unwrap()
+    }
+
+    pub fn send_to(&self, pkt: &[u8], to: impl std::net::ToSocketAddrs) {
+        send_to(&self.sock, &self.seal(pkt), to);
+    }
+
+    /// The next valid packet within the socket's read timeout.
+    pub fn recv(&self) -> Option<(Vec<u8>, SocketAddr)> {
+        let mut buf = [0u8; 4096];
+        loop {
+            let (n, from) = self.sock.recv_from(&mut buf).ok()?;
+            if let Some(o) = self.obfs.open(&buf[..n]) {
+                return Some((o.packet, from));
+            }
+        }
+    }
 }
 
 /// Enroll `name` straight through the CA library (no network).
@@ -149,6 +197,7 @@ pub struct Mesh {
     pub tmp: TempDir,
     pub ca_dir: PathBuf,
     pub ca_pub: [u8; 32],
+    pub secret: [u8; 32],
     pub lh_addr: SocketAddr,
     lh: Option<LighthouseHandle>,
     strict: bool,
@@ -175,6 +224,10 @@ pub struct NodeCfg {
     /// just before, or remembered from an earlier run).
     pub lighthouse_hint: Option<std::net::SocketAddrV4>,
     pub local_ips: Vec<Ipv4Addr>,
+    /// A mesh secret other than the mesh's (a node that cannot talk to it).
+    pub secret: Option<[u8; 32]>,
+    /// `pad_data` of the node's configuration.
+    pub pad_data: u32,
 }
 
 impl NodeCfg {
@@ -238,10 +291,12 @@ impl Mesh {
         let ca_pub = init_ca(&ca_dir);
         let lh = start_lighthouse_with(&ca_dir, 0, fast_lh_timing(), !strict);
         let lh_addr = lh.local_addr();
+        let secret = secret_of(&ca_dir);
         Mesh {
             tmp,
             ca_dir,
             ca_pub,
+            secret,
             lh_addr,
             lh: Some(lh),
             strict,
@@ -296,8 +351,10 @@ impl Mesh {
         config.exit_node = cfg.exit_node;
         config.forward = cfg.forward;
         config.runtime_dir = runtime.clone();
+        config.pad_data = cfg.pad_data;
         let (dev, os) = mem_pair(&format!("mem-{name}"));
-        let mut opts = NodeOpts::new(dir.clone(), config, cert.clone(), key, dev);
+        let secret = cfg.secret.unwrap_or(self.secret);
+        let mut opts = NodeOpts::new(dir.clone(), config, cert.clone(), key, secret, dev);
         opts.timing = cfg.timing.unwrap_or_else(fast_timing);
         opts.local_subnets = cfg.local_subnets;
         opts.local_ips = cfg.local_ips;
@@ -398,6 +455,10 @@ impl Hooks for RecordingHooks {
 /// then speaks raw messages.
 pub struct Raw {
     pub sock: UdpSocket,
+    pub obfs: Obfs,
+    /// Every datagram this client sent or received, exactly as on the wire,
+    /// for tests that look at the bytes.
+    pub capture: std::cell::RefCell<Vec<Vec<u8>>>,
     pub peer: SocketAddr,
     pub sess: Session,
     pub local_idx: u32,
@@ -409,6 +470,7 @@ impl Raw {
     /// or its certificate does not verify.
     pub fn connect(
         peer: SocketAddr,
+        secret: &[u8; 32],
         cert: &Cert,
         key: &[u8; 32],
         ca_pub: &[u8; 32],
@@ -416,26 +478,29 @@ impl Raw {
     ) -> Option<Raw> {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let obfs = Obfs::new(secret);
         let mut init = Initiator::new(key, cert.encode().unwrap()).unwrap();
         let idx = rand::random::<u32>() | 1;
         let m1 = init.write_msg1().unwrap();
-        sock.send_to(
-            &Packet::Hs1 {
-                init_idx: idx,
-                msg: m1,
-            }
-            .encode()
-            .unwrap(),
-            peer,
-        )
+        let hs1 = Packet::Hs1 {
+            init_idx: idx,
+            msg: m1,
+        }
+        .encode()
         .unwrap();
-        let mut buf = [0u8; 2048];
+        let mut capture = Vec::new();
+        let d1 = obfs.seal_packet(&hs1, 0).unwrap();
+        sock.send_to(&d1, peer).unwrap();
+        capture.push(d1);
+        let mut buf = [0u8; 4096];
         let (n, _) = sock.recv_from(&mut buf).ok()?;
+        capture.push(buf[..n].to_vec());
+        let plain = obfs.open(&buf[..n])?.packet;
         let Ok(Packet::Hs2 {
             resp_idx,
             init_idx,
             msg,
-        }) = Packet::decode(&buf[..n])
+        }) = Packet::decode(&plain)
         else {
             return None;
         };
@@ -452,10 +517,14 @@ impl Raw {
             })
             .ok()?;
         let (m3, sess, _) = acc.write_msg3().unwrap();
-        sock.send_to(&Packet::Hs3 { resp_idx, msg: m3 }.encode().unwrap(), peer)
-            .unwrap();
+        let hs3 = Packet::Hs3 { resp_idx, msg: m3 }.encode().unwrap();
+        let d3 = obfs.seal_packet(&hs3, 0).unwrap();
+        sock.send_to(&d3, peer).unwrap();
+        capture.push(d3);
         Some(Raw {
             sock,
+            obfs,
+            capture: std::cell::RefCell::new(capture),
             peer,
             sess,
             local_idx: idx,
@@ -472,7 +541,14 @@ impl Raw {
         }
         .encode()
         .unwrap();
-        self.sock.send_to(&wire, self.peer).unwrap();
+        self.send_packet(&wire);
+    }
+
+    /// Send an already encoded packet, wrapped in the obfuscation layer.
+    pub fn send_packet(&self, pkt: &[u8]) {
+        let d = self.obfs.seal_packet(pkt, 0).unwrap();
+        send_to(&self.sock, &d, self.peer);
+        self.capture.borrow_mut().push(d);
     }
 
     /// Next message for us within `timeout`.
@@ -487,11 +563,15 @@ impl Raw {
             let Ok((n, _)) = self.sock.recv_from(&mut buf) else {
                 return None;
             };
+            self.capture.borrow_mut().push(buf[..n].to_vec());
+            let Some(opened) = self.obfs.open(&buf[..n]) else {
+                continue;
+            };
             if let Ok(Packet::Data {
                 receiver_idx,
                 counter,
                 ciphertext,
-            }) = Packet::decode(&buf[..n])
+            }) = Packet::decode(&opened.packet)
             {
                 if receiver_idx == self.local_idx {
                     if let Ok(plain) = self.sess.open(counter, &ciphertext) {
