@@ -637,3 +637,105 @@ pub fn try_deliver(from: &MemOs, to: &MemOs, pkt: &[u8], t: Duration) -> bool {
     }
     false
 }
+
+/// A byte-only UDP tap: a forwarding proxy in front of `target` that records
+/// every datagram in both directions and never holds the mesh secret. Each
+/// client address gets a back socket of its own, so the target sees one
+/// source per client.
+pub struct Tap {
+    pub addr: SocketAddr,
+    log: Arc<Mutex<TapLog>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct TapLog {
+    /// Client to target, in order.
+    up: Vec<Vec<u8>>,
+    /// Target to client, in order (including those dropped).
+    down: Vec<Vec<u8>>,
+    /// Datagrams from the target still to be swallowed.
+    drop_down: usize,
+}
+
+impl Tap {
+    pub fn start(target: SocketAddr) -> Tap {
+        let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+        front.set_nonblocking(true).unwrap();
+        let addr = front.local_addr().unwrap();
+        let log = Arc::new(Mutex::new(TapLog::default()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log2, stop2) = (log.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut backs: Vec<(SocketAddr, UdpSocket)> = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut idle = true;
+                while let Ok((n, client)) = front.recv_from(&mut buf) {
+                    idle = false;
+                    let i = match backs.iter().position(|(c, _)| *c == client) {
+                        Some(i) => i,
+                        None => {
+                            let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+                            b.set_nonblocking(true).unwrap();
+                            backs.push((client, b));
+                            backs.len() - 1
+                        }
+                    };
+                    log2.lock().unwrap().up.push(buf[..n].to_vec());
+                    let _ = backs[i].1.send_to(&buf[..n], target);
+                }
+                for (client, back) in &backs {
+                    while let Ok((n, from)) = back.recv_from(&mut buf) {
+                        idle = false;
+                        if from != target {
+                            continue;
+                        }
+                        let mut l = log2.lock().unwrap();
+                        l.down.push(buf[..n].to_vec());
+                        if l.drop_down > 0 {
+                            l.drop_down -= 1;
+                            continue;
+                        }
+                        drop(l);
+                        let _ = front.send_to(&buf[..n], client);
+                    }
+                }
+                if idle {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        Tap {
+            addr,
+            log,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Swallow the next `n` datagrams that come back from the target.
+    pub fn drop_down(&self, n: usize) {
+        self.log.lock().unwrap().drop_down = n;
+    }
+
+    /// Everything the clients sent so far.
+    pub fn up(&self) -> Vec<Vec<u8>> {
+        self.log.lock().unwrap().up.clone()
+    }
+
+    /// Everything the target sent back so far.
+    pub fn down(&self) -> Vec<Vec<u8>> {
+        self.log.lock().unwrap().down.clone()
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}

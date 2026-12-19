@@ -197,8 +197,14 @@ pub struct Stats {
     /// (or for being malformed): port scans, garbage, other meshes, noise.
     pub obfs_invalid: u64,
     /// Authentic HS1 / enrollment requests dropped for a `ts` outside the
-    /// window (replays, or a clock that is off).
+    /// window (old recordings, or a clock that is off).
     pub obfs_stale: u64,
+    /// Authentic HS1 / enrollment requests inside the window whose nonce was
+    /// accepted before: replays, dropped without a reply.
+    pub obfs_replayed: u64,
+    /// Authentic, fresh HS1 / enrollment requests refused because the replay
+    /// cache was full.
+    pub obfs_replay_full: u64,
     /// Half-open handshakes held now.
     pub half_open: usize,
     /// Source addresses tracked by the rate limiters now.
@@ -241,6 +247,8 @@ impl LighthouseHandle {
             nodes_online: c.nodes_online.load(Ordering::Relaxed),
             obfs_invalid: self.drops.invalid(),
             obfs_stale: self.drops.stale(),
+            obfs_replayed: self.drops.replayed(),
+            obfs_replay_full: self.drops.replay_full(),
             half_open: c.half_open.load(Ordering::Relaxed),
             limiter_entries: c.limiter_entries.load(Ordering::Relaxed),
         }

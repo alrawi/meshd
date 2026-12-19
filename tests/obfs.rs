@@ -105,7 +105,11 @@ fn attack(believed_secret: Option<[u8; 32]>, right_secret: &[u8; 32]) -> Attack 
     for p in &plain {
         match believed_secret {
             None => datagrams.push(p.clone()),
-            Some(s) => datagrams.push(Obfs::new(&s).seal_packet(p, 0).unwrap()),
+            Some(s) => datagrams.push(
+                Obfs::new(&s)
+                    .seal(PacketKind::of(p), p, PadPolicy::Auto { pad_data: 0 })
+                    .unwrap(),
+            ),
         }
         invalid += 1;
     }
@@ -312,39 +316,51 @@ fn a_node_with_the_wrong_secret_never_connects() {
     });
 }
 
+/// A datagram that is valid, inside the window and has never been seen is
+/// answered once (this is the first the lighthouse sees of it); every copy
+/// after that, from other sockets, is dropped in silence and creates nothing.
 #[test]
-fn a_fresh_captured_hs1_replayed_from_many_sources_creates_bounded_state() {
+fn a_fresh_hs1_is_answered_once_and_its_copies_from_many_sockets_are_not() {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
     let secret = secret_of(&ca_dir);
     let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
-    // the eavesdropper's recording: valid, and inside the window
-    let captured = Obfs::new(&secret).seal_packet(&hs1_packet(77), 0).unwrap();
+    let hs1 = hs1_packet(77);
+    let datagram = Obfs::new(&secret)
+        .seal(PacketKind::Handshake, &hs1, PadPolicy::Auto { pad_data: 0 })
+        .unwrap();
+    let socks: Vec<UdpSocket> = (0..400).map(|_| client_socket()).collect();
     let mut answers = 0;
-    for _ in 0..400 {
-        let s = client_socket();
+    for s in &socks {
         s.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
-        s.send_to(&captured, lh.local_addr()).unwrap();
+        s.send_to(&datagram, lh.local_addr()).unwrap();
         let mut buf = [0u8; 2048];
         if s.recv_from(&mut buf).is_ok() {
             answers += 1;
         }
     }
+    // an answer to a copy may arrive late: look again at every socket
     settle();
+    for s in &socks {
+        s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let mut buf = [0u8; 2048];
+        if s.recv_from(&mut buf).is_ok() {
+            answers += 1;
+        }
+    }
+    assert_eq!(answers, 1, "only the first copy is answered");
     let st = lh.stats();
-    assert!(
-        st.half_open <= meshd::hs::HALF_OPEN_CAP,
-        "half-open table is capped, got {}",
-        st.half_open
+    assert_eq!(st.obfs_replayed, 399);
+    assert_eq!(
+        st.half_open, 1,
+        "one half-open handshake, from the first copy"
     );
-    assert!(
-        st.limiter_entries <= 1,
+    assert_eq!(
+        st.limiter_entries, 1,
         "one source IP, one limiter entry, got {}",
         st.limiter_entries
     );
-    // the per-IP limit keeps the number of DH-costing answers bounded
-    assert!(answers <= 400);
     assert_eq!(st.obfs_invalid, 0);
 }
 

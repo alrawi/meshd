@@ -1,8 +1,11 @@
 //! The obfuscation layer: the outermost wrapping of every UDP datagram.
 //!
 //! Without the mesh secret a datagram is indistinguishable from random bytes,
-//! and nothing a sender without the secret transmits is ever answered. See
-//! DESIGN.md, "Obfuscation", for the threat model; the layout is
+//! and a sender who cannot produce a fresh, never-seen, validly tagged
+//! datagram is never answered. (A recording of a real HS1 or enrollment
+//! request is valid until its `ts` leaves the window; the [`ReplayCache`]
+//! refuses to accept the same datagram twice in that time.) See DESIGN.md,
+//! "Obfuscation", for the threat model; the layout is
 //!
 //! ```text
 //! datagram = nonce [24, random] | masked | tag [8]
@@ -18,7 +21,10 @@
 //! allocates nothing until the tag has verified, and then no more than the
 //! datagram's own length.
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use blake2::digest::Mac;
 use blake2::Blake2sMac256;
@@ -50,6 +56,17 @@ pub const HANDSHAKE_PAD_MAX: u8 = 255;
 pub const TS_WINDOW_SECS: u32 = 120;
 /// The largest `pad_data` accepted by the configuration.
 pub const MAX_PAD_DATA: u32 = MAX_DATAGRAM as u32;
+/// How long the nonce of an accepted HS1 or enrollment request is
+/// remembered. Longer than the window on both sides of the receiver's clock:
+/// a `ts` is accepted from `TS_WINDOW_SECS` before it until `TS_WINDOW_SECS`
+/// after it, so 240 s apart at the most, plus up to a second more because
+/// the window is inclusive and judged in whole seconds (241 s); the rest is
+/// margin. A datagram can therefore never be accepted twice.
+pub const REPLAY_TTL: Duration = Duration::from_secs(2 * TS_WINDOW_SECS as u64 + 5);
+/// Nonces remembered at most. When the cache is full, new HS1s and
+/// enrollment requests are dropped (and counted); live entries are never
+/// evicted.
+pub const REPLAY_CAPACITY: usize = 65_536;
 
 const DOMAIN_MASK: &[u8] = b"meshd-obfs-v2 k_mask";
 const DOMAIN_TAG: &[u8] = b"meshd-obfs-v2 k_tag";
@@ -124,8 +141,15 @@ pub enum Reject {
     /// made by a holder of the secret (or damaged on the way).
     Invalid,
     /// Authentic, but an HS1 or enrollment request whose `ts` is outside the
-    /// window: a replay, or a clock that is off.
-    Stale,
+    /// window: an old recording, or a clock that is off. `skew_secs` is the
+    /// sender's clock minus ours (positive: the sender is ahead).
+    Stale { skew_secs: i64 },
+    /// Authentic and inside the window, but the same datagram (the same
+    /// nonce) was accepted before: a replay.
+    Replayed,
+    /// Authentic and fresh, but the replay cache is full, so it is refused
+    /// rather than risk accepting a replay later.
+    ReplayFull,
 }
 
 /// Is `ts` within [`TS_WINDOW_SECS`] of `now` (Unix seconds)? Wraps like the
@@ -135,19 +159,16 @@ pub fn ts_in_window(ts: u32, now: u64) -> bool {
     diff.unsigned_abs() <= TS_WINDOW_SECS
 }
 
+/// The sender's clock minus ours, in seconds, from a `ts` and our Unix time.
+pub fn skew_secs(ts: u32, now: u64) -> i64 {
+    i64::from(ts.wrapping_sub(now as u32) as i32)
+}
+
 /// Packets whose `ts` must be fresh: the two kinds that make the receiver
 /// answer a stranger-shaped request (the rest are protected by the Noise
 /// replay windows).
 pub fn is_ts_checked(packet: &[u8]) -> bool {
     matches!(packet.first(), Some(&PKT_HS1 | &PKT_ENROLL_REQUEST))
-}
-
-impl Opened {
-    /// The replay rule: HS1 and enrollment requests must carry a `ts` within
-    /// the window; everything else is accepted whatever its `ts`.
-    pub fn ts_acceptable(&self, now: u64) -> bool {
-        !is_ts_checked(&self.packet) || ts_in_window(self.ts, now)
-    }
 }
 
 /// Counters for datagrams dropped by the layer. Shared between the socket
@@ -156,13 +177,17 @@ impl Opened {
 pub struct Drops {
     invalid: AtomicU64,
     stale: AtomicU64,
+    replayed: AtomicU64,
+    replay_full: AtomicU64,
 }
 
 impl Drops {
     pub fn count(&self, r: Reject) {
         let c = match r {
             Reject::Invalid => &self.invalid,
-            Reject::Stale => &self.stale,
+            Reject::Stale { .. } => &self.stale,
+            Reject::Replayed => &self.replayed,
+            Reject::ReplayFull => &self.replay_full,
         };
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -176,6 +201,84 @@ impl Drops {
     pub fn stale(&self) -> u64 {
         self.stale.load(Ordering::Relaxed)
     }
+
+    /// Authentic HS1 / enrollment requests whose nonce was seen before.
+    pub fn replayed(&self) -> u64 {
+        self.replayed.load(Ordering::Relaxed)
+    }
+
+    /// Authentic, fresh HS1 / enrollment requests refused because the replay
+    /// cache was full.
+    pub fn replay_full(&self) -> u64 {
+        self.replay_full.load(Ordering::Relaxed)
+    }
+}
+
+/// What the replay cache says about a nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    /// Not seen: now remembered.
+    Fresh,
+    /// Seen within the TTL.
+    Seen,
+    /// Not seen, but there is no room to remember it.
+    Full,
+}
+
+/// The nonces of accepted datagrams that must not be accepted again, for a
+/// fixed time and in a fixed amount of memory. Entries expire by age and are
+/// never evicted early: when the cache is full, new nonces are refused.
+#[derive(Debug)]
+pub struct ReplayCache {
+    capacity: usize,
+    ttl: Duration,
+    seen: HashSet<[u8; NONCE_LEN]>,
+    /// Insertion order, which is also expiry order (time only moves forward).
+    order: VecDeque<(Instant, [u8; NONCE_LEN])>,
+}
+
+impl ReplayCache {
+    pub fn new(capacity: usize, ttl: Duration) -> ReplayCache {
+        ReplayCache {
+            capacity,
+            ttl,
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Look `nonce` up at `now` and remember it if it is new and there is
+    /// room.
+    pub fn check(&mut self, nonce: &[u8; NONCE_LEN], now: Instant) -> Replay {
+        self.expire(now);
+        if self.seen.contains(nonce) {
+            return Replay::Seen;
+        }
+        if self.seen.len() >= self.capacity {
+            return Replay::Full;
+        }
+        self.seen.insert(*nonce);
+        self.order.push_back((now, *nonce));
+        Replay::Fresh
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some((at, nonce)) = self.order.front() {
+            if now.saturating_duration_since(*at) < self.ttl {
+                break;
+            }
+            self.seen.remove(nonce);
+            self.order.pop_front();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
 }
 
 /// The two keys derived from the mesh secret.
@@ -184,6 +287,9 @@ pub struct Obfs {
     k_mask: [u8; 32],
     /// The tag MAC keyed with `k_tag`, cloned for every datagram.
     tag_mac: Blake2sMac256,
+    /// Nonces of accepted HS1s and enrollment requests. Shared by every
+    /// clone, so one cache serves one socket however many threads read it.
+    replay: Arc<Mutex<ReplayCache>>,
 }
 
 impl std::fmt::Debug for Obfs {
@@ -200,12 +306,18 @@ fn derive(secret: &[u8; 32], domain: &[u8]) -> [u8; 32] {
 
 impl Obfs {
     pub fn new(secret: &[u8; 32]) -> Obfs {
+        Obfs::with_replay_cache(secret, REPLAY_CAPACITY, REPLAY_TTL)
+    }
+
+    /// [`Obfs::new`] with another replay cache size and lifetime (tests).
+    pub fn with_replay_cache(secret: &[u8; 32], capacity: usize, ttl: Duration) -> Obfs {
         let k_tag = derive(secret, DOMAIN_TAG);
         Obfs {
             k_mask: derive(secret, DOMAIN_MASK),
             tag_mac: <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(
                 k_tag,
             )),
+            replay: Arc::new(Mutex::new(ReplayCache::new(capacity, ttl))),
         }
     }
 
@@ -302,13 +414,41 @@ impl Obfs {
         })
     }
 
-    /// [`Obfs::open`] plus the replay rule at `now` (Unix seconds).
+    /// [`Obfs::open`] plus the replay rules at `now` (Unix seconds): after
+    /// the tag, an HS1 or enrollment request must have a `ts` in the window
+    /// and a nonce this socket has not accepted in the last [`REPLAY_TTL`].
+    /// Only those two kinds are checked (everything else is protected by the
+    /// Noise replay windows), and only a datagram that passed both is
+    /// remembered.
     pub fn open_at(&self, datagram: &[u8], now: u64) -> Result<Opened, Reject> {
+        self.open_at_mono(datagram, now, Instant::now())
+    }
+
+    /// [`Obfs::open_at`] with the monotonic clock of the replay cache given
+    /// (tests).
+    pub fn open_at_mono(&self, datagram: &[u8], now: u64, mono: Instant) -> Result<Opened, Reject> {
         let o = self.open(datagram).ok_or(Reject::Invalid)?;
-        if o.ts_acceptable(now) {
-            Ok(o)
-        } else {
-            Err(Reject::Stale)
+        if !is_ts_checked(&o.packet) {
+            return Ok(o);
+        }
+        if !ts_in_window(o.ts, now) {
+            return Err(Reject::Stale {
+                skew_secs: skew_secs(o.ts, now),
+            });
+        }
+        // `open` verified the length, so the nonce is there
+        let nonce: [u8; NONCE_LEN] = datagram[..NONCE_LEN]
+            .try_into()
+            .map_err(|_| Reject::Invalid)?;
+        let verdict = self
+            .replay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check(&nonce, mono);
+        match verdict {
+            Replay::Fresh => Ok(o),
+            Replay::Seen => Err(Reject::Replayed),
+            Replay::Full => Err(Reject::ReplayFull),
         }
     }
 }
@@ -511,10 +651,15 @@ mod tests {
             assert!(at(p, 0).is_ok());
             assert!(at(p, 120).is_ok());
             assert!(at(p, -120).is_ok());
-            assert_eq!(at(p, 121), Err(Reject::Stale));
-            assert_eq!(at(p, -121), Err(Reject::Stale));
-            assert_eq!(at(p, -86_400), Err(Reject::Stale));
-            assert_eq!(at(p, 3_000_000), Err(Reject::Stale));
+            assert_eq!(at(p, 121), Err(Reject::Stale { skew_secs: 121 }));
+            assert_eq!(at(p, -121), Err(Reject::Stale { skew_secs: -121 }));
+            assert_eq!(at(p, -86_400), Err(Reject::Stale { skew_secs: -86_400 }));
+            assert_eq!(
+                at(p, 3_000_000),
+                Err(Reject::Stale {
+                    skew_secs: 3_000_000
+                })
+            );
         }
         // every other type ignores ts
         for (i, p) in pkts.iter().enumerate() {
@@ -695,7 +840,195 @@ mod tests {
         let d = Drops::default();
         d.count(Reject::Invalid);
         d.count(Reject::Invalid);
-        d.count(Reject::Stale);
-        assert_eq!((d.invalid(), d.stale()), (2, 1));
+        d.count(Reject::Stale { skew_secs: 500 });
+        d.count(Reject::Replayed);
+        d.count(Reject::Replayed);
+        d.count(Reject::Replayed);
+        d.count(Reject::ReplayFull);
+        assert_eq!(
+            (d.invalid(), d.stale(), d.replayed(), d.replay_full()),
+            (2, 1, 3, 1)
+        );
+    }
+
+    // ----- replay cache -----
+
+    fn nonce(n: u32) -> [u8; NONCE_LEN] {
+        let mut b = [0u8; NONCE_LEN];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn the_replay_cache_remembers_for_the_ttl_and_then_forgets() {
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(240);
+        let mut c = ReplayCache::new(100, ttl);
+        assert_eq!(c.check(&nonce(1), t0), Replay::Fresh);
+        assert_eq!(
+            c.check(&nonce(2), t0 + Duration::from_secs(100)),
+            Replay::Fresh
+        );
+        assert_eq!(
+            c.check(&nonce(1), t0 + Duration::from_secs(1)),
+            Replay::Seen
+        );
+        assert_eq!(
+            c.check(&nonce(1), t0 + ttl - Duration::from_millis(1)),
+            Replay::Seen
+        );
+        // one tick later the first is forgotten (and can be remembered
+        // afresh); the younger one is still held
+        assert_eq!(c.check(&nonce(1), t0 + ttl), Replay::Fresh);
+        assert_eq!(c.check(&nonce(2), t0 + ttl), Replay::Seen);
+        assert_eq!(c.len(), 2);
+        // everything goes in the end, and the memory with it
+        let end = t0 + Duration::from_secs(100) + ttl + ttl;
+        assert_eq!(c.check(&nonce(3), end), Replay::Fresh);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.order.len(), 1, "the expiry queue shrinks with the set");
+    }
+
+    #[test]
+    fn a_full_replay_cache_refuses_new_nonces_and_keeps_the_old_ones() {
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(240);
+        let mut c = ReplayCache::new(4, ttl);
+        for i in 0..4 {
+            assert_eq!(
+                c.check(&nonce(i), t0 + Duration::from_secs(u64::from(i))),
+                Replay::Fresh
+            );
+        }
+        let now = t0 + Duration::from_secs(10);
+        // full: new nonces are refused, however many arrive, and the size
+        // does not move
+        for i in 100..1000 {
+            assert_eq!(c.check(&nonce(i), now), Replay::Full);
+        }
+        assert_eq!(c.len(), 4);
+        // nothing live was evicted: every old one is still a replay
+        for i in 0..4 {
+            assert_eq!(c.check(&nonce(i), now), Replay::Seen, "{i}");
+        }
+        // a refused nonce was not remembered: it is fresh once there is room
+        let later = t0 + ttl + Duration::from_secs(1);
+        // nonces 0 and 1 (t0, t0+1) have expired by now, 2 and 3 have not
+        assert_eq!(c.check(&nonce(100), later), Replay::Fresh);
+        assert_eq!(c.check(&nonce(101), later), Replay::Fresh);
+        assert_eq!(c.check(&nonce(102), later), Replay::Full);
+        assert_eq!(c.check(&nonce(2), later), Replay::Seen);
+        assert_eq!(c.len(), 4);
+    }
+
+    fn hs1_and_data() -> (Vec<u8>, Vec<u8>) {
+        let p = every_packet();
+        (p[0].clone(), p[3].clone())
+    }
+
+    #[test]
+    fn open_at_accepts_a_datagram_once() {
+        let o = obfs();
+        let now = crate::cert::now_unix();
+        let t0 = Instant::now();
+        let (hs1, data) = hs1_and_data();
+        let enroll = every_packet()[4].clone();
+        for pkt in [&hs1, &enroll] {
+            let d = o.seal(PacketKind::of(pkt), pkt, PadPolicy::None).unwrap();
+            assert!(o.open_at_mono(&d, now, t0).is_ok());
+            // the same bytes again: from anywhere, a moment or a minute later
+            assert_eq!(o.open_at_mono(&d, now, t0), Err(Reject::Replayed));
+            assert_eq!(
+                o.open_at_mono(&d, now + 60, t0 + Duration::from_secs(60)),
+                Err(Reject::Replayed)
+            );
+            // a freshly sealed copy of the same packet is a new datagram
+            let again = o.seal(PacketKind::of(pkt), pkt, PadPolicy::None).unwrap();
+            assert_ne!(d, again);
+            assert!(o.open_at_mono(&again, now, t0).is_ok());
+        }
+        // other types are not checked: the Noise layer has its own windows
+        let d = o.seal(PacketKind::Data, &data, PadPolicy::None).unwrap();
+        for _ in 0..3 {
+            assert!(o.open_at_mono(&d, now, t0).is_ok());
+        }
+        // an unauthentic copy is Invalid, not Replayed
+        let mut bad = o.seal(PacketKind::of(&hs1), &hs1, PadPolicy::None).unwrap();
+        assert!(o.open_at_mono(&bad, now, t0).is_ok());
+        bad[40] ^= 1;
+        assert_eq!(o.open_at_mono(&bad, now, t0), Err(Reject::Invalid));
+    }
+
+    #[test]
+    fn a_stale_datagram_is_not_remembered_and_a_remembered_one_cannot_outlive_its_window() {
+        let o = obfs();
+        let now = crate::cert::now_unix();
+        let t0 = Instant::now();
+        let (hs1, _) = hs1_and_data();
+        // stale ones never enter the cache
+        let old = o
+            .seal_at(
+                PacketKind::Handshake,
+                &hs1,
+                PadPolicy::None,
+                (now - 3600) as u32,
+            )
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                o.open_at_mono(&old, now, t0),
+                Err(Reject::Stale { skew_secs: -3600 })
+            );
+        }
+        assert!(o.replay.lock().unwrap().is_empty());
+        // The worst case: a datagram whose `ts` is as far ahead as accepted,
+        // taken at the first moment it is. Whatever the clock does after, it
+        // is never accepted again: a replay while inside the window, stale
+        // once outside, and by then the cache has not yet forgotten it.
+        let ts = now as u32 + 1000;
+        let d = o
+            .seal_at(PacketKind::Handshake, &hs1, PadPolicy::None, ts)
+            .unwrap();
+        let first = u64::from(ts) - u64::from(TS_WINDOW_SECS);
+        assert!(o.open_at_mono(&d, first, t0).is_ok());
+        for dt in 1..=(2 * u64::from(TS_WINDOW_SECS) + 100) {
+            let r = o.open_at_mono(&d, first + dt, t0 + Duration::from_secs(dt));
+            assert!(r.is_err(), "accepted again {dt} s later");
+            if dt <= 2 * u64::from(TS_WINDOW_SECS) {
+                assert_eq!(r, Err(Reject::Replayed), "{dt}");
+            }
+        }
+        // the entry outlasts the window: at the last second the datagram
+        // could be accepted, it is still remembered
+        assert!(
+            REPLAY_TTL
+                > Duration::from_secs(2 * u64::from(TS_WINDOW_SECS)) - Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn open_at_refuses_new_datagrams_when_the_cache_is_full() {
+        let o = Obfs::with_replay_cache(&[7u8; 32], 3, REPLAY_TTL);
+        let now = crate::cert::now_unix();
+        let t0 = Instant::now();
+        let (hs1, data) = hs1_and_data();
+        let fresh = || {
+            o.seal(PacketKind::Handshake, &hs1, PadPolicy::None)
+                .unwrap()
+        };
+        let held: Vec<Vec<u8>> = (0..3).map(|_| fresh()).collect();
+        for d in &held {
+            assert!(o.open_at_mono(d, now, t0).is_ok());
+        }
+        assert_eq!(o.open_at_mono(&fresh(), now, t0), Err(Reject::ReplayFull));
+        for d in &held {
+            assert_eq!(o.open_at_mono(d, now, t0), Err(Reject::Replayed));
+        }
+        // DATA does not need the cache
+        let d = o.seal(PacketKind::Data, &data, PadPolicy::None).unwrap();
+        assert!(o.open_at_mono(&d, now, t0).is_ok());
+        // a clone shares the cache (one cache per socket)
+        let clone = o.clone();
+        assert_eq!(clone.open_at_mono(&held[0], now, t0), Err(Reject::Replayed));
     }
 }

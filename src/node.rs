@@ -397,10 +397,17 @@ pub struct Counters {
     /// sender's share of it) was full.
     pub handshakes_limited: u64,
     /// Datagrams the obfuscation layer dropped for lack of a valid tag
-    /// (scans, garbage, another mesh's traffic), and authentic HS1s that were
-    /// outside the `ts` window. Counted, never logged, never answered.
+    /// (scans, garbage, another mesh's traffic): counted, never logged,
+    /// never answered.
     pub drop_obfs: u64,
+    /// Authentic HS1s outside the `ts` window (a peer whose clock is off, or
+    /// an old recording): counted, and logged (rate-limited) with the
+    /// peer's clock error.
     pub drop_obfs_stale: u64,
+    /// Authentic HS1s whose nonce was accepted before (replays), and fresh
+    /// ones refused because the replay cache was full.
+    pub drop_obfs_replayed: u64,
+    pub drop_obfs_replay_full: u64,
     /// Gauges: half-open handshakes held, and source addresses tracked by
     /// the HS1 rate limiters, at the time of the snapshot.
     pub half_open: u64,
@@ -500,8 +507,9 @@ impl Status {
         );
         let _ = writeln!(
             s,
-            "obfuscation: {} datagrams without a valid tag dropped, {} stale",
-            c.drop_obfs, c.drop_obfs_stale
+            "obfuscation: {} datagrams without a valid tag dropped, {} stale, {} replayed, \
+             {} refused (replay cache full)",
+            c.drop_obfs, c.drop_obfs_stale, c.drop_obfs_replayed, c.drop_obfs_replay_full
         );
         s
     }
@@ -2364,6 +2372,8 @@ impl Engine {
                 let mut c = self.ctr.clone();
                 c.drop_obfs = self.drops.invalid();
                 c.drop_obfs_stale = self.drops.stale();
+                c.drop_obfs_replayed = self.drops.replayed();
+                c.drop_obfs_replay_full = self.drops.replay_full();
                 c.half_open = (self.half_direct.len() + self.half_relayed.len()) as u64;
                 c.limiter_entries = (self.hs1_ip.len() + self.hs1_relayed.len()) as u64;
                 c
