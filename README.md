@@ -11,7 +11,9 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design and
 
 ## Status
 
-Early development, but usable: `meshd up` creates the interface and runs the
+Early development, but usable (all traffic is wrapped in an obfuscation layer
+keyed by a mesh secret, so it looks like random bytes and nothing answers a
+stranger; UDP only for now, a TCP/443 fallback is future work): `meshd up` creates the interface and runs the
 mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
 
 - certificates and revocation lists (`cert`), the file-backed CA and
@@ -84,8 +86,14 @@ meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
 meshd lighthouse run --listen 0.0.0.0:51820      # runs until stopped
 ```
 
-`init` prints a join string, `meshd://vps.example.com:51820/<CA key>`. The
-daemon never reads `ca.key`; only `approve` and `revoke` do.
+`init` prints a join string,
+`meshd://vps.example.com:51820/<CA key>/<mesh secret>` (again with `meshd
+lighthouse join-string`). **It is a secret**: the mesh secret makes every
+datagram look like random bytes and makes meshd ignore anyone without it, so a
+port scan of the lighthouse gets no answer; whoever holds the string can
+recognise the traffic and ask to join (approval with `--code` is still the
+gate). The daemon never reads `ca.key`; only `approve` and `revoke` do.
+Clocks must agree to within two minutes (the handshake carries a timestamp).
 
 On each machine (as root, or give `--dir` a directory you own):
 
@@ -95,7 +103,8 @@ meshd join 'meshd://vps.example.com:51820/...' --name studio
 # Waiting for approval. On the lighthouse ...
 ```
 
-`join` creates `node.key` first (mode 0600; an existing key is reused, so
+`join` stores the mesh secret in `mesh.secret` (mode 0600, not in
+`config.toml`) and creates `node.key` (mode 0600; an existing key is reused, so
 joining again to renew keeps it), then repeats its request every 3 s for up to
 an hour and prints the verification code. On the VPS compare it with
 `meshd pending`, then approve:
@@ -138,4 +147,6 @@ Node settings live in `config.toml` (see DESIGN.md, "Commands and files"):
 `relay_only`, `accept_routes`, `exit_node`, `exit_strict`, `forward`,
 `listen_port`, `runtime_dir`, `interface` (Linux; default `mesh0`),
 `route_table`, `fwmark` and `rule_priority` (Linux policy routing; 51900,
-51900 and 31900) and `refresh_secs` (how often routes and rules are re-checked; 30).
+51900 and 31900), `refresh_secs` (how often routes and rules are re-checked; 30)
+and `pad_data` (0: round every datagram carrying tunnel data up to a multiple
+of that many bytes, to hide packet sizes; see DESIGN.md, "Obfuscation").

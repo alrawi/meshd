@@ -50,11 +50,25 @@ Everything below runs as root on the VPS.
    sudo meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
    ```
 
-   State goes to `/var/lib/meshd` (`ca.key`, the CA's private key, is mode
-   0600). The command prints a **join string**, `meshd://vps.example.com:51820/<CA key>`.
-   Keep it; every new machine needs it. It is not secret (it holds only the
-   public key), but anyone who has it can *ask* to join, so approve only
-   requests whose verification code you recognise.
+   State goes to `/var/lib/meshd` (`ca.key`, the CA's private key, and
+   `mesh.secret`, the mesh secret, are mode 0600). The command prints a **join
+   string**, `meshd://vps.example.com:51820/<CA key>/<mesh secret>`; print it
+   again any time with `sudo meshd lighthouse join-string`. Every new machine
+   needs it.
+
+   **Treat the join string as a secret.** The mesh secret in it is what makes
+   every meshd datagram look like random bytes and makes the lighthouse and the
+   nodes ignore anyone who does not hold it (a port scan gets no reply at
+   all). Whoever has the string can recognise your traffic and can *ask* to
+   join, so send it over a channel you trust, do not paste it into chats or
+   tickets, and approve only requests whose verification code you recognise
+   (`approve --code` is still the gate; the string alone does not let anyone
+   in). It cannot be rotated yet; if it leaks, make a new mesh.
+
+   **Clocks.** Handshakes and join requests carry a timestamp and are refused
+   when it is more than two minutes off the receiver's clock, so keep NTP
+   running on every machine (a node with a wrong clock looks like a node with
+   a wrong secret; `meshd status` counts such datagrams separately).
 
 2. Run the daemon as a service. The unit hides `ca.key` from the daemon (the
    key is only read by `meshd approve` and `meshd revoke`, which you run by
@@ -90,15 +104,18 @@ below, `meshd join` keeps retrying until it hears the lighthouse.
 ## Enroll a machine on Ubuntu
 
 ```sh
-sudo meshd join 'meshd://vps.example.com:51820/<CA key>' --name studio
+sudo meshd join 'meshd://vps.example.com:51820/<CA key>/<mesh secret>' --name studio
 ```
 
 `--name` is the machine's name on the mesh: 1 to 32 characters of `a-z`, `0-9`
 and `-`. `join` creates the machine's private key in `/etc/meshd` (mode 0700,
-key 0600), prints a **verification code** such as `1A2B-3C4D-5E6F-7A8B`, and
+key 0600) and keeps the mesh secret from the join string in `mesh.secret` there
+(mode 0600; it is not in `config.toml`), prints a **verification code** such as `1A2B-3C4D-5E6F-7A8B`, and
 asks the lighthouse every few seconds, for up to an hour. Leave it running and
 [approve it on the VPS](#approving-a-machine). When approved it writes
-`node.cert` and `config.toml` and exits.
+`node.cert` and `config.toml` and exits. The `join` command line
+contains the secret, so it can show up in shell history and `ps`; clear
+the history entry on a shared machine.
 
 Bring the mesh up once in the foreground to see that it works:
 
@@ -145,7 +162,7 @@ The interface is called `mesh0`. To use another name, set `interface = "..."` in
 The same, from Terminal (the files go to `/etc/meshd`, which needs root):
 
 ```sh
-sudo meshd join 'meshd://vps.example.com:51820/<CA key>' --name laptop
+sudo meshd join 'meshd://vps.example.com:51820/<CA key>/<mesh secret>' --name laptop
 # approve on the VPS, then:
 sudo meshd up
 ```
@@ -294,8 +311,11 @@ meshd's is left alone with a warning), recording each in its state file.
 
 The settings, all in `config.toml`: `route_table`, `fwmark` and `rule_priority`
 (defaults 51900, 51900 and 31900; change them if something else on the machine
-uses that table, mark or priority), `refresh_secs` (30), and `exit_strict`
-(false, below). Two meshes on one host need distinct `runtime_dir`, `interface`,
+uses that table, mark or priority), `refresh_secs` (30), `exit_strict`
+(false, below) and `pad_data` (0). With `pad_data = 256` the node rounds every
+datagram that carries tunnel data up to a multiple of 256 bytes, which hides
+packet sizes better at the price of bandwidth (0 adds no padding; the
+largest value is 1472). Handshake packets are always padded randomly. Two meshes on one host need distinct `runtime_dir`, `interface`,
 `route_table`, `fwmark` and `rule_priority`. A second mesh can have subnet
 routes or be a router, but not use an exit node as well: each one's table rule
 would catch the other's tunnel packets.
@@ -395,7 +415,7 @@ no automatic renewal. When one expires, `meshd up` stops with a message that
 the certificate is not usable. On the machine:
 
 ```sh
-sudo meshd join 'meshd://vps.example.com:51820/<CA key>' --name studio
+sudo meshd join 'meshd://vps.example.com:51820/<CA key>/<mesh secret>' --name studio
 ```
 
 It keeps its private key and settings, prints a verification code and waits;
@@ -590,3 +610,11 @@ restart meshd): that is the point of the option.
   another key; [renew it](#renewing-an-expired-certificate).
 - `config: ... unknown field`: `config.toml` rejects keys it does not know, so a
   typo cannot silently leave a setting at its default.
+- `join` or `up` never connects, though the lighthouse is up: the mesh secret
+  or the clock is wrong. meshd never answers a datagram it cannot verify, so
+  there is no error to show. On the node, `meshd status` prints
+  "obfuscation: N datagrams without a valid tag dropped, M stale" (N grows
+  with a wrong secret, or with scanners and noise; M counts datagrams that
+  were valid but carried a timestamp more than two minutes off: fix the
+  clock). Check `mesh.secret` against `meshd lighthouse join-string` on the
+  VPS. (The lighthouse keeps the same counts but does not print them.)
