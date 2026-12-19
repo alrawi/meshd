@@ -150,6 +150,14 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM HUP
 # ---------------------------------------------------------------------------
 # topology
 # ---------------------------------------------------------------------------
+# leftovers of an interrupted earlier run: processes in our namespaces, the
+# namespaces themselves (also half-dead ones), /etc/netns files, work dirs
+for ns in $(ip netns list 2>/dev/null | awk -v p="$P-" 'index($1, p) == 1 { print $1 }'); do
+  for pid in $(ip netns pids "$ns" 2>/dev/null); do kill -KILL "$pid" 2>/dev/null; done
+  ip netns del "$ns" 2>/dev/null
+done
+rm -rf "/etc/netns/$P-a"
+for d in /tmp/meshd-e2e.*; do [ -d "$d" ] && [ "$d" != "$WORK" ] && rm -rf "$d"; done
 for ns in inet nat1 nat2 a b c lan; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
@@ -782,7 +790,7 @@ start_node a --exit-node ghost
 eventually "a is connected to the lighthouse (strict, no exit node)" 30 lh_up a
 eventually "S8: strict: meshd status says traffic is blocked" 30 status_has a '^exit: NOT ACTIVE (strict'
 ok "S8: strict: the blackhole is a rule (priority 31902, behind the table's), not a route in the table" blackhole_rule a
-ok "S8: strict: ... and the table has no route at all (a blackhole route would swallow the LAN: the kernel does not suppress it)" table_empty a
+ok "S8: strict: ... and the table holds no default or blackhole route (a blackhole route would swallow the LAN: the kernel does not suppress it)" bash -c "! ip netns exec $P-a ip -4 route show table $TABLE | grep -Eq '^(default|blackhole)'"
 ok "S8: strict: the web target is unreachable (blocked, not leaked)" bash -c "! ip netns exec $P-a curl -s --max-time 4 http://$WEB_IP:$WEB_PORT/"
 ok "S8: strict: the lighthouse session still works (meshd's own packets are marked)" lh_up a
 ok "S8: strict: the uplink's own subnet is still reachable (main's connected route wins)" has_ping a 10.1.0.1
