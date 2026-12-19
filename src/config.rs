@@ -24,6 +24,7 @@ use crate::fsutil::{atomic_write, MODE_PRIVATE, MODE_PUBLIC};
 
 pub const DEFAULT_NODE_DIR: &str = "/etc/meshd";
 pub const DEFAULT_RUNTIME_DIR: &str = "/var/run/meshd";
+pub const DEFAULT_INTERFACE: &str = "mesh0";
 
 fn default_true() -> bool {
     true
@@ -31,6 +32,77 @@ fn default_true() -> bool {
 
 fn default_runtime_dir() -> PathBuf {
     PathBuf::from(DEFAULT_RUNTIME_DIR)
+}
+
+fn default_interface() -> String {
+    DEFAULT_INTERFACE.to_owned()
+}
+
+/// Linux policy routing: the routing table that holds every route meshd
+/// installs for destinations outside the mesh (accepted subnet routes and
+/// the exit node's default route).
+pub const DEFAULT_ROUTE_TABLE: u32 = 51900;
+/// Linux: the `SO_MARK` of meshd's own UDP socket. Marked packets never
+/// consult [`DEFAULT_ROUTE_TABLE`], so they cannot enter the tunnel.
+pub const DEFAULT_FWMARK: u32 = 51900;
+/// Seconds between re-reads of the machine's network state, and between
+/// re-assertions of meshd's rules and routes.
+pub const DEFAULT_REFRESH_SECS: u64 = 30;
+/// Linux: the priority of the `ip rule` that keeps the main table's more
+/// specific routes ahead of the exit route. meshd's other rules sit right
+/// below it (`rule_priority - 1`) and above it (`+ 1`, and `+ 2` for
+/// `exit_strict`'s blackhole).
+pub const DEFAULT_RULE_PRIORITY: u32 = 31900;
+/// The largest and smallest `rule_priority`: the four rules must fit
+/// between the `local` rule (0) and the `main` rule (32766).
+pub const MIN_RULE_PRIORITY: u32 = 2;
+pub const MAX_RULE_PRIORITY: u32 = 32763;
+
+fn default_route_table() -> u32 {
+    DEFAULT_ROUTE_TABLE
+}
+
+fn default_fwmark() -> u32 {
+    DEFAULT_FWMARK
+}
+
+fn default_refresh_secs() -> u64 {
+    DEFAULT_REFRESH_SECS
+}
+
+fn default_rule_priority() -> u32 {
+    DEFAULT_RULE_PRIORITY
+}
+
+/// A Linux interface name: 1 to 15 characters of `[A-Za-z0-9_.-]`, not
+/// starting with `-` (so that no tool can take it for an option).
+pub fn validate_interface(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::state(format!(
+            "interface {name:?}: use 1 to 15 characters of letters, digits, '_', '.' or '-', \
+             not starting with '-'"
+        )))
+    }
+}
+
+/// A routing table id meshd may use: 0 is unspec; 253 to 255 are the
+/// kernel's default, main and local tables.
+pub fn validate_route_table(table: u32) -> std::result::Result<(), String> {
+    if table == 0 || (253..=255).contains(&table) {
+        Err(format!(
+            "route_table {table} is reserved; pick another table id"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// `config.toml`. Unknown keys are an error so that a typo in a security
@@ -62,6 +134,32 @@ pub struct Config {
     /// Where the daemon keeps its status file.
     #[serde(default = "default_runtime_dir")]
     pub runtime_dir: PathBuf,
+    /// Name of the TUN interface on Linux. Ignored on macOS, where the
+    /// kernel names the interface `utunN`.
+    #[serde(default = "default_interface")]
+    pub interface: String,
+    /// Linux: routing table for the routes meshd installs for destinations
+    /// outside the mesh (see DESIGN.md, "Routing"). Ignored on macOS.
+    #[serde(default = "default_route_table")]
+    pub route_table: u32,
+    /// Linux: `SO_MARK` of meshd's own UDP socket; packets with this mark
+    /// never use `route_table`. Ignored on macOS.
+    #[serde(default = "default_fwmark")]
+    pub fwmark: u32,
+    /// Linux: base priority of meshd's three `ip rule`s (`rule_priority - 1`,
+    /// `rule_priority`, `rule_priority + 1`). Another meshd on the same host
+    /// needs its own value, table, fwmark, interface and runtime directory.
+    /// Ignored on macOS.
+    #[serde(default = "default_rule_priority")]
+    pub rule_priority: u32,
+    /// Seconds between refreshes (interface addresses, default gateway,
+    /// re-assertion of rules and routes).
+    #[serde(default = "default_refresh_secs")]
+    pub refresh_secs: u64,
+    /// With an `exit_node` configured but unavailable, block IPv4 traffic
+    /// that would use it instead of letting it go out directly (Linux only).
+    #[serde(default)]
+    pub exit_strict: bool,
 }
 
 impl Config {
@@ -76,6 +174,12 @@ impl Config {
             exit_node: None,
             forward: None,
             runtime_dir: default_runtime_dir(),
+            interface: default_interface(),
+            route_table: DEFAULT_ROUTE_TABLE,
+            fwmark: DEFAULT_FWMARK,
+            rule_priority: DEFAULT_RULE_PRIORITY,
+            refresh_secs: DEFAULT_REFRESH_SECS,
+            exit_strict: false,
         }
     }
 
@@ -91,6 +195,20 @@ impl Config {
         crate::ca::validate_endpoint(&self.lighthouse)
             .map_err(|e| Error::state(format!("config: lighthouse: {e}")))?;
         self.ca_pub()?;
+        validate_interface(&self.interface)?;
+        validate_route_table(self.route_table).map_err(|e| Error::state(format!("config: {e}")))?;
+        if self.fwmark == 0 {
+            return Err(Error::state("config: fwmark must not be 0"));
+        }
+        if !(MIN_RULE_PRIORITY..=MAX_RULE_PRIORITY).contains(&self.rule_priority) {
+            return Err(Error::state(format!(
+                "config: rule_priority must be {MIN_RULE_PRIORITY} to {MAX_RULE_PRIORITY} \
+                 (meshd uses it and the two priorities next to it)"
+            )));
+        }
+        if !(1..=3600).contains(&self.refresh_secs) {
+            return Err(Error::state("config: refresh_secs must be 1 to 3600"));
+        }
         if let Some(n) = &self.exit_node {
             validate_name(n).map_err(|e| Error::state(format!("config: exit_node: {e}")))?;
         }
@@ -130,6 +248,36 @@ pub fn config_path(dir: &Path) -> PathBuf {
 
 pub fn crl_path(dir: &Path) -> PathBuf {
     dir.join("crl")
+}
+
+/// The last address the lighthouse name resolved to.
+pub fn last_lighthouse_path(dir: &Path) -> PathBuf {
+    dir.join("lighthouse.addr")
+}
+
+/// Remember that `lighthouse` (the configured `host:port`) resolved to
+/// `addr`, so that a node that cannot resolve the name later (its resolver
+/// is only reachable through the tunnel, and the tunnel needs the
+/// lighthouse) can still reach the lighthouse. Atomic, mode 0644.
+pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::SocketAddrV4) {
+    let path = last_lighthouse_path(dir);
+    let text = format!("{lighthouse}\n{addr}\n");
+    if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PUBLIC) {
+        eprintln!(
+            "meshd: cannot save the lighthouse address in {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// The saved address, if it was saved for this very `lighthouse` setting.
+pub fn load_last_lighthouse(dir: &Path, lighthouse: &str) -> Option<std::net::SocketAddrV4> {
+    let text = fs::read_to_string(last_lighthouse_path(dir)).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != lighthouse {
+        return None;
+    }
+    lines.next()?.trim().parse().ok()
 }
 
 /// Load `node.key`, refusing a file that group or others can access.
@@ -232,10 +380,100 @@ mod tests {
         assert_eq!(c.exit_node, None);
         assert_eq!(c.forward, None);
         assert_eq!(c.runtime_dir, PathBuf::from("/var/run/meshd"));
+        assert_eq!(c.interface, "mesh0");
         let p = config_path(&d);
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap(), c);
         assert_eq!(c.ca_pub().unwrap(), ca);
+    }
+
+    #[test]
+    fn the_last_lighthouse_address_is_remembered_for_the_same_setting_only() {
+        let d = tmp();
+        let a: std::net::SocketAddrV4 = "203.0.113.1:51820".parse().unwrap();
+        assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), None);
+        save_last_lighthouse(&d, "lh.example:51820", a);
+        assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), Some(a));
+        assert_eq!(load_last_lighthouse(&d, "other.example:51820"), None);
+        assert_eq!(
+            fs::metadata(last_lighthouse_path(&d))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let b: std::net::SocketAddrV4 = "198.51.100.9:51820".parse().unwrap();
+        save_last_lighthouse(&d, "lh.example:51820", b);
+        assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), Some(b));
+        fs::write(
+            last_lighthouse_path(&d),
+            "lh.example:51820\nnot an address\n",
+        )
+        .unwrap();
+        assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), None);
+    }
+
+    #[test]
+    fn interface_names_are_restricted() {
+        for ok in ["mesh0", "a", "wg-1.x_y", "123456789012345"] {
+            assert!(validate_interface(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-h",
+            "--help",
+            "-",
+            "a b",
+            "a/b",
+            "a;b",
+            "a\"b",
+            "x\n",
+            "ünï",
+            "1234567890123456",
+        ] {
+            assert!(validate_interface(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn routing_settings_default_and_are_validated() {
+        let ca = [7u8; 32];
+        let c = Config::new("vps.example.com:51820", &ca);
+        assert_eq!(
+            (c.route_table, c.fwmark, c.refresh_secs, c.exit_strict),
+            (51900, 51900, 30, false)
+        );
+        let mut bad = c.clone();
+        bad.route_table = 254;
+        assert!(bad.validate().is_err());
+        bad.route_table = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = c.clone();
+        bad.fwmark = 0;
+        assert!(bad.validate().is_err());
+        assert_eq!(c.rule_priority, 31900);
+        for p in [0, 1, 32764, 40000] {
+            let mut bad = c.clone();
+            bad.rule_priority = p;
+            assert!(bad.validate().is_err(), "{p}");
+        }
+        for p in [2, 100, 32763] {
+            let mut ok = c.clone();
+            ok.rule_priority = p;
+            assert!(ok.validate().is_ok(), "{p}");
+        }
+        let mut bad = c.clone();
+        bad.refresh_secs = 0;
+        assert!(bad.validate().is_err());
+        bad.refresh_secs = 3601;
+        assert!(bad.validate().is_err());
+        let mut ok = c;
+        ok.route_table = 100;
+        ok.fwmark = 0x1234;
+        ok.refresh_secs = 2;
+        ok.exit_strict = true;
+        assert!(ok.validate().is_ok());
     }
 
     #[test]
@@ -256,6 +494,23 @@ mod tests {
         assert_eq!(c.exit_node.as_deref(), Some("c"));
         assert!(c.relay_only && !c.accept_routes);
         assert_eq!(c.listen_port, 4000);
+        assert_eq!(c.interface, "mesh0");
+        fs::write(
+            &p,
+            format!("lighthouse = \"h:1\"\nca_pubkey = \"{ca}\"\ninterface = \"vpn7\"\n"),
+        )
+        .unwrap();
+        assert_eq!(Config::load(&p).unwrap().interface, "vpn7");
+    }
+
+    #[test]
+    fn interface_names_are_checked() {
+        for ok in ["mesh0", "a", "wg-1.x_y", "abcdefghijklmno"] {
+            assert!(validate_interface(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "abcdefghijklmnop", "a b", "a/b", "a\"b", "é"] {
+            assert!(validate_interface(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

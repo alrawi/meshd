@@ -1,0 +1,30 @@
+[Unit]
+Description=meshd mesh overlay node
+Documentation=https://github.com/alrawi/meshd/blob/main/docs/INSTALL.md
+# The lighthouse is reached by name; wait until the network is really up.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Needs root: it creates the TUN interface, installs routes and, on a subnet
+# router or exit node, enables forwarding and NAT. On SIGTERM it removes all
+# of that again before exiting.
+ExecStart=/usr/local/bin/meshd up
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+# SIGTERM goes to meshd alone, which undoes its changes and exits; whatever is
+# still left in the cgroup afterwards (helper commands) is killed.
+KillMode=mixed
+TimeoutStopSec=30
+# /run/meshd holds the status file that `meshd status` prints, the lock that
+# keeps a second meshd away, and the state file that lets the next start undo
+# what a meshd that was killed (kill -9, OOM) left behind: policy rules, the
+# nft/iptables/pf rules and the forwarding setting. It must therefore survive
+# a stop or crash of the unit.
+RuntimeDirectory=meshd
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

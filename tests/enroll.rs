@@ -297,7 +297,9 @@ fn lighthouse_answers_enrollment_without_the_ca_key() {
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
     let (cert, _) = issue(&ca_dir, "known", &[], false);
-    // The lighthouse daemon must not need ca.key at all.
+    // The lighthouse daemon must not need ca.key at all (and `ca.lock`, which
+    // `init` created, is the only other file enrollment takes).
+    assert!(ca_dir.join("ca.lock").is_file());
     fs::rename(ca_dir.join("ca.key"), tmp.join("ca.key.away")).unwrap();
     let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
 
@@ -329,6 +331,59 @@ fn lighthouse_answers_enrollment_without_the_ca_key() {
         }
     );
     let _: SocketAddr = lh.local_addr();
+}
+
+/// What `InaccessiblePaths=/var/lib/meshd/ca.key` in the lighthouse's systemd
+/// unit does: the file is there but cannot be opened by anyone, root included.
+/// A symlink to itself gives that (every open and stat fails with ELOOP) while
+/// a directory listing still shows the name. The daemon must start, answer
+/// enrollment requests, record them in `pending/` and take `ca.lock`, which it
+/// creates itself if it is missing, all without touching `ca.key`.
+#[test]
+fn lighthouse_enrolls_with_an_unopenable_ca_key_and_a_fresh_lock_file() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    init_ca(&ca_dir);
+    let key = ca_dir.join("ca.key");
+    fs::remove_file(&key).unwrap();
+    std::os::unix::fs::symlink("ca.key", &key).unwrap();
+    assert!(
+        fs::File::open(&key).is_err(),
+        "ca.key must really be unopenable"
+    );
+    assert!(fs::metadata(&key).is_err());
+    // no lock file either: the daemon has to create it
+    fs::remove_file(ca_dir.join("ca.lock")).unwrap();
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.send_to(
+        &Packet::EnrollRequest {
+            pubkey: [3; 32],
+            name: "fresh".into(),
+        }
+        .encode()
+        .unwrap(),
+        lh.local_addr(),
+    )
+    .unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    assert_eq!(Packet::decode(&buf[..n]).unwrap(), Packet::EnrollPending);
+    assert!(ca_dir.join("pending/fresh.req").is_file());
+    let lock = ca_dir.join("ca.lock");
+    assert!(lock.is_file(), "the daemon creates the lock itself");
+    assert_eq!(
+        fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_link(&key).unwrap(),
+        std::path::PathBuf::from("ca.key"),
+        "ca.key was not touched"
+    );
+    lh.shutdown();
 }
 
 /// A forged "name taken" (from anyone able to spoof the lighthouse's address)

@@ -1,0 +1,38 @@
+[Unit]
+Description=meshd lighthouse (introductions, relay and enrollment)
+Documentation=https://github.com/alrawi/meshd/blob/main/docs/INSTALL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Create the state first, as root, with:  meshd lighthouse init ...
+ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:51820
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# The daemon runs as root, but it is boxed in so that it cannot read the CA
+# private key (only `meshd approve` and `meshd revoke`, run by hand, do):
+# the key file is hidden from the service by the kernel, not by file modes.
+NoNewPrivileges=yes
+ProtectSystem=strict
+# The daemon writes only enrollment requests (pending/, including the temporary
+# files it renames into place there) and takes ca.lock; everything else under
+# /var/lib/meshd is read-only for it.
+ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock
+InaccessiblePaths=-/var/lib/meshd/ca.key
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

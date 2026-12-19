@@ -30,6 +30,16 @@ jobs:
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
             fetch --no-tags --depth=1 origin "${{ github.ref }}"
           git checkout --detach FETCH_HEAD
+      # `unsafe` is confined to three modules (the crate denies it everywhere
+      # else); this fails if it shows up, or is allowed, in any other file.
+      - name: unsafe is confined to src/platform/{tun,ifaddrs,sys}.rs
+        run: |
+          pattern='unsafe[[:space:]]*(\{|fn|impl|trait|extern)|(allow|expect)\(unsafe_code\)'
+          found=$(grep -rlE "$pattern" --include='*.rs' . --exclude-dir=target --exclude-dir=.git || true)
+          echo "files with unsafe code or allow(unsafe_code):"; echo "$found"
+          bad=$(echo "$found" | grep -vE '^\./src/platform/(tun|ifaddrs|sys)\.rs$' || true)
+          if [ -n "$bad" ]; then echo "unsafe outside the allowed modules:"; echo "$bad"; exit 1; fi
+          [ -n "$found" ] || { echo "the check found nothing at all: the pattern is broken"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -37,6 +47,21 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Build the binary for the end-to-end scripts
+        run: cargo build --locked
+      # Three nodes behind two NATs plus a subnet router/exit node, in network
+      # namespaces. The script prints PASS/FAIL per assertion and, on failure,
+      # the daemon logs, routes and status files.
+      - name: End-to-end, Linux network namespaces
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 nftables iputils-ping curl iptables python3
+          sudo -E env "PATH=$PATH" tests/e2e/netns.sh
+      # A real utun interface on a real macOS: `meshd up`, routes, pf, SIGTERM.
+      - name: End-to-end, macOS smoke test
+        if: runner.os == 'macOS'
+        run: sudo tests/e2e/macos-smoke.sh
       - name: Cross-check x86_64 macOS
         if: runner.os == 'macOS'
         run: |

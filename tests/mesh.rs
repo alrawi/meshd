@@ -22,6 +22,25 @@ fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
     Ipv4Addr::new(a, b, c, d)
 }
 
+/// Read `f` until it has not changed for half a second (or 10 s pass) and
+/// return the final value: lets packets that are in flight land first.
+fn settled(f: impl Fn() -> u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last = f();
+    let mut since = Instant::now();
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        let now = f();
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if since.elapsed() >= Duration::from_millis(500) {
+            break;
+        }
+    }
+    last
+}
+
 #[test]
 fn two_nodes_exchange_packets_directly() {
     let mesh = Mesh::new();
@@ -42,14 +61,29 @@ fn two_nodes_exchange_packets_directly() {
     wait_until("both sides direct", WAIT, || {
         a.peer_path("b") == Some(PathState::Direct) && b.peer_path("a") == Some(PathState::Direct)
     });
-    // once direct, data takes the direct path: no more relayed data
-    let relayed = mesh.lh().stats().relayed_data;
-    for i in 0..20 {
-        let p = packet(a.ip(), b.ip(), 100 + i);
+    // Once direct, data takes the direct path. The lighthouse counts relayed
+    // DATA packets, and that includes sealed pings: some that a node sent
+    // while it was not yet direct may still be on their way to the
+    // lighthouse (and be counted after we look), and under load a path can
+    // lapse for a moment and ping through the relay again. So: let what is
+    // in flight drain before taking the baseline, and then require that the
+    // burst of N data packets did not go through the relay. Relayed data
+    // would add one counter tick *per packet* (at least N); a stray ping or
+    // two cannot reach that.
+    let relayed = settled(|| mesh.lh().stats().relayed_data);
+    const N: u64 = 20;
+    for i in 0..N {
+        let p = packet(a.ip(), b.ip(), 100 + i as u32);
         a.os.inject(&p);
         expect_next(&b.os, &p);
     }
-    assert_eq!(mesh.lh().stats().relayed_data, relayed);
+    let after = mesh.lh().stats().relayed_data;
+    assert!(
+        after - relayed < N,
+        "the {N} data packets went through the lighthouse: relayed_data {relayed} -> {after}"
+    );
+    assert_eq!(a.peer_path("b"), Some(PathState::Direct));
+    assert_eq!(b.peer_path("a"), Some(PathState::Direct));
 
     // the status file says the same thing
     wait_until("status file", WAIT, || {
@@ -1150,6 +1184,109 @@ fn a_slow_lighthouse_lookup_does_not_stall_the_timer_or_shutdown() {
     );
 }
 
+fn v4(a: std::net::SocketAddr) -> std::net::SocketAddrV4 {
+    match a {
+        std::net::SocketAddr::V4(a) => a,
+        std::net::SocketAddr::V6(_) => unreachable!("the test lighthouse is IPv4"),
+    }
+}
+
+/// N2: the resolver can be unable to answer (its server is reachable only
+/// through the tunnel, which needs the lighthouse first). A node that knows
+/// the lighthouse's address from before connects with it, never waiting for
+/// a lookup that cannot succeed; and keeps asking in the background.
+#[test]
+fn a_node_with_a_known_lighthouse_address_connects_without_the_resolver() {
+    let mesh = Mesh::new();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a2 = asked.clone();
+    let resolver: meshd::node::Resolver = Arc::new(move |_| {
+        a2.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            resolver: Some(resolver),
+            lighthouse_host: Some("lh.meshd.test:51820".into()),
+            lighthouse_hint: Some(v4(mesh.lh_addr)),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("a to connect to the lighthouse", WAIT, || {
+        a.status().lighthouse == LighthouseState::Up
+    });
+    assert!(
+        asked.load(Ordering::SeqCst) >= 1,
+        "it still asks, in the background"
+    );
+}
+
+/// ... and a resolver that hangs delays nothing either.
+#[test]
+fn a_hanging_resolver_does_not_keep_a_node_with_a_known_address_from_connecting() {
+    let mesh = Mesh::new();
+    let resolver: meshd::node::Resolver = Arc::new(|_| {
+        thread::sleep(Duration::from_secs(30));
+        None
+    });
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            resolver: Some(resolver),
+            lighthouse_host: Some("lh.meshd.test:51820".into()),
+            lighthouse_hint: Some(v4(mesh.lh_addr)),
+            ..NodeCfg::default()
+        },
+    );
+    let t0 = Instant::now();
+    wait_until("a to connect while the lookup hangs", WAIT, || {
+        a.status().lighthouse == LighthouseState::Up
+    });
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    let TestNode { handle, .. } = a;
+    handle.shutdown();
+}
+
+/// Without a hint the node still needs the lookup, as before; what the
+/// lookup finds is remembered in the node directory.
+#[test]
+fn the_resolved_lighthouse_address_is_remembered_in_the_node_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let mesh = Mesh::new();
+    let lh = v4(mesh.lh_addr);
+    let resolver: meshd::node::Resolver = Arc::new(move |_| Some(lh));
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            resolver: Some(resolver),
+            lighthouse_host: Some("lh.meshd.test:51820".into()),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("a to connect", WAIT, || {
+        a.status().lighthouse == LighthouseState::Up
+    });
+    let path = meshd::config::last_lighthouse_path(&a.dir);
+    wait_until("the address to be saved", WAIT, || path.exists());
+    assert_eq!(
+        meshd::config::load_last_lighthouse(&a.dir, "lh.meshd.test:51820"),
+        Some(lh)
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(
+        !a.dir.read_dir().unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp")),
+        "written atomically, nothing left over"
+    );
+}
+
 /// S6: `set_local` replaces the local addresses and subnets on a running
 /// node: endpoints go to the lighthouse, and routes are re-evaluated.
 #[test]
@@ -1202,5 +1339,66 @@ fn set_local_updates_endpoints_and_rebuilds_routes() {
     a.handle.set_local(&[new_ip], &[]);
     wait_until("the route to come back", WAIT, || {
         last_routes().is_some_and(|v| v.len() == 1) && a.status().routes.len() == 1
+    });
+}
+
+#[test]
+fn a_device_that_fails_for_good_is_reported_as_fatal() {
+    let mesh = Mesh::new();
+    let a = mesh.node("a", NodeCfg::default());
+    assert_eq!(a.handle.fatal_error(), None);
+    a.os.remove_interface();
+    wait_until("the node reports the failure", WAIT, || {
+        a.handle.fatal_error().is_some()
+    });
+    let why = a.handle.fatal_error().unwrap();
+    assert!(why.contains("packet device failed"), "{why}");
+    // a clean stop afterwards is not reported as fatal and does not hang
+    let b = mesh.node("b", NodeCfg::default());
+    assert_eq!(b.handle.fatal_error(), None);
+    b.handle.shutdown();
+    assert!(a.handle.fatal_error().is_some());
+}
+
+#[test]
+fn the_status_file_names_the_process_and_start_time() {
+    let mesh = Mesh::new();
+    let a = mesh.node("a", NodeCfg::default());
+    wait_until("status file", WAIT, || a.runtime.join("status").exists());
+    let text = fs::read_to_string(a.runtime.join("status")).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l == format!("pid: {}", std::process::id())),
+        "{text}"
+    );
+    let started: u64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("started: "))
+        .expect("started line")
+        .parse()
+        .unwrap();
+    let now = meshd::cert::now_unix();
+    assert!(started <= now && now - started < 60);
+}
+
+#[test]
+fn hooks_can_add_lines_to_the_status_file() {
+    struct Lines;
+    impl meshd::node::Hooks for Lines {
+        fn status_lines(&self) -> Vec<String> {
+            vec!["exit: NOT ACTIVE (traffic is going out directly)".into()]
+        }
+    }
+    let mesh = Mesh::new();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            hooks: Some(Arc::new(Lines)),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("status file with the hook's line", WAIT, || {
+        fs::read_to_string(a.runtime.join("status"))
+            .is_ok_and(|s| s.contains("exit: NOT ACTIVE (traffic is going out directly)\n"))
     });
 }

@@ -143,14 +143,22 @@ pub trait Hooks: Send + Sync {
     fn on_routes_changed(&self, _routes: &[RouteEntry]) {}
     /// The exit node was resolved, changed, or went away.
     fn on_exit_changed(&self, _exit: Option<&ExitInfo>) {}
-    /// The set of underlay addresses that exit routing must keep outside the
-    /// tunnel (host routes via the original gateway) changed. It holds the
-    /// resolved lighthouse address and the endpoints of peers that are
-    /// *proven* direct, meaning a PONG sealed under the peer's session key
-    /// arrived from that address within the direct window. Candidate
-    /// endpoints that peers or the lighthouse merely claim are never
-    /// reported: a hostile mesh node chooses what it claims.
+    /// The set of underlay addresses meshd talks to outside the tunnel
+    /// changed. It holds the resolved lighthouse address and the endpoints
+    /// of peers that are *proven* direct, meaning a PONG sealed under the
+    /// peer's session key arrived from that address within the direct
+    /// window. Candidate endpoints that peers or the lighthouse merely claim
+    /// are never reported: a hostile mesh node chooses what it claims. The
+    /// platform layer needs no routes for them (the socket is kept off the
+    /// tunnel by `SO_MARK` / `IP_BOUND_IF`); it uses the list to refuse
+    /// subnet routes that would cover them.
     fn on_endpoints_changed(&self, _ips: &[Ipv4Addr]) {}
+    /// Extra lines for the status file (platform state: exit route, skipped
+    /// routes, warnings). Called from the status writer every few seconds;
+    /// must not block.
+    fn status_lines(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Hooks that do nothing.
@@ -184,6 +192,95 @@ pub struct NodeOpts {
     /// Name resolution for the lighthouse address (default: the system
     /// resolver). Replaceable so tests can make it slow.
     pub resolver: Option<Resolver>,
+    /// How the UDP socket is kept off the tunnel (platform layer).
+    pub socket: SocketOpts,
+    /// A socket the caller already bound with [`bind_socket`] (so that its
+    /// port is known, and it exists, before any route is installed). `None`:
+    /// bind one now.
+    pub bound_socket: Option<UdpSocket>,
+    /// The lighthouse's address if the caller already knows it (resolved
+    /// just now, or remembered from the last run). Handshakes to it start at
+    /// once and do not wait for the resolver, which may be unable to answer
+    /// (its server can be reachable only through the tunnel).
+    pub lighthouse_hint: Option<SocketAddrV4>,
+}
+
+/// Socket options that keep meshd's own packets out of the tunnel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SocketOpts {
+    /// Linux: `SO_MARK` for the UDP socket (needs `CAP_NET_ADMIN`).
+    pub fwmark: Option<u32>,
+    /// macOS: bind the socket to this interface (`IP_BOUND_IF`).
+    pub bound_if: Option<u32>,
+}
+
+/// Bind the node's UDP socket on `0.0.0.0:port` with `opts` applied.
+pub fn bind_socket(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
+    bind_udp(port, opts)
+}
+
+fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(mark) = opts.fwmark {
+        s.set_mark(mark)
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot set SO_MARK {mark}: {e}")))?;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(i) = opts.bound_if {
+        s.bind_device_by_index_v4(std::num::NonZeroU32::new(i))
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot bind to interface {i}: {e}")))?;
+    }
+    let _ = opts;
+    s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+    Ok(s.into())
+}
+
+/// Print a message at most once per `every`, counting what was held back.
+struct LogLimit {
+    every: Duration,
+    st: Mutex<(Option<Instant>, u64)>,
+}
+
+impl LogLimit {
+    fn new(every: Duration) -> LogLimit {
+        LogLimit {
+            every,
+            st: Mutex::new((None, 0)),
+        }
+    }
+
+    fn log(&self, msg: impl FnOnce() -> String) {
+        let mut g = self.st.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if g.0.is_some_and(|t| now < t + self.every) {
+            g.1 += 1;
+            return;
+        }
+        let held = std::mem::take(&mut g.1);
+        g.0 = Some(now);
+        drop(g);
+        if held > 0 {
+            eprintln!("{} (and {held} more since the last message)", msg());
+        } else {
+            eprintln!("{}", msg());
+        }
+    }
+}
+
+/// An error that says the network under the socket changed or is gone.
+fn is_network_error(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(
+            libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::EADDRNOTAVAIL
+                | libc::EHOSTDOWN
+        )
+    )
 }
 
 impl NodeOpts {
@@ -206,6 +303,9 @@ impl NodeOpts {
             timing: Timing::default(),
             allow_loopback_endpoints: false,
             resolver: None,
+            socket: SocketOpts::default(),
+            bound_socket: None,
+            lighthouse_hint: None,
         }
     }
 }
@@ -295,6 +395,10 @@ pub struct Status {
     pub counters: Counters,
     /// Unix time of the snapshot.
     pub updated: u64,
+    /// The daemon's process id and start time: a status file that does not
+    /// carry the pid of the process you started is an old one.
+    pub pid: u32,
+    pub started: u64,
 }
 
 impl Status {
@@ -306,6 +410,8 @@ impl Status {
     pub fn render(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "updated: {}", self.updated);
+        let _ = writeln!(s, "pid: {}", self.pid);
+        let _ = writeln!(s, "started: {}", self.started);
         let _ = writeln!(s, "node: {} {}/{}", self.name, self.ip, self.prefix);
         if self.relay_only {
             let _ = writeln!(s, "mode: relay only");
@@ -541,6 +647,8 @@ struct LhState {
 
 struct Engine {
     name: String,
+    /// Unix time this engine was created.
+    started: u64,
     creds: Arc<Creds>,
     ca_pub: [u8; 32],
     /// Our listening port, for the endpoints we report.
@@ -621,6 +729,7 @@ impl Engine {
             .collect();
         Ok(Engine {
             name: cert.name.clone(),
+            started: now_unix(),
             creds: Arc::new(Creds {
                 key,
                 cert: cert.encode()?,
@@ -1738,7 +1847,16 @@ impl Engine {
 
     fn lh_resolved(&mut self, now: Instant, addr: Option<SocketAddrV4>, out: &mut Out) {
         let Some(addr) = addr else {
-            self.lh.next_attempt = now + self.timing.handshake_retry;
+            // The name cannot be resolved right now (the resolver may only
+            // be reachable through the tunnel). With an address we know,
+            // go on with that one.
+            if self.lh.addr.is_some() {
+                if self.lh_wants_handshake(now) {
+                    self.start_handshake(Target::Lighthouse, now, out);
+                }
+            } else {
+                self.lh.next_attempt = now + self.timing.handshake_retry;
+            }
             return;
         };
         if self.lh.addr != Some(addr) {
@@ -1857,6 +1975,11 @@ impl Engine {
                 self.lh.last_rx = None;
                 self.lh.next_attempt = now;
             }
+        }
+        // With a known address the handshake does not wait for the resolver
+        // (which runs in parallel and may take long, or never answer).
+        if self.lh.addr.is_some() && self.lh_wants_handshake(now) {
+            self.start_handshake(Target::Lighthouse, now, out);
         }
         if self.lh_usable()
             && self
@@ -2109,6 +2232,8 @@ impl Engine {
             exit: self.table.exit.clone(),
             counters: self.ctr.clone(),
             updated: now_unix(),
+            pid: std::process::id(),
+            started: self.started,
         }
     }
 }
@@ -2129,7 +2254,15 @@ struct Shared {
     resolving: AtomicBool,
     sock: UdpSocket,
     device: Arc<dyn Device>,
+    hooks: Arc<dyn Hooks>,
     stop: AtomicBool,
+    /// The device failed for good (the interface is gone): the daemon should
+    /// end, not retry.
+    fatal: Mutex<Option<String>>,
+    /// A send failed with "network unreachable" and the like since last asked.
+    net_error: AtomicBool,
+    dev_read_log: LogLimit,
+    dev_write_log: LogLimit,
     runtime_dir: PathBuf,
     timing: Timing,
 }
@@ -2163,11 +2296,16 @@ impl Shared {
             r
         };
         for (to, pkt) in out.udp {
-            let _ = self.sock.send_to(&pkt, to);
+            if let Err(e) = self.sock.send_to(&pkt, to) {
+                if is_network_error(&e) {
+                    self.net_error.store(true, Ordering::Relaxed);
+                }
+            }
         }
         for pkt in out.dev {
             if let Err(e) = self.device.send(&pkt) {
-                eprintln!("meshd: device write failed: {e}");
+                self.dev_write_log
+                    .log(|| format!("meshd: device write failed: {e}"));
             }
         }
         if let Some((version, bytes)) = out.persist_crl.take() {
@@ -2232,11 +2370,14 @@ fn device_loop(sh: Arc<Shared>) {
                 io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => {
                     if !sh.stopping() {
                         eprintln!("meshd: device closed: {e}");
+                        *sh.fatal.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(format!("the packet device failed: {e}"));
                     }
                     break;
                 }
                 _ => {
-                    eprintln!("meshd: device read failed: {e}");
+                    sh.dev_read_log
+                        .log(|| format!("meshd: device read failed: {e}"));
                     thread::sleep(Duration::from_millis(50));
                 }
             },
@@ -2246,18 +2387,69 @@ fn device_loop(sh: Arc<Shared>) {
 
 /// Resolve the lighthouse name to an IPv4 address (blocking; never called
 /// with the engine lock held).
-fn resolve(host: &str) -> Option<SocketAddrV4> {
+pub fn resolve(host: &str) -> Option<SocketAddrV4> {
     host.to_socket_addrs().ok()?.find_map(|a| match a {
         SocketAddr::V4(v4) => Some(v4),
         SocketAddr::V6(_) => None,
     })
 }
 
+/// At start, before any route goes in: the lighthouse's address. The name is
+/// resolved now (waiting at most `wait`: the lookup itself cannot be
+/// interrupted, so it runs on a thread of its own) and the answer is
+/// remembered in the node directory; if that fails, the address remembered
+/// from an earlier run is used. The engine keeps re-resolving in the
+/// background either way.
+pub fn initial_lighthouse(dir: &Path, host: &str, wait: Duration) -> Option<SocketAddrV4> {
+    if let Ok(a) = host.parse::<SocketAddrV4>() {
+        return Some(a);
+    }
+    let (tx, rx) = channel();
+    let h = host.to_owned();
+    let spawned = thread::Builder::new()
+        .name("meshd-resolve-start".into())
+        .spawn(move || {
+            let _ = tx.send(resolve(&h));
+        });
+    let resolved = match spawned {
+        Ok(_) => rx.recv_timeout(wait).ok().flatten(),
+        Err(_) => None,
+    };
+    let cached = config::load_last_lighthouse(dir, host);
+    match (resolved, cached) {
+        (Some(a), c) => {
+            if c != Some(a) {
+                config::save_last_lighthouse(dir, host, a);
+            }
+            eprintln!("meshd: lighthouse {host} is {a}");
+            Some(a)
+        }
+        (None, Some(c)) => {
+            eprintln!(
+                "meshd: cannot resolve the lighthouse name {host} right now; using the address \
+                 it had last time, {c}, and trying again in the background"
+            );
+            Some(c)
+        }
+        (None, None) => {
+            eprintln!(
+                "meshd: cannot resolve the lighthouse name {host} yet and no earlier address is \
+                 known; trying again in the background"
+            );
+            None
+        }
+    }
+}
+
 fn write_status(sh: &Shared, ensured: &mut bool) {
-    let text = {
+    let mut text = {
         let e = lock(&sh.state);
         e.status(Instant::now()).render()
     };
+    for line in sh.hooks.status_lines() {
+        text.push_str(&line);
+        text.push('\n');
+    }
     if !*ensured {
         *ensured = ensure_dir(&sh.runtime_dir).is_ok();
     }
@@ -2286,12 +2478,37 @@ fn timer_loop(sh: Arc<Shared>) {
     }
 }
 
+/// The last address the lighthouse name resolved to, kept in the node
+/// directory (written only when it changes).
+struct Remember {
+    dir: PathBuf,
+    last: Option<SocketAddrV4>,
+}
+
+impl Remember {
+    fn update(&mut self, host: &str, addr: SocketAddrV4) {
+        if self.last != Some(addr) {
+            config::save_last_lighthouse(&self.dir, host, addr);
+            self.last = Some(addr);
+        }
+    }
+}
+
 /// Resolves the lighthouse name when asked and hands the answer to the
 /// engine. Holds only a weak reference, and is never joined, so a lookup
 /// stuck in the resolver cannot delay shutdown or keep the socket open.
-fn resolver_loop(rx: Receiver<()>, sh: Weak<Shared>, host: String, resolver: Resolver) {
+fn resolver_loop(
+    rx: Receiver<()>,
+    sh: Weak<Shared>,
+    host: String,
+    resolver: Resolver,
+    mut remember: Remember,
+) {
     for () in rx {
         let addr = resolver(&host);
+        if let Some(a) = addr {
+            remember.update(&host, a);
+        }
         let Some(sh) = sh.upgrade() else {
             return;
         };
@@ -2368,6 +2585,9 @@ impl Node {
             timing,
             allow_loopback_endpoints: opts_allow_loopback,
             resolver,
+            socket: socket_opts,
+            bound_socket,
+            lighthouse_hint,
         } = opts;
         let engine_dir = dir;
         config.validate()?;
@@ -2389,7 +2609,10 @@ impl Node {
                 ))
             })?;
 
-        let sock = UdpSocket::bind(("0.0.0.0", config.listen_port))?;
+        let sock = match bound_socket {
+            Some(s) => s,
+            None => bind_udp(config.listen_port, socket_opts)?,
+        };
         sock.set_read_timeout(Some(timing.tick))?;
         let addr = sock.local_addr()?;
         let port = addr.port();
@@ -2408,6 +2631,8 @@ impl Node {
             events: Some(tx),
             now: Instant::now(),
         })?;
+        let mut engine = engine;
+        engine.lh.addr = lighthouse_hint;
         let (resolve_tx, resolve_rx) = channel();
         let crl_version = engine.crl.as_ref().map_or(0, |c| c.version);
         let shared = Arc::new(Shared {
@@ -2419,7 +2644,12 @@ impl Node {
             state: Mutex::new(engine),
             sock,
             device,
+            hooks: hooks.clone(),
             stop: AtomicBool::new(false),
+            fatal: Mutex::new(None),
+            net_error: AtomicBool::new(false),
+            dev_read_log: LogLimit::new(Duration::from_secs(5)),
+            dev_write_log: LogLimit::new(Duration::from_secs(5)),
             runtime_dir: config.runtime_dir.clone(),
             timing,
         });
@@ -2438,9 +2668,13 @@ impl Node {
         let weak = Arc::downgrade(&shared);
         let host = config.lighthouse.clone();
         let resolver: Resolver = resolver.unwrap_or_else(|| Arc::new(resolve));
+        let remember = Remember {
+            dir: shared.dir.clone(),
+            last: lighthouse_hint,
+        };
         spawn(
             "meshd-resolver",
-            Box::new(move || resolver_loop(resolve_rx, weak, host, resolver)),
+            Box::new(move || resolver_loop(resolve_rx, weak, host, resolver, remember)),
         )?;
         let debounce = shared.timing.hook_debounce;
         let hook_thread = spawn(
@@ -2498,6 +2732,37 @@ impl NodeHandle {
         self.addr
     }
 
+    /// Why the node can no longer work (its packet device failed for good),
+    /// if it cannot. The owner should shut down and exit with an error.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.shared
+            .fatal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether a send failed with "network unreachable" (or similar) since
+    /// the last call.
+    pub fn take_network_error(&self) -> bool {
+        self.shared.net_error.swap(false, Ordering::Relaxed)
+    }
+
+    /// macOS: bind the UDP socket to the interface with this index (`None`:
+    /// to no interface in particular). A no-op elsewhere.
+    pub fn bind_interface(&self, index: Option<u32>) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            socket2::SockRef::from(&self.shared.sock)
+                .bind_device_by_index_v4(index.and_then(std::num::NonZeroU32::new))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = index;
+            Ok(())
+        }
+    }
+
     /// Stop all threads and release the socket.
     pub fn shutdown(mut self) {
         self.stop();
@@ -2531,6 +2796,66 @@ mod tests {
     //! lighthouse speak the real handshake and session code.
 
     use super::*;
+
+    #[test]
+    fn log_limit_prints_the_first_message_then_counts() {
+        let l = LogLimit::new(Duration::from_secs(3600));
+        let shown = std::cell::Cell::new(0);
+        for _ in 0..5 {
+            l.log(|| {
+                shown.set(shown.get() + 1);
+                "x".into()
+            });
+        }
+        // the message is only built when it is shown
+        assert_eq!(shown.get(), 1);
+        assert_eq!(l.st.lock().unwrap().1, 4);
+        let l = LogLimit::new(Duration::ZERO);
+        for _ in 0..3 {
+            l.log(|| {
+                shown.set(shown.get() + 1);
+                "y".into()
+            });
+        }
+        assert_eq!(shown.get(), 4);
+    }
+
+    #[test]
+    fn network_errors_are_recognised() {
+        for c in [
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::ENETDOWN,
+            libc::EADDRNOTAVAIL,
+        ] {
+            assert!(is_network_error(&io::Error::from_raw_os_error(c)));
+        }
+        assert!(!is_network_error(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!is_network_error(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn the_socket_can_be_marked_when_privileged_and_binds_either_way() {
+        // unprivileged: SO_MARK is refused with a clear error; no mark: fine
+        let s = bind_udp(0, SocketOpts::default()).unwrap();
+        assert!(s.local_addr().unwrap().port() != 0);
+        #[cfg(target_os = "linux")]
+        {
+            let r = bind_udp(
+                0,
+                SocketOpts {
+                    fwmark: Some(51900),
+                    bound_if: None,
+                },
+            );
+            match r {
+                Ok(_) => {} // root
+                Err(e) => assert!(e.to_string().contains("SO_MARK"), "{e}"),
+            }
+        }
+    }
     use crate::session::generate_static_keypair;
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
@@ -3782,5 +4107,91 @@ mod tests {
         t.join().unwrap();
         assert_eq!(rec.endpoints.lock().unwrap().len(), 2);
         assert_eq!(rec.endpoints.lock().unwrap()[1], vec![ip(7)]);
+    }
+
+    // ----- N2: the lighthouse address when the name cannot be resolved -----
+
+    fn hs1_to_lighthouse(out: &Out) -> bool {
+        out.udp
+            .iter()
+            .any(|(to, w)| *to == LH_ADDR && matches!(Packet::decode(w), Ok(Packet::Hs1 { .. })))
+    }
+
+    #[test]
+    fn a_failed_lookup_goes_on_with_the_address_that_is_known() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        // nothing known: a failed lookup sends nothing and waits
+        let mut out = Out::default();
+        f.e.lh_resolved(w.at(1), None, &mut out);
+        assert!(!hs1_to_lighthouse(&out));
+        // known (from an earlier lookup or from the last run): the failed
+        // lookup no longer holds up the handshake
+        let mut f = engine(&w, &me);
+        f.e.lh.addr = Some(LH_ADDR);
+        let mut out = Out::default();
+        f.e.lh_resolved(w.at(1), None, &mut out);
+        assert!(hs1_to_lighthouse(&out), "{:?}", out.udp.len());
+        // and not a second one while that one is pending
+        let mut out = Out::default();
+        f.e.lh_resolved(w.at(1), None, &mut out);
+        assert!(!hs1_to_lighthouse(&out));
+    }
+
+    #[test]
+    fn the_timer_starts_the_lighthouse_handshake_without_waiting_for_the_resolver() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        // no address: nothing until the resolver has answered
+        let mut f = engine(&w, &me);
+        assert!(!hs1_to_lighthouse(&tick(&mut f.e, w.at(100))));
+        // an address from the start: the first tick handshakes
+        let mut f = engine(&w, &me);
+        f.e.lh.addr = Some(LH_ADDR);
+        assert!(hs1_to_lighthouse(&tick(&mut f.e, w.at(100))));
+    }
+
+    #[test]
+    fn after_a_silent_lighthouse_the_engine_reconnects_to_the_known_address() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let _lh = FakeLh::connect(&w, &mut f.e, w.at(0));
+        assert!(f.e.lh_usable());
+        // nothing is heard for longer than the dead interval: the sessions go
+        // and the next tick (no resolver involved) sends a new HS1
+        let late = w.at(120_000);
+        let out = tick(&mut f.e, late);
+        assert!(!f.e.lh_usable());
+        assert!(hs1_to_lighthouse(&out), "reconnects to {LH_ADDR} by itself");
+    }
+
+    #[test]
+    fn the_startup_lookup_remembers_its_answer_and_falls_back_to_it() {
+        let d = std::env::temp_dir().join(format!("meshd-lh-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&d).unwrap();
+        let wait = Duration::from_secs(5);
+        // a literal address needs no lookup and no file
+        assert_eq!(
+            initial_lighthouse(&d, "203.0.113.1:51820", wait),
+            Some(LH_ADDR)
+        );
+        assert!(!config::last_lighthouse_path(&d).exists());
+        // a name that resolves is remembered
+        let got = initial_lighthouse(&d, "localhost:51820", wait).expect("localhost resolves");
+        assert_eq!(got.port(), 51820);
+        assert_eq!(
+            config::load_last_lighthouse(&d, "localhost:51820"),
+            Some(got)
+        );
+        // a name that does not resolve falls back to what was remembered
+        config::save_last_lighthouse(&d, "no-such-host.invalid:51820", LH_ADDR);
+        assert_eq!(
+            initial_lighthouse(&d, "no-such-host.invalid:51820", wait),
+            Some(LH_ADDR)
+        );
+        // ... but only for the same setting
+        assert_eq!(initial_lighthouse(&d, "other.invalid:51820", wait), None);
     }
 }

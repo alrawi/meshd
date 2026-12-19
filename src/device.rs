@@ -157,6 +157,12 @@ impl MemOs {
         let _ = self.from_os.push(packet.to_vec());
     }
 
+    /// The interface vanishes under the node (`ip link del`): the node's
+    /// reads fail for good, without the node having been told to stop.
+    pub fn remove_interface(&self) {
+        self.from_os.close();
+    }
+
     /// Next packet the node delivered to the OS, waiting up to `timeout`.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<Vec<u8>> {
         self.to_os.pop(Some(timeout)).ok().flatten()

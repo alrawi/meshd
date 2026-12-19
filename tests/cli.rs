@@ -84,6 +84,7 @@ mod daemon_cli {
 
     use meshd::ca::{self, ApproveOpts};
     use meshd::config;
+    use meshd::platform::sys::is_root;
 
     use super::{meshd, text, tmp};
 
@@ -186,14 +187,23 @@ mod daemon_cli {
         assert_eq!(files.cert.name, "studio");
         assert_eq!(files.config.lighthouse, addr);
 
-        // `up` loads the files, then says the TUN layer is not there yet
-        let up = meshd(&["up", "--exit-node", "gw", "--relay-only"], &node_dir);
-        assert!(!up.status.success());
-        let msg = text(&up);
-        assert!(msg.contains("TUN") && msg.contains("studio"), "{msg}");
-        // and it complains clearly about a directory that was never joined
-        let up = meshd(&["up"], &tmp());
-        assert!(!up.status.success());
+        // `up` needs root (it makes an interface and routes). Unprivileged it
+        // says so, before touching anything; the privileged path is covered
+        // by tests/e2e/netns.sh (Linux) and tests/e2e/macos-smoke.sh, not
+        // here, because running it would reconfigure the test machine.
+        if !is_root() {
+            let up = meshd(&["up", "--exit-node", "gw", "--relay-only"], &node_dir);
+            assert!(!up.status.success());
+            let msg = text(&up);
+            assert!(msg.contains("must run as root"), "{msg}");
+        }
+        // a directory that was never joined is refused clearly (as root this
+        // fails while loading the files, so nothing is brought up)
+        if is_root() {
+            let up = meshd(&["up"], &tmp());
+            assert!(!up.status.success());
+            assert!(text(&up).contains("config.toml"), "{}", text(&up));
+        }
     }
 
     #[test]

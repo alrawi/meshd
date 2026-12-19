@@ -114,9 +114,91 @@ pub fn lock_exclusive(path: &Path) -> io::Result<FileLock> {
     Ok(FileLock { _file: file })
 }
 
+/// Like [`lock_exclusive`] but never waits: `Ok(None)` if another file
+/// description (another process, or another call in this one) holds the lock.
+pub fn try_lock_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(MODE_PRIVATE)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Create a directory (and parents) if missing.
 pub fn ensure_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
+}
+
+/// Is `meta` (of `what`) owned by `owner` and not writable by group or
+/// others? Symlinks are not followed by the caller (`symlink_metadata`), so
+/// one never passes.
+pub fn check_trusted(
+    meta: &fs::Metadata,
+    owner: u32,
+    what: &str,
+    dir: bool,
+) -> std::result::Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if dir && !meta.is_dir() {
+        return Err(format!("{what} is not a directory"));
+    }
+    if !dir && !meta.is_file() {
+        return Err(format!("{what} is not a regular file"));
+    }
+    if meta.uid() != owner {
+        return Err(format!(
+            "{what} is owned by uid {}, not by uid {owner}",
+            meta.uid()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "{what} is writable by group or others (mode {mode:03o})"
+        ));
+    }
+    Ok(())
+}
+
+/// The runtime directory holds the state file that the next start acts on
+/// as root, so it must be root's: create it (mode 0700) if it is missing,
+/// and refuse a directory, or a state file in it, that another user owns or
+/// could write to. `owner` is the effective user (root for `meshd up`).
+pub fn prepare_runtime_dir(dir: &Path, owner: u32, state_file: &str) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let bad = |m: String| io::Error::new(io::ErrorKind::PermissionDenied, m);
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let what = format!("the runtime directory {}", dir.display());
+    check_trusted(&fs::symlink_metadata(dir)?, owner, &what, true).map_err(bad)?;
+    let sf = dir.join(state_file);
+    match fs::symlink_metadata(&sf) {
+        Ok(m) => check_trusted(
+            &m,
+            owner,
+            &format!("the state file {}", sf.display()),
+            false,
+        )
+        .map_err(bad)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -128,6 +210,49 @@ mod tests {
         let d = std::env::temp_dir().join(format!("meshd-fs-{:016x}", rand::random::<u64>()));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_runtime_directory_is_created_private_and_checked() {
+        let base = tmp();
+        let me = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&base).unwrap().uid()
+        };
+        let d = base.join("run/meshd");
+        prepare_runtime_dir(&d, me, "state").unwrap();
+        assert_eq!(
+            fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        prepare_runtime_dir(&d, me, "state").unwrap();
+        // someone else's directory
+        let e = prepare_runtime_dir(&d, me + 1, "state")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("owned by uid"), "{e}");
+        // group/world-writable directory
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o770)).unwrap();
+        let e = prepare_runtime_dir(&d, me, "state")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("writable by group or others"), "{e}");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_runtime_dir(&d, me, "state").unwrap();
+        // the state file
+        let sf = d.join("state");
+        fs::write(&sf, "x").unwrap();
+        fs::set_permissions(&sf, fs::Permissions::from_mode(0o666)).unwrap();
+        let e = prepare_runtime_dir(&d, me, "state")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("state file") && e.contains("writable"), "{e}");
+        fs::set_permissions(&sf, fs::Permissions::from_mode(0o644)).unwrap();
+        prepare_runtime_dir(&d, me, "state").unwrap();
+        // a symlink is not followed
+        let l = base.join("link");
+        std::os::unix::fs::symlink(&d, &l).unwrap();
+        assert!(prepare_runtime_dir(&l, me, "state").is_err());
     }
 
     #[test]
@@ -158,6 +283,16 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(sync_dir(&d).is_ok());
+    }
+
+    #[test]
+    fn try_lock_refuses_while_held() {
+        let d = tmp();
+        let path = d.join("y.lock");
+        let first = try_lock_exclusive(&path).unwrap().expect("free");
+        assert!(try_lock_exclusive(&path).unwrap().is_none());
+        drop(first);
+        assert!(try_lock_exclusive(&path).unwrap().is_some());
     }
 
     #[test]
