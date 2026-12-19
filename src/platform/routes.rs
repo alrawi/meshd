@@ -288,8 +288,13 @@ impl LinuxNet {
 
     fn table_text(&self, table: u32) -> Option<String> {
         let t = table.to_string();
-        self.run(&Cmd::new("ip", &["-4", "route", "show", "table", &t]))
-            .map(|o| o.stdout)
+        let cmd = Cmd::new("ip", &["-4", "route", "show", "table", &t]);
+        match self.runner.run(&cmd) {
+            Ok(o) if o.ok => Some(o.stdout),
+            // A table that has never held a route does not exist yet: empty.
+            Ok(o) if o.stderr.contains("FIB table does not exist") => Some(String::new()),
+            _ => self.run(&cmd).map(|o| o.stdout),
+        }
     }
 
     fn flush_table(&self, table: u32) -> bool {
@@ -768,6 +773,8 @@ pub struct ExitConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExitState {
     NotConfigured,
+    /// Configured, and nothing is known yet: the first answer is always logged.
+    Unknown,
     Active,
     Inactive,
 }
@@ -809,7 +816,7 @@ impl OsRoutes {
         board: Arc<StatusBoard>,
     ) -> Arc<OsRoutes> {
         let exit_state = if exit_cfg.configured.is_some() {
-            ExitState::Inactive
+            ExitState::Unknown
         } else {
             ExitState::NotConfigured
         };
@@ -998,7 +1005,7 @@ impl Inner {
                     );
                 }
             }
-            ExitState::NotConfigured => {}
+            ExitState::NotConfigured | ExitState::Unknown => {}
         }
     }
 
@@ -1329,6 +1336,26 @@ mod tests {
             exit,
             blackhole,
         }
+    }
+
+    #[test]
+    fn a_table_that_does_not_exist_yet_reads_as_empty() {
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(|c| {
+            c.to_string().contains("route show table").then(|| {
+                Ok(Output::failure(
+                    "Error: ipv4: FIB table does not exist.\nDump terminated",
+                ))
+            })
+        });
+        let net = LinuxNet::new(
+            runner,
+            "mesh0",
+            51900,
+            0xca6c,
+            Arc::new(StateFile::memory()),
+        );
+        assert_eq!(net.table_text(51900).as_deref(), Some(""));
     }
 
     const SUPPRESS: &str = "from all lookup main suppress_prefixlength 0";

@@ -58,7 +58,8 @@ Everything below runs as root on the VPS.
 
 2. Run the daemon as a service. The unit hides `ca.key` from the daemon (the
    key is only read by `meshd approve` and `meshd revoke`, which you run by
-   hand), so a bug in the lighthouse cannot leak it:
+   hand) and lets it write only `pending/` and `ca.lock`, so a bug in the
+   lighthouse cannot leak or change the key or the issued certificates:
 
    ```sh
    sudo install -m 0644 packaging/meshd-lighthouse.service /etc/systemd/system/
@@ -109,8 +110,12 @@ In another terminal:
 
 ```sh
 meshd status
-ping 10.77.0.1       # the lighthouse's mesh address
+ping 10.77.0.3       # another machine's mesh address (see the list)
 ```
+
+The lighthouse itself has no mesh interface and does not answer ping: test
+with another enrolled machine. `meshd status` shows whether the lighthouse
+session is up (`lighthouse: ... up`).
 
 Then run it as a service:
 
@@ -121,8 +126,13 @@ sudo systemctl enable --now meshd
 journalctl -u meshd -f
 ```
 
-`systemctl stop meshd` sends SIGTERM; meshd removes its routes and firewall
-rules and restores IP forwarding before it exits.
+`systemctl stop meshd` sends SIGTERM; meshd removes its routes, policy rules and
+firewall rules and restores IP forwarding before it exits. A second SIGTERM or
+SIGINT makes it give up the cleanup after a short best effort and exit at once
+(what is left is removed by the next start, see
+[Leftovers after a crash](#leftovers-after-a-crash)). Only one meshd can run
+per runtime directory (`/run/meshd`): a second `meshd up` is refused, because
+two daemons would delete each other's rules.
 
 The interface is called `mesh0`. To use another name, set `interface = "..."` in
 `/etc/meshd/config.toml`.
@@ -192,11 +202,22 @@ forwarding and masquerades mesh traffic leaving its other interfaces
 anchor `com.apple/meshd`), and undoes all of it on exit. Hosts on the LAN need
 no route back, because their replies go to the router's own address.
 
+The router only forwards connections that are started from the mesh (or from
+the router itself). Its firewall rules accept traffic coming in from the mesh
+interface, accept replies going back into it, and drop everything else that is
+forwarded into the mesh, so a host on the router's LAN or on its internet side
+cannot reach mesh machines through it, even if it adds a route to the mesh
+network via the router. (Traffic to the router's own mesh address is not
+touched: protect services on the router itself with their own firewall.)
+
 Every other machine installs the route automatically (`accept_routes = true`,
 the default) through the router, as soon as it sees the router's certificate.
 `meshd status` lists the routes in use per peer. A route that overlaps one of
 the machine's own networks is skipped with a warning, so a laptop sitting on
-another `192.168.50.0/24` keeps using its real LAN. Set `accept_routes = false`
+another `192.168.50.0/24` keeps using its real LAN. A route that contains the
+lighthouse's address or the machine's default gateway is refused too (it would
+cut the machine off from the mesh); it is listed in `meshd status` as
+`skipped route ...: ...`. Set `accept_routes = false`
 in `config.toml` to opt out, `forward = false` on the router to keep meshd
 from touching forwarding and NAT (then you set them up yourself).
 
@@ -224,20 +245,78 @@ sudo meshd up --exit-node gateway
 or permanently with `exit_node = "gateway"` in `/etc/meshd/config.toml`.
 `meshd status` shows `exit node: gateway (10.77.0.4)` and marks the peer.
 
-What meshd changes on the machine using the exit node: it adds the two routes
-`0.0.0.0/1` and `128.0.0.0/1` through the mesh interface (they win over the real
-default route without replacing it), and host routes for the lighthouse and for
-peers it talks to directly, via the original gateway, so meshd's own packets
-stay outside the tunnel. If the machine has no default gateway when the exit
-node is chosen, meshd logs that it is not enabling the exit route (it would
-cut the machine off) and tries again every 30 seconds. All of it is removed
-when meshd stops.
+**An exit node sends only IPv4 through the tunnel. IPv6 is not tunnelled**:
+on a machine with IPv6 connectivity, IPv6 traffic keeps leaving directly, with
+the machine's real address (see [IPv6 leak](#ipv6-leak)).
 
-Limits to know: IPv4 only (IPv6 traffic is not tunnelled and goes out the
-normal way); DNS is not managed, so lookups go wherever the machine's resolver
-is reachable (through the exit node, if the resolver is on the internet); the
-exit node needs its own working internet connection and `net.ipv4.ip_forward`
-is turned on only while meshd runs.
+What meshd changes on the machine using the exit node (Linux): it puts the exit
+route and the routes of accepted subnets into a routing table of its own
+(`route_table`, default 51900) and adds two policy rules, so that
+
+- packets meshd itself sends (the mesh's UDP socket is marked with the firewall
+  mark `fwmark`, default 51900) never consult that table: they use the normal
+  routing table and the real default route, so the tunnel cannot swallow its own
+  packets, and the lighthouse and direct peers, including the exit node itself,
+  stay reachable on the normal path with no per-host routes;
+- everything else is looked up in that table first (`default dev mesh0`), after
+  the main table's non-default routes (a rule with `suppress_prefixlength 0`),
+  so the machine's own LAN and its other connected networks keep working.
+
+The main routing table is never modified, which is why a flap of the uplink
+(address flushed, default route re-added) cannot strand the machine: the real
+default route is where it always was, and meshd re-checks its table and rules
+every `refresh_secs` seconds (default 30) and puts back what someone removed.
+The rules exist only while an exit route is in use; they are removed when meshd
+stops and, if meshd was killed, by the next start (they are identified by their
+priorities, 31900 and 31901, and by the table number). On macOS the socket is
+bound to the default interface (`IP_BOUND_IF`) instead of marked, and meshd
+adds `0.0.0.0/1` and `128.0.0.0/1` through the mesh interface with
+`route add` (never `route change`; a route that already exists and is not
+meshd's is left alone with a warning), recording each in its state file.
+
+The settings, all in `config.toml`: `route_table` and `fwmark` (both default to
+51900; change them if something else on the machine uses that table number or
+mark), `refresh_secs` (30), and `exit_strict` (false, below).
+
+If the exit node is not available the machine **fails open**: when the
+configured exit node is unknown, has no exit permission, or its route cannot be
+installed, traffic goes out directly, not through the tunnel. meshd says so
+loudly: a log line `EXIT NODE NOT ACTIVE`, and `meshd status` shows
+
+```
+exit: NOT ACTIVE (traffic is going out directly)
+```
+
+(and `exit: ACTIVE (...)` when it works). An exit node that is enrolled but
+offline is different: the route is in, and traffic has nowhere to go until the
+node is back, so nothing leaks. If you would rather have no connectivity than
+direct connectivity whenever the exit is not active, set `exit_strict = true`
+(Linux only): meshd then keeps a `blackhole default` route in its table while
+no exit route is up, status says `exit: NOT ACTIVE (strict: ...)`, and a
+`kill -9` of meshd leaves the machine blocked, not open, until the next start
+or until you remove the rules (see below). Local-network traffic and meshd's
+own packets are unaffected. macOS refuses `exit_strict` with an error.
+
+Other limits: IPv4 only; DNS is not managed, so lookups go wherever the
+machine's resolver is reachable (through the exit node, if the resolver is on
+the internet); the exit node needs its own working internet connection; and
+`net.ipv4.ip_forward` is turned on only while meshd runs, and turned off again
+only if it was off before and meshd was the one that enabled it. The kernel's
+reverse-path filter in strict mode (`net.ipv4.conf.all.rp_filter = 1`, the
+default on some distributions) drops the replies of direct peers while an exit
+node is in use; meshd warns about it when the exit goes active; use `2`
+(loose).
+
+### IPv6 leak
+
+meshd tunnels IPv4 only. While an exit node is chosen, any IPv6 traffic of the
+machine (anything that resolves to an `AAAA` address and has an IPv6 route)
+goes out the normal way, with your real IPv6 address, and is not protected.
+meshd logs a prominent warning when the exit goes active on a host that has a
+global IPv6 address or an IPv6 default route, and shows it in `meshd status`.
+To stop the leak, turn IPv6 off on the machine while you use the exit
+(`sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1` on Linux,
+`networksetup -setv6off Wi-Fi` on macOS), or block it with your firewall.
 
 ## Revoking a machine
 
@@ -310,8 +389,11 @@ port for every destination) and no firewall dropping the probes. Things to try:
   usually the cause.
 - A machine behind a carrier-grade NAT or a corporate firewall that blocks
   outgoing UDP other than DNS stays relayed. That is expected.
-- While an exit node is in use, direct paths to *new* peers are slow to appear
-  because the first probes go through the tunnel (known limitation, see DESIGN.md).
+- An exit node does not prevent direct paths: meshd's own packets (probes and
+  data to peers, including to the exit node itself) never go into the tunnel
+  (Linux: firewall mark; macOS: interface binding), so they are proven direct
+  like any other. If they stay `relayed` with an exit in use, check
+  `rp_filter` (see [An exit node](#an-exit-node)).
 - To compare, `relay_only = true` in `config.toml` (or `meshd up --relay-only`)
   forces the relay path.
 
@@ -326,14 +408,27 @@ port for every destination) and no firewall dropping the probes. Things to try:
 
    If the table is missing, look in the log for why: meshd refuses to start
    a router whose NAT it could not set up.
-2. On the client, `ip route` (Linux) or `netstat -rn -f inet` (macOS) should
-   show the subnet through the mesh interface, or `0.0.0.0/1` and `128.0.0.0/1`
-   for an exit node.
+2. On the client, `ip route show table 51900` and `ip rule` (Linux; the table
+   number is `route_table`) should show the subnets and, for an exit node,
+   `default dev mesh0`; on macOS `netstat -rn -f inet` should show the subnet,
+   or `0/1` and `128.0/1`, through the mesh interface. `meshd status` lists
+   `skipped route` lines for routes meshd refused, and `exit: ...`.
 3. `ping` the router's mesh address first; if that fails the problem is the
    mesh itself, not the route.
 4. `forward = false` in `config.toml` switches meshd's forwarding setup off.
 
-### Docker (or a firewall) drops forwarded packets
+### Forwarding is blocked by another firewall
+
+On a subnet router or exit node, `meshd status` and the log say
+`warning: another firewall drops forwarded packets` when meshd finds, at
+start and on every refresh, a forward hook with a drop policy outside its own
+rules: an nftables base chain `hook forward` with `policy drop`, or
+`iptables -P FORWARD DROP`. meshd does not touch other firewalls; allow the
+mesh interface there, as below (Docker) or in your own ruleset (for nftables,
+`iifname "mesh0" accept` and `oifname "mesh0" ct state established,related accept`
+in that table's forward chain, before the drop).
+
+#### Docker
 
 Docker sets the `FORWARD` chain's policy to `DROP` and allows only its own
 bridges. meshd's rules accept mesh traffic in *its* chain, but one chain's
@@ -362,7 +457,10 @@ sudo pfctl -a com.apple/meshd -s nat          # nat on en0 from 10.77.0.0/24 to 
 sysctl net.inet.ip.forwarding                 # 1
 ```
 
-If another tool (a VPN client, an "Internet Sharing" setup, a hand-written
+The anchor also holds the filter rules: a stateful `pass in quick on <utun>
+inet from <mesh network>` for traffic that comes from the mesh, and a
+`block drop in quick on ! <utun> inet from any to <mesh network>` for new
+connections into the mesh from elsewhere. If another tool (a VPN client, an "Internet Sharing" setup, a hand-written
 `pf.conf`) replaced the main ruleset so that it no longer has the
 `com.apple/*` anchors, the rule is loaded but never used: add
 `nat-anchor "com.apple/*"` and `anchor "com.apple/*"` to the ruleset you load,
@@ -373,13 +471,40 @@ rule within 30 seconds.
 ### Leftovers after a crash
 
 A normal stop (SIGINT, SIGTERM, `systemctl stop`, `launchctl bootout`) leaves
-nothing behind. After a `kill -9`, a power loss or a panic in the kernel the
-interface and the routes through it are gone with the process, and the next
-`meshd up` removes a stale nft table, tagged iptables rules or pf anchor before
-installing its own. Host routes that an exit node added for the lighthouse and
-for direct peers stay until reboot; they point at your real gateway and are
-harmless, or remove them with `ip route del <address>/32` (Linux) /
-`route -n delete -host <address>` (macOS).
+nothing behind. After a `kill -9`, an out-of-memory kill, a power loss or a
+panic, the interface and the routes through it are gone with the process, but
+other things stay until the next start:
+
+- Linux: the policy rules (`ip rule`: priorities 31900 and 31901) and, with
+  `exit_strict`, the blackhole route in table 51900; the `ip meshd` nft table
+  or the tagged iptables rules on a router; `net.ipv4.ip_forward = 1` if meshd
+  had turned it on.
+- macOS: the pf anchor rules and meshd's reference on pf (pf stays enabled),
+  `net.inet.ip.forwarding = 1` if meshd had turned it on, and, with an exit
+  node, the `0/1` and `128.0/1` routes if they were not removed with the
+  interface.
+
+meshd writes what it is about to change to a state file in its runtime directory
+(`/run/meshd/state`, or `runtime_dir` in `config.toml`) before it changes it,
+and the next `meshd up` undoes all of it first: it removes the stale rules and
+tables, releases pf, and restores forwarding to the value it had before the
+dead run, and only if that run had enabled it. It says so in the log (`a
+previous run ... ended without cleaning up`). Under systemd,
+`RuntimeDirectoryPreserve=yes` keeps the file across restarts of the unit; if
+the machine rebooted, nothing is left to undo.
+
+If you cannot or do not want to start meshd again, undo it by hand:
+
+```sh
+sudo ip rule del priority 31900; sudo ip rule del priority 31901    # Linux
+sudo ip route flush table 51900
+sudo nft delete table ip meshd                                      # router
+sudo sysctl -w net.ipv4.ip_forward=0                                # if it was 0 before
+sudo pfctl -a com.apple/meshd -F all; sudo sysctl -w net.inet.ip.forwarding=0   # macOS router
+```
+
+With `exit_strict` the machine is blocked after a crash until you do this (or
+restart meshd): that is the point of the option.
 
 ### Other messages
 

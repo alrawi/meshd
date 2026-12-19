@@ -14,9 +14,17 @@ ExecStart=/usr/local/bin/meshd up
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
+# SIGTERM goes to meshd alone, which undoes its changes and exits; whatever is
+# still left in the cgroup afterwards (helper commands) is killed.
+KillMode=mixed
 TimeoutStopSec=30
-# /run/meshd holds the status file that `meshd status` prints.
+# /run/meshd holds the status file that `meshd status` prints, the lock that
+# keeps a second meshd away, and the state file that lets the next start undo
+# what a meshd that was killed (kill -9, OOM) left behind: policy rules, the
+# nft/iptables/pf rules and the forwarding setting. It must therefore survive
+# a stop or crash of the unit.
 RuntimeDirectory=meshd
+RuntimeDirectoryPreserve=yes
 
 [Install]
 WantedBy=multi-user.target

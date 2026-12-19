@@ -73,7 +73,7 @@ pub fn nft_script(mesh_net: (Ipv4Addr, u8), mesh_if: &str) -> String {
          \t\ttype filter hook forward priority filter; policy accept;\n\
          \t\tiifname \"{mesh_if}\" accept\n\
          \t\toifname \"{mesh_if}\" ct state established,related accept\n\
-         \t\toifname \"{mesh_if}\" drop\n\
+         \t\toifname \"{mesh_if}\" counter drop\n\
          \t}}\n\
          }}\n"
     )
@@ -769,7 +769,7 @@ mod tests {
              \t\ttype filter hook forward priority filter; policy accept;\n\
              \t\tiifname \"mesh0\" accept\n\
              \t\toifname \"mesh0\" ct state established,related accept\n\
-             \t\toifname \"mesh0\" drop\n\
+             \t\toifname \"mesh0\" counter drop\n\
              \t}\n\
              }\n"
         );

@@ -22,8 +22,11 @@ mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
   and peer sessions, direct and relayed paths, rekeying, routing and filtering
   from `routing`), and enrollment (`enroll`, `meshd join`)
 - the platform layer (`platform`): the real TUN (`/dev/net/tun`, macOS `utun`),
-  interface enumeration, OS routes for subnet routes and the exit node,
-  forwarding and NAT (`nft`/`iptables`, `pf`), clean shutdown on SIGINT/SIGTERM
+  interface enumeration, OS routes for subnet routes and the exit node
+  (Linux policy routing in a table of its own, macOS interface binding),
+  forwarding and NAT that only forward connections started from the mesh
+  (`nft`/`iptables`, `pf`), clean shutdown on SIGINT/SIGTERM, and recovery of
+  what a killed run left behind
 - packaging: systemd units for the node and the lighthouse, a launchd plist
   ([docs/INSTALL.md](docs/INSTALL.md))
 
@@ -33,6 +36,13 @@ a subnet router and an exit node, in network namespaces) and a macOS smoke test
 end; on macOS the single-node smoke test is what has run so far, so expect rough
 edges with peers and exit nodes there. Not supported: IPv6, Windows, DNS
 management, automatic certificate renewal.
+
+**IPv6 is not tunnelled.** An exit node carries IPv4 only: on a machine with
+IPv6 connectivity, IPv6 traffic keeps going out directly, with the machine's
+real address, while an exit node is in use (meshd warns; see
+[docs/INSTALL.md](docs/INSTALL.md#ipv6-leak)). If the exit node is not
+available the client fails open and says so (`exit_strict = true` blocks IPv4
+instead, on Linux).
 
 ## Build
 
@@ -125,5 +135,7 @@ prints it: the lighthouse state and, for each peer, whether traffic goes
 endpoint, when it was last heard and the subnet routes or exit role in use.
 
 Node settings live in `config.toml` (see DESIGN.md, "Commands and files"):
-`relay_only`, `accept_routes`, `exit_node`, `forward`, `listen_port`,
-`runtime_dir`, `interface` (Linux; default `mesh0`).
+`relay_only`, `accept_routes`, `exit_node`, `exit_strict`, `forward`,
+`listen_port`, `runtime_dir`, `interface` (Linux; default `mesh0`),
+`route_table` and `fwmark` (Linux policy routing; both 51900) and
+`refresh_secs` (how often routes and rules are re-checked; 30).

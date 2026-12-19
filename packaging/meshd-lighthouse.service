@@ -18,8 +18,11 @@ TimeoutStopSec=15
 # the key file is hidden from the service by the kernel, not by file modes.
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/meshd
-InaccessiblePaths=/var/lib/meshd/ca.key
+# The daemon writes only enrollment requests (pending/, including the temporary
+# files it renames into place there) and takes ca.lock; everything else under
+# /var/lib/meshd is read-only for it.
+ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock
+InaccessiblePaths=-/var/lib/meshd/ca.key
 CapabilityBoundingSet=
 PrivateTmp=yes
 ProtectHome=yes
