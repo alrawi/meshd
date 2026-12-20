@@ -421,7 +421,7 @@ fn lighthouse_run_logs_clock_skew_and_prints_counters_on_sigusr1() {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.local_addr().unwrap().port()
     };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_meshd"))
+    let child = Command::new(env!("CARGO_BIN_EXE_meshd"))
         .args([
             "lighthouse",
             "run",
