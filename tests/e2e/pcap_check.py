@@ -3,9 +3,16 @@
 
     pcap_check.py FILE PORT count MIN
         at least MIN UDP datagrams to or from PORT were captured
-    pcap_check.py FILE PORT random
-        no fixed byte at UDP payload offsets 0..15 (at least 50 distinct
-        values each), and no datagram starts like the old, readable format
+    pcap_check.py FILE PORT random [MAX_SHARE]
+        looks random: at least 50 distinct values at every payload offset
+        0..15 (the nonce), 24..39 (the masked ts, length and type, and the
+        start of the packet) and in each of the last 8 bytes (the tag); and
+        no single datagram length is more than MAX_SHARE (default 0.05) of
+        the datagrams
+    pcap_check.py selftest
+        the `random` check must pass on synthetic obfuscated-looking traffic
+        and FAIL on synthetic plain v1-style packets (fixed type byte, zero
+        bytes, fixed lengths); run in CI so the check cannot go vacuous
     pcap_check.py FILE PORT scan SCANPORT
         datagrams from SCANPORT reached PORT, and PORT never sent anything
         back to SCANPORT
@@ -61,7 +68,69 @@ def datagrams(path, port):
         yield sport, dport, udp[8:length]
 
 
+def check_random(payloads, max_share=0.05):
+    """Return None if `payloads` look like obfuscated meshd traffic, else why not."""
+    payloads = [p for p in payloads if len(p) >= 48]
+    if len(payloads) < 200:
+        return "only %d datagrams of 48+ bytes" % len(payloads)
+    spots = [("offset %d" % o, lambda p, o=o: p[o]) for o in list(range(16)) + list(range(24, 40))]
+    spots += [("last byte -%d" % k, lambda p, k=k: p[-k]) for k in range(1, 9)]
+    for name, get in spots:
+        distinct = len({get(p) for p in payloads})
+        if distinct < 50:
+            return "%s takes only %d distinct values over %d datagrams" % (
+                name, distinct, len(payloads))
+    counts = {}
+    for p in payloads:
+        counts[len(p)] = counts.get(len(p), 0) + 1
+    length, n = max(counts.items(), key=lambda kv: kv[1])
+    if n > max_share * len(payloads):
+        return "%d-byte datagrams are %.1f%% of %d (more than %.0f%%)" % (
+            length, 100.0 * n / len(payloads), len(payloads), 100 * max_share)
+    return None
+
+
+def selftest():
+    import os
+    import random
+
+    rnd = random.Random(1)
+    # obfuscated-looking: random bytes, lengths spread over a range
+    good = [os.urandom(rnd.randint(60, 700)) for _ in range(1000)]
+    why = check_random(good)
+    if why:
+        sys.exit("selftest: random-looking traffic was rejected: " + why)
+    # un-obfuscated v1-style: type byte, small counters, zero padding, and
+    # the 76-byte keepalive pair
+    plain = []
+    for i in range(1000):
+        kind = rnd.choice([1, 2, 3, 4, 0x10, 0x11])
+        body = bytearray(76)
+        body[0] = kind
+        body[1:5] = (i % 7).to_bytes(4, "big")
+        body[5:13] = i.to_bytes(8, "big")
+        plain.append(bytes(body))
+    why = check_random(plain)
+    if not why:
+        sys.exit("selftest: plain v1-style packets passed the check")
+    print("selftest: random-looking traffic passes; plain packets fail (%s)" % why)
+    # each part of the check must catch its own kind of regression
+    cases = {
+        "nonce only random (mask off)": [os.urandom(24) + b"\x00" * 40 + b"\x01" * 8
+                                         for _ in range(1000)],
+        "random but fixed tag bytes": [os.urandom(rnd.randint(60, 700) - 8) + b"\x00" * 8
+                                       for _ in range(1000)],
+        "random but one length": [os.urandom(76) for _ in range(1000)],
+    }
+    for name, payloads in cases.items():
+        if not check_random(payloads):
+            sys.exit("selftest: the check missed: " + name)
+    print("selftest: ok (%d regressions caught)" % len(cases))
+
+
 def main():
+    if sys.argv[1:] == ["selftest"]:
+        return selftest()
     path, port, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     pkts = list(datagrams(path, port))
     if mode == "count":
@@ -70,18 +139,12 @@ def main():
             sys.exit("only %d datagrams captured, wanted %d" % (len(pkts), need))
         print("%d datagrams" % len(pkts))
     elif mode == "random":
-        payloads = [p for _, _, p in pkts if len(p) >= 16]
-        if len(payloads) < 200:
-            sys.exit("only %d datagrams of 16+ bytes" % len(payloads))
-        for off in range(16):
-            distinct = len({p[off] for p in payloads})
-            if distinct < 50:
-                sys.exit("offset %d takes only %d distinct values over %d datagrams"
-                         % (off, distinct, len(payloads)))
-        # the readable v1 format began with a type byte 1..4 or 0x10..0x13
-        # and, for handshakes, a zero byte at offset 1..3: that would be a
-        # constant pattern, which the distinct-value test already excludes.
-        print("%d datagrams, offsets 0..15 all vary" % len(payloads))
+        share = float(sys.argv[4]) if len(sys.argv) > 4 else 0.05
+        why = check_random([p for _, _, p in pkts], share)
+        if why:
+            sys.exit(why)
+        print("%d datagrams: nonce, masked header and tag bytes all vary; no dominant length"
+              % len(pkts))
     elif mode == "scan":
         scan = int(sys.argv[4])
         sent = [1 for s, d, _ in pkts if s == scan and d == port]

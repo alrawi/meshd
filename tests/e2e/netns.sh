@@ -1209,7 +1209,7 @@ eventually "b is connected again" 30 lh_up b
 # ---------------------------------------------------------------------------
 info "the captured lighthouse traffic"
 eventually "at least 200 meshd datagrams were captured at the lighthouse (enrollment, handshakes, pings)" 90 python3 "$PCHECK" "$LH_PCAP" 51820 count 200
-ok "no fixed byte at offsets 0..15 of the UDP payload over the captured datagrams" python3 "$PCHECK" "$LH_PCAP" 51820 random
+ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length dominates" python3 "$PCHECK" "$LH_PCAP" 51820 random
 
 # ---------------------------------------------------------------------------
 # phase 7: revocation

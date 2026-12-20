@@ -47,6 +47,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: pcap_check.py rejects un-obfuscated traffic (self-test)
+        run: python3 tests/e2e/pcap_check.py selftest
       - name: Build the binary for the end-to-end scripts
         run: cargo build --locked
       # Three nodes behind two NATs plus a subnet router/exit node, in network
