@@ -3,7 +3,7 @@
 //! Layout of the state directory:
 //!
 //! ```text
-//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.toml  crl  crl.version  ca.lock
+//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.secret  mesh.toml  crl  crl.version  ca.lock
 //! pending/<name>.req   issued/<name>.cert
 //! revoked/<name>.<serial>.cert   expired/<name>.<serial>.cert
 //! ```
@@ -30,7 +30,7 @@
 //! serial in `revoked/`, and the CRL version never goes backwards because a
 //! floor is kept in `crl.version`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -45,7 +45,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cert::{
     check_pubkey, format_cidr, format_date, net_contains, nets_overlap, normalize_code, now_unix,
-    parse_cidr, validate_name, verification_code, Cert, Crl, Kind, CERT_VERSION, MAX_ROUTES,
+    parse_cidr, validate_name, verification_code, Cert, Crl, Kind, CERT_VERSION, MAX_CRL_SERIALS,
+    MAX_ROUTES,
 };
 use crate::error::{Error, Result};
 use crate::fsutil::{
@@ -103,10 +104,23 @@ pub fn load_mesh(dir: &Path) -> Result<MeshConfig> {
     toml::from_str(&s).map_err(|e| Error::state(format!("bad mesh.toml: {e}")))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JoinInfo {
     pub endpoint: String,
     pub ca_pub: [u8; 32],
+    /// The mesh secret of the obfuscation layer (see `obfs`). Whoever holds
+    /// the join string holds it.
+    pub secret: [u8; 32],
+}
+
+impl std::fmt::Debug for JoinInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinInfo")
+            .field("endpoint", &self.endpoint)
+            .field("ca_pub", &self.ca_pub)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 pub(crate) fn validate_endpoint(ep: &str) -> Result<()> {
@@ -126,28 +140,48 @@ pub(crate) fn validate_endpoint(ep: &str) -> Result<()> {
     }
 }
 
-pub fn make_join_string(endpoint: &str, ca_pub: &[u8; 32]) -> String {
-    format!("meshd://{endpoint}/{}", URL_SAFE_NO_PAD.encode(ca_pub))
+/// `meshd://host:port/<base64url CA public key>/<base64url mesh secret>`.
+/// The string is a secret: see DESIGN.md, "Obfuscation".
+pub fn make_join_string(endpoint: &str, ca_pub: &[u8; 32], secret: &[u8; 32]) -> String {
+    format!(
+        "meshd://{endpoint}/{}/{}",
+        URL_SAFE_NO_PAD.encode(ca_pub),
+        URL_SAFE_NO_PAD.encode(secret)
+    )
 }
 
-/// Parse `meshd://host:port/<base64url CA public key>`.
+fn decode_key_part(part: &str, what: &str) -> Result<[u8; 32]> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(part)
+        .map_err(|_| Error::invalid(format!("{what} in join string is not valid base64url")))?;
+    raw.try_into()
+        .map_err(|_| Error::invalid(format!("{what} in join string has the wrong length")))
+}
+
+/// Parse `meshd://host:port/<base64url CA public key>/<base64url secret>`.
 pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     let rest = s
         .strip_prefix("meshd://")
         .ok_or_else(|| Error::invalid("join string must start with meshd://"))?;
-    let (endpoint, key) = rest
-        .split_once('/')
+    let mut parts = rest.split('/');
+    let endpoint = parts.next().unwrap_or_default();
+    let ca = parts
+        .next()
         .ok_or_else(|| Error::invalid("join string is missing the CA key"))?;
+    let secret = parts.next().ok_or_else(|| {
+        Error::invalid(
+            "join string is missing the mesh secret (it should end in /<secret>; get a new one \
+             from `meshd lighthouse join-string` on the lighthouse)",
+        )
+    })?;
+    if parts.next().is_some() {
+        return Err(Error::invalid("join string has trailing parts"));
+    }
     validate_endpoint(endpoint)?;
-    let raw = URL_SAFE_NO_PAD
-        .decode(key)
-        .map_err(|_| Error::invalid("CA key in join string is not valid base64url"))?;
-    let ca_pub: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| Error::invalid("CA key in join string has the wrong length"))?;
     Ok(JoinInfo {
         endpoint: endpoint.to_owned(),
-        ca_pub,
+        ca_pub: decode_key_part(ca, "CA key")?,
+        secret: decode_key_part(secret, "mesh secret")?,
     })
 }
 
@@ -237,6 +271,23 @@ pub fn load_lighthouse_key(dir: &Path) -> Result<[u8; 32]> {
     read_private_key32(&p(dir, "lighthouse.key"))
 }
 
+/// Load the mesh secret (`mesh.secret`). The lighthouse daemon needs it; it
+/// is not the CA key. Refuses a file that group or others can access.
+pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
+    read_private_key32(&p(dir, "mesh.secret"))
+}
+
+/// The join string of an initialised lighthouse directory (reads
+/// `mesh.toml`, `ca.pub` and `mesh.secret`, never `ca.key`).
+pub fn join_string(dir: &Path) -> Result<String> {
+    let mesh = load_mesh(dir)?;
+    Ok(make_join_string(
+        &mesh.endpoint,
+        &load_ca_pub(dir)?,
+        &load_mesh_secret(dir)?,
+    ))
+}
+
 pub fn load_ca_pub(dir: &Path) -> Result<[u8; 32]> {
     read_key32(&p(dir, "ca.pub"))
 }
@@ -306,6 +357,10 @@ fn init_staged(
     )?;
     atomic_write(&stage.join("ca.pub"), &key_text(&ca_pub), MODE_PUBLIC)?;
 
+    let mut secret = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut OsRng, &mut secret);
+    atomic_write(&stage.join("mesh.secret"), &key_text(&secret), MODE_PRIVATE)?;
+
     let kp = generate_static_keypair()?;
     atomic_write(
         &stage.join("lighthouse.key"),
@@ -344,6 +399,7 @@ fn init_staged(
         "ca.pub",
         "lighthouse.key",
         "lighthouse.cert",
+        "mesh.secret",
         "mesh.toml",
         "pending",
         "issued",
@@ -367,7 +423,7 @@ fn init_staged(
         }
         Err(e) => return Err(io_ctx(&to, e)),
     }
-    Ok(make_join_string(endpoint, &ca_pub))
+    Ok(make_join_string(endpoint, &ca_pub, &secret))
 }
 
 // ---------- pending requests ----------
@@ -832,6 +888,9 @@ pub fn approve_at(dir: &Path, name: &str, opts: ApproveOpts, now: u64) -> Result
 
 // ---------- revoke ----------
 
+/// How long after its `not_after` a revoked certificate's serial is kept.
+const CRL_PRUNE_MARGIN_SECS: u64 = 86_400;
+
 /// Revoke the certificate issued to `name` and publish a new signed CRL.
 ///
 /// The new list is the union of the current CRL, every serial in `revoked/`
@@ -851,9 +910,31 @@ pub fn revoke(dir: &Path, name: &str) -> Result<Crl> {
         .as_ref()
         .map(|c| c.serials.clone())
         .unwrap_or_default();
-    serials.extend(list_revoked(dir)?.iter().map(|c| c.serial));
+    let revoked = list_revoked(dir)?;
+    serials.extend(revoked.iter().map(|c| c.serial));
     serials.push(cert.serial);
+    // A certificate that has expired is refused anyway, so its serial need
+    // not stay on the list (the list must fit one datagram). Only serials
+    // whose not_after is known (from `revoked/`) are pruned, and only a day
+    // after expiry, to allow for clocks that run slow.
+    let now = now_unix();
+    let expired: HashSet<u64> = revoked
+        .iter()
+        .chain(std::iter::once(&cert))
+        .filter(|c| c.not_after.saturating_add(CRL_PRUNE_MARGIN_SECS) < now)
+        .map(|c| c.serial)
+        .collect();
+    serials.retain(|s| !expired.contains(s));
     let mut crl = Crl::new(0, serials);
+    if crl.serials.len() > MAX_CRL_SERIALS {
+        return Err(Error::state(format!(
+            "cannot revoke {name:?}: the revocation list would hold {} certificates, and at \
+             most {MAX_CRL_SERIALS} fit in one datagram (expired certificates are dropped \
+             from it automatically). Nothing was changed. Wait for revoked certificates to \
+             expire, or start a new mesh with `meshd lighthouse init`",
+            crl.serials.len()
+        )));
+    }
 
     match existing {
         // Already published (we crashed before moving the certificate).
@@ -932,6 +1013,7 @@ mod tests {
             "ca.pub",
             "lighthouse.key",
             "lighthouse.cert",
+            "mesh.secret",
             "mesh.toml",
             "ca.lock",
         ] {
@@ -942,9 +1024,16 @@ mod tests {
         }
         assert_eq!(mode(&d.join("ca.key")), 0o600);
         assert_eq!(mode(&d.join("lighthouse.key")), 0o600);
+        assert_eq!(mode(&d.join("mesh.secret")), 0o600);
         let info = parse_join_string(&js).unwrap();
         assert_eq!(info.endpoint, "vps.example.com:4242");
         assert_eq!(info.ca_pub, load_ca_pub(&d).unwrap());
+        assert_eq!(info.secret, load_mesh_secret(&d).unwrap());
+        assert_ne!(info.secret, [0u8; 32]);
+        assert_eq!(join_string(&d).unwrap(), js);
+        // a second lighthouse gets another secret
+        let (_, js2) = setup();
+        assert_ne!(parse_join_string(&js2).unwrap().secret, info.secret);
         let lh = load_lighthouse_cert(&d).unwrap();
         assert_eq!(lh.kind, Kind::Lighthouse);
         assert_eq!(lh.ip, Ipv4Addr::new(10, 77, 0, 1));
@@ -978,25 +1067,42 @@ mod tests {
     #[test]
     fn join_string_parsing() {
         let key = [7u8; 32];
-        let s = make_join_string("1.2.3.4:99", &key);
+        let secret = [9u8; 32];
+        let s = make_join_string("1.2.3.4:99", &key, &secret);
         assert_eq!(
             parse_join_string(&s).unwrap(),
             JoinInfo {
                 endpoint: "1.2.3.4:99".into(),
-                ca_pub: key
+                ca_pub: key,
+                secret,
             }
         );
+        // the secret does not show up when the parsed string is printed
+        let shown = format!("{:?}", parse_join_string(&s).unwrap());
+        assert!(!shown.contains("9, 9"), "{shown}");
+        let ca = URL_SAFE_NO_PAD.encode(key);
+        let sec = URL_SAFE_NO_PAD.encode(secret);
+        let short = URL_SAFE_NO_PAD.encode([1u8; 31]);
         for bad in [
-            "",
-            "http://x:1/AAAA",
-            "meshd://x:1",
-            "meshd://x/AAAA",
-            "meshd://x:1/AAAA",
-            "meshd://x:1/!!!",
-            "meshd://:1/AAAA",
+            "".to_owned(),
+            "http://x:1/AAAA".to_owned(),
+            "meshd://x:1".to_owned(),
+            "meshd://x/AAAA".to_owned(),
+            "meshd://x:1/AAAA".to_owned(),
+            "meshd://x:1/!!!".to_owned(),
+            "meshd://:1/AAAA".to_owned(),
+            // the old two-part form, without a secret
+            format!("meshd://x:1/{ca}"),
+            format!("meshd://x:1/{ca}/"),
+            format!("meshd://x:1/{ca}/!!!"),
+            format!("meshd://x:1/{ca}/{short}"),
+            format!("meshd://x:1/{ca}/{sec}/extra"),
+            format!("meshd://x:1/{sec}"),
+            format!("meshd://:1/{ca}/{sec}"),
         ] {
-            assert!(parse_join_string(bad).is_err(), "{bad}");
+            assert!(parse_join_string(&bad).is_err(), "{bad}");
         }
+        assert!(parse_join_string(&format!("meshd://x:1/{ca}/{sec}")).is_ok());
     }
 
     #[test]
@@ -1475,7 +1581,16 @@ mod tests {
             let err = load_lighthouse_key(&d).unwrap_err().to_string();
             assert!(err.contains("lighthouse.key"), "{err}");
             set("lighthouse.key", 0o600);
+            set("mesh.secret", bad);
+            let err = load_mesh_secret(&d).unwrap_err().to_string();
+            assert!(
+                err.contains("mesh.secret") && err.contains("chmod 600"),
+                "{err}"
+            );
+            assert!(join_string(&d).is_err());
+            set("mesh.secret", 0o600);
         }
+        assert!(load_mesh_secret(&d).is_ok() && join_string(&d).is_ok());
         assert_eq!(list_pending(&d).unwrap().len(), 1, "nothing was signed");
         set("ca.key", 0o600);
         approve(&d, "x", ApproveOpts::default()).unwrap();
@@ -1687,5 +1802,75 @@ mod tests {
         fs::write(d.join("pending/b.req"), "not toml ===").unwrap();
         let err = list_pending(&d).unwrap_err().to_string();
         assert!(err.contains("b.req"), "{err}");
+    }
+
+    /// A certificate file in `revoked/` as an earlier `revoke` would have
+    /// left it, with the given serial and expiry.
+    fn plant_revoked(d: &Path, name: &str, serial: u64, not_after: u64) {
+        let key = load_ca_key(d).unwrap();
+        let mut c = Cert {
+            version: CERT_VERSION,
+            kind: Kind::Node,
+            serial,
+            name: name.into(),
+            ip: Ipv4Addr::new(10, 77, 0, 200),
+            prefix: 24,
+            pubkey: [3; 32],
+            exit: false,
+            not_before: 1,
+            not_after,
+            routes: vec![],
+            signature: [0; 64],
+        };
+        c.sign(&key).unwrap();
+        ensure_dir(&d.join("revoked")).unwrap();
+        fs::write(
+            d.join("revoked").join(format!("{name}.{serial}.cert")),
+            c.encode().unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn revoke_drops_serials_of_certificates_that_have_expired() {
+        let (d, _) = setup();
+        enroll(&d, "keep", 1);
+        let keep = approve(&d, "keep", ApproveOpts::default()).unwrap();
+        let far = now_unix() + 100 * 86_400;
+        plant_revoked(&d, "old", 9_001, 1_000); // long expired
+        plant_revoked(&d, "recent", 9_002, now_unix() - 3_600); // within the margin
+        plant_revoked(&d, "live", 9_003, far);
+        let crl = revoke(&d, "keep").unwrap();
+        assert_eq!(
+            crl.serials,
+            vec![keep.serial, 9_002, 9_003]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert!(!crl.contains(9_001));
+        assert_eq!(load_crl(&d).unwrap().unwrap().serials, crl.serials);
+    }
+
+    #[test]
+    fn revoke_refuses_a_list_that_would_not_fit_one_datagram() {
+        let (d, _) = setup();
+        enroll(&d, "next", 1);
+        approve(&d, "next", ApproveOpts::default()).unwrap();
+        let far = now_unix() + 100 * 86_400;
+        for i in 0..MAX_CRL_SERIALS as u64 {
+            plant_revoked(&d, &format!("r{i}"), 5_000 + i, far);
+        }
+        // exactly the limit is one too many once `next` is added
+        let err = revoke(&d, "next").unwrap_err().to_string();
+        assert!(err.contains(&format!("at most {MAX_CRL_SERIALS}")), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(load_crl(&d).unwrap().is_none(), "no list was published");
+        assert!(lookup_issued(&d, "next").unwrap().is_some(), "still issued");
+        // one fewer on record: it fits, and is the limit exactly
+        fs::remove_file(d.join("revoked").join("r0.5000.cert")).unwrap();
+        let crl = revoke(&d, "next").unwrap();
+        assert_eq!(crl.serials.len(), MAX_CRL_SERIALS);
     }
 }

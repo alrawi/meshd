@@ -87,8 +87,14 @@ enum Command {
     List(LhDir),
     /// Request to join a mesh
     Join {
-        /// meshd://host:port/<CA key>
-        join_string: String,
+        /// meshd://host:port/<CA key>/<mesh secret> (from `meshd lighthouse
+        /// init`), or `-` to read it from standard input. A secret: on the
+        /// command line it lands in shell history and `ps`; prefer `-` or
+        /// --join-string-file.
+        join_string: Option<String>,
+        /// Read the join string from this file (not readable by group/others)
+        #[arg(long, value_name = "PATH", conflicts_with = "join_string")]
+        join_string_file: Option<PathBuf>,
         #[arg(long)]
         name: String,
         /// Milliseconds between requests (testing)
@@ -125,6 +131,11 @@ enum LighthouseCommand {
         /// Public host:port of this lighthouse
         #[arg(long)]
         endpoint: String,
+        #[command(flatten)]
+        dir: LhDir,
+    },
+    /// Print the join string again (it is a secret: see INSTALL.md)
+    JoinString {
         #[command(flatten)]
         dir: LhDir,
     },
@@ -175,6 +186,16 @@ fn run(cli: Cli) -> Result<()> {
                 let join = ca::init(&dir.dir, &network, &endpoint)?;
                 println!("Lighthouse initialised in {}", dir.dir.display());
                 println!("Join string (give this to new machines):\n\n  {join}\n");
+                println!(
+                    "The join string is a SECRET: it holds the mesh secret that makes meshd's \
+                     traffic look like random bytes, and anyone who has it can reach the \
+                     enrollment endpoint (approval is still yours). Hand it over privately; \
+                     print it again with `meshd lighthouse join-string`."
+                );
+                Ok(())
+            }
+            LighthouseCommand::JoinString { dir } => {
+                println!("{}", ca::join_string(&dir.dir)?);
                 Ok(())
             }
             LighthouseCommand::Run { listen, dir } => {
@@ -250,11 +271,22 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Join {
             join_string,
+            join_string_file,
             name,
             poll_ms,
             timeout_secs,
             dir,
         } => {
+            let join_string =
+                match (join_string.as_deref(), join_string_file) {
+                    (Some("-"), None) => enroll::read_join_string_stdin()?,
+                    (Some(s), None) => s.to_owned(),
+                    (None, Some(path)) => enroll::read_join_string_file(&path)?,
+                    _ => return Err(Error::state(
+                        "give the join string as `-` (standard input), --join-string-file PATH, \
+                         or as an argument",
+                    )),
+                };
             let mut opts = JoinOpts::new(&join_string, &name, dir.dir.clone());
             opts.poll_interval = Duration::from_millis(poll_ms.max(1));
             opts.timeout = Duration::from_secs(timeout_secs);
@@ -267,6 +299,7 @@ fn run(cli: Cli) -> Result<()> {
                     );
                 }
                 JoinEvent::Pending => println!("The lighthouse has your request."),
+                JoinEvent::NoReply => eprintln!("meshd: {}", enroll::NO_REPLY_HINT),
             })?;
             println!(
                 "Approved: {} is {} on the mesh (certificate expires {}).",

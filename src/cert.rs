@@ -15,6 +15,17 @@ use crate::error::{Error, Result};
 pub const CERT_VERSION: u8 = 1;
 pub const MAX_NAME_LEN: usize = 32;
 pub const MAX_ROUTES: usize = 32;
+/// The most serials a revocation list can hold and still reach a node: the
+/// lighthouse sends it as one CRL message in one DATA datagram of at most
+/// 1472 bytes (76 + 8 per serial inside a message, plus the Noise, packet and
+/// obfuscation overhead). A test builds one with the real encoders and
+/// checks this is the largest that seals. The list is never fragmented;
+/// `meshd revoke` prunes expired serials and refuses to grow past this.
+pub const MAX_CRL_SERIALS: usize = 166;
+/// The longest encoded certificate: the longest name, the most routes, plus
+/// the signature (a test builds one and checks).
+pub const MAX_CERT_LEN: usize =
+    1 + 1 + 8 + 1 + MAX_NAME_LEN + 4 + 1 + 32 + 1 + 8 + 8 + 1 + 5 * MAX_ROUTES + 64;
 const CERT_DOMAIN: &[u8] = b"meshd-cert-v1";
 const CRL_DOMAIN: &[u8] = b"meshd-crl-v1";
 const FLAG_EXIT: u8 = 0x01;

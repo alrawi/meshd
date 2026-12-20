@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use common::*;
@@ -11,6 +11,7 @@ use meshd::ca;
 use meshd::cert::{Cert, Crl, Kind};
 use meshd::hs::LH_HALF_OPEN_PER_SOURCE;
 use meshd::limiter::Limit;
+use meshd::obfs::PacketKind;
 use meshd::session::{generate_static_keypair, Initiator};
 use meshd::wire::{Message, Packet, MAX_ENDPOINTS};
 
@@ -20,6 +21,7 @@ struct Setup {
     tmp: TempDir,
     ca_dir: std::path::PathBuf,
     ca_pub: [u8; 32],
+    secret: [u8; 32],
     lh: meshd::lighthouse::LighthouseHandle,
 }
 
@@ -31,11 +33,13 @@ fn setup_with(allow_loopback: bool) -> Setup {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     let lh = start_lighthouse_with(&ca_dir, 0, fast_lh_timing(), allow_loopback);
     Setup {
         tmp,
         ca_dir,
         ca_pub,
+        secret,
         lh,
     }
 }
@@ -47,13 +51,17 @@ impl Setup {
         let (cert, key) = issue(&self.ca_dir, name, &[], false);
         let mut raw = Raw::connect(
             self.lh.local_addr(),
+            &self.secret,
             &cert,
             &key,
             &self.ca_pub,
             Kind::Lighthouse,
         )
         .expect("handshake with the lighthouse");
-        assert_eq!(raw.recv(WAIT), Some(Message::Ping), "session confirmation");
+        assert!(
+            matches!(raw.recv(WAIT), Some(Message::Ping(_))),
+            "session confirmation"
+        );
         (raw, cert)
     }
 }
@@ -68,8 +76,11 @@ fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
     let (mut x, cx) = s.client("x");
     let (mut y, cy) = s.client("y");
 
-    x.send(&Message::Ping);
-    assert_eq!(x.recv(WAIT), Some(Message::Pong));
+    // the PONG echoes the PING's nonce
+    x.send(&Message::Ping(0x0123_4567_89AB_CDEF));
+    assert_eq!(x.recv(WAIT), Some(Message::Pong(0x0123_4567_89AB_CDEF)));
+    x.send(&Message::Ping(0));
+    assert_eq!(x.recv(WAIT), Some(Message::Pong(0)));
 
     x.send(&Message::Register {
         endpoints: eps(&[
@@ -90,7 +101,8 @@ fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
         }
         m => panic!("expected PEER, got {m:?}"),
     }
-    assert_eq!(replies[1], Message::Pong);
+    // the PONG that ends a REGISTER reply answers no PING: nonce 0
+    assert_eq!(replies[1], Message::Pong(0));
 
     // Y hears about X right away when X registers, and again in its own reply
     let pushed = y.recv_all(SHORT);
@@ -121,7 +133,7 @@ fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
     assert!(reply
         .iter()
         .any(|m| matches!(m, Message::Peer { cert, .. } if Cert::decode(cert).unwrap() == cx)));
-    assert_eq!(reply.last(), Some(&Message::Pong));
+    assert_eq!(reply.last(), Some(&Message::Pong(0)));
     assert_eq!(s.lh.stats().registers, 2);
 }
 
@@ -258,19 +270,40 @@ fn relay_caps_size_and_refuses_unknown_or_self_destinations() {
     let (mut y, cy) = s.client("y");
     y.recv_all(SHORT); // clear pushes
 
+    // The cap is what still fits one 1472-byte datagram once the relayed
+    // packet is wrapped in RELAY, sealed and obfuscated (both legs).
+    let cap = meshd::lighthouse::MAX_RELAY_INNER;
+    assert_eq!(cap, 1400);
     x.send(&Message::Relay {
         ip: cy.ip,
-        inner: vec![0x04; 1500],
+        inner: vec![0x04; cap],
     });
     match y.recv(WAIT) {
-        Some(Message::Relay { inner, .. }) => assert_eq!(inner.len(), 1500),
-        m => panic!("1500 bytes must pass: {m:?}"),
+        Some(Message::Relay { inner, .. }) => assert_eq!(inner.len(), cap),
+        m => panic!("{cap} bytes must pass: {m:?}"),
     }
     let dropped = s.lh.stats().relay_dropped;
-    x.send(&Message::Relay {
-        ip: cy.ip,
-        inner: vec![0x04; 1501],
-    });
+    // one byte more cannot even be put on the wire: it would not fit a
+    // datagram once wrapped (the engine never produces one either)
+    let (counter, ciphertext) = x
+        .sess
+        .seal(
+            &Message::Relay {
+                ip: cy.ip,
+                inner: vec![0x04; cap + 1],
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    let too_big = Packet::Data {
+        receiver_idx: x.remote_idx,
+        counter,
+        ciphertext,
+    }
+    .encode()
+    .unwrap();
+    assert!(seal_as(&x.obfs, PacketKind::Data, &too_big).is_none());
     x.send(&Message::Relay {
         ip: Ipv4Addr::new(10, 77, 0, 200), // nobody
         inner: vec![0x04; 40],
@@ -279,8 +312,8 @@ fn relay_caps_size_and_refuses_unknown_or_self_destinations() {
         ip: cx.ip, // itself
         inner: vec![0x04; 40],
     });
-    wait_until("three drops", WAIT, || {
-        s.lh.stats().relay_dropped == dropped + 3
+    wait_until("two drops", WAIT, || {
+        s.lh.stats().relay_dropped == dropped + 2
     });
     assert!(y.recv_all(SHORT).is_empty());
     assert!(x.recv_all(Duration::from_millis(100)).is_empty());
@@ -291,6 +324,7 @@ fn duplicate_hs1_gets_the_identical_hs2_and_one_source_cannot_fill_the_half_open
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     let mut t = fast_lh_timing();
     t.handshake_per_ip = Limit {
         burst: 1e9,
@@ -298,8 +332,9 @@ fn duplicate_hs1_gets_the_identical_hs2_and_one_source_cannot_fill_the_half_open
     };
     let lh = start_lighthouse(&ca_dir, 0, t);
 
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(60)))
+    let sock = Wire::bind(&secret);
+    sock.sock
+        .set_read_timeout(Some(Duration::from_millis(60)))
         .unwrap();
     let kp = generate_static_keypair().unwrap();
     let hs1 = |idx: u32| -> Vec<u8> {
@@ -311,21 +346,20 @@ fn duplicate_hs1_gets_the_identical_hs2_and_one_source_cannot_fill_the_half_open
         .encode()
         .unwrap()
     };
-    let recv_hs2 = |sock: &UdpSocket| -> Option<Vec<u8>> {
-        let mut buf = [0u8; 2048];
-        let (n, _) = sock.recv_from(&mut buf).ok()?;
-        assert_eq!(buf[0], 0x02);
-        Some(buf[..n].to_vec())
+    let recv_hs2 = |sock: &Wire| -> Option<Vec<u8>> {
+        let (pkt, _) = sock.recv()?;
+        assert_eq!(pkt[0], 0x02);
+        Some(pkt)
     };
 
     let first = hs1(1);
-    send_to(&sock, &first, lh.local_addr());
+    sock.send_to(&first, lh.local_addr());
     let a = recv_hs2(&sock).expect("HS2");
-    send_to(&sock, &first, lh.local_addr());
+    sock.send_to(&first, lh.local_addr());
     let b = recv_hs2(&sock).expect("HS2 again");
     assert_eq!(a, b, "a repeated HS1 is answered identically");
     // same index, different message: a different handshake
-    send_to(&sock, &hs1(1), lh.local_addr());
+    sock.send_to(&hs1(1), lh.local_addr());
     assert_ne!(recv_hs2(&sock).unwrap(), a);
 
     // flood: one source address holds at most its share of the half-open
@@ -336,7 +370,7 @@ fn duplicate_hs1_gets_the_identical_hs2_and_one_source_cannot_fill_the_half_open
     let all: Vec<u32> = (100..400).collect();
     for chunk in all.chunks(20) {
         for i in chunk {
-            send_to(&sock, &hs1(*i), lh.local_addr());
+            sock.send_to(&hs1(*i), lh.local_addr());
         }
         while recv_hs2(&sock).is_some() {
             answered += 1;
@@ -349,7 +383,7 @@ fn duplicate_hs1_gets_the_identical_hs2_and_one_source_cannot_fill_the_half_open
     );
 
     // a source at its share is refused even a brand-new handshake
-    send_to(&sock, &hs1(9000), lh.local_addr());
+    sock.send_to(&hs1(9000), lh.local_addr());
     assert!(recv_hs2(&sock).is_none());
 }
 
@@ -358,11 +392,14 @@ fn half_open_handshakes_expire() {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     let mut t = fast_lh_timing();
     t.half_open_expiry = Duration::from_millis(300);
     let lh = start_lighthouse(&ca_dir, 0, t);
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let sock = Wire::bind(&secret);
+    sock.sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let kp = generate_static_keypair().unwrap();
     let mut init = Initiator::new(&kp.private, vec![1]).unwrap();
     let hs1 = Packet::Hs1 {
@@ -371,11 +408,9 @@ fn half_open_handshakes_expire() {
     }
     .encode()
     .unwrap();
-    let ask = |sock: &UdpSocket| {
-        send_to(sock, &hs1, lh.local_addr());
-        let mut buf = [0u8; 2048];
-        let (n, _) = sock.recv_from(&mut buf).unwrap();
-        buf[..n].to_vec()
+    let ask = |sock: &Wire| {
+        sock.send_to(&hs1, lh.local_addr());
+        sock.recv().unwrap().0
     };
     let first = ask(&sock);
     assert_eq!(ask(&sock), first, "cached while half open");
@@ -392,13 +427,14 @@ fn handshake_rate_limit_applies_per_source() {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
     let mut t = fast_lh_timing();
     t.handshake_per_ip = Limit {
         burst: 5.0,
         per_sec: 0.01,
     };
     let lh = start_lighthouse(&ca_dir, 0, t);
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = Wire::bind(&secret);
     let kp = generate_static_keypair().unwrap();
     for i in 1..=40u32 {
         let mut init = Initiator::new(&kp.private, vec![1]).unwrap();
@@ -406,7 +442,7 @@ fn handshake_rate_limit_applies_per_source() {
             init_idx: i,
             msg: init.write_msg1().unwrap(),
         };
-        send_to(&sock, &m.encode().unwrap(), lh.local_addr());
+        sock.send_to(&m.encode().unwrap(), lh.local_addr());
     }
     wait_until("limiter to engage", WAIT, || {
         lh.stats().handshakes_limited >= 30
@@ -421,8 +457,15 @@ fn revoked_certificate_is_refused_at_handshake() {
     wait_until("lighthouse to load the list", WAIT, || {
         s.lh.stats().crl_reloads == 1
     });
-    let mut raw = Raw::connect(s.lh.local_addr(), &cert, &key, &s.ca_pub, Kind::Lighthouse)
-        .expect("HS1 is answered; the certificate is only seen in HS3");
+    let mut raw = Raw::connect(
+        s.lh.local_addr(),
+        &s.secret,
+        &cert,
+        &key,
+        &s.ca_pub,
+        Kind::Lighthouse,
+    )
+    .expect("HS1 is answered; the certificate is only seen in HS3");
     raw.send(&Message::Register { endpoints: vec![] });
     assert!(raw.recv(SHORT).is_none());
     wait_until("refusal counted", WAIT, || {
@@ -445,8 +488,15 @@ fn let_the_lighthouse_look() {
 }
 
 fn refused_at_handshake(s: &Setup, cert: &Cert, key: &[u8; 32], before: u64) {
-    let mut raw = Raw::connect(s.lh.local_addr(), cert, key, &s.ca_pub, Kind::Lighthouse)
-        .expect("HS1 is answered; the certificate is only seen in HS3");
+    let mut raw = Raw::connect(
+        s.lh.local_addr(),
+        &s.secret,
+        cert,
+        key,
+        &s.ca_pub,
+        Kind::Lighthouse,
+    )
+    .expect("HS1 is answered; the certificate is only seen in HS3");
     raw.send(&Message::Register { endpoints: vec![] });
     assert!(raw.recv(SHORT).is_none(), "a revoked node got an answer");
     wait_until("refusal counted", WAIT, || {
@@ -514,6 +564,7 @@ fn a_crl_file_that_is_not_signed_by_the_ca_is_ignored() {
     // an innocent node is still served throughout
     let mut raw = Raw::connect(
         s.lh.local_addr(),
+        &s.secret,
         &cert_ok,
         &key_ok,
         &s.ca_pub,
@@ -550,7 +601,7 @@ fn revoking_pushes_the_list_and_drops_the_node() {
     wait_until("Y to be dropped", WAIT, || s.lh.stats().nodes_online == 1);
 
     // Y's session is gone: it gets no reply any more
-    y.send(&Message::Ping);
+    y.send(&Message::Ping(1));
     assert!(y.recv(SHORT).is_none());
     // X's next REGISTER carries the list again and no PEER for Y
     x.send(&Message::Register { endpoints: vec![] });
@@ -569,8 +620,12 @@ fn revoking_pushes_the_list_and_drops_the_node() {
 fn lighthouse_ignores_garbage_and_unknown_sessions() {
     let s = setup();
     let (mut x, _) = s.client("x");
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(200)))
+    // wrapped properly in the obfuscation layer, but garbage inside (what a
+    // mesh member, or a leaked join string, could send); unwrapped garbage
+    // is tests/obfs.rs's business
+    let sock = Wire::bind(&s.secret);
+    sock.sock
+        .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     for pkt in [
         vec![],
@@ -598,14 +653,16 @@ fn lighthouse_ignores_garbage_and_unknown_sessions() {
         .unwrap(),
         Packet::EnrollIssued { cert: vec![1; 10] }.encode().unwrap(),
     ] {
-        send_to(&sock, &pkt, s.lh.local_addr());
+        // an empty packet cannot be wrapped at all
+        if let Some(d) = seal_as(&sock.obfs, kind_of(&pkt), &pkt) {
+            send_to(&sock.sock, &d, s.lh.local_addr());
+        }
     }
-    let mut buf = [0u8; 2048];
-    assert!(sock.recv_from(&mut buf).is_err(), "no reply to garbage");
+    assert!(sock.recv().is_none(), "no reply to garbage");
     // a session replays nothing: re-sending a captured packet is dropped
-    x.send(&Message::Ping);
-    assert_eq!(x.recv(WAIT), Some(Message::Pong));
-    let (counter, ct) = x.sess.seal(&Message::Ping.encode().unwrap()).unwrap();
+    x.send(&Message::Ping(11));
+    assert_eq!(x.recv(WAIT), Some(Message::Pong(11)));
+    let (counter, ct) = x.sess.seal(&Message::Ping(12).encode().unwrap()).unwrap();
     let wire = Packet::Data {
         receiver_idx: x.remote_idx,
         counter,
@@ -613,9 +670,42 @@ fn lighthouse_ignores_garbage_and_unknown_sessions() {
     }
     .encode()
     .unwrap();
-    send_to(&x.sock, &wire, x.peer);
-    assert_eq!(x.recv(WAIT), Some(Message::Pong));
-    send_to(&x.sock, &wire, x.peer);
+    x.send_packet(&wire);
+    assert_eq!(x.recv(WAIT), Some(Message::Pong(12)));
+    x.send_packet(&wire);
     assert!(x.recv(SHORT).is_none(), "replayed packet must be ignored");
     let _ = &s.tmp;
+}
+
+/// A revocation list too long for one datagram is not sent, and the
+/// lighthouse says so in its counters instead of dropping it silently.
+#[test]
+fn a_crl_too_long_for_one_datagram_is_counted_not_lost_silently() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
+    let n = meshd::cert::MAX_CRL_SERIALS as u64 + 30;
+    let mut crl = Crl::new(1, (1..=n).collect());
+    crl.sign(&ca::load_ca_key(&ca_dir).unwrap()).unwrap();
+    std::fs::write(ca_dir.join("crl"), crl.encode().unwrap()).unwrap();
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    let (cert, key) = issue(&ca_dir, "x", &[], false);
+    let mut x = Raw::connect(
+        lh.local_addr(),
+        &secret,
+        &cert,
+        &key,
+        &ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
+    x.send(&Message::Register { endpoints: vec![] });
+    let msgs = x.recv_all(Duration::from_millis(400));
+    assert!(msgs.iter().any(|m| matches!(m, Message::Pong(0))));
+    assert!(
+        !msgs.iter().any(|m| matches!(m, Message::Crl(_))),
+        "an over-long CRL cannot be delivered"
+    );
+    assert!(lh.stats().oversize >= 1, "{:?}", lh.stats());
 }

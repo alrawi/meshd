@@ -17,6 +17,10 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 signal-hook = "0.4.6"
 socket2 = { version = "0.6.7", features = ["all"] }
+# Obfuscation layer (src/obfs.rs). All three are already in the tree through snow.
+chacha20 = "0.9.1"
+blake2 = "0.10.6"
+subtle = "2.6.1"
 
 [profile.release]
 lto = true

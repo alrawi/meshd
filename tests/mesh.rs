@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -327,7 +327,14 @@ fn node_with_a_certificate_from_another_ca_gets_nowhere() {
         use meshd::node::{Node, NodeOpts};
         let (dev, _os) = mem_pair("m");
         let cfg = Config::new(&mesh.lh_addr.to_string(), &mesh.ca_pub);
-        let opts = NodeOpts::new(mesh.tmp.join("evil-1"), cfg, cert.clone(), key, dev);
+        let opts = NodeOpts::new(
+            mesh.tmp.join("evil-1"),
+            cfg,
+            cert.clone(),
+            key,
+            mesh.secret,
+            dev,
+        );
         assert!(Node::start(opts).is_err());
     }
     // A rogue that trusts its own CA starts, but cannot talk to the real
@@ -341,8 +348,15 @@ fn node_with_a_certificate_from_another_ca_gets_nowhere() {
     // A client that skips that check and presents the foreign certificate is
     // turned away by the lighthouse...
     let rejected = mesh.lh().stats().handshakes_rejected;
-    let mut raw = Raw::connect(mesh.lh_addr, &cert, &key, &mesh.ca_pub, Kind::Lighthouse)
-        .expect("the lighthouse answers HS1");
+    let mut raw = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &cert,
+        &key,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .expect("the lighthouse answers HS1");
     raw.send(&Message::Register { endpoints: vec![] });
     assert!(
         raw.recv(Duration::from_millis(500)).is_none(),
@@ -356,9 +370,16 @@ fn node_with_a_certificate_from_another_ca_gets_nowhere() {
 
     // ...and so is a direct handshake with A: A answers HS1 (it cannot know
     // yet), then refuses the certificate in HS3 and stays silent
-    let mut raw = Raw::connect(a.addr(), &cert, &key, &mesh.ca_pub, Kind::Node)
-        .expect("A answers the first handshake message");
-    raw.send(&Message::Ping);
+    let mut raw = Raw::connect(
+        a.addr(),
+        &mesh.secret,
+        &cert,
+        &key,
+        &mesh.ca_pub,
+        Kind::Node,
+    )
+    .expect("A answers the first handshake message");
+    raw.send(&Message::Ping(1));
     assert!(
         raw.recv(Duration::from_millis(500)).is_none(),
         "A must not answer a node holding a foreign certificate"
@@ -665,6 +686,9 @@ fn garbage_on_the_wire_changes_nothing() {
     a.os.inject(&p);
     expect_next(&b.os, &p);
 
+    // Part one: random bytes with no obfuscation layer (a scanner, noise).
+    // Part two, below: the same kind of rubbish properly wrapped, which is
+    // what a mesh member could send and reaches the protocol code.
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let targets = [mesh.lh_addr, a.addr(), b.addr()];
     let mut seed = 0x1234_5678u32;
@@ -682,8 +706,16 @@ fn garbage_on_the_wire_changes_nothing() {
         }
         send_to(&sock, &buf, targets[i % 3]);
     }
-    // structurally valid packets that name sessions that do not exist
+    // structurally valid packets that name sessions that do not exist, and
+    // garbage inside the layer
+    let member = Wire::bind(&mesh.secret);
     for target in targets {
+        for i in 0..200 {
+            let len = 1 + (next() % 200) as usize;
+            let mut buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            buf[0] = [1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 7][(i % 10) as usize];
+            member.send_to(&buf, target);
+        }
         for pkt in [
             Packet::Data {
                 receiver_idx: 7,
@@ -704,7 +736,7 @@ fn garbage_on_the_wire_changes_nothing() {
                 msg: vec![3; 120],
             },
         ] {
-            send_to(&sock, &pkt.encode().unwrap(), target);
+            member.send_to(&pkt.encode().unwrap(), target);
         }
     }
     // The mesh still works. The flood can fill a socket's receive buffer, and
@@ -716,6 +748,10 @@ fn garbage_on_the_wire_changes_nothing() {
     deliver_eventually(&a.os, &b.os, &r, WAIT);
     assert_eq!(a.status().peers.len(), 1);
     assert_eq!(mesh.lh().stats().nodes_online, 2);
+    // the unwrapped part of the flood was dropped by the layer, uncounted
+    // by anything else
+    assert!(mesh.lh().stats().obfs_invalid > 100);
+    assert!(a.status().counters.drop_obfs > 100);
 }
 
 #[test]
@@ -734,6 +770,7 @@ fn a_node_directory_with_a_stale_certificate_is_refused_at_start() {
         cfg.clone(),
         cert.clone(),
         other.private,
+        mesh.secret,
         dev,
     );
     let err = Node::start(opts).err().expect("must refuse");
@@ -741,7 +778,7 @@ fn a_node_directory_with_a_stale_certificate_is_refused_at_start() {
     // wrong CA
     let (dev, _os) = mem_pair("m");
     let wrong = Config::new(&mesh.lh_addr.to_string(), &[9; 32]);
-    let opts = NodeOpts::new(mesh.tmp.join("n2"), wrong, cert, key, dev);
+    let opts = NodeOpts::new(mesh.tmp.join("n2"), wrong, cert, key, mesh.secret, dev);
     assert!(Node::start(opts).is_err());
 }
 
@@ -918,7 +955,15 @@ fn a_hostile_node_cannot_steer_endpoint_candidates_or_the_endpoint_hook() {
         .unwrap();
     let vport = victim.local_addr().unwrap().port();
     let (mcert, mkey) = issue(&mesh.ca_dir, "m", &[], false);
-    let mut m = Raw::connect(mesh.lh_addr, &mcert, &mkey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    let mut m = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &mcert,
+        &mkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
     let public: SocketAddrV4 = "203.0.113.9:53".parse().unwrap();
     m.send(&Message::Register {
         endpoints: vec![
@@ -957,6 +1002,85 @@ fn a_hostile_node_cannot_steer_endpoint_candidates_or_the_endpoint_hook() {
     }
 }
 
+/// A hostile mesh member lists an address it does not control (A) next to
+/// its real one (R) and answers the victim's PINGs, read at R, with PONGs
+/// sent from A. A PING carries a nonce per destination address, so the echo
+/// proves nothing about A: the victim must never mark A direct.
+#[test]
+fn a_hostile_member_cannot_get_an_address_it_does_not_control_marked_direct() {
+    let mesh = Mesh::new();
+    let e = mesh.node("e", NodeCfg::default());
+    mesh.wait_peers(&[&e]);
+    let (xcert, xkey) = issue(&mesh.ca_dir, "x", &[], false);
+    // X talks to E from its real socket, R
+    let mut xe = Raw::connect(
+        e.addr(),
+        &mesh.secret,
+        &xcert,
+        &xkey,
+        &mesh.ca_pub,
+        Kind::Node,
+    )
+    .expect("handshake with e");
+    let SocketAddr::V4(r) = xe.sock.local_addr().unwrap() else {
+        unreachable!()
+    };
+    // A: a socket the attacker uses only to send from; nothing reads it
+    let sock_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(a) = sock_a.local_addr().unwrap() else {
+        unreachable!()
+    };
+    assert_ne!(a, r);
+    let mut xl = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &xcert,
+        &xkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .expect("handshake with the lighthouse");
+    xl.send(&Message::Register {
+        endpoints: vec![r, a],
+    });
+    wait_until("e to learn x", WAIT, || e.status().peer("x").is_some());
+
+    let mut seen = BTreeSet::new();
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Some(Message::Ping(n)) = xe.recv(Duration::from_millis(50)) {
+            seen.insert(n);
+            // the PONG for a PING read at R, sent from A
+            let wire = xe.wire_packet(&Message::Pong(n));
+            let datagram = xe.datagram(&wire);
+            send_to(&sock_a, &datagram, e.addr());
+        }
+        let status = e.status();
+        let st = status.peer("x").unwrap();
+        assert!(
+            st.path != PathState::Direct && st.endpoint != Some(a),
+            "an address x does not control was marked direct: {st:?}"
+        );
+    }
+    assert!(seen.len() >= 3, "e pinged x only {} times", seen.len());
+
+    // the positive control: answering from R, the address the PING went to,
+    // does make x direct (so the loop above really watched a working peer)
+    let end = Instant::now() + WAIT;
+    while Instant::now() < end {
+        if let Some(Message::Ping(n)) = xe.recv(Duration::from_millis(50)) {
+            xe.send(&Message::Pong(n));
+        }
+        let status = e.status();
+        let st = status.peer("x").unwrap();
+        if st.path == PathState::Direct {
+            assert_eq!(st.endpoint, Some(r));
+            return;
+        }
+    }
+    panic!("x never became direct at R");
+}
+
 /// B1: a stream of unauthenticated HS1s from one socket used to fill the
 /// node's half-open table and lock out every inbound handshake. A handshakes
 /// on DESIGN's schedule (1 s retry, 5 tries) while the flood runs.
@@ -978,8 +1102,11 @@ fn an_hs1_flood_from_one_source_does_not_lock_a_node_out() {
     let target = b.addr();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    // a mesh member (or whoever holds a leaked join string): the packets are
+    // properly wrapped, so they reach the limiters this test is about
+    let secret = mesh.secret;
     let flood = thread::spawn(move || {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = Wire::bind(&secret);
         // one msg1 reused with a fresh index each time: the duplicate cache
         // never hits, so every packet would cost a full handshake step
         let msg1 = fresh_msg1();
@@ -987,7 +1114,7 @@ fn an_hs1_flood_from_one_source_does_not_lock_a_node_out() {
         let mut n = 0u64;
         while !stop2.load(Ordering::Relaxed) {
             let pkt = hs1_with_index(&msg1, rand::random::<u32>() | 1);
-            send_to(&sock, &pkt, target);
+            sock.send_to(&pkt, target);
             n += 1;
             let due = t0 + Duration::from_micros(n * 1_000_000 / 3000);
             if let Some(d) = due.checked_duration_since(Instant::now()) {
@@ -1035,7 +1162,15 @@ fn relayed_hs1_flood_from_a_mesh_node_does_not_lock_a_node_out() {
     );
     let b = mesh.node("b", NodeCfg::default());
     let (mcert, mkey) = issue(&mesh.ca_dir, "m", &[], false);
-    let mut m = Raw::connect(mesh.lh_addr, &mcert, &mkey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    let mut m = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &mcert,
+        &mkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
     m.send(&Message::Register { endpoints: vec![] });
     mesh.wait_peers(&[&a, &b]);
 
@@ -1081,10 +1216,26 @@ fn register_churn_is_limited_and_does_not_fan_out() {
     );
     mesh.wait_peers(&[&a]);
     let (ycert, ykey) = issue(&mesh.ca_dir, "y", &[], false);
-    let mut y = Raw::connect(mesh.lh_addr, &ycert, &ykey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    let mut y = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &ycert,
+        &ykey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
     y.send(&Message::Register { endpoints: vec![] });
     let (mcert, mkey) = issue(&mesh.ca_dir, "m", &[], false);
-    let mut m = Raw::connect(mesh.lh_addr, &mcert, &mkey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    let mut m = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &mcert,
+        &mkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
     m.send(&Message::Register { endpoints: vec![] });
     wait_until("A to learn m", WAIT, || a.status().peer("m").is_some());
     thread::sleep(Duration::from_millis(300));
@@ -1309,7 +1460,15 @@ fn set_local_updates_endpoints_and_rebuilds_routes() {
         },
     );
     let (ycert, ykey) = issue(&mesh.ca_dir, "y", &[], false);
-    let mut y = Raw::connect(mesh.lh_addr, &ycert, &ykey, &mesh.ca_pub, Kind::Lighthouse).unwrap();
+    let mut y = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &ycert,
+        &ykey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
     y.send(&Message::Register { endpoints: vec![] });
     mesh.wait_peers(&[&a, &r]);
     let last_routes = || hooks.routes.lock().unwrap().last().cloned();

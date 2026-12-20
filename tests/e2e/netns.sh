@@ -3,8 +3,8 @@
 #
 #     cargo build && sudo -E env "PATH=$PATH" tests/e2e/netns.sh
 #
-# Needs: iproute2, nftables, iputils-ping, curl, python3 (and iptables for the
-# fallback phase, which is skipped without it). Builds this topology, every
+# Needs: iproute2, nftables, iputils-ping, curl, python3, tcpdump (and iptables
+# for the fallback phase, which is skipped without it). Builds this topology, every
 # box a network namespace, every line a veth pair:
 #
 #        10.1.0.0/24             198.51.100.0/30 x3            192.168.50.0/24
@@ -60,7 +60,7 @@ TABLE=51900                # meshd's routing table and fwmark (the defaults)
 
 if [ "$(id -u)" != 0 ]; then echo "run as root" >&2; exit 2; fi
 if [ ! -x "$MESHD" ]; then echo "no meshd binary at $MESHD (cargo build first, or set MESHD)" >&2; exit 2; fi
-for t in ip nft ping curl python3 awk; do
+for t in ip nft ping curl python3 awk tcpdump; do
   command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }
 done
 HAVE_IPT=0; command -v iptables >/dev/null && HAVE_IPT=1
@@ -276,6 +276,14 @@ ip netns exec "$P-inet" "$MESHD" lighthouse run --dir "$WORK/lh" --listen "$LH_I
 PID[lighthouse]=$!
 eventually "the lighthouse is listening" 10 grep -q "listening on" "$LOG/lighthouse.log"
 
+# Everything the lighthouse's port carries from here on is recorded, to show
+# that it looks like random bytes (checked after phase 1) and that a scan of
+# the port gets no reply.
+LH_PCAP=$WORK/lighthouse.pcap
+ip netns exec "$P-inet" tcpdump -i any -nn -U -s 0 -w "$LH_PCAP" udp port 51820 >"$LOG/tcpdump.log" 2>&1 &
+EXTRA_PIDS+=($!)
+eventually "tcpdump is capturing on the lighthouse side" 10 grep -q "listening on" "$LOG/tcpdump.log"
+
 declare -A JOINPID
 for n in a b c; do
   ip netns exec "$P-$n" "$MESHD" join "$JOIN" --name "$n" --dir "$WORK/nodes/$n" --poll-ms 500 >"$LOG/join-$n.log" 2>&1 &
@@ -464,6 +472,31 @@ eventually "A pings B over the mesh" 40 has_ping a "$B_IP"
 eventually "B pings A over the mesh" 40 has_ping b "$A_IP"
 eventually "meshd status on A shows B direct (hole punching through two NATs)" 40 direct_to a b
 eventually "meshd status on B shows A direct" 40 direct_to b a
+# --- a scan of the port gets nothing (the capture is judged before phase 7) ---
+PCHECK="$HERE/pcap_check.py"
+SCAN_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", 0))
+s.settimeout(0.3)
+plain = [b"\x01" + bytes(range(60)), b"\x10" + b"x" * 40, b"GET / HTTP/1.0\r\n\r\n", b"\x00", bytes(1200), b"meshd"]
+import os
+payloads = plain + [os.urandom(n) for n in range(1, 120, 3)]
+got = 0
+for p in payloads:
+    s.sendto(p, ("'$LH_IP'", 51820))
+    try:
+        s.recvfrom(4096); got += 1
+    except socket.timeout:
+        pass
+print(s.getsockname()[1], got)
+'
+SCAN_OUT=$(ip netns exec "$P-a" python3 -c "$SCAN_PY")
+SCAN_PORT=${SCAN_OUT% *}; SCAN_GOT=${SCAN_OUT#* }
+ok "a scan of the lighthouse port with plain and random payloads gets no reply (client side: $SCAN_GOT replies)" test "$SCAN_GOT" = 0
+sleep 1
+ok "the capture shows the scan arrived and the lighthouse sent nothing back to it" python3 "$PCHECK" "$LH_PCAP" 51820 scan "$SCAN_PORT"
+
 ok "status on A shows C" bash -c "ip netns exec $P-a '$MESHD' status --dir '$WORK/nodes/a' | grep -q '^  c '"
 ok "the status file carries the pid and start time of the daemon" bash -c "grep -q '^pid: ${PID[a]}\$' $WORK/run/a/status && grep -q '^started: [0-9]' $WORK/run/a/status"
 
@@ -1168,6 +1201,21 @@ eventually "A and B are direct again" 60 direct_to a b
 stop_node b
 start_node b
 eventually "b is connected again" 30 lh_up b
+
+# ---------------------------------------------------------------------------
+# the wire looked like noise throughout: judge everything the lighthouse's port
+# carried since before enrollment (enrollment, handshakes, REGISTERs, PINGs,
+# relayed traffic, restarts)
+# ---------------------------------------------------------------------------
+info "the captured lighthouse traffic"
+eventually "at least 200 meshd datagrams were captured at the lighthouse (enrollment, handshakes, pings)" 90 python3 "$PCHECK" "$LH_PCAP" 51820 count 200
+# The capture also holds the tests' own tunnel traffic (DATA is not padded by
+# default, so identical pings over the relay all have one length): the share
+# allowed for one length is 20% here; the in-process length test holds
+# keepalives to 5%. A fixed keepalive alphabet (76/76/206 bytes) is far above 20%.
+# Show why, if it fails (no pipefail: the status of the check itself is below).
+python3 "$PCHECK" "$LH_PCAP" 51820 random 0.20 2>&1 | sed 's/^/  pcap_check: /'
+ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length dominates" python3 "$PCHECK" "$LH_PCAP" 51820 random 0.20
 
 # ---------------------------------------------------------------------------
 # phase 7: revocation

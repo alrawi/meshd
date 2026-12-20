@@ -39,7 +39,9 @@ use crate::hs::{
     hs1_key, HalfOpen, HalfOpenTable, Hs1Key, HALF_OPEN_EXPIRY, NODE_HALF_OPEN_DIRECT,
     NODE_HALF_OPEN_PER_SOURCE, NODE_HALF_OPEN_RELAYED,
 };
+use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
+use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, PadPolicy};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS};
@@ -101,6 +103,20 @@ pub struct Timing {
     /// and changes back within the window, the platform layer never hears of
     /// it, and a burst of changes produces one call per kind.
     pub hook_debounce: Duration,
+    /// Every PING, REGISTER and handshake-retry interval is multiplied by a
+    /// random factor in `[1 - jitter, 1 + jitter]` (0 turns it off), so the
+    /// intervals on the wire are not a fixed number.
+    pub jitter: f64,
+    /// Fixes the jitter sequence (tests). `None`: random.
+    pub jitter_seed: Option<u64>,
+    /// A PONG makes a peer direct only if it echoes the nonce of a PING sent
+    /// to the address it came from within this long.
+    pub ping_nonce_ttl: Duration,
+    /// With no session to the lighthouse after this long, say what to check
+    /// (the clock, the address, the join string), and again every
+    /// `no_reply_hint_every` while it stays so.
+    pub no_reply_hint_after: Duration,
+    pub no_reply_hint_every: Duration,
 }
 
 impl Default for Timing {
@@ -130,6 +146,11 @@ impl Default for Timing {
                 per_sec: 2.0,
             },
             hook_debounce: Duration::from_millis(500),
+            jitter: DEFAULT_FRACTION,
+            jitter_seed: None,
+            ping_nonce_ttl: Duration::from_secs(5),
+            no_reply_hint_after: Duration::from_secs(15),
+            no_reply_hint_every: Duration::from_secs(120),
         }
     }
 }
@@ -176,6 +197,8 @@ pub struct NodeOpts {
     pub cert: Cert,
     /// Our X25519 private key.
     pub key: [u8; 32],
+    /// The mesh secret of the obfuscation layer (`mesh.secret`).
+    pub secret: [u8; 32],
     pub device: Arc<dyn Device>,
     pub hooks: Arc<dyn Hooks>,
     /// Addresses of our interfaces, reported to the lighthouse together with
@@ -289,6 +312,7 @@ impl NodeOpts {
         config: Config,
         cert: Cert,
         key: [u8; 32],
+        secret: [u8; 32],
         device: Arc<dyn Device>,
     ) -> Self {
         NodeOpts {
@@ -296,6 +320,7 @@ impl NodeOpts {
             config,
             cert,
             key,
+            secret,
             device,
             hooks: Arc::new(NoHooks),
             local_ips: Vec::new(),
@@ -378,6 +403,24 @@ pub struct Counters {
     /// HS1s dropped by a rate limit or because the half-open table (or the
     /// sender's share of it) was full.
     pub handshakes_limited: u64,
+    /// Datagrams the obfuscation layer dropped for lack of a valid tag
+    /// (scans, garbage, another mesh's traffic): counted, never logged,
+    /// never answered.
+    pub drop_obfs: u64,
+    /// Authentic HS1s outside the `ts` window (a peer whose clock is off, or
+    /// an old recording): counted, and logged (rate-limited) with the
+    /// peer's clock error.
+    pub drop_obfs_stale: u64,
+    /// Authentic HS1s whose nonce was accepted before (replays), and fresh
+    /// ones refused because the replay cache was full.
+    pub drop_obfs_replayed: u64,
+    pub drop_obfs_replay_full: u64,
+    /// Packets this node could not send because they do not fit one datagram.
+    pub drop_oversize: u64,
+    /// Gauges: half-open handshakes held, and source addresses tracked by
+    /// the HS1 rate limiters, at the time of the snapshot.
+    pub half_open: u64,
+    pub limiter_entries: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -471,6 +514,12 @@ impl Status {
                 + c.drop_inbound_src
                 + c.drop_inbound_dst
         );
+        let _ = writeln!(
+            s,
+            "obfuscation: {} datagrams without a valid tag dropped, {} stale, {} replayed, \
+             {} refused (replay cache full)",
+            c.drop_obfs, c.drop_obfs_stale, c.drop_obfs_replayed, c.drop_obfs_replay_full
+        );
         s
     }
 }
@@ -496,7 +545,9 @@ enum Target {
 
 #[derive(Default)]
 struct Out {
-    udp: Vec<(SocketAddrV4, Vec<u8>)>,
+    /// Wire packets to send, each with the class that tells the obfuscation
+    /// layer how to pad it.
+    udp: Vec<(SocketAddrV4, Vec<u8>, PacketKind)>,
     dev: Vec<Vec<u8>>,
     /// HS1s that passed the cheap checks. The Diffie-Hellman work for the
     /// answer is done by the caller with the engine lock released, then
@@ -601,10 +652,28 @@ struct Peer {
     /// Local index of our pending outgoing handshake.
     hs: Option<u32>,
     hs_cooldown: Option<Instant>,
-    last_ping: Option<Instant>,
+    /// When the next direct PING round is due.
+    next_ping: Option<Instant>,
+    /// PINGs sent directly lately, newest last (see [`SentPing`]).
+    pings: VecDeque<SentPing>,
     /// Local indexes of this peer's sessions, oldest first.
     sessions: Vec<u32>,
 }
+
+/// A PING sent straight to one address (not through the relay): a PONG proves
+/// a path only by echoing this nonce from exactly this address. Every
+/// address gets a PING and a nonce of its own, so an echo from anywhere else
+/// proves nothing about this one.
+struct SentPing {
+    nonce: u64,
+    at: Instant,
+    to: SocketAddrV4,
+}
+
+/// PINGs remembered per peer, one per address: a few rounds' worth of the
+/// most a peer can have (32 listed endpoints and a few learned ones); older
+/// ones are forgotten (a PONG that arrives later than that is stale anyway).
+const MAX_PENDING_PINGS: usize = 256;
 
 impl Peer {
     fn new(cert: Cert, now: Instant) -> Peer {
@@ -618,8 +687,45 @@ impl Peer {
             queue: VecDeque::new(),
             hs: None,
             hs_cooldown: None,
-            last_ping: None,
+            next_ping: None,
+            pings: VecDeque::new(),
             sessions: Vec::new(),
+        }
+    }
+
+    /// Remember a direct PING, sent to `to` alone.
+    fn note_ping(&mut self, nonce: u64, to: SocketAddrV4, now: Instant, ttl: Duration) {
+        self.forget_stale_pings(now, ttl);
+        while self.pings.len() >= MAX_PENDING_PINGS {
+            self.pings.pop_front();
+        }
+        self.pings.push_back(SentPing { nonce, at: now, to });
+    }
+
+    fn forget_stale_pings(&mut self, now: Instant, ttl: Duration) {
+        while self
+            .pings
+            .front()
+            .is_some_and(|p| now.saturating_duration_since(p.at) > ttl)
+        {
+            self.pings.pop_front();
+        }
+    }
+
+    /// Does a PONG echoing `nonce` that arrived from `from` answer the PING we
+    /// sent to exactly that address within `ttl`? If so the PING is used up.
+    fn take_ping(&mut self, nonce: u64, from: SocketAddrV4, now: Instant, ttl: Duration) -> bool {
+        self.forget_stale_pings(now, ttl);
+        match self
+            .pings
+            .iter()
+            .position(|p| p.nonce == nonce && p.to == from)
+        {
+            Some(i) => {
+                self.pings.remove(i);
+                true
+            }
+            None => false,
         }
     }
 
@@ -641,8 +747,13 @@ struct LhState {
     last_rx: Option<Instant>,
     /// Local index of our pending handshake.
     init: Option<u32>,
-    last_register: Option<Instant>,
+    /// When the next REGISTER is due (`None`: now).
+    next_register: Option<Instant>,
     next_attempt: Instant,
+    /// Since when there has been no session to the lighthouse, and when the
+    /// "no reply" hint was last given.
+    waiting_since: Instant,
+    last_hint: Option<Instant>,
 }
 
 struct Engine {
@@ -678,6 +789,9 @@ struct Engine {
     events: Option<Sender<HookEvent>>,
     ctr: Counters,
     allow_loopback: bool,
+    jitter: Jitter,
+    /// Drops of the obfuscation layer, counted by the socket thread.
+    drops: Arc<Drops>,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -693,6 +807,7 @@ struct EngineParams<'a> {
     timing: Timing,
     allow_loopback: bool,
     events: Option<Sender<HookEvent>>,
+    drops: Arc<Drops>,
     now: Instant,
 }
 
@@ -721,6 +836,7 @@ impl Engine {
             timing,
             allow_loopback,
             events,
+            drops,
             now,
         } = p;
         let local_endpoints: Vec<SocketAddrV4> = local_ips
@@ -746,8 +862,10 @@ impl Engine {
                 sess: None,
                 last_rx: None,
                 init: None,
-                last_register: None,
+                next_register: None,
                 next_attempt: now,
+                waiting_since: now,
+                last_hint: None,
             },
             sessions: HashMap::new(),
             inits: HashMap::new(),
@@ -772,6 +890,8 @@ impl Engine {
             events,
             ctr: Counters::default(),
             allow_loopback,
+            jitter: Jitter::new(timing.jitter, timing.jitter_seed),
+            drops,
             timing,
         })
     }
@@ -817,6 +937,25 @@ impl Engine {
         }
     }
 
+    /// `d` with this engine's jitter.
+    fn jit(&mut self, d: Duration) -> Duration {
+        self.jitter.apply(d)
+    }
+
+    /// Send a PING with a fresh nonce on session `idx`. One going straight to
+    /// an address is remembered, so that only a PONG echoing it, from there,
+    /// can make the peer direct.
+    fn send_ping(&mut self, ip: Ipv4Addr, idx: u32, path: NetPath, now: Instant, out: &mut Out) {
+        let nonce: u64 = rand::random();
+        if let NetPath::Direct(a) = path {
+            let ttl = self.timing.ping_nonce_ttl;
+            if let Some(p) = self.peers.get_mut(&ip) {
+                p.note_ping(nonce, a, now, ttl);
+            }
+        }
+        self.send_msg(idx, path, &Message::Ping(nonce), out);
+    }
+
     fn lh_usable(&self) -> bool {
         self.lh.sess.is_some() && self.lh.addr.is_some()
     }
@@ -834,41 +973,50 @@ impl Engine {
         .ok()
     }
 
-    /// Send a ready wire packet to the lighthouse.
-    fn send_lighthouse(&mut self, msg: &Message, out: &mut Out) -> bool {
+    /// Send a message to the lighthouse; `kind` is how its datagram is
+    /// padded.
+    fn send_lighthouse(&mut self, msg: &Message, kind: PacketKind, out: &mut Out) -> bool {
         let (Some(idx), Some(addr)) = (self.lh.sess, self.lh.addr) else {
             return false;
         };
         match self.seal_wire(idx, msg) {
             Some(w) => {
-                out.udp.push((addr, w));
+                out.udp.push((addr, w, kind));
                 true
             }
             None => false,
         }
     }
 
-    /// Wrap a wire packet for `dst` in a RELAY through the lighthouse.
-    fn relay_wire(&mut self, dst: Ipv4Addr, inner: Vec<u8>, out: &mut Out) -> bool {
+    /// Wrap a wire packet for `dst` in a RELAY through the lighthouse. `kind`
+    /// is the class of the packet inside; the datagram to the lighthouse is
+    /// padded like one of that class.
+    fn relay_wire(
+        &mut self,
+        dst: Ipv4Addr,
+        inner: Vec<u8>,
+        kind: PacketKind,
+        out: &mut Out,
+    ) -> bool {
         if inner.len() > MAX_RELAY_INNER {
             return false;
         }
-        self.send_lighthouse(&Message::Relay { ip: dst, inner }, out)
+        self.send_lighthouse(&Message::Relay { ip: dst, inner }, kind, out)
     }
 
-    /// Deliver a wire packet along `path`.
-    fn send_path(&mut self, path: NetPath, wire: Vec<u8>, out: &mut Out) {
+    /// Deliver a wire packet of class `kind` along `path`.
+    fn send_path(&mut self, path: NetPath, wire: Vec<u8>, kind: PacketKind, out: &mut Out) {
         match path {
-            NetPath::Direct(a) => out.udp.push((a, wire)),
+            NetPath::Direct(a) => out.udp.push((a, wire, kind)),
             NetPath::Relay(ip) => {
-                self.relay_wire(ip, wire, out);
+                self.relay_wire(ip, wire, kind, out);
             }
         }
     }
 
     fn send_msg(&mut self, idx: u32, path: NetPath, msg: &Message, out: &mut Out) {
         if let Some(w) = self.seal_wire(idx, msg) {
-            self.send_path(path, w, out);
+            self.send_path(path, w, kind_of_message(msg), out);
         }
     }
 
@@ -886,13 +1034,13 @@ impl Engine {
         match target {
             Target::Lighthouse => {
                 if let Some(a) = self.lh.addr {
-                    out.udp.push((a, wire.to_vec()));
+                    out.udp.push((a, wire.to_vec(), PacketKind::Handshake));
                     sent.push(a);
                 }
             }
             Target::Peer(ip) => {
                 if self.lh_usable() {
-                    self.relay_wire(ip, wire.to_vec(), out);
+                    self.relay_wire(ip, wire.to_vec(), PacketKind::Handshake, out);
                 }
                 if !self.relay_only {
                     let mut c = self
@@ -906,7 +1054,7 @@ impl Engine {
                         }
                     }
                     for a in c {
-                        out.udp.push((a, wire.to_vec()));
+                        out.udp.push((a, wire.to_vec(), PacketKind::Handshake));
                         sent.push(a);
                     }
                 }
@@ -985,7 +1133,7 @@ impl Engine {
         }
         let key = hs1_key(init_idx, msg);
         if let Some(hs2) = self.half_for(path).cached_hs2(&key).map(<[u8]>::to_vec) {
-            self.send_path(path, hs2, out);
+            self.send_path(path, hs2, PacketKind::Handshake, out);
             return;
         }
         let table = self.half_for(path);
@@ -1034,7 +1182,7 @@ impl Engine {
             job.path,
         );
         if stored {
-            self.send_path(job.path, wire, out);
+            self.send_path(job.path, wire, PacketKind::Handshake, out);
         }
     }
 
@@ -1067,10 +1215,13 @@ impl Engine {
                 if ok {
                     s.last_dup_ping = Some(now);
                 }
-                s.hs_path.filter(|_| ok)
+                match (s.target, s.hs_path) {
+                    (Target::Peer(ip), Some(to)) if ok => Some((ip, to)),
+                    _ => None,
+                }
             });
-            if let Some(to) = reply {
-                self.send_msg(resp_idx, to, &Message::Ping, out);
+            if let Some((ip, to)) = reply {
+                self.send_ping(ip, resp_idx, to, now, out);
             }
             return;
         };
@@ -1153,7 +1304,7 @@ impl Engine {
         self.cap_peer_sessions(ip);
         // Confirm the session to the initiator right away, where its HS1
         // came from.
-        self.send_msg(resp_idx, hs1_path, &Message::Ping, out);
+        self.send_ping(ip, resp_idx, hs1_path, now, out);
         self.flush_queue(ip, now, out);
     }
 
@@ -1231,6 +1382,7 @@ impl Engine {
             },
         }
         let sent_to = self.send_hs(target, &wire, None, out);
+        let next = now + self.jit(self.timing.handshake_retry);
         self.inits.insert(
             idx,
             PendingInit {
@@ -1238,7 +1390,7 @@ impl Engine {
                 hs1: wire,
                 target,
                 tries: 1,
-                next: now + self.timing.handshake_retry,
+                next,
                 sent_to,
                 restarts,
             },
@@ -1261,7 +1413,7 @@ impl Engine {
     }
 
     fn on_init_failed(&mut self, target: Target, now: Instant) {
-        let retry = self.timing.handshake_retry;
+        let retry = self.jit(self.timing.handshake_retry);
         match target {
             Target::Lighthouse => {
                 self.lh.init = None;
@@ -1370,6 +1522,7 @@ impl Engine {
             self.on_init_failed(target, now);
             return;
         };
+        let hs3_next = now + self.jit(self.timing.handshake_retry);
         self.ctr.handshakes_completed += 1;
         self.sessions.insert(
             init_idx,
@@ -1384,7 +1537,7 @@ impl Engine {
                 hs3: Some(Hs3 {
                     pkt: hs3.clone(),
                     tries: 1,
-                    next: now + self.timing.handshake_retry,
+                    next: hs3_next,
                 }),
                 last_dup_ping: None,
                 hs_path: None,
@@ -1478,11 +1631,11 @@ impl Engine {
                 eprintln!("meshd: connected to lighthouse");
             }
             // register right away
-            self.lh.last_register = None;
+            self.lh.next_register = None;
         }
         match msg {
-            Message::Ping => self.send_msg(idx, path, &Message::Pong, out),
-            Message::Pong => {}
+            Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
+            Message::Pong(_) => {}
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
             Message::Crl(bytes) => self.on_crl(&bytes, out),
             Message::Relay { ip, inner } => {
@@ -1531,8 +1684,8 @@ impl Engine {
     fn send_register(&mut self, now: Instant, out: &mut Out) {
         let mut endpoints = self.local_endpoints.clone();
         endpoints.truncate(MAX_ENDPOINTS);
-        if self.send_lighthouse(&Message::Register { endpoints }, out) {
-            self.lh.last_register = Some(now);
+        if self.send_lighthouse(&Message::Register { endpoints }, PacketKind::Control, out) {
+            self.lh.next_register = Some(now + self.jit(self.timing.register_interval));
         }
     }
 
@@ -1548,6 +1701,7 @@ impl Engine {
         out: &mut Out,
     ) {
         let direct_window = self.timing.direct_window;
+        let nonce_ttl = self.timing.ping_nonce_ttl;
         let relay_only = self.relay_only;
         let src_ok = matches!(path, NetPath::Direct(a) if self.endpoint_ok(&a));
         let Some(p) = self.peers.get_mut(&ip) else {
@@ -1560,15 +1714,20 @@ impl Engine {
             }
         }
         match msg {
-            Message::Ping => self.send_msg(idx, path, &Message::Pong, out),
-            Message::Pong => {
+            Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
+            Message::Pong(nonce) => {
                 // The only thing that makes a peer direct: an authenticated
-                // PONG that arrived on the underlay from a usable address.
+                // PONG that arrived on the underlay from a usable address
+                // and echoes the nonce of a PING we sent to that very
+                // address a moment ago. (A peer could otherwise have a PONG
+                // it holds the key for sent from a spoofed source.)
                 if let (NetPath::Direct(a), true, false) = (path, src_ok, relay_only) {
-                    let changed = p.direct.is_none_or(|(old, until)| old != a || until <= now);
-                    p.direct = Some((a, now + direct_window));
-                    if changed {
-                        self.dirty = true;
+                    if p.take_ping(nonce, a, now, nonce_ttl) {
+                        let changed = p.direct.is_none_or(|(old, until)| old != a || until <= now);
+                        p.direct = Some((a, now + direct_window));
+                        if changed {
+                            self.dirty = true;
+                        }
                     }
                 }
             }
@@ -1855,7 +2014,7 @@ impl Engine {
                     self.start_handshake(Target::Lighthouse, now, out);
                 }
             } else {
-                self.lh.next_attempt = now + self.timing.handshake_retry;
+                self.lh.next_attempt = now + self.jit(self.timing.handshake_retry);
             }
             return;
         };
@@ -1906,7 +2065,7 @@ impl Engine {
             .collect();
         for idx in due {
             let max = self.timing.handshake_tries;
-            let retry = self.timing.handshake_retry;
+            let retry = self.jit(self.timing.handshake_retry);
             let Some(p) = self.inits.get_mut(&idx) else {
                 continue;
             };
@@ -1937,8 +2096,8 @@ impl Engine {
             .filter(|(_, s)| s.hs3.as_ref().is_some_and(|h| h.next <= now))
             .map(|(i, _)| *i)
             .collect();
-        let retry = self.timing.handshake_retry;
         for idx in due {
+            let retry = self.jit(self.timing.handshake_retry);
             let Some(s) = self.sessions.get_mut(&idx) else {
                 continue;
             };
@@ -1958,7 +2117,31 @@ impl Engine {
         }
     }
 
+    /// The hint to print if the lighthouse has not answered for a while
+    /// (rate-limited: after `no_reply_hint_after`, then every
+    /// `no_reply_hint_every`).
+    fn no_reply_hint(&mut self, now: Instant) -> Option<&'static str> {
+        if self.lh.sess.is_some() {
+            self.lh.waiting_since = now;
+            self.lh.last_hint = None;
+            return None;
+        }
+        let waited = now.saturating_duration_since(self.lh.waiting_since);
+        let due = self
+            .lh
+            .last_hint
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.timing.no_reply_hint_every);
+        if waited >= self.timing.no_reply_hint_after && due {
+            self.lh.last_hint = Some(now);
+            return Some(crate::enroll::NO_REPLY_HINT);
+        }
+        None
+    }
+
     fn tick_lighthouse(&mut self, now: Instant, out: &mut Out) {
+        if let Some(h) = self.no_reply_hint(now) {
+            eprintln!("meshd: {h}");
+        }
         if let Some(last) = self.lh.last_rx {
             if now.saturating_duration_since(last) >= self.timing.lighthouse_dead_after {
                 eprintln!("meshd: lighthouse silent; reconnecting");
@@ -1972,6 +2155,7 @@ impl Engine {
                     self.remove_session(i);
                 }
                 self.lh.sess = None;
+                self.lh.waiting_since = now;
                 self.lh.last_rx = None;
                 self.lh.next_attempt = now;
             }
@@ -1981,12 +2165,7 @@ impl Engine {
         if self.lh.addr.is_some() && self.lh_wants_handshake(now) {
             self.start_handshake(Target::Lighthouse, now, out);
         }
-        if self.lh_usable()
-            && self
-                .lh
-                .last_register
-                .is_none_or(|t| now.saturating_duration_since(t) >= self.timing.register_interval)
-        {
+        if self.lh_usable() && self.lh.next_register.is_none_or(|t| now >= t) {
             self.send_register(now, out);
         }
         // older lighthouse sessions (after a rekey) idle out
@@ -2063,11 +2242,10 @@ impl Engine {
                 if due {
                     self.ensure_handshake(ip, now, out);
                 }
-                let ping_due = self.peers.get(&ip).is_some_and(|p| {
-                    p.last_ping.is_none_or(|t| {
-                        now.saturating_duration_since(t) >= self.timing.ping_interval
-                    })
-                });
+                let ping_due = self
+                    .peers
+                    .get(&ip)
+                    .is_some_and(|p| p.next_ping.is_none_or(|t| now >= t));
                 if ping_due {
                     self.do_ping(ip, idx, now, out);
                 }
@@ -2089,8 +2267,9 @@ impl Engine {
     /// peer is not direct; plus a relayed PING when not direct, so a peer
     /// that is only reachable through the lighthouse stays alive.
     fn do_ping(&mut self, ip: Ipv4Addr, idx: u32, now: Instant, out: &mut Out) {
+        let next = now + self.jit(self.timing.ping_interval);
         if let Some(p) = self.peers.get_mut(&ip) {
-            p.last_ping = Some(now);
+            p.next_ping = Some(next);
         }
         let direct = self.direct_endpoint(ip, now);
         if !self.relay_only {
@@ -2102,18 +2281,28 @@ impl Engine {
                     .map(Peer::candidates)
                     .unwrap_or_default(),
             };
-            if !targets.is_empty() {
-                if let Some(w) = self.seal_wire(idx, &Message::Ping) {
-                    for a in targets {
-                        out.udp.push((a, w.clone()));
-                    }
+            // One PING, with a nonce of its own, per address: a PONG that
+            // echoes it from any other address (a hostile peer registers an
+            // address it does not control, then answers from somewhere else)
+            // proves nothing about this one.
+            for a in targets {
+                let nonce: u64 = rand::random();
+                let Some(w) = self.seal_wire(idx, &Message::Ping(nonce)) else {
+                    continue;
+                };
+                let ttl = self.timing.ping_nonce_ttl;
+                if let Some(p) = self.peers.get_mut(&ip) {
+                    p.note_ping(nonce, a, now, ttl);
                 }
+                out.udp.push((a, w, PacketKind::Control));
             }
         }
         if direct.is_none() && self.lh_usable() {
-            // sealed separately: the receiver drops copies of one packet
-            if let Some(w) = self.seal_wire(idx, &Message::Ping) {
-                self.relay_wire(ip, w, out);
+            // Sealed separately: the receiver drops copies of one packet. Its
+            // nonce is not remembered, since a PONG that comes back through
+            // the relay proves nothing about a direct path.
+            if let Some(w) = self.seal_wire(idx, &Message::Ping(rand::random())) {
+                self.relay_wire(ip, w, PacketKind::Control, out);
             }
         }
     }
@@ -2230,7 +2419,17 @@ impl Engine {
             peers,
             routes: self.table.routes.clone(),
             exit: self.table.exit.clone(),
-            counters: self.ctr.clone(),
+            counters: {
+                let mut c = self.ctr.clone();
+                c.drop_obfs = self.drops.invalid();
+                c.drop_obfs_stale = self.drops.stale();
+                c.drop_obfs_replayed = self.drops.replayed();
+                c.drop_obfs_replay_full = self.drops.replay_full();
+                c.drop_oversize = self.drops.oversize_count();
+                c.half_open = (self.half_direct.len() + self.half_relayed.len()) as u64;
+                c.limiter_entries = (self.hs1_ip.len() + self.hs1_relayed.len()) as u64;
+                c
+            },
             updated: now_unix(),
             pid: std::process::id(),
             started: self.started,
@@ -2253,6 +2452,11 @@ struct Shared {
     resolve_tx: Sender<()>,
     resolving: AtomicBool,
     sock: UdpSocket,
+    /// The obfuscation layer around every datagram, and `pad_data` from the
+    /// configuration.
+    obfs: Obfs,
+    pad_data: u16,
+    drops: Arc<Drops>,
     device: Arc<dyn Device>,
     hooks: Arc<dyn Hooks>,
     stop: AtomicBool,
@@ -2295,8 +2499,17 @@ impl Shared {
             e.finish(now);
             r
         };
-        for (to, pkt) in out.udp {
-            if let Err(e) = self.sock.send_to(&pkt, to) {
+        for (to, pkt, kind) in out.udp {
+            let pad = PadPolicy::Auto {
+                pad_data: self.pad_data,
+            };
+            let Some(datagram) = self.obfs.seal(kind, &pkt, pad) else {
+                if let Some(line) = self.drops.oversize(pkt.len()) {
+                    eprintln!("{line}");
+                }
+                continue;
+            };
+            if let Err(e) = self.sock.send_to(&datagram, to) {
                 if is_network_error(&e) {
                     self.net_error.store(true, Ordering::Relaxed);
                 }
@@ -2340,7 +2553,17 @@ fn udp_loop(sh: Arc<Shared>) {
     while !sh.stopping() {
         match sh.sock.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(src))) => {
-                sh.with(|e, now, out| e.on_udp(now, src, &buf[..n], out));
+                // Verified before anything else: a datagram without a valid
+                // tag never takes the engine lock, reaches a limiter or a
+                // table, or gets a reply.
+                match sh.obfs.open_at(&buf[..n], now_unix()) {
+                    Ok(o) => sh.with(|e, now, out| e.on_udp(now, src, &o.packet, out)),
+                    Err(r) => {
+                        if let Some(line) = sh.drops.reject(r, *src.ip(), "node") {
+                            eprintln!("{line}");
+                        }
+                    }
+                }
             }
             Ok(_) => {}
             Err(e) => match e.kind() {
@@ -2578,6 +2801,7 @@ impl Node {
             config,
             cert,
             key,
+            secret,
             device,
             hooks,
             local_ips,
@@ -2617,6 +2841,7 @@ impl Node {
         let addr = sock.local_addr()?;
         let port = addr.port();
         let (tx, rx) = channel();
+        let drops = Arc::new(Drops::default());
         let engine = Engine::new(EngineParams {
             cert: &cert,
             key,
@@ -2629,6 +2854,7 @@ impl Node {
             timing: timing.clone(),
             allow_loopback: opts_allow_loopback,
             events: Some(tx),
+            drops: drops.clone(),
             now: Instant::now(),
         })?;
         let mut engine = engine;
@@ -2643,6 +2869,9 @@ impl Node {
             resolving: AtomicBool::new(false),
             state: Mutex::new(engine),
             sock,
+            obfs: Obfs::new(&secret),
+            pad_data: u16::try_from(config.pad_data).unwrap_or(0),
+            drops,
             device,
             hooks: hooks.clone(),
             stop: AtomicBool::new(false),
@@ -2958,7 +3187,11 @@ mod tests {
     ) -> Fixture {
         let mut cfg = Config::new("lighthouse.example:51820", &w.ca_pub);
         edit_cfg(&mut cfg);
-        let mut timing = Timing::default();
+        // no jitter unless a test asks for it: the engine tests pin timers
+        let mut timing = Timing {
+            jitter: 0.0,
+            ..Timing::default()
+        };
         edit_timing(&mut timing);
         let (tx, events) = channel();
         let e = Engine::new(EngineParams {
@@ -2973,6 +3206,7 @@ mod tests {
             timing,
             allow_loopback: false,
             events: Some(tx),
+            drops: Arc::default(),
             now: w.t0,
         })
         .unwrap();
@@ -3026,7 +3260,7 @@ mod tests {
             let (init_idx, msg1) = out
                 .udp
                 .iter()
-                .find_map(|(to, w)| match Packet::decode(w) {
+                .find_map(|(to, w, _)| match Packet::decode(w) {
                     Ok(Packet::Hs1 { init_idx, msg }) if *to == LH_ADDR => Some((init_idx, msg)),
                     _ => None,
                 })
@@ -3046,7 +3280,7 @@ mod tests {
             let msg3 = out
                 .udp
                 .iter()
-                .find_map(|(_, w)| match Packet::decode(w) {
+                .find_map(|(_, w, _)| match Packet::decode(w) {
                     Ok(Packet::Hs3 { msg, .. }) => Some(msg),
                     _ => None,
                 })
@@ -3061,7 +3295,7 @@ mod tests {
                 local_idx: resp_idx,
             };
             // the first packet from the lighthouse confirms the session
-            let ping = f.seal(&Message::Ping);
+            let ping = f.seal(&Message::Ping(7));
             feed(e, now, NetPath::Direct(LH_ADDR), &ping);
             assert!(e.lh_usable(), "lighthouse session is up");
             f
@@ -3087,7 +3321,7 @@ mod tests {
         /// What the engine addressed to the lighthouse.
         fn read(&mut self, out: &Out) -> Vec<Message> {
             let mut v = Vec::new();
-            for (to, w) in &out.udp {
+            for (to, w, _) in &out.udp {
                 if *to != LH_ADDR {
                     continue;
                 }
@@ -3117,11 +3351,11 @@ mod tests {
     fn sent(out: &Out, lh: Option<&mut FakeLh>) -> Vec<Sent> {
         let mut v = Vec::new();
         let mut lh = lh;
-        for (to, wire) in &out.udp {
+        for (to, wire, kind) in &out.udp {
             if *to == LH_ADDR {
                 if let Some(lh) = lh.as_deref_mut() {
                     let one = Out {
-                        udp: vec![(*to, wire.clone())],
+                        udp: vec![(*to, wire.clone(), *kind)],
                         ..Out::default()
                     };
                     for m in lh.read(&one) {
@@ -3373,7 +3607,7 @@ mod tests {
             })
             .expect("a PING through the relay");
         assert_eq!(ping, x_ip);
-        let _ = rs.seal(&Message::Ping);
+        let _ = rs.seal(&Message::Ping(7));
 
         // 2. HS1 relayed from Y, HS3 relayed from Y but built with Z's
         //    certificate and key: refused, nothing is created for Z
@@ -3562,6 +3796,30 @@ mod tests {
 
     // ----- paths: `direct` moves only on a directly-arrived PONG -----
 
+    /// The nonces of the PINGs an engine sent to `to` in `out`, read with the
+    /// session of the peer that receives them.
+    fn pings_to(xs: &mut RemoteSess, out: &Out, to: SocketAddrV4) -> Vec<u64> {
+        out.udp
+            .iter()
+            .filter(|(a, _, _)| *a == to)
+            .filter_map(|(_, w, _)| match xs.open(w) {
+                Some(Message::Ping(n)) => Some(n),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pong_raw(xs: &mut RemoteSess, plain: &[u8]) -> Vec<u8> {
+        let (counter, ciphertext) = xs.s.seal(plain).unwrap();
+        Packet::Data {
+            receiver_idx: xs.remote_idx,
+            counter,
+            ciphertext,
+        }
+        .encode()
+        .unwrap()
+    }
+
     #[test]
     fn direct_moves_only_on_a_directly_arrived_authenticated_pong() {
         let mut n = net();
@@ -3575,17 +3833,23 @@ mod tests {
         let mut rx = Remote::new(clone_party(&n.x), 100);
         let out = feed(&mut n.f.e, now, direct(X_ADDR), &rx.hs1());
         let (hs3, mut xs) = rx.hs3(w, hs2_of(&sent(&out, None)).unwrap());
-        feed(&mut n.f.e, now, direct(X_ADDR), &hs3);
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &hs3);
+        // the PING that confirms the session went to X's address with a nonce
+        let n0 = pings_to(&mut xs, &out, sa(X_ADDR));
+        assert_eq!(n0.len(), 1, "one PING to X's address");
+        let n0 = n0[0];
         let dir = |e: &Engine, t: Instant| e.direct_endpoint(x_ip, t);
         let lh_only = vec![*LH_ADDR.ip()];
         assert_eq!(last_endpoints(&n.f.events), Some(lh_only.clone()));
         assert_eq!(dir(&n.f.e, now), None);
 
-        // a direct PING (answered with a PONG) and direct data do not make
-        // the peer direct: only a PONG proves the return path
-        let ping = xs.seal(&Message::Ping);
+        // a direct PING (answered with a PONG that echoes its nonce) and
+        // direct data do not make the peer direct: only a PONG proves the
+        // return path
+        let ping = xs.seal(&Message::Ping(0xABCD));
         let out = feed(&mut n.f.e, now, direct(X_ADDR), &ping);
         assert_eq!(out.udp.len(), 1, "PONG back to the PING's source");
+        assert_eq!(xs.open(&out.udp[0].1), Some(Message::Pong(0xABCD)));
         let data = xs.seal(&Message::Ip(ip_packet(x_ip, e_ip)));
         let out = feed(&mut n.f.e, now, direct(X_ADDR), &data);
         assert_eq!(out.dev.len(), 1, "delivered to the device");
@@ -3595,8 +3859,9 @@ mod tests {
             PathState::Relayed
         );
 
-        // a PONG that came through the lighthouse relay is not direct
-        let pong = xs.seal(&Message::Pong);
+        // a PONG with the right nonce that came through the lighthouse relay
+        // is not direct
+        let pong = xs.seal(&Message::Pong(n0));
         let wire = n.lh.relay_to_engine(x_ip, pong);
         feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &wire);
         assert_eq!(dir(&n.f.e, now), None);
@@ -3604,14 +3869,33 @@ mod tests {
         // a direct PONG from an address that fails the endpoint rules is
         // not accepted either (loopback, link-local, the mesh itself)
         for bad in ["127.0.0.1:4000", "169.254.169.254:80", "10.77.0.9:4000"] {
-            let pong = xs.seal(&Message::Pong);
+            let pong = xs.seal(&Message::Pong(n0));
             feed(&mut n.f.e, now, direct(bad), &pong);
             assert_eq!(dir(&n.f.e, now), None, "{bad}");
         }
         assert_eq!(last_endpoints(&n.f.events), None, "nothing proven yet");
 
-        // a direct PONG does; and only now is the address reported
-        let pong = xs.seal(&Message::Pong);
+        // a PONG that does not echo a nonce we sent: a wrong one, one for
+        // PING we never sent, zero, and one with no nonce at all
+        for wrong in [n0 ^ 1, n0.wrapping_add(1), 0, 0xABCD] {
+            let pong = xs.seal(&Message::Pong(wrong));
+            feed(&mut n.f.e, now, direct(X_ADDR), &pong);
+            assert_eq!(dir(&n.f.e, now), None, "nonce {wrong:#x}");
+        }
+        let bare = pong_raw(&mut xs, &[crate::wire::MSG_PONG]);
+        feed(&mut n.f.e, now, direct(X_ADDR), &bare);
+        assert_eq!(dir(&n.f.e, now), None, "a PONG without a nonce");
+        // the right nonce from an address the PING did not go to
+        for other in ["198.51.100.77:4000", "198.51.100.3:4001"] {
+            let pong = xs.seal(&Message::Pong(n0));
+            feed(&mut n.f.e, now, direct(other), &pong);
+            assert_eq!(dir(&n.f.e, now), None, "{other}");
+        }
+        assert_eq!(last_endpoints(&n.f.events), None, "still nothing proven");
+
+        // the right nonce from the right address does; and only now is the
+        // address reported
+        let pong = xs.seal(&Message::Pong(n0));
         feed(&mut n.f.e, now, direct(X_ADDR), &pong);
         assert_eq!(dir(&n.f.e, now), Some(sa(X_ADDR)));
         assert_eq!(n.f.e.status(now).peer("x").unwrap().path, PathState::Direct);
@@ -3620,10 +3904,27 @@ mod tests {
             Some(vec![*sa(X_ADDR).ip(), *LH_ADDR.ip()])
         );
 
-        // refreshed PONGs from the same address change nothing
+        // a nonce is good once: the same PONG again proves nothing new
+        let (_, until) = n.f.e.peers[&x_ip].direct.unwrap();
+        let again = xs.seal(&Message::Pong(n0));
+        feed(
+            &mut n.f.e,
+            now + Duration::from_secs(1),
+            direct(X_ADDR),
+            &again,
+        );
+        assert_eq!(n.f.e.peers[&x_ip].direct.unwrap().1, until);
+
+        // the next PING round sends a fresh nonce to the direct endpoint;
+        // its PONG refreshes the window and changes nothing else
         let later = now + Duration::from_secs(5);
-        let pong = xs.seal(&Message::Pong);
+        let out = tick(&mut n.f.e, later);
+        let n1 = pings_to(&mut xs, &out, sa(X_ADDR));
+        assert_eq!(n1.len(), 1);
+        assert_ne!(n1[0], n0, "a fresh nonce every round");
+        let pong = xs.seal(&Message::Pong(n1[0]));
         feed(&mut n.f.e, later, direct(X_ADDR), &pong);
+        assert!(n.f.e.peers[&x_ip].direct.unwrap().1 > until);
         assert_eq!(last_endpoints(&n.f.events), None);
 
         // when the window passes without another PONG, the peer is no
@@ -3633,6 +3934,134 @@ mod tests {
         assert_eq!(dir(&n.f.e, expired), None);
         tick(&mut n.f.e, expired);
         assert_eq!(last_endpoints(&n.f.events), Some(lh_only));
+    }
+
+    #[test]
+    fn timers_are_jittered_within_twenty_percent_and_reproducibly() {
+        let n = net();
+        let base = Duration::from_secs(10);
+        let run = |seed: u64| -> Vec<Duration> {
+            let mut f = engine_with(
+                &n.w,
+                &n.x,
+                |_| {},
+                |t| {
+                    t.jitter = 0.2;
+                    t.jitter_seed = Some(seed);
+                },
+            );
+            (0..500).map(|_| f.e.jit(base)).collect()
+        };
+        let a = run(7);
+        assert!(a
+            .iter()
+            .all(|d| *d >= Duration::from_secs(8) && *d <= Duration::from_secs(12)));
+        let lo = a.iter().min().unwrap();
+        let hi = a.iter().max().unwrap();
+        assert!(*lo < Duration::from_millis(8300), "reaches the low end");
+        assert!(*hi > Duration::from_millis(11700), "reaches the high end");
+        assert_eq!(a, run(7), "a seed reproduces the sequence");
+        assert_ne!(a, run(8));
+        // the default is on; zero turns it off exactly
+        assert!((Timing::default().jitter - 0.2).abs() < 1e-9);
+        let mut f = engine(&n.w, &n.x);
+        assert_eq!(f.e.jit(base), base);
+    }
+
+    #[test]
+    fn a_pong_for_a_stale_nonce_does_not_make_the_peer_direct() {
+        let mut n = net();
+        let w = &n.w;
+        let now = w.at(10);
+        let x_ip = n.x.ip();
+        n.f.e
+            .on_peer_msg(now, vec![sa(X_ADDR)], &n.x.cert.encode().unwrap());
+        let mut rx = Remote::new(clone_party(&n.x), 100);
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &rx.hs1());
+        let (hs3, mut xs) = rx.hs3(w, hs2_of(&sent(&out, None)).unwrap());
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &hs3);
+        let n0 = pings_to(&mut xs, &out, sa(X_ADDR))[0];
+        // a PONG a little later than the allowance (5 s) is refused...
+        let ttl = n.f.e.timing.ping_nonce_ttl;
+        let late = now + ttl + Duration::from_millis(1);
+        let pong = xs.seal(&Message::Pong(n0));
+        feed(&mut n.f.e, late, direct(X_ADDR), &pong);
+        assert_eq!(n.f.e.direct_endpoint(x_ip, late), None);
+        assert_eq!(n.f.e.peers[&x_ip].direct, None);
+        // ...and the nonce is forgotten, not merely refused
+        assert!(n.f.e.peers[&x_ip].pings.is_empty());
+        // while one at the edge of the allowance is accepted
+        let out = tick(&mut n.f.e, late);
+        let n1 = pings_to(&mut xs, &out, sa(X_ADDR))[0];
+        let on_time = late + ttl;
+        let pong = xs.seal(&Message::Pong(n1));
+        feed(&mut n.f.e, on_time, direct(X_ADDR), &pong);
+        assert_eq!(n.f.e.direct_endpoint(x_ip, on_time), Some(sa(X_ADDR)));
+    }
+
+    #[test]
+    fn each_candidate_gets_its_own_nonce_and_only_its_own_address_can_echo_it() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine_with(
+            &w,
+            &me,
+            |_| {},
+            |t| t.ping_interval = Duration::from_secs(1),
+        );
+        let x = w.party("x", 3);
+        let cands = [sa("198.51.100.3:4000"), sa("198.51.100.4:4001")];
+        f.e.on_peer_msg(w.at(0), cands.to_vec(), &x.cert.encode().unwrap());
+        let mut rx = Remote::new(clone_party(&x), 100);
+        let out = feed(&mut f.e, w.at(0), NetPath::Direct(cands[0]), &rx.hs1());
+        let (hs3, mut xs) = rx.hs3(&w, hs2_of(&sent(&out, None)).unwrap());
+        feed(&mut f.e, w.at(0), NetPath::Direct(cands[0]), &hs3);
+        // not direct: the next round pings every candidate, one sealed PING
+        // and one nonce per address
+        let out = tick(&mut f.e, w.at(1000));
+        let nonces: Vec<u64> = cands
+            .iter()
+            .map(|c| {
+                let n = pings_to(&mut xs, &out, *c);
+                assert_eq!(n.len(), 1, "exactly one PING to {c}");
+                n[0]
+            })
+            .collect();
+        assert_ne!(nonces[0], nonces[1], "a nonce per address");
+        let wires: Vec<&Vec<u8>> = out
+            .udp
+            .iter()
+            .filter(|(a, _, _)| cands.contains(a))
+            .map(|(_, w, _)| w)
+            .collect();
+        assert_ne!(wires[0], wires[1], "not one packet sent twice");
+        // the PONG that echoes B's nonce does not prove A, whoever sends it
+        // from A, and the other way round: the attack in which a hostile
+        // peer lists an address it does not control and answers from it
+        for (nonce, wrong) in [(nonces[1], cands[0]), (nonces[0], cands[1])] {
+            let pong = xs.seal(&Message::Pong(nonce));
+            feed(&mut f.e, w.at(1010), NetPath::Direct(wrong), &pong);
+            assert_eq!(f.e.direct_endpoint(x.ip(), w.at(1010)), None);
+            assert_eq!(f.e.peers[&x.ip()].direct, None);
+        }
+        // from a third address either nonce is worthless as well
+        let pong = xs.seal(&Message::Pong(nonces[0]));
+        feed(&mut f.e, w.at(1010), direct("198.51.100.9:4000"), &pong);
+        assert_eq!(f.e.direct_endpoint(x.ip(), w.at(1010)), None);
+        // the right echo from the right address works, and only that one
+        let pong = xs.seal(&Message::Pong(nonces[1]));
+        feed(&mut f.e, w.at(1020), NetPath::Direct(cands[1]), &pong);
+        assert_eq!(f.e.direct_endpoint(x.ip(), w.at(1020)), Some(cands[1]));
+        // however many rounds go unanswered, only a bounded number of PINGs
+        // is remembered, one address each
+        let mut most = 0;
+        for round in 0..400u64 {
+            tick(&mut f.e, w.at(2000 + round * 1000));
+            if let Some(p) = f.e.peers.get(&x.ip()) {
+                most = most.max(p.pings.len());
+            }
+        }
+        assert!(most > 0 && most <= MAX_PENDING_PINGS, "{most}");
     }
 
     #[test]
@@ -3744,19 +4173,25 @@ mod tests {
         let hs3 = out
             .udp
             .iter()
-            .find_map(|(_, w)| {
+            .find_map(|(_, w, _)| {
                 matches!(Packet::decode(w), Ok(Packet::Hs3 { .. })).then(|| w.clone())
             })
             .unwrap();
         let mut xs = xa.accept(&w, &hs3);
-        // X's first message (a PONG, which also proves the path) confirms
-        // the session and releases the queue on it
-        let pong = xs.seal(&Message::Pong);
+        // X's first message (a PONG echoing the nonce of a probe the engine
+        // sent to X's address, which also proves the path) confirms the
+        // session and releases the queue on it
+        let ttl = f.e.timing.ping_nonce_ttl;
+        f.e.peers
+            .get_mut(&x.ip())
+            .unwrap()
+            .note_ping(7, sa(X_ADDR), w.at(2200), ttl);
+        let pong = xs.seal(&Message::Pong(7));
         let out = feed(&mut f.e, w.at(2210), direct(X_ADDR), &pong);
         let got: Vec<_> = out
             .udp
             .iter()
-            .filter_map(|(a, w)| xs.open(w).map(|m| (*a, m)))
+            .filter_map(|(a, w, _)| xs.open(w).map(|m| (*a, m)))
             .collect();
         assert!(
             got.iter()
@@ -3800,7 +4235,7 @@ mod tests {
     fn count_hs2(out: &Out) -> usize {
         out.udp
             .iter()
-            .filter(|(_, w)| matches!(Packet::decode(w), Ok(Packet::Hs2 { .. })))
+            .filter(|(_, w, _)| matches!(Packet::decode(w), Ok(Packet::Hs2 { .. })))
             .count()
     }
 
@@ -4114,7 +4549,7 @@ mod tests {
     fn hs1_to_lighthouse(out: &Out) -> bool {
         out.udp
             .iter()
-            .any(|(to, w)| *to == LH_ADDR && matches!(Packet::decode(w), Ok(Packet::Hs1 { .. })))
+            .any(|(to, w, _)| *to == LH_ADDR && matches!(Packet::decode(w), Ok(Packet::Hs1 { .. })))
     }
 
     #[test]
@@ -4193,5 +4628,37 @@ mod tests {
         );
         // ... but only for the same setting
         assert_eq!(initial_lighthouse(&d, "other.invalid:51820", wait), None);
+    }
+
+    #[test]
+    fn the_no_reply_hint_comes_after_the_wait_and_is_repeated_sparingly() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let t0 = w.at(0);
+        let (after, every) = (
+            f.e.timing.no_reply_hint_after,
+            f.e.timing.no_reply_hint_every,
+        );
+        assert_eq!(
+            f.e.no_reply_hint(t0 + after - Duration::from_millis(1)),
+            None
+        );
+        let hint = f.e.no_reply_hint(t0 + after).expect("the hint");
+        for needle in [
+            "address/port",
+            "firewall",
+            "clock",
+            "two minutes",
+            "join string",
+        ] {
+            assert!(hint.contains(needle), "{hint}");
+        }
+        // not again until `every` has passed
+        assert_eq!(
+            f.e.no_reply_hint(t0 + after + every - Duration::from_millis(1)),
+            None
+        );
+        assert!(f.e.no_reply_hint(t0 + after + every).is_some());
     }
 }

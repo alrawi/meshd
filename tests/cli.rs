@@ -1,11 +1,18 @@
 //! End-to-end checks of the `meshd` binary's lighthouse admin commands.
 
-use std::net::SocketAddr;
+use std::io::Write;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use meshd::ca;
 use meshd::cert::verification_code;
+use meshd::obfs::{Obfs, PacketKind, PadPolicy};
+use meshd::session::{generate_static_keypair, Initiator};
+use meshd::wire::Packet;
+
+mod common;
 
 fn tmp() -> PathBuf {
     std::env::temp_dir().join(format!("meshd-cli-{:016x}", rand::random::<u64>()))
@@ -76,6 +83,56 @@ fn approve_with_code_and_prints_signed_code() {
     );
 }
 
+/// `init` prints a join string with the mesh secret in it and says it is a
+/// secret; `lighthouse join-string` prints the same string again, and refuses
+/// a secret file that others can read; `join` refuses the old two-part form.
+#[test]
+fn the_join_string_carries_the_secret_and_can_be_printed_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp();
+    let out = meshd(
+        &[
+            "lighthouse",
+            "init",
+            "--network",
+            "10.77.0.0/24",
+            "--endpoint",
+            "h.example:4242",
+        ],
+        &d,
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let shown = text(&out);
+    let join = ca::join_string(&d).unwrap();
+    assert!(shown.contains(&join), "{shown}");
+    assert!(shown.contains("SECRET"), "{shown}");
+    let info = ca::parse_join_string(&join).unwrap();
+    assert_eq!(info.secret, ca::load_mesh_secret(&d).unwrap());
+    assert_eq!(info.ca_pub, ca::load_ca_pub(&d).unwrap());
+    assert_eq!(join.matches('/').count(), 4, "meshd://host:port/ca/secret");
+
+    let again = meshd(&["lighthouse", "join-string"], &d);
+    assert!(again.status.success(), "{}", text(&again));
+    assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), join);
+
+    // the old form, without the secret, is refused with a pointer
+    let old = join.rsplit_once('/').unwrap().0.to_owned();
+    let out = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(["join", &old, "--name", "x", "--dir"])
+        .arg(tmp())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out).contains("mesh secret"), "{}", text(&out));
+
+    // a secret file that group or others can read is refused
+    let path = d.join("mesh.secret");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = meshd(&["lighthouse", "join-string"], &d);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("chmod 600"), "{}", text(&out));
+}
+
 mod daemon_cli {
     use std::fs;
     use std::io::{BufRead, BufReader};
@@ -131,7 +188,7 @@ mod daemon_cli {
             .and_then(|r| r.split_whitespace().next())
             .unwrap_or_else(|| panic!("unexpected first line {line:?}"))
             .to_owned();
-        let join = ca::make_join_string(&addr, &ca_pub);
+        let join = ca::make_join_string(&addr, &ca_pub, &ca::load_mesh_secret(&lh_dir).unwrap());
 
         let joiner = Command::new(env!("CARGO_BIN_EXE_meshd"))
             .args([
@@ -186,6 +243,15 @@ mod daemon_cli {
         let files = config::load_node(&node_dir).unwrap();
         assert_eq!(files.cert.name, "studio");
         assert_eq!(files.config.lighthouse, addr);
+        assert_eq!(files.secret, ca::load_mesh_secret(&lh_dir).unwrap());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(config::secret_path(&node_dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // `up` needs root (it makes an interface and routes). Unprivileged it
         // says so, before touching anything; the privileged path is covered
@@ -240,4 +306,178 @@ mod daemon_cli {
             text(&out)
         );
     }
+}
+
+fn init_lighthouse(d: &PathBuf) -> (String, [u8; 32]) {
+    let out = meshd(
+        &[
+            "lighthouse",
+            "init",
+            "--network",
+            "10.77.0.0/24",
+            "--endpoint",
+            "127.0.0.1:9",
+        ],
+        d,
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    (
+        ca::join_string(d).unwrap(),
+        ca::load_mesh_secret(d).unwrap(),
+    )
+}
+
+fn kill(sig: &str, pid: u32) {
+    assert!(Command::new("kill")
+        .args([format!("-{sig}"), pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+}
+
+/// `join -` reads the join string from stdin and `--join-string-file` from a
+/// private file; neither needs the secret in argv. The request reaching the
+/// lighthouse proves the string was read.
+#[test]
+fn join_reads_the_join_string_from_stdin_or_a_private_file() {
+    let t = common::TempDir::new();
+    let d = t.join("lh");
+    let (_, _) = init_lighthouse(&d);
+    // a lighthouse on a real port, with the endpoint of the join string
+    let lh = common::start_lighthouse(&d, 0, common::fast_lh_timing());
+    let js = ca::make_join_string(
+        &lh.local_addr().to_string(),
+        &ca::load_ca_pub(&d).unwrap(),
+        &ca::load_mesh_secret(&d).unwrap(),
+    );
+    let join = |extra: &[&str], name: &str, stdin: Option<&str>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_meshd"));
+        c.args(["join"])
+            .args(extra)
+            .args([
+                "--name",
+                name,
+                "--poll-ms",
+                "100",
+                "--timeout-secs",
+                "2",
+                "--dir",
+            ])
+            .arg(t.join(&format!("node-{name}")))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let mut si = child.stdin.take().unwrap();
+        if let Some(s) = stdin {
+            si.write_all(s.as_bytes()).unwrap();
+        }
+        drop(si);
+        child.wait_with_output().unwrap()
+    };
+    // stdin
+    let out = join(&["-"], "viastdin", Some(&format!("{js}\n")));
+    assert!(text(&out).contains("Verification code"), "{}", text(&out));
+    assert!(ca::list_pending(&d)
+        .unwrap()
+        .iter()
+        .any(|r| r.name == "viastdin"));
+    // file: a world-readable one is refused, a private one works
+    let f = t.join("join.txt");
+    std::fs::write(&f, &js).unwrap();
+    let fs_ = f.to_str().unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let out = join(&["--join-string-file", fs_], "viafile", None);
+        assert!(!out.status.success());
+        assert!(text(&out).contains("chmod 600"), "{}", text(&out));
+        assert!(!ca::list_pending(&d)
+            .unwrap()
+            .iter()
+            .any(|r| r.name == "viafile"));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = join(&["--join-string-file", fs_], "viafile", None);
+    assert!(text(&out).contains("Verification code"), "{}", text(&out));
+    assert!(ca::list_pending(&d)
+        .unwrap()
+        .iter()
+        .any(|r| r.name == "viafile"));
+    // both forms at once, or none, is an error
+    let out = join(&["-", "--join-string-file", fs_], "both", None);
+    assert!(!out.status.success());
+    let out = join(&[], "none", None);
+    assert!(!out.status.success());
+}
+
+/// A stale datagram (valid tag, clock far off) makes `lighthouse run` log how
+/// far the sender's clock is off, and SIGUSR1 prints the drop counters.
+#[test]
+fn lighthouse_run_logs_clock_skew_and_prints_counters_on_sigusr1() {
+    let d = tmp();
+    let (_, secret) = init_lighthouse(&d);
+    let port = {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args([
+            "lighthouse",
+            "run",
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--dir",
+        ])
+        .arg(&d)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let kp = generate_static_keypair().unwrap();
+    let mut i = Initiator::new(&kp.private, vec![1]).unwrap();
+    let hs1 = Packet::Hs1 {
+        init_idx: 1,
+        msg: i.write_msg1().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    let ts = (meshd::cert::now_unix() as u32).wrapping_sub(431);
+    let datagram = Obfs::new(&secret)
+        .seal_at(
+            PacketKind::Handshake,
+            &hs1,
+            PadPolicy::Auto { pad_data: 0 },
+            ts,
+        )
+        .unwrap();
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..3 {
+        s.send_to(&datagram, ("127.0.0.1", port)).unwrap();
+    }
+    // garbage never produces a line
+    s.send_to(&[7u8; 300], ("127.0.0.1", port)).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    kill("USR1", child.id());
+    std::thread::sleep(Duration::from_millis(1500));
+    kill("TERM", child.id());
+    let out = child.wait_with_output().unwrap();
+    let (so, se) = (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    );
+    assert!(
+        se.contains("differs from this machine's by 431 s"),
+        "stderr: {se}"
+    );
+    assert!(se.contains("behind"), "{se}");
+    assert_eq!(
+        se.matches("differs from this machine's").count(),
+        1,
+        "rate-limited: {se}"
+    );
+    assert!(so.contains("3 stale"), "stdout: {so}");
+    assert!(so.contains("1 without a valid tag"), "stdout: {so}");
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -1,0 +1,1377 @@
+//! The obfuscation layer: the outermost wrapping of every UDP datagram.
+//!
+//! Without the mesh secret a datagram is indistinguishable from random bytes,
+//! and a sender who cannot produce a fresh, never-seen, validly tagged
+//! datagram is never answered. (A recording of a real HS1 or enrollment
+//! request is valid until its `ts` leaves the window; the [`ReplayCache`]
+//! refuses to accept the same datagram twice in that time.) See DESIGN.md,
+//! "Obfuscation", for the threat model; the layout is
+//!
+//! ```text
+//! datagram = nonce [24, random] | masked | tag [8]
+//! masked   = XChaCha20(k_mask, nonce) XOR ( ts u32 BE | len u16 BE | packet | padding )
+//! tag      = BLAKE2s-MAC(k_tag, nonce | masked)[..8]
+//! k_mask   = BLAKE2s-MAC(secret, "meshd-obfs-v2 k_mask")
+//! k_tag    = BLAKE2s-MAC(secret, "meshd-obfs-v2 k_tag")
+//! ```
+//!
+//! [`Obfs::open`] verifies the tag, in constant time, before it looks at
+//! anything else; a datagram that fails is the caller's to drop silently (and
+//! count, see [`Drops`]). Nothing here panics on any input, and opening
+//! allocates nothing until the tag has verified, and then no more than the
+//! datagram's own length.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use blake2::digest::Mac;
+use blake2::Blake2sMac256;
+use chacha20::cipher::{KeyIvInit, StreamCipher};
+use chacha20::Key;
+use chacha20::{XChaCha20, XNonce};
+use rand::Rng;
+use subtle::ConstantTimeEq;
+
+use crate::wire::{PKT_ENROLL_REQUEST, PKT_HS1, PKT_HS2, PKT_HS3};
+
+/// Random nonce at the start of every datagram.
+pub const NONCE_LEN: usize = 24;
+/// Truncated MAC at the end.
+pub const TAG_LEN: usize = 8;
+/// `ts u32 | len u16`, inside the masked part.
+pub const INNER_HEADER_LEN: usize = 6;
+/// Bytes the layer adds to a packet, without padding.
+pub const OVERHEAD: usize = NONCE_LEN + INNER_HEADER_LEN + TAG_LEN;
+/// The largest datagram sent or accepted: what fits a 1500-byte path (IPv4
+/// and UDP headers take 28).
+pub const MAX_DATAGRAM: usize = 1472;
+/// The largest packet that can be wrapped.
+pub const MAX_PACKET: usize = MAX_DATAGRAM - OVERHEAD;
+/// Handshake-class datagrams (HS1, HS2, HS3, enrollment, and those wrapped
+/// in a RELAY) are padded up to at least [`HANDSHAKE_FLOOR`] bytes, and then
+/// by a uniform `0..=HANDSHAKE_PAD_MAX` more: whatever the type, the length
+/// is uniform over `HANDSHAKE_FLOOR..=HANDSHAKE_FLOOR + HANDSHAKE_PAD_MAX`.
+pub const HANDSHAKE_PAD_MAX: u8 = 255;
+/// The size of the largest handshake-class datagram without padding: a
+/// relayed HS2 or HS3 carrying a certificate with the longest name and the
+/// most routes (a test builds it with the real encoders and checks this).
+pub const HANDSHAKE_FLOOR: usize = 499;
+/// Control messages (PING, PONG, REGISTER, PEER, CRL) get uniform random
+/// padding `0..=CONTROL_PAD_MAX`, so keepalives are not a fixed-size pair.
+pub const CONTROL_PAD_MAX: u16 = 63;
+/// The largest `pad_data` accepted by the configuration.
+pub const MAX_PAD_DATA: u32 = MAX_DATAGRAM as u32;
+/// How long the nonce of an accepted HS1 or enrollment request is
+/// remembered. Longer than the window on both sides of the receiver's clock:
+/// a `ts` is accepted from `TS_WINDOW_SECS` before it until `TS_WINDOW_SECS`
+/// after it, so 240 s apart at the most, plus up to a second more because
+/// the window is inclusive and judged in whole seconds (241 s); the rest is
+/// margin. A datagram can therefore never be accepted twice.
+pub const REPLAY_TTL: Duration = Duration::from_secs(2 * TS_WINDOW_SECS as u64 + 5);
+/// Nonces remembered at most. When the cache is full, new HS1s and
+/// enrollment requests are dropped (and counted); live entries are never
+/// evicted.
+pub const REPLAY_CAPACITY: usize = 65_536;
+/// HS1 and enrollment requests are refused when their `ts` is further than
+/// this from the receiver's clock.
+pub const TS_WINDOW_SECS: u32 = 120;
+
+const DOMAIN_MASK: &[u8] = b"meshd-obfs-v2 k_mask";
+const DOMAIN_TAG: &[u8] = b"meshd-obfs-v2 k_tag";
+
+/// What kind of datagram is being sent. The caller says (the layer cannot
+/// tell from what it is given: the contents of DATA are encrypted), and it
+/// only chooses the padding under [`PadPolicy::Auto`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketKind {
+    /// HS1, HS2, HS3, the enrollment request and its replies, and a RELAY
+    /// that carries a handshake packet (both legs): one common length range.
+    Handshake,
+    /// PING, PONG, REGISTER, PEER, CRL (and a RELAY carrying a PING).
+    Control,
+    /// Transport DATA carrying IP packets (and a RELAY carrying them).
+    Data,
+}
+
+/// The class of the wire packet inside a RELAY: HS1, HS2 and HS3 are
+/// [`PacketKind::Handshake`], anything else is DATA. Only for a caller that
+/// holds the inner packet in the clear (the sender, or the lighthouse after
+/// decrypting the RELAY).
+pub fn kind_of_relayed(inner: &[u8]) -> PacketKind {
+    match inner.first() {
+        Some(&PKT_HS1 | &PKT_HS2 | &PKT_HS3) => PacketKind::Handshake,
+        _ => PacketKind::Data,
+    }
+}
+
+/// The class of the datagram that carries `msg` in a DATA packet: IP packets
+/// are DATA, a RELAY takes the class of what it carries, everything else is
+/// control.
+pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
+    use crate::wire::Message;
+    match msg {
+        Message::Ip(_) => PacketKind::Data,
+        Message::Relay { inner, .. } => kind_of_relayed(inner),
+        Message::Ping(_)
+        | Message::Pong(_)
+        | Message::Register { .. }
+        | Message::Peer { .. }
+        | Message::Crl(_) => PacketKind::Control,
+    }
+}
+
+/// How much padding to add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadPolicy {
+    None,
+    /// Uniformly random `0..=max` bytes (less if the datagram would exceed
+    /// [`MAX_DATAGRAM`]).
+    Random(u16),
+    /// Pad the whole datagram up to a multiple of this many bytes, but never
+    /// beyond [`MAX_DATAGRAM`].
+    Bucket(u16),
+    /// Pad the whole datagram up to `floor` bytes if it is shorter, then add
+    /// a uniform `0..=extra`.
+    Range {
+        floor: u16,
+        extra: u16,
+    },
+    /// By [`PacketKind`]: handshake class `Range { HANDSHAKE_FLOOR,
+    /// HANDSHAKE_PAD_MAX }`; control `Random(CONTROL_PAD_MAX)`; DATA and
+    /// (when `pad_data` is set) control `Bucket(pad_data)`, none when 0.
+    Auto {
+        pad_data: u16,
+    },
+}
+
+impl PadPolicy {
+    fn resolve(self, kind: PacketKind) -> PadPolicy {
+        match (self, kind) {
+            (PadPolicy::Auto { .. }, PacketKind::Handshake) => PadPolicy::Range {
+                floor: HANDSHAKE_FLOOR as u16,
+                extra: u16::from(HANDSHAKE_PAD_MAX),
+            },
+            (PadPolicy::Auto { pad_data: 0 }, PacketKind::Control) => {
+                PadPolicy::Random(CONTROL_PAD_MAX)
+            }
+            (PadPolicy::Auto { pad_data: 0 }, PacketKind::Data) => PadPolicy::None,
+            (PadPolicy::Auto { pad_data }, PacketKind::Control | PacketKind::Data) => {
+                PadPolicy::Bucket(pad_data)
+            }
+            (p, _) => p,
+        }
+    }
+}
+
+/// A datagram that passed the tag check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    /// The sender's clock, Unix seconds (low 32 bits).
+    pub ts: u32,
+    /// The wrapped packet, padding removed.
+    pub packet: Vec<u8>,
+}
+
+/// Why a datagram was refused. Never sent to anyone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reject {
+    /// Too short or long, a failed tag, or an inconsistent length field: not
+    /// made by a holder of the secret (or damaged on the way).
+    Invalid,
+    /// Authentic, but an HS1 or enrollment request whose `ts` is outside the
+    /// window: an old recording, or a clock that is off. `skew_secs` is the
+    /// sender's clock minus ours (positive: the sender is ahead).
+    Stale { skew_secs: i64 },
+    /// Authentic and inside the window, but the same datagram (the same
+    /// nonce) was accepted before: a replay.
+    Replayed,
+    /// Authentic and fresh, but the replay cache is full, so it is refused
+    /// rather than risk accepting a replay later.
+    ReplayFull,
+}
+
+/// Is `ts` within [`TS_WINDOW_SECS`] of `now` (Unix seconds)? Wraps like the
+/// 32-bit field does.
+pub fn ts_in_window(ts: u32, now: u64) -> bool {
+    let diff = ts.wrapping_sub(now as u32) as i32;
+    diff.unsigned_abs() <= TS_WINDOW_SECS
+}
+
+/// The sender's clock minus ours, in seconds, from a `ts` and our Unix time.
+pub fn skew_secs(ts: u32, now: u64) -> i64 {
+    i64::from(ts.wrapping_sub(now as u32) as i32)
+}
+
+/// Packets whose `ts` must be fresh: the two kinds that make the receiver
+/// answer a stranger-shaped request (the rest are protected by the Noise
+/// replay windows).
+pub fn is_ts_checked(packet: &[u8]) -> bool {
+    matches!(packet.first(), Some(&PKT_HS1 | &PKT_ENROLL_REQUEST))
+}
+
+/// Counters for datagrams dropped by the layer. Shared between the socket
+/// loop and whoever reports statistics.
+#[derive(Debug, Default)]
+pub struct Drops {
+    invalid: AtomicU64,
+    stale: AtomicU64,
+    replayed: AtomicU64,
+    replay_full: AtomicU64,
+    /// Packets this side could not send because they do not fit a datagram.
+    oversize: AtomicU64,
+    oversize_logged: Mutex<Option<Instant>>,
+    skew_log: Mutex<std::collections::HashMap<std::net::Ipv4Addr, Instant>>,
+}
+
+/// At most one clock-skew line per source this often.
+pub const SKEW_LOG_EVERY: Duration = Duration::from_secs(60);
+/// Sources remembered by the skew log; when full, no further source is
+/// logged until entries age out.
+const SKEW_LOG_MAX: usize = 1024;
+
+impl Drops {
+    pub fn count(&self, r: Reject) {
+        let c = match r {
+            Reject::Invalid => &self.invalid,
+            Reject::Stale { .. } => &self.stale,
+            Reject::Replayed => &self.replayed,
+            Reject::ReplayFull => &self.replay_full,
+        };
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a refused datagram from `src`. For a stale one (its tag was
+    /// valid, so the sender holds the secret) this also returns a line to log
+    /// saying how far the sender's clock is off, at most one per source per
+    /// [`SKEW_LOG_EVERY`]; nothing is ever logged for an invalid tag.
+    pub fn reject(&self, r: Reject, src: std::net::Ipv4Addr, who: &str) -> Option<String> {
+        self.count(r);
+        let Reject::Stale { skew_secs } = r else {
+            return None;
+        };
+        self.skew_line(src, skew_secs, who, Instant::now())
+    }
+
+    /// Count a packet that could not be sent for its size (`seal` returned
+    /// `None`). Returns a line to log, at most one per minute.
+    pub fn oversize(&self, len: usize) -> Option<String> {
+        self.oversize.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let mut last = self
+            .oversize_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| now.saturating_duration_since(t) < SKEW_LOG_EVERY) {
+            return None;
+        }
+        *last = Some(now);
+        Some(format!(
+            "meshd: dropped a {len}-byte packet that does not fit one datagram (at most \
+             {MAX_PACKET} bytes); counted as `oversize`. A revocation list longer than {} \
+             serials is the usual cause.",
+            crate::cert::MAX_CRL_SERIALS
+        ))
+    }
+
+    /// Packets not sent because they were too large.
+    pub fn oversize_count(&self) -> u64 {
+        self.oversize.load(Ordering::Relaxed)
+    }
+
+    /// The rate-limited skew line (the clock is a parameter for tests).
+    pub fn skew_line(
+        &self,
+        src: std::net::Ipv4Addr,
+        skew_secs: i64,
+        who: &str,
+        now: Instant,
+    ) -> Option<String> {
+        let mut log = self.skew_log.lock().unwrap_or_else(PoisonError::into_inner);
+        if log.len() >= SKEW_LOG_MAX {
+            log.retain(|_, t| now.saturating_duration_since(*t) < SKEW_LOG_EVERY);
+        }
+        match log.get(&src) {
+            Some(t) if now.saturating_duration_since(*t) < SKEW_LOG_EVERY => return None,
+            None if log.len() >= SKEW_LOG_MAX => return None,
+            _ => {}
+        }
+        log.insert(src, now);
+        let n = skew_secs.unsigned_abs();
+        let dir = if skew_secs < 0 { "behind" } else { "ahead of" };
+        Some(format!(
+            "meshd: {who}: the clock of {src} differs from this machine's by {n} s (it is {dir} \
+             ours); handshakes and join requests more than {TS_WINDOW_SECS} s off are refused. \
+             Fix the clock on {src}."
+        ))
+    }
+
+    /// Datagrams without a valid tag, or malformed.
+    pub fn invalid(&self) -> u64 {
+        self.invalid.load(Ordering::Relaxed)
+    }
+
+    /// Authentic HS1 / enrollment requests outside the `ts` window.
+    pub fn stale(&self) -> u64 {
+        self.stale.load(Ordering::Relaxed)
+    }
+
+    /// Authentic HS1 / enrollment requests whose nonce was seen before.
+    pub fn replayed(&self) -> u64 {
+        self.replayed.load(Ordering::Relaxed)
+    }
+
+    /// Authentic, fresh HS1 / enrollment requests refused because the replay
+    /// cache was full.
+    pub fn replay_full(&self) -> u64 {
+        self.replay_full.load(Ordering::Relaxed)
+    }
+}
+
+/// What the replay cache says about a nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    /// Not seen: now remembered.
+    Fresh,
+    /// Seen within the TTL.
+    Seen,
+    /// Not seen, but there is no room to remember it.
+    Full,
+}
+
+/// The nonces of accepted datagrams that must not be accepted again, for a
+/// fixed time and in a fixed amount of memory. Entries expire by age and are
+/// never evicted early: when the cache is full, new nonces are refused.
+#[derive(Debug)]
+pub struct ReplayCache {
+    capacity: usize,
+    ttl: Duration,
+    seen: HashSet<[u8; NONCE_LEN]>,
+    /// Insertion order, which is also expiry order (time only moves forward).
+    order: VecDeque<(Instant, [u8; NONCE_LEN])>,
+}
+
+impl ReplayCache {
+    pub fn new(capacity: usize, ttl: Duration) -> ReplayCache {
+        ReplayCache {
+            capacity,
+            ttl,
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Look `nonce` up at `now` and remember it if it is new and there is
+    /// room.
+    pub fn check(&mut self, nonce: &[u8; NONCE_LEN], now: Instant) -> Replay {
+        self.expire(now);
+        if self.seen.contains(nonce) {
+            return Replay::Seen;
+        }
+        if self.seen.len() >= self.capacity {
+            return Replay::Full;
+        }
+        self.seen.insert(*nonce);
+        self.order.push_back((now, *nonce));
+        Replay::Fresh
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some((at, nonce)) = self.order.front() {
+            if now.saturating_duration_since(*at) < self.ttl {
+                break;
+            }
+            self.seen.remove(nonce);
+            self.order.pop_front();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// The two keys derived from the mesh secret.
+#[derive(Clone)]
+pub struct Obfs {
+    k_mask: [u8; 32],
+    /// The tag MAC keyed with `k_tag`, cloned for every datagram.
+    tag_mac: Blake2sMac256,
+    /// Nonces of accepted HS1s and enrollment requests. Shared by every
+    /// clone, so one cache serves one socket however many threads read it.
+    replay: Arc<Mutex<ReplayCache>>,
+}
+
+impl std::fmt::Debug for Obfs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Obfs(<keys redacted>)")
+    }
+}
+
+fn derive(secret: &[u8; 32], domain: &[u8]) -> [u8; 32] {
+    let mut mac = <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(*secret));
+    mac.update(domain);
+    mac.finalize().into_bytes().into()
+}
+
+impl Obfs {
+    pub fn new(secret: &[u8; 32]) -> Obfs {
+        Obfs::with_replay_cache(secret, REPLAY_CAPACITY, REPLAY_TTL)
+    }
+
+    /// [`Obfs::new`] with another replay cache size and lifetime (tests).
+    pub fn with_replay_cache(secret: &[u8; 32], capacity: usize, ttl: Duration) -> Obfs {
+        let k_tag = derive(secret, DOMAIN_TAG);
+        Obfs {
+            k_mask: derive(secret, DOMAIN_MASK),
+            tag_mac: <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(
+                k_tag,
+            )),
+            replay: Arc::new(Mutex::new(ReplayCache::new(capacity, ttl))),
+        }
+    }
+
+    fn tag_of(&self, body: &[u8]) -> [u8; TAG_LEN] {
+        let mut mac = self.tag_mac.clone();
+        mac.update(body);
+        let full = mac.finalize().into_bytes();
+        let mut t = [0u8; TAG_LEN];
+        t.copy_from_slice(&full[..TAG_LEN]);
+        t
+    }
+
+    fn mask(&self, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
+        // Key and nonce sizes are fixed by the types, so there is no error
+        // path that could leave `data` unmasked.
+        let mut c = XChaCha20::new(&Key::from(self.k_mask), &XNonce::from(*nonce));
+        c.apply_keystream(data);
+    }
+
+    /// Wrap `packet` with the clock of this machine. `None` only if the
+    /// packet is longer than [`MAX_PACKET`].
+    pub fn seal(&self, kind: PacketKind, packet: &[u8], pad: PadPolicy) -> Option<Vec<u8>> {
+        self.seal_at(kind, packet, pad, now_ts())
+    }
+
+    /// [`Obfs::seal`] with an explicit `ts` (tests; a replay is a datagram
+    /// whose `ts` has grown old).
+    pub fn seal_at(
+        &self,
+        kind: PacketKind,
+        packet: &[u8],
+        pad: PadPolicy,
+        ts: u32,
+    ) -> Option<Vec<u8>> {
+        if packet.is_empty() || packet.len() > MAX_PACKET {
+            return None;
+        }
+        let base = OVERHEAD + packet.len();
+        let room = MAX_DATAGRAM - base;
+        let pad_len = match pad.resolve(kind) {
+            PadPolicy::None | PadPolicy::Auto { .. } => 0,
+            PadPolicy::Range { floor, extra } => {
+                let total = base.max(usize::from(floor))
+                    + rand::thread_rng().gen_range(0..=usize::from(extra));
+                total.min(MAX_DATAGRAM) - base
+            }
+            PadPolicy::Random(max) => rand::thread_rng().gen_range(0..=usize::from(max).min(room)),
+            PadPolicy::Bucket(0) => 0,
+            PadPolicy::Bucket(n) => {
+                let n = usize::from(n);
+                (base.div_ceil(n) * n).min(MAX_DATAGRAM).max(base) - base
+            }
+        };
+        let inner_len = INNER_HEADER_LEN + packet.len() + pad_len;
+        let mut out = Vec::with_capacity(NONCE_LEN + inner_len + TAG_LEN);
+        let mut nonce = [0u8; NONCE_LEN];
+        rand::thread_rng().fill(&mut nonce[..]);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ts.to_be_bytes());
+        out.extend_from_slice(&u16::try_from(packet.len()).ok()?.to_be_bytes());
+        out.extend_from_slice(packet);
+        out.resize(NONCE_LEN + inner_len, 0);
+        self.mask(&nonce, &mut out[NONCE_LEN..]);
+        let tag = self.tag_of(&out);
+        out.extend_from_slice(&tag);
+        Some(out)
+    }
+
+    /// Unwrap a datagram: the tag is checked first and in constant time; a
+    /// datagram that does not pass yields `None` and nothing else about it is
+    /// looked at. The `ts` is returned, not judged (see [`Obfs::open_at`]).
+    pub fn open(&self, datagram: &[u8]) -> Option<Opened> {
+        if !(OVERHEAD..=MAX_DATAGRAM).contains(&datagram.len()) {
+            return None;
+        }
+        let (body, tag) = datagram.split_at(datagram.len() - TAG_LEN);
+        if !bool::from(self.tag_of(body).ct_eq(tag)) {
+            return None;
+        }
+        let (nonce, masked) = body.split_at(NONCE_LEN);
+        let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
+        let mut inner = masked.to_vec();
+        self.mask(&nonce, &mut inner);
+        let ts = u32::from_be_bytes(inner.get(0..4)?.try_into().ok()?);
+        let len = usize::from(u16::from_be_bytes(inner.get(4..6)?.try_into().ok()?));
+        let packet = inner.get(INNER_HEADER_LEN..INNER_HEADER_LEN + len)?;
+        if packet.is_empty() {
+            return None;
+        }
+        Some(Opened {
+            ts,
+            packet: packet.to_vec(),
+        })
+    }
+
+    /// [`Obfs::open`] plus the replay rules at `now` (Unix seconds): after
+    /// the tag, an HS1 or enrollment request must have a `ts` in the window
+    /// and a nonce this socket has not accepted in the last [`REPLAY_TTL`].
+    /// Only those two kinds are checked (everything else is protected by the
+    /// Noise replay windows), and only a datagram that passed both is
+    /// remembered.
+    pub fn open_at(&self, datagram: &[u8], now: u64) -> Result<Opened, Reject> {
+        self.open_at_mono(datagram, now, Instant::now())
+    }
+
+    /// [`Obfs::open_at`] with the monotonic clock of the replay cache given
+    /// (tests).
+    pub fn open_at_mono(&self, datagram: &[u8], now: u64, mono: Instant) -> Result<Opened, Reject> {
+        let o = self.open(datagram).ok_or(Reject::Invalid)?;
+        if !is_ts_checked(&o.packet) {
+            return Ok(o);
+        }
+        if !ts_in_window(o.ts, now) {
+            return Err(Reject::Stale {
+                skew_secs: skew_secs(o.ts, now),
+            });
+        }
+        // `open` verified the length, so the nonce is there
+        let nonce: [u8; NONCE_LEN] = datagram[..NONCE_LEN]
+            .try_into()
+            .map_err(|_| Reject::Invalid)?;
+        let verdict = self
+            .replay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check(&nonce, mono);
+        match verdict {
+            Replay::Fresh => Ok(o),
+            Replay::Seen => Err(Reject::Replayed),
+            Replay::Full => Err(Reject::ReplayFull),
+        }
+    }
+}
+
+/// This machine's clock as the 32-bit `ts` field.
+pub fn now_ts() -> u32 {
+    crate::cert::now_unix() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{Message, Packet, AEAD_TAG_LEN};
+    use rand::{rngs::StdRng, RngCore, SeedableRng};
+
+    fn obfs() -> Obfs {
+        Obfs::new(&[7u8; 32])
+    }
+
+    /// The class of a plain wire packet in these tests, from its type byte.
+    fn kind_of(packet: &[u8]) -> PacketKind {
+        match packet.first() {
+            Some(0x01..=0x03 | 0x10..=0x13) => PacketKind::Handshake,
+            _ => PacketKind::Data,
+        }
+    }
+
+    /// `seal` with the class from the type byte and `Auto` padding.
+    fn seal_packet(o: &Obfs, packet: &[u8], pad_data: u16) -> Option<Vec<u8>> {
+        o.seal(kind_of(packet), packet, PadPolicy::Auto { pad_data })
+    }
+
+    /// One encoded packet of every type the protocol has.
+    fn every_packet() -> Vec<Vec<u8>> {
+        let ps = [
+            Packet::Hs1 {
+                init_idx: 1,
+                msg: vec![1; 32],
+            },
+            Packet::Hs2 {
+                resp_idx: 2,
+                init_idx: 3,
+                msg: vec![2; 300],
+            },
+            Packet::Hs3 {
+                resp_idx: 4,
+                msg: vec![3; 250],
+            },
+            Packet::Data {
+                receiver_idx: 5,
+                counter: 6,
+                ciphertext: vec![4; 60],
+            },
+            Packet::EnrollRequest {
+                pubkey: [5; 32],
+                name: "studio".into(),
+            },
+            Packet::EnrollPending,
+            Packet::EnrollIssued { cert: vec![6; 200] },
+            Packet::EnrollTaken,
+        ];
+        ps.iter().map(|p| p.encode().unwrap()).collect()
+    }
+
+    #[test]
+    fn round_trip_for_every_packet_type_and_padding() {
+        let o = obfs();
+        let now = crate::cert::now_unix();
+        for pkt in every_packet() {
+            for pad in [
+                PadPolicy::None,
+                PadPolicy::Auto { pad_data: 0 },
+                PadPolicy::Auto { pad_data: 64 },
+                PadPolicy::Random(255),
+                PadPolicy::Bucket(128),
+            ] {
+                let d = o.seal(kind_of(&pkt), &pkt, pad).unwrap();
+                let opened = o.open_at(&d, now).unwrap();
+                assert_eq!(opened.packet, pkt, "{pad:?}");
+                assert!(ts_in_window(opened.ts, now));
+            }
+        }
+    }
+
+    #[test]
+    fn layout_matches_the_documentation() {
+        let o = obfs();
+        let pkt = vec![4u8; 50];
+        let d = o
+            .seal_at(PacketKind::Data, &pkt, PadPolicy::None, 0x0102_0304)
+            .unwrap();
+        assert_eq!(d.len(), OVERHEAD + 50);
+        assert_eq!(OVERHEAD, 38);
+        // undo the mask by hand, from the keys as documented
+        let secret = [7u8; 32];
+        let k_mask = derive(&secret, b"meshd-obfs-v2 k_mask");
+        let mut inner = d[NONCE_LEN..d.len() - TAG_LEN].to_vec();
+        let nonce: [u8; NONCE_LEN] = d[..NONCE_LEN].try_into().unwrap();
+        XChaCha20::new(&Key::from(k_mask), &XNonce::from(nonce)).apply_keystream(&mut inner);
+        assert_eq!(&inner[..4], &[1, 2, 3, 4]);
+        assert_eq!(&inner[4..6], &[0, 50]);
+        assert_eq!(&inner[6..], &pkt[..]);
+        // and the tag, with the documented key
+        let k_tag = derive(&secret, b"meshd-obfs-v2 k_tag");
+        let mut mac =
+            <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(k_tag));
+        mac.update(&d[..d.len() - TAG_LEN]);
+        assert_eq!(
+            &mac.finalize().into_bytes()[..TAG_LEN],
+            &d[d.len() - TAG_LEN..]
+        );
+    }
+
+    #[test]
+    fn any_flipped_bit_is_rejected() {
+        let o = obfs();
+        for pkt in every_packet() {
+            let d = seal_packet(&o, &pkt, 0).unwrap();
+            assert!(o.open(&d).is_some());
+            for byte in 0..d.len() {
+                for bit in 0..8 {
+                    let mut bad = d.clone();
+                    bad[byte] ^= 1 << bit;
+                    assert!(o.open(&bad).is_none(), "byte {byte} bit {bit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_different_secret_is_rejected() {
+        let a = Obfs::new(&[1u8; 32]);
+        let b = Obfs::new(&[2u8; 32]);
+        let mut one_bit = [1u8; 32];
+        one_bit[31] ^= 1;
+        let c = Obfs::new(&one_bit);
+        for pkt in every_packet() {
+            let d = seal_packet(&a, &pkt, 0).unwrap();
+            assert!(a.open(&d).is_some());
+            assert!(b.open(&d).is_none());
+            assert!(c.open(&d).is_none());
+        }
+    }
+
+    #[test]
+    fn short_empty_truncated_and_oversized_input_is_rejected_without_panic() {
+        let o = obfs();
+        assert!(o.open(&[]).is_none());
+        for n in 0..OVERHEAD {
+            assert!(o.open(&vec![0u8; n]).is_none(), "{n}");
+        }
+        let d = seal_packet(&o, &every_packet()[0], 0).unwrap();
+        for n in 0..d.len() {
+            assert!(o.open(&d[..n]).is_none(), "prefix {n}");
+        }
+        let mut longer = d.clone();
+        longer.push(0);
+        assert!(o.open(&longer).is_none());
+        // far over any datagram, whatever the contents
+        assert!(o.open(&vec![0xAB; 70_000]).is_none());
+        assert!(o.open(&vec![0; MAX_DATAGRAM + 1]).is_none());
+        // a packet that cannot be wrapped
+        assert!(o
+            .seal(PacketKind::Data, &vec![4; MAX_PACKET + 1], PadPolicy::None)
+            .is_none());
+        assert!(o.seal(PacketKind::Data, &[], PadPolicy::None).is_none());
+        assert!(o
+            .seal(PacketKind::Data, &vec![4; MAX_PACKET], PadPolicy::None)
+            .is_some());
+        // random input of every length up to the maximum
+        let mut rng = StdRng::seed_from_u64(9);
+        for len in 0..=MAX_DATAGRAM + 20 {
+            let mut b = vec![0u8; len];
+            rng.fill_bytes(&mut b);
+            assert!(o.open(&b).is_none());
+        }
+    }
+
+    #[test]
+    fn an_authentic_datagram_with_an_impossible_length_field_is_rejected() {
+        // Build a datagram by hand whose len field exceeds the body: only a
+        // holder of the secret can make one, and it must still not panic.
+        let o = obfs();
+        let secret = [7u8; 32];
+        let k_mask = derive(&secret, b"meshd-obfs-v2 k_mask");
+        for (len, body) in [(100u16, 10usize), (0, 10), (u16::MAX, 40)] {
+            let mut d = vec![9u8; NONCE_LEN];
+            let mut inner = vec![0u8; INNER_HEADER_LEN + body];
+            inner[4..6].copy_from_slice(&len.to_be_bytes());
+            let nonce: [u8; NONCE_LEN] = d[..NONCE_LEN].try_into().unwrap();
+            XChaCha20::new(&Key::from(k_mask), &XNonce::from(nonce)).apply_keystream(&mut inner);
+            d.extend_from_slice(&inner);
+            let tag = o.tag_of(&d);
+            d.extend_from_slice(&tag);
+            assert!(o.open(&d).is_none(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn the_ts_window_applies_to_hs1_and_enrollment_requests_only() {
+        let o = obfs();
+        let now = crate::cert::now_unix();
+        let at = |pkt: &[u8], skew: i64| {
+            let ts = (now as i64 + skew) as u32;
+            let d = o.seal_at(kind_of(pkt), pkt, PadPolicy::None, ts).unwrap();
+            o.open_at(&d, now)
+        };
+        let pkts = every_packet();
+        let (hs1, enroll) = (&pkts[0], &pkts[4]);
+        for p in [hs1, enroll] {
+            assert!(at(p, 0).is_ok());
+            assert!(at(p, 120).is_ok());
+            assert!(at(p, -120).is_ok());
+            assert_eq!(at(p, 121), Err(Reject::Stale { skew_secs: 121 }));
+            assert_eq!(at(p, -121), Err(Reject::Stale { skew_secs: -121 }));
+            assert_eq!(at(p, -86_400), Err(Reject::Stale { skew_secs: -86_400 }));
+            assert_eq!(
+                at(p, 3_000_000),
+                Err(Reject::Stale {
+                    skew_secs: 3_000_000
+                })
+            );
+        }
+        // every other type ignores ts
+        for (i, p) in pkts.iter().enumerate() {
+            if i == 0 || i == 4 {
+                continue;
+            }
+            assert!(at(p, -1_000_000).is_ok(), "type {i}");
+            assert!(at(p, 1_000_000).is_ok(), "type {i}");
+        }
+        // an unauthentic datagram is Invalid, never Stale
+        let mut bad = o
+            .seal_at(PacketKind::Handshake, hs1, PadPolicy::None, 0)
+            .unwrap();
+        bad[30] ^= 1;
+        assert_eq!(o.open_at(&bad, now), Err(Reject::Invalid));
+    }
+
+    #[test]
+    fn the_ts_window_wraps_with_the_32_bit_field() {
+        assert!(ts_in_window(5, u64::from(u32::MAX) + 1 + 3));
+        assert!(ts_in_window(u32::MAX - 2, u64::from(u32::MAX) + 1 + 3));
+        assert!(!ts_in_window(1_000_000, 5));
+    }
+
+    /// Every packet of the handshake class, including the enrollment
+    /// packets, from the smallest (a lone HS1) to the largest.
+    #[test]
+    fn handshake_class_lengths_all_fall_in_one_common_range() {
+        let o = obfs();
+        let lo = HANDSHAKE_FLOOR;
+        let hi = HANDSHAKE_FLOOR + usize::from(HANDSHAKE_PAD_MAX);
+        let mut pkts: Vec<Vec<u8>> = every_packet()
+            .into_iter()
+            .filter(|p| kind_of(p) == PacketKind::Handshake)
+            .collect();
+        // a tiny one: a bare enrollment reply, 1 byte
+        assert!(pkts.iter().any(|p| p.len() < 5));
+        pkts.sort_by_key(Vec::len);
+        for pkt in &pkts {
+            let (mut min, mut max) = (usize::MAX, 0);
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..6000 {
+                let d = o
+                    .seal(PacketKind::Handshake, pkt, PadPolicy::Auto { pad_data: 0 })
+                    .unwrap();
+                min = min.min(d.len());
+                max = max.max(d.len());
+                seen.insert(d.len());
+                assert_eq!(o.open(&d).unwrap().packet, *pkt);
+            }
+            let base = OVERHEAD + pkt.len();
+            if base <= lo {
+                // uniform over the common range, whatever the packet
+                assert_eq!((min, max), (lo, hi), "{:#04x} len {}", pkt[0], pkt.len());
+                assert_eq!(seen.len(), hi - lo + 1, "all lengths occur");
+            }
+        }
+    }
+
+    #[test]
+    fn control_messages_get_up_to_63_bytes_of_random_padding() {
+        let o = obfs();
+        let ping = Message::Ping(7).encode().unwrap();
+        let wire = Packet::Data {
+            receiver_idx: 1,
+            counter: 2,
+            ciphertext: vec![0; ping.len() + AEAD_TAG_LEN],
+        }
+        .encode()
+        .unwrap();
+        let base = OVERHEAD + wire.len();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8000 {
+            let d = o
+                .seal(PacketKind::Control, &wire, PadPolicy::Auto { pad_data: 0 })
+                .unwrap();
+            assert!((base..=base + 63).contains(&d.len()), "{}", d.len());
+            seen.insert(d.len());
+            assert_eq!(o.open(&d).unwrap().packet, wire);
+        }
+        assert_eq!(seen.len(), 64, "every length 0..=63 of padding occurs");
+        // with pad_data set, control rounds up like DATA does
+        let d = o
+            .seal(
+                PacketKind::Control,
+                &wire,
+                PadPolicy::Auto { pad_data: 128 },
+            )
+            .unwrap();
+        assert_eq!(d.len() % 128, 0);
+    }
+
+    #[test]
+    fn data_is_not_padded_by_default_and_buckets_with_pad_data() {
+        let o = obfs();
+        let data = every_packet()[3].clone();
+        let plain = seal_packet(&o, &data, 0).unwrap();
+        assert_eq!(plain.len(), OVERHEAD + data.len());
+        for n in [16u16, 64, 100, 512, 1024] {
+            for len in [
+                1usize, 2, 15, 16, 17, 99, 100, 101, 500, 1000, 1300, 1330, 1400,
+            ] {
+                let pkt = vec![PKT_DATA_BYTE; len];
+                let d = seal_packet(&o, &pkt, n).unwrap();
+                let want = (OVERHEAD + len).div_ceil(usize::from(n)) * usize::from(n);
+                assert_eq!(
+                    d.len(),
+                    want.min(MAX_DATAGRAM).max(OVERHEAD + len),
+                    "n {n} len {len}"
+                );
+                assert_eq!(o.open(&d).unwrap().packet, pkt);
+            }
+        }
+        // never beyond the maximum, even for a bucket that does not divide it
+        let big = vec![PKT_DATA_BYTE; 1400];
+        assert_eq!(seal_packet(&o, &big, 1000).unwrap().len(), MAX_DATAGRAM);
+        // a full-size packet is left alone
+        let full = vec![PKT_DATA_BYTE; MAX_PACKET];
+        assert_eq!(seal_packet(&o, &full, 1472).unwrap().len(), MAX_DATAGRAM);
+    }
+
+    const PKT_DATA_BYTE: u8 = 0x04;
+
+    /// The worst-case datagram for the mesh MTU, direct and relayed, and at
+    /// the largest IP packet the engine carries.
+    #[test]
+    fn the_worst_case_datagram_fits_in_a_1500_byte_path() {
+        use crate::platform::tun::MTU;
+        use crate::routing::MAX_IP_PACKET;
+        // the sizes below are built with the real encoders
+        let data_packet = |plain_len: usize| {
+            Packet::Data {
+                receiver_idx: 1,
+                counter: 1,
+                ciphertext: vec![0; plain_len + AEAD_TAG_LEN],
+            }
+            .encode()
+            .unwrap()
+        };
+        let ip_message = |ip_len: usize| Message::Ip(vec![0x45; ip_len]).encode().unwrap();
+        let direct = |ip_len: usize| OVERHEAD + data_packet(ip_message(ip_len).len()).len();
+        let relayed = |ip_len: usize| {
+            let inner = data_packet(ip_message(ip_len).len());
+            let relay = Message::Relay {
+                ip: std::net::Ipv4Addr::new(10, 77, 0, 2),
+                inner,
+            }
+            .encode()
+            .unwrap();
+            OVERHEAD + data_packet(relay.len()).len()
+        };
+        let mtu = MTU as usize;
+        assert_eq!(direct(mtu), 1368);
+        assert_eq!(relayed(mtu), 1402);
+        assert!(relayed(mtu) <= MAX_DATAGRAM);
+        // the engine carries IP packets up to MAX_IP_PACKET; the relayed worst
+        // case at that size is exactly the datagram maximum
+        assert_eq!(relayed(MAX_IP_PACKET), MAX_DATAGRAM);
+        assert!(relayed(MAX_IP_PACKET + 1) > MAX_DATAGRAM);
+        assert_eq!(
+            data_packet(ip_message(MAX_IP_PACKET).len()).len(),
+            crate::lighthouse::MAX_RELAY_INNER
+        );
+        // with the largest handshake padding: the top of the common range
+        // (which starts at the largest datagram of the class)
+        assert!(HANDSHAKE_FLOOR + usize::from(HANDSHAKE_PAD_MAX) <= MAX_DATAGRAM);
+        assert_eq!(HANDSHAKE_FLOOR, largest_unpadded_handshake_datagram());
+        // sealing at the limit really produces a datagram of that size
+        let o = obfs();
+        let top = vec![PKT_DATA_BYTE; MAX_PACKET];
+        assert_eq!(seal_packet(&o, &top, 0).unwrap().len(), MAX_DATAGRAM);
+    }
+
+    #[test]
+    fn nonces_are_fresh_and_output_hides_the_plaintext() {
+        let o = obfs();
+        let pkt = vec![PKT_DATA_BYTE; 100];
+        let a = seal_packet(&o, &pkt, 0).unwrap();
+        let b = seal_packet(&o, &pkt, 0).unwrap();
+        assert_ne!(a[..NONCE_LEN], b[..NONCE_LEN]);
+        assert_ne!(a, b);
+        // no run of the plaintext survives
+        assert!(!a.windows(8).any(|w| w == [PKT_DATA_BYTE; 8]));
+    }
+
+    /// Seal/open cost for a full-size packet. Printed with `--nocapture`;
+    /// the numbers quoted in DESIGN.md come from a release build
+    /// (`cargo test --release obfs::tests::seal_and_open_cost -- --nocapture`).
+    /// The assertion is only a sanity bound so a slow CI machine passes.
+    #[test]
+    fn seal_and_open_cost() {
+        let o = obfs();
+        let pkt = vec![PKT_DATA_BYTE; 1330];
+        let rounds = 20_000u32;
+        let t = std::time::Instant::now();
+        let mut last = Vec::new();
+        for _ in 0..rounds {
+            last = seal_packet(&o, &pkt, 0).unwrap();
+        }
+        let seal = t.elapsed() / rounds;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            assert!(o.open(&last).is_some());
+        }
+        let open = t.elapsed() / rounds;
+        let t = std::time::Instant::now();
+        let mut junk = last.clone();
+        junk[0] ^= 1;
+        for _ in 0..rounds {
+            assert!(o.open(&junk).is_none());
+        }
+        let reject = t.elapsed() / rounds;
+        println!("obfs per 1330-byte packet: seal {seal:?}, open {open:?}, reject {reject:?}");
+        // Only a sanity bound: debug builds on a loaded machine are slow,
+        // and a timing assertion must not make the suite flaky.
+        let limit = std::time::Duration::from_millis(20);
+        assert!(seal < limit && open < limit && reject < limit);
+    }
+
+    #[test]
+    fn drops_are_counted_by_kind() {
+        let d = Drops::default();
+        d.count(Reject::Invalid);
+        d.count(Reject::Invalid);
+        d.count(Reject::Stale { skew_secs: 500 });
+        d.count(Reject::Replayed);
+        d.count(Reject::Replayed);
+        d.count(Reject::Replayed);
+        d.count(Reject::ReplayFull);
+        assert_eq!(
+            (d.invalid(), d.stale(), d.replayed(), d.replay_full()),
+            (2, 1, 3, 1)
+        );
+    }
+
+    // ----- replay cache -----
+
+    fn nonce(n: u32) -> [u8; NONCE_LEN] {
+        let mut b = [0u8; NONCE_LEN];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn the_replay_cache_remembers_for_the_ttl_and_then_forgets() {
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(240);
+        let mut c = ReplayCache::new(100, ttl);
+        assert_eq!(c.check(&nonce(1), t0), Replay::Fresh);
+        assert_eq!(
+            c.check(&nonce(2), t0 + Duration::from_secs(100)),
+            Replay::Fresh
+        );
+        assert_eq!(
+            c.check(&nonce(1), t0 + Duration::from_secs(1)),
+            Replay::Seen
+        );
+        assert_eq!(
+            c.check(&nonce(1), t0 + ttl - Duration::from_millis(1)),
+            Replay::Seen
+        );
+        // one tick later the first is forgotten (and can be remembered
+        // afresh); the younger one is still held
+        assert_eq!(c.check(&nonce(1), t0 + ttl), Replay::Fresh);
+        assert_eq!(c.check(&nonce(2), t0 + ttl), Replay::Seen);
+        assert_eq!(c.len(), 2);
+        // everything goes in the end, and the memory with it
+        let end = t0 + Duration::from_secs(100) + ttl + ttl;
+        assert_eq!(c.check(&nonce(3), end), Replay::Fresh);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.order.len(), 1, "the expiry queue shrinks with the set");
+    }
+
+    #[test]
+    fn a_full_replay_cache_refuses_new_nonces_and_keeps_the_old_ones() {
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(240);
+        let mut c = ReplayCache::new(4, ttl);
+        for i in 0..4 {
+            assert_eq!(
+                c.check(&nonce(i), t0 + Duration::from_secs(u64::from(i))),
+                Replay::Fresh
+            );
+        }
+        let now = t0 + Duration::from_secs(10);
+        // full: new nonces are refused, however many arrive, and the size
+        // does not move
+        for i in 100..1000 {
+            assert_eq!(c.check(&nonce(i), now), Replay::Full);
+        }
+        assert_eq!(c.len(), 4);
+        // nothing live was evicted: every old one is still a replay
+        for i in 0..4 {
+            assert_eq!(c.check(&nonce(i), now), Replay::Seen, "{i}");
+        }
+        // a refused nonce was not remembered: it is fresh once there is room
+        let later = t0 + ttl + Duration::from_secs(1);
+        // nonces 0 and 1 (t0, t0+1) have expired by now, 2 and 3 have not
+        assert_eq!(c.check(&nonce(100), later), Replay::Fresh);
+        assert_eq!(c.check(&nonce(101), later), Replay::Fresh);
+        assert_eq!(c.check(&nonce(102), later), Replay::Full);
+        assert_eq!(c.check(&nonce(2), later), Replay::Seen);
+        assert_eq!(c.len(), 4);
+    }
+
+    fn hs1_and_data() -> (Vec<u8>, Vec<u8>) {
+        let p = every_packet();
+        (p[0].clone(), p[3].clone())
+    }
+
+    #[test]
+    fn open_at_accepts_a_datagram_once() {
+        let o = obfs();
+        let now = crate::cert::now_unix();
+        let t0 = Instant::now();
+        let (hs1, data) = hs1_and_data();
+        let enroll = every_packet()[4].clone();
+        for pkt in [&hs1, &enroll] {
+            let d = o.seal(kind_of(pkt), pkt, PadPolicy::None).unwrap();
+            assert!(o.open_at_mono(&d, now, t0).is_ok());
+            // the same bytes again: from anywhere, a moment or a minute later
+            assert_eq!(o.open_at_mono(&d, now, t0), Err(Reject::Replayed));
+            assert_eq!(
+                o.open_at_mono(&d, now + 60, t0 + Duration::from_secs(60)),
+                Err(Reject::Replayed)
+            );
+            // a freshly sealed copy of the same packet is a new datagram
+            let again = o.seal(kind_of(pkt), pkt, PadPolicy::None).unwrap();
+            assert_ne!(d, again);
+            assert!(o.open_at_mono(&again, now, t0).is_ok());
+        }
+        // other types are not checked: the Noise layer has its own windows
+        let d = o.seal(PacketKind::Data, &data, PadPolicy::None).unwrap();
+        for _ in 0..3 {
+            assert!(o.open_at_mono(&d, now, t0).is_ok());
+        }
+        // an unauthentic copy is Invalid, not Replayed
+        let mut bad = o.seal(kind_of(&hs1), &hs1, PadPolicy::None).unwrap();
+        assert!(o.open_at_mono(&bad, now, t0).is_ok());
+        bad[40] ^= 1;
+        assert_eq!(o.open_at_mono(&bad, now, t0), Err(Reject::Invalid));
+    }
+
+    #[test]
+    fn a_stale_datagram_is_not_remembered_and_a_remembered_one_cannot_outlive_its_window() {
+        let o = obfs();
+        let now = crate::cert::now_unix();
+        let t0 = Instant::now();
+        let (hs1, _) = hs1_and_data();
+        // stale ones never enter the cache
+        let old = o
+            .seal_at(
+                PacketKind::Handshake,
+                &hs1,
+                PadPolicy::None,
+                (now - 3600) as u32,
+            )
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                o.open_at_mono(&old, now, t0),
+                Err(Reject::Stale { skew_secs: -3600 })
+            );
+        }
+        assert!(o.replay.lock().unwrap().is_empty());
+        // The worst case: a datagram whose `ts` is as far ahead as accepted,
+        // taken at the first moment it is. Whatever the clock does after, it
+        // is never accepted again: a replay while inside the window, stale
+        // once outside, and by then the cache has not yet forgotten it.
+        let ts = now as u32 + 1000;
+        let d = o
+            .seal_at(PacketKind::Handshake, &hs1, PadPolicy::None, ts)
+            .unwrap();
+        let first = u64::from(ts) - u64::from(TS_WINDOW_SECS);
+        assert!(o.open_at_mono(&d, first, t0).is_ok());
+        for dt in 1..=(2 * u64::from(TS_WINDOW_SECS) + 100) {
+            let r = o.open_at_mono(&d, first + dt, t0 + Duration::from_secs(dt));
+            assert!(r.is_err(), "accepted again {dt} s later");
+            if dt <= 2 * u64::from(TS_WINDOW_SECS) {
+                assert_eq!(r, Err(Reject::Replayed), "{dt}");
+            }
+        }
+        // the entry outlasts the window: at the last second the datagram
+        // could be accepted, it is still remembered
+        assert!(
+            REPLAY_TTL
+                > Duration::from_secs(2 * u64::from(TS_WINDOW_SECS)) - Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn open_at_refuses_new_datagrams_when_the_cache_is_full() {
+        let o = Obfs::with_replay_cache(&[7u8; 32], 3, REPLAY_TTL);
+        let now = crate::cert::now_unix();
+        let t0 = Instant::now();
+        let (hs1, data) = hs1_and_data();
+        let fresh = || {
+            o.seal(PacketKind::Handshake, &hs1, PadPolicy::None)
+                .unwrap()
+        };
+        let held: Vec<Vec<u8>> = (0..3).map(|_| fresh()).collect();
+        for d in &held {
+            assert!(o.open_at_mono(d, now, t0).is_ok());
+        }
+        assert_eq!(o.open_at_mono(&fresh(), now, t0), Err(Reject::ReplayFull));
+        for d in &held {
+            assert_eq!(o.open_at_mono(d, now, t0), Err(Reject::Replayed));
+        }
+        // DATA does not need the cache
+        let d = o.seal(PacketKind::Data, &data, PadPolicy::None).unwrap();
+        assert!(o.open_at_mono(&d, now, t0).is_ok());
+        // a clone shares the cache (one cache per socket)
+        let clone = o.clone();
+        assert_eq!(clone.open_at_mono(&held[0], now, t0), Err(Reject::Replayed));
+    }
+
+    /// The largest handshake-class datagram without padding, built with the
+    /// real encoders and a real handshake between two certificates with the
+    /// longest name and the most routes.
+    fn largest_unpadded_handshake_datagram() -> usize {
+        use crate::cert::{Cert, Kind, MAX_NAME_LEN, MAX_ROUTES};
+        use crate::session::{generate_static_keypair, Initiator, Responder, TrustAnchor};
+        use ed25519_dalek::SigningKey;
+        use std::net::Ipv4Addr;
+        let ca = SigningKey::generate(&mut rand::rngs::OsRng);
+        let capub = ca.verifying_key().to_bytes();
+        let party = |last: u8| {
+            let kp = generate_static_keypair().unwrap();
+            let mut cert = Cert {
+                version: 1,
+                kind: Kind::Node,
+                serial: u64::MAX,
+                name: "a".repeat(MAX_NAME_LEN),
+                ip: Ipv4Addr::new(10, 77, 0, last),
+                prefix: 24,
+                pubkey: kp.public,
+                exit: true,
+                not_before: 0,
+                not_after: u64::MAX,
+                routes: (0..MAX_ROUTES as u8)
+                    .map(|i| (Ipv4Addr::new(172, 16, i, 0), 24))
+                    .collect(),
+                signature: [0; 64],
+            };
+            cert.sign(&ca).unwrap();
+            (kp, cert)
+        };
+        let (ka, ca_cert) = party(2);
+        let (kb, cb_cert) = party(3);
+        assert_eq!(ca_cert.encode().unwrap().len(), crate::cert::MAX_CERT_LEN);
+        let anchor = TrustAnchor {
+            ca_pub: &capub,
+            crl: None,
+            now: 100,
+        };
+        let mut i = Initiator::new(&ka.private, ca_cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&kb.private, cb_cert.encode().unwrap()).unwrap();
+        let m1 = i.write_msg1().unwrap();
+        r.read_msg1(&m1).unwrap();
+        let m2 = r.write_msg2().unwrap();
+        let acc = i.read_msg2(&m2, &anchor, |_| Ok(())).unwrap();
+        let (m3, mut sess, _) = acc.write_msg3().unwrap();
+        let hs = [
+            Packet::Hs1 {
+                init_idx: 1,
+                msg: m1,
+            }
+            .encode()
+            .unwrap(),
+            Packet::Hs2 {
+                resp_idx: 2,
+                init_idx: 1,
+                msg: m2,
+            }
+            .encode()
+            .unwrap(),
+            Packet::Hs3 {
+                resp_idx: 2,
+                msg: m3,
+            }
+            .encode()
+            .unwrap(),
+        ];
+        let mut sizes = Vec::new();
+        for h in &hs {
+            sizes.push(OVERHEAD + h.len());
+            // the same inside a RELAY, which is itself a DATA packet
+            let relay = Message::Relay {
+                ip: Ipv4Addr::new(10, 77, 0, 3),
+                inner: h.clone(),
+            }
+            .encode()
+            .unwrap();
+            let (counter, ciphertext) = sess.seal(&relay).unwrap();
+            let outer = Packet::Data {
+                receiver_idx: 1,
+                counter,
+                ciphertext,
+            }
+            .encode()
+            .unwrap();
+            sizes.push(OVERHEAD + outer.len());
+        }
+        for p in [
+            Packet::EnrollRequest {
+                pubkey: [1; 32],
+                name: "a".repeat(MAX_NAME_LEN),
+            },
+            Packet::EnrollPending,
+            Packet::EnrollTaken,
+            Packet::EnrollIssued {
+                cert: ca_cert.encode().unwrap(),
+            },
+        ] {
+            sizes.push(OVERHEAD + p.encode().unwrap().len());
+        }
+        sizes.into_iter().max().unwrap()
+    }
+
+    #[test]
+    fn the_handshake_floor_is_the_largest_unpadded_handshake_datagram() {
+        let largest = largest_unpadded_handshake_datagram();
+        assert_eq!(HANDSHAKE_FLOOR, largest);
+        // and the top of the range still fits a datagram, with room to spare
+        assert!(HANDSHAKE_FLOOR + usize::from(HANDSHAKE_PAD_MAX) <= MAX_DATAGRAM);
+    }
+
+    #[test]
+    fn the_skew_line_is_rate_limited_per_source_and_bounded() {
+        let d = Drops::default();
+        let t0 = Instant::now();
+        let a = std::net::Ipv4Addr::new(1, 2, 3, 4);
+        let b = std::net::Ipv4Addr::new(1, 2, 3, 5);
+        let line = d.skew_line(a, -431, "lighthouse", t0).unwrap();
+        assert!(line.contains("431 s") && line.contains("behind") && line.contains("1.2.3.4"));
+        assert!(d
+            .skew_line(a, -431, "lighthouse", t0 + Duration::from_secs(59))
+            .is_none());
+        assert!(d
+            .skew_line(b, 500, "lighthouse", t0 + Duration::from_secs(1))
+            .unwrap()
+            .contains("ahead"));
+        assert!(d
+            .skew_line(a, -431, "lighthouse", t0 + SKEW_LOG_EVERY)
+            .is_some());
+        // many sources: the table stays bounded
+        for i in 0..5000u32 {
+            let ip = std::net::Ipv4Addr::from(0x0a00_0000 + i);
+            d.skew_line(ip, 999, "x", t0 + Duration::from_secs(200));
+        }
+        assert!(d.skew_log.lock().unwrap().len() <= SKEW_LOG_MAX);
+        // only a stale datagram (valid tag) yields a line; an invalid one never does
+        let d = Drops::default();
+        assert!(d.reject(Reject::Invalid, a, "x").is_none());
+        assert!(d.reject(Reject::Replayed, a, "x").is_none());
+        assert!(d
+            .reject(
+                Reject::Stale { skew_secs: 300 },
+                std::net::Ipv4Addr::new(9, 9, 9, 9),
+                "x"
+            )
+            .is_some());
+        assert_eq!(d.invalid(), 1);
+    }
+
+    /// The most serials a CRL can hold and still be sent: found with the
+    /// real encoders, a CRL of `n` serials in a CRL message in a DATA
+    /// packet, sealed (with the largest control padding it may be given).
+    #[test]
+    fn max_crl_serials_is_the_largest_list_that_seals() {
+        let seals = |n: usize| {
+            let crl = crate::cert::Crl::new(1, (1..=n as u64).collect())
+                .encode()
+                .unwrap();
+            let msg = Message::Crl(crl).encode().unwrap();
+            let wire = Packet::Data {
+                receiver_idx: 1,
+                counter: 1,
+                ciphertext: vec![0; msg.len() + AEAD_TAG_LEN],
+            }
+            .encode()
+            .unwrap();
+            obfs()
+                .seal(PacketKind::Control, &wire, PadPolicy::Auto { pad_data: 0 })
+                .is_some_and(|d| d.len() <= MAX_DATAGRAM)
+        };
+        assert!(seals(crate::cert::MAX_CRL_SERIALS));
+        assert!(!seals(crate::cert::MAX_CRL_SERIALS + 1));
+    }
+}

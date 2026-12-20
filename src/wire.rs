@@ -193,24 +193,22 @@ impl Packet {
 /// Plaintext carried inside DATA packets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
-    Ping,
+    /// Carries a random nonce that the PONG must echo.
+    Ping(u64),
     /// A raw IPv4 packet for/from the TUN device.
     Ip(Vec<u8>),
-    Pong,
+    /// Echoes the nonce of the PING it answers (0 when it answers nothing,
+    /// such as the lighthouse's closing PONG of a REGISTER reply).
+    Pong(u64),
     /// Node to lighthouse: my local endpoints.
-    Register {
-        endpoints: Vec<SocketAddrV4>,
-    },
+    Register { endpoints: Vec<SocketAddrV4> },
     /// Lighthouse to node: another node's endpoints and certificate.
     Peer {
         endpoints: Vec<SocketAddrV4>,
         cert: Vec<u8>,
     },
     /// To the lighthouse: destination mesh IP; from it: source mesh IP.
-    Relay {
-        ip: Ipv4Addr,
-        inner: Vec<u8>,
-    },
+    Relay { ip: Ipv4Addr, inner: Vec<u8> },
     /// An encoded revocation list.
     Crl(Vec<u8>),
 }
@@ -248,8 +246,14 @@ impl Message {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut b = Vec::new();
         match self {
-            Message::Ping => b.push(MSG_PING),
-            Message::Pong => b.push(MSG_PONG),
+            Message::Ping(nonce) => {
+                b.push(MSG_PING);
+                b.extend_from_slice(&nonce.to_be_bytes());
+            }
+            Message::Pong(nonce) => {
+                b.push(MSG_PONG);
+                b.extend_from_slice(&nonce.to_be_bytes());
+            }
             Message::Ip(p) => {
                 b.push(MSG_IP);
                 b.extend_from_slice(p);
@@ -280,12 +284,14 @@ impl Message {
         let mut r = Reader::new(buf);
         match r.u8()? {
             MSG_PING => {
+                let nonce = r.u64()?;
                 r.finish()?;
-                Ok(Message::Ping)
+                Ok(Message::Ping(nonce))
             }
             MSG_PONG => {
+                let nonce = r.u64()?;
                 r.finish()?;
-                Ok(Message::Pong)
+                Ok(Message::Pong(nonce))
             }
             MSG_IP => Ok(Message::Ip(nonempty(r.rest())?)),
             MSG_REGISTER => {
@@ -457,8 +463,9 @@ mod tests {
 
     #[test]
     fn messages_roundtrip() {
-        check_msg(Message::Ping, 1);
-        check_msg(Message::Pong, 1);
+        check_msg(Message::Ping(0x0102_0304_0506_0708), 9);
+        check_msg(Message::Pong(u64::MAX), 9);
+        check_msg(Message::Pong(0), 9);
         check_msg(Message::Ip(vec![0x45; 60]), 2);
         check_msg(Message::Register { endpoints: eps(3) }, 1 + 1 + 18);
         check_msg(Message::Register { endpoints: vec![] }, 2);
@@ -503,8 +510,20 @@ mod tests {
         let mut e = Message::Register { endpoints: eps(1) }.encode().unwrap();
         e.push(0);
         assert!(Message::decode(&e).is_err());
-        assert!(Message::decode(&[MSG_PING, 0]).is_err());
         assert!(Message::decode(&[99]).is_err());
+        // PING and PONG carry exactly an 8-byte nonce: none, a short one and
+        // trailing bytes are all refused
+        for t in [MSG_PING, MSG_PONG] {
+            assert!(Message::decode(&[t]).is_err());
+            assert!(Message::decode(&[t, 0]).is_err());
+            assert!(Message::decode(&[t, 0, 0, 0, 0, 0, 0, 0]).is_err());
+            assert!(Message::decode(&[t, 0, 0, 0, 0, 0, 0, 0, 0]).is_ok());
+            assert!(Message::decode(&[t, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        }
+        assert_eq!(
+            Message::Ping(0x0102_0304_0506_0708).encode().unwrap(),
+            vec![MSG_PING, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
         assert!(Message::decode(&[]).is_err());
     }
 
