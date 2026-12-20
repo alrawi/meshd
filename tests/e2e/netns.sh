@@ -1209,7 +1209,13 @@ eventually "b is connected again" 30 lh_up b
 # ---------------------------------------------------------------------------
 info "the captured lighthouse traffic"
 eventually "at least 200 meshd datagrams were captured at the lighthouse (enrollment, handshakes, pings)" 90 python3 "$PCHECK" "$LH_PCAP" 51820 count 200
-ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length dominates" python3 "$PCHECK" "$LH_PCAP" 51820 random
+# The capture also holds the tests' own tunnel traffic (DATA is not padded by
+# default, so identical pings over the relay all have one length): the share
+# allowed for one length is 20% here; the in-process length test holds
+# keepalives to 5%. A fixed keepalive alphabet (76/76/206 bytes) is far above 20%.
+# Show why, if it fails (no pipefail: the status of the check itself is below).
+python3 "$PCHECK" "$LH_PCAP" 51820 random 0.20 2>&1 | sed 's/^/  pcap_check: /'
+ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length dominates" python3 "$PCHECK" "$LH_PCAP" 51820 random 0.20
 
 # ---------------------------------------------------------------------------
 # phase 7: revocation

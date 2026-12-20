@@ -125,6 +125,11 @@ def selftest():
     for name, payloads in cases.items():
         if not check_random(payloads):
             sys.exit("selftest: the check missed: " + name)
+    # the old keepalive alphabet (PING/PONG 76, REGISTER 69, PEER 206 bytes) is
+    # caught even at the loose 20% the end-to-end capture is judged with
+    alphabet = [os.urandom(rnd.choice([76, 76, 76, 76, 69, 206])) for _ in range(1000)]
+    if not check_random(alphabet, 0.20):
+        sys.exit("selftest: a three-length keepalive alphabet passed at 20%")
     print("selftest: ok (%d regressions caught)" % len(cases))
 
 
