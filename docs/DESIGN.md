@@ -264,8 +264,8 @@ DATA plaintext, first byte is the message type:
 
 Every datagram meshd puts on its UDP socket (nodes, lighthouse, the `join`
 client, enrollment included) is wrapped in a layer that makes it look like
-random bytes to anyone who does not hold the **mesh secret**, and nothing a
-sender without the secret transmits is ever answered. The layer is outermost
+random bytes to anyone who does not hold the **mesh secret**, and a sender who
+cannot produce a fresh, never-seen, validly tagged datagram is never answered. The layer is outermost
 and sits at the socket boundary (`src/obfs.rs`), outside the engine: packets
 inside RELAY messages are already encrypted and are not wrapped a second time.
 
@@ -275,14 +275,28 @@ What it does:
 
 - No fixed bytes, constant lengths or readable type field on the wire: a
   passive observer (or a DPI rule keyed on the handshake format) sees no
-  meshd signature. Handshake datagrams vary in length by up to 255 random
-  bytes.
-- A port scanner, or anyone else without the secret, gets *no reply of any
-  kind*: not an ICMP-free "closed", not a handshake answer, not an error. The
-  port is indistinguishable from one nothing listens on.
-- No handshake reflection or amplification: an HS1 whose tag does not verify
-  is not answered, so a spoofed source cannot use a node or the lighthouse to
-  send HS2 packets at a victim unless the spoofer holds the secret.
+  meshd signature. Handshake and enrollment datagrams all draw their length
+  from one common range, and control messages carry random padding (see
+  "Padding and overhead").
+- **No reply to anyone who cannot produce a fresh, never-seen, validly tagged
+  datagram.** A port scanner, a prober that sends bytes of its own, and
+  someone who replays a *recorded* datagram, get nothing back: no handshake
+  answer, no error. A replay inside the 120 s window is refused by the replay
+  cache (below); one outside it by the `ts` check. So a censor cannot confirm
+  a meshd endpoint by replaying what it saw (the active probe used against
+  Shadowsocks).
+- **The silence looks filtered, not closed.** A host with no firewall answers
+  a datagram to a closed UDP port with ICMP port-unreachable; meshd's port
+  stays silent, so a scan reports it as `open|filtered`, unlike a closed port.
+  That is the kernel's behaviour, not meshd's. To make the port blend in,
+  run a host firewall that silently drops all unsolicited UDP (default-drop),
+  so a closed and an open meshd port look alike.
+- No handshake reflection or amplification by outsiders: a spoofed source
+  cannot use a node or the lighthouse to send HS2 packets at a victim unless
+  it can produce a fresh, validly tagged HS1, which takes the secret (a
+  recording is refused as a replay). The old claim that a replayed HS2 "goes
+  to the spoofed address, not the attacker" was beside the point: a replayer
+  need not spoof, it can send from its own address and read the answer.
 - No handshake-table or rate-limiter flooding by outsiders: a datagram without
   a valid tag costs one MAC check, and touches no limiter, half-open table,
   session or Diffie-Hellman state (a test asserts it).
@@ -299,12 +313,17 @@ What it does not do:
   the half-open caps and, above all, the certificate check.
 - It does not hide who talks to whom (addresses, timing, packet sizes of
   DATA unless `pad_data` is set), nor the fact that a UDP flow of this shape
-  exists.
+  exists. Control messages and handshakes are padded (see below), but the
+  lighthouse does not pad the DATA it relays to a node (a `--pad-data` for it
+  is future work).
 - The secret is shared by the whole mesh and has no rotation yet; see "Future
   work". Anyone who learns it can fingerprint the traffic, and can reach the
   enrollment endpoint (a request still needs an operator's `approve --code`).
   Hence the join string is itself a secret.
-- Replays inside the 120 s window are not detected by this layer (see `ts`).
+- **A holder of the secret can still elicit replies**: a fresh, validly
+  tagged HS1 or enrollment request is answered, as it must be. That is what
+  the per-IP limits, the half-open caps and the future cookie exchange (see
+  "Open questions") are for; the replay cache does not change it.
 
 ### Layout
 
@@ -338,23 +357,50 @@ oracle (nothing is ever answered).
 `ts` is the sender's Unix time in seconds (low 32 bits). A receiver rejects an
 **HS1** or an **enrollment request** whose `ts` is more than 120 s from its own
 clock (wrapping arithmetic), counting it as stale; all other packet types
-ignore `ts`. This bounds how long a captured, once-valid initiation can be
-replayed against a node or the lighthouse (a replay inside the window from
-another source address still costs only a bounded amount, see the limits
-above). The consequence is a clock requirement: **a node's clock must be
+ignore `ts`. Inside the window the **replay cache** takes over: after the tag
+and `ts` checks, the 24-byte nonce of every accepted HS1 or enrollment request
+is remembered for 245 s (counted `obfs_replayed` when seen again, dropped with
+no reply and no state change). 245 s because the window is 120 s either side
+of the receiver's clock, so a datagram can be accepted for 240 s (and, the
+window being inclusive and judged in whole seconds, 241): the entry outlives
+the last moment the datagram could pass the `ts` check, so one datagram is
+never accepted twice. The cache holds at most 65 536 nonces (a few MB); when
+it is full, *new* HS1s and enrollment requests are dropped and counted
+(`obfs_replay_full`) rather than evicting live entries, which would reopen
+the replay. Only secret-holders can fill it, and they are already bounded by
+the HS1 and enrollment limits. There is one cache per socket, shared by every
+thread that reads it (on the lighthouse that includes the enrollment path,
+which is fed from the same socket loop). meshd's own retransmissions (HS1
+retries, repeated HS3, `join` polls) are sealed afresh every time, so they
+carry new nonces and are never taken for replays; only byte-identical
+datagrams are. The consequence is a clock requirement: **a node's clock must be
 within two minutes of the lighthouse's** for it to enroll or handshake. It
 already had to be within the certificate validity window; this is tighter.
 Run NTP.
 
 ### Padding and overhead
 
-- HS1, HS2, HS3 and enrollment packets get uniformly random padding of 0..=255
-  bytes (capped so that the datagram stays within 1472), so their lengths
-  carry no fixed signature. Receivers accept any padding.
+- The caller tells the layer which class a datagram is (it cannot tell from
+  ciphertext). **Handshake class**: HS1, HS2, HS3, the enrollment request and
+  its replies, and a RELAY that carries a handshake packet (on both legs,
+  node to lighthouse and lighthouse to node). Every datagram of the class is
+  padded up to at least 499 bytes, the size of the largest of them without
+  padding (a relayed HS2 or HS3 with the longest certificate), and then by a
+  uniform 0..=255 more: its length is uniform over **499..=754** whatever the
+  type, so the minimum length no longer tells HS1 from HS2 from a request. A
+  test checks the constant against the real encoders, and that nine classes
+  (HS1/2/3, request, three replies, both relay legs) all span 499..=754.
+- **Control class**: PING, PONG, REGISTER, PEER and CRL (and a RELAY carrying a
+  PING) get uniformly random padding of 0..=63 bytes, so keepalives are not a
+  fixed-size pair (they were 76 bytes each way, REGISTER 69 + 6 per endpoint).
+  Over 2000+ steady-state datagrams captured between a node and the
+  lighthouse and between a node and a peer, the most common length is about
+  2.5% of the traffic (test limit 5%).
 - DATA gets none by default, so the layer costs 38 bytes per packet. With
   `pad_data = N` in `config.toml` (a node setting, default 0) a node rounds
-  each datagram carrying DATA up to a multiple of N (at most 1472), trading
-  bandwidth for less length information. The lighthouse does not pad.
+  each datagram carrying DATA (and its control messages) up to a multiple of N
+  (at most 1472), trading bandwidth for less length information. The
+  lighthouse does not pad DATA (see "Future work").
 - Overhead = 24 nonce + 6 header + 8 tag = **38 bytes**, plus padding. With a
   tunnel MTU of 1300 the worst-case datagram is **1368 bytes direct**
   (IP packet 1300 + 1 message type + 16 AEAD tag + 13 DATA header + 38) and
@@ -362,6 +408,14 @@ Run NTP.
   message inside another DATA packet, then wrapped once). Both fit the
   1472-byte UDP payload of a 1500-byte path; a unit test asserts the numbers
   with the real encoders.
+- A revocation list is one CRL message in one DATA datagram, never
+  fragmented: at most **166 serials** (`MAX_CRL_SERIALS`; 76 + 8 per serial
+  bytes inside the message). `meshd revoke` drops serials of certificates
+  that expired more than a day ago (their `not_after` is known from
+  `revoked/`) and refuses, changing nothing, if the list would still be
+  longer. A sender that cannot fit a packet in a datagram counts it
+  (`oversize`, in the node's status and the lighthouse's counters) and logs
+  it at most once a minute instead of dropping it silently.
 - That arithmetic is also why two limits came down: `MAX_IP_PACKET` (largest
   IP packet routed, 1400 before) is **1370**, and `MAX_RELAY_INNER` (largest
   inner packet a RELAY may carry, 1500 before) is **1400**. A maximal IP
@@ -811,14 +865,22 @@ meshd lighthouse join-string                       (print the join string again)
   bytes back while no half-open, limiter, handshake or enrollment counter
   moves; an untagged flood from 150 source addresses leaves the limiter and
   half-open tables empty; a node with the wrong secret never connects and the
-  lighthouse counts what it drops; a fresh capture replayed from 400 sources
-  creates bounded state; a node with `pad_data = 256` sends only multiples of
+  lighthouse counts what it drops; a fresh HS1 is answered once and its 399
+  copies from other sockets are not (and create nothing); a real node's HS1
+  and a real `join` request, recorded by a UDP tap that never holds the
+  secret, replayed from a new socket and from 60 source addresses, get zero
+  bytes back and move no half-open, limiter or pending state (a denied
+  enrollment stays denied), while meshd's own retransmissions still work; a node with `pad_data = 256` sends only multiples of
   256; and statistics over 2000+ datagrams of real handshakes and data (every
   one of the first 32 byte positions has at least 200 distinct values and a
   chi-square under 400, no constant byte at any offset, 150+ distinct
   handshake lengths). Engine tests cover the PING nonce (wrong, stale, missing
-  or wrongly addressed PONGs do not make a peer direct; per-peer memory is
-  bounded) and the timer jitter.
+  or wrongly addressed PONGs do not make a peer direct; each candidate gets a
+  PING with its own nonce and only that address can echo it; per-peer memory
+  is bounded), the replay cache (fake clock: expiry, capacity, no early
+  eviction), the clock-skew log and the "no reply" hint, and the timer
+  jitter. An integration test plays the hostile member that lists an address
+  it does not control and answers the PINGs from it.
 - Platform unit tests (any OS): the `ip route show default` and `route -n get
   default` parsers on real outputs (no default route, several defaults, `dev`
   without `via`, `gateway: link#N`), route diffing, the `OsRoutes` state machine
@@ -878,7 +940,8 @@ meshd lighthouse join-string                       (print the join string again)
   256 half-open handshakes, per-source HS1 limits (and, on a node, an overall
   one). A spoofing secret-holder can still defeat the per-IP limits, use up a
   node's direct pool (peers then reach it through the relay) and the overall
-  HS1 budget, and reflect at about 7:1. A stateless cookie exchange would
+  HS1 budget, and reflect: an HS1 is padded into the common handshake range
+  now, so the reflection is about 1:1 rather than 7:1. A stateless cookie exchange would
   close that; it needs a wire change and now only matters against secret-holders.
 - **Certificate expiry and lighthouse restarts.** A certificate is checked when
   a session is established (and again at each rekey), not while it runs, so a
@@ -888,19 +951,30 @@ meshd lighthouse join-string                       (print the join string again)
 - **Endpoint proof (resolved).** "Proven direct" used to mean only that an
   authenticated PONG arrived from an address, so a hostile peer on a network
   without source-address filtering could get an address of its choice into the
-  set of endpoints meshd treats as outside the tunnel. PING now carries a random
-  nonce which the PONG echoes, and a peer becomes direct only for a PONG that
-  arrives directly, from an address that PING was sent to, within five seconds
-  (see "Wire protocol"). A spoofed source gets no PING to echo.
-- **Replay inside the `ts` window.** The layer does not remember datagrams, so
-  a captured HS1 or enrollment request can be replayed from another source
-  address for up to 120 s. The caps and limits bound what that costs, and the
-  replayed HS2 goes to the spoofed address, not to the attacker; a replay
-  cache keyed by nonce would close it at a memory price.
+  set of endpoints meshd treats as outside the tunnel. PING carries a random
+  nonce which the PONG echoes, and **every candidate address gets its own
+  PING with its own nonce**, recorded as (nonce, that one address): a peer
+  becomes direct only for a PONG that arrives directly, from exactly the
+  address its nonce was sent to, within five seconds (see "Wire protocol").
+  An earlier version sealed one PING with one nonce for all candidates, so a
+  member that listed an address it does not control could read the PING at its
+  real address and answer from the other; that is closed, and an integration
+  test plays the attack. A spoofed source gets no PING to echo.
+- **Replay inside the `ts` window (closed).** A replay cache refuses a
+  datagram whose nonce was accepted before (see "`ts` and the clock"); a
+  recording replayed from any address gets no reply and changes no state. What
+  remains is the secret-holder case above.
 - **Clock requirement.** Nodes whose clocks are more than two minutes off the
   lighthouse's cannot enroll or handshake and look, from the outside, like a
-  node with the wrong secret; the status output counts stale datagrams
-  separately (`drop_obfs_stale`) to tell them apart.
+  node with the wrong secret. The lighthouse (and a node receiving such an
+  HS1) logs, at most once a minute per source and only for datagrams with a
+  valid tag, that a peer's clock differs by N seconds; `lighthouse run` prints
+  all its counters on SIGUSR1; `join` and `up` print a hint after 15 s without
+  a reply (and every 2 min after) naming the address, firewall, clock and
+  join string. The status output counts stale datagrams separately
+  (`drop_obfs_stale`).
+- **Zeroization.** `JoinInfo`, `Obfs` and the secret buffers, like the node
+  key, are not zeroized on drop. Left as it is for now.
 - **IPv6.** Neither the overlay nor the underlay: the TUN drops IPv6 packets, a
   node with an IPv6-only default route has no gateway for the exit route, and
   IPv6 traffic bypasses an exit node (a leak, not a failure; meshd warns when
@@ -946,6 +1020,16 @@ meshd lighthouse join-string                       (print the join string again)
   old and new secret for a period, distributing the new one inside the
   authenticated mesh, re-issuing the join string) has no design yet. Until
   then, a leaked secret means a new mesh secret and re-joining every node.
+- **Lighthouse `--pad-data N`.** Node `pad_data` rounds the DATA a node sends;
+  the lighthouse's relayed leg (lighthouse to destination node) is not padded
+  unless a RELAY carries a handshake or a PING. A `--pad-data` option for
+  `lighthouse run` (and a commented example in the systemd unit) would bucket
+  that leg too. Not in this change.
+- **Cookie exchange** (stateless, before the lighthouse or a node does any
+  Diffie-Hellman for an HS1), against spoofing secret-holders; see Open
+  questions.
+- **CRL fragmentation**, if a mesh ever needs more than 166 live revocations
+  (today `revoke` refuses, see "Padding and overhead").
 - **Email-link approval** of enrollment requests, as an alternative to the
   operator comparing codes at the lighthouse.
 - **IPv6** (overlay and underlay), see Open questions.

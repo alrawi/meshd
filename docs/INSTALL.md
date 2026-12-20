@@ -58,8 +58,10 @@ Everything below runs as root on the VPS.
 
    **Treat the join string as a secret.** The mesh secret in it is what makes
    every meshd datagram look like random bytes and makes the lighthouse and the
-   nodes ignore anyone who does not hold it (a port scan gets no reply at
-   all). Whoever has the string can recognise your traffic and can *ask* to
+   nodes ignore anyone who cannot produce a fresh, validly tagged datagram (a
+   port scan, or a replay of something recorded on the wire, gets no reply at
+   all; the port then looks *filtered* rather than closed, see "Firewall"
+   below). Whoever has the string can recognise your traffic and can *ask* to
    join, so send it over a channel you trust, do not paste it into chats or
    tickets, and approve only requests whose verification code you recognise
    (`approve --code` is still the gate; the string alone does not let anyone
@@ -67,8 +69,25 @@ Everything below runs as root on the VPS.
 
    **Clocks.** Handshakes and join requests carry a timestamp and are refused
    when it is more than two minutes off the receiver's clock, so keep NTP
-   running on every machine (a node with a wrong clock looks like a node with
-   a wrong secret; `meshd status` counts such datagrams separately).
+   running on every machine. A node with a wrong clock looks like a node with
+   a wrong secret from the node's side, but the lighthouse logs (at most once
+   a minute per machine) `the clock of <ip> differs from this machine's by N s`,
+   `meshd lighthouse run` prints its counters, including the stale ones, when
+   it receives `SIGUSR1` (`sudo kill -USR1 $(pidof meshd)`; with systemd, `sudo
+   systemctl kill -s USR1 meshd-lighthouse` and read `journalctl -u
+   meshd-lighthouse`), and `join` and `up` print a hint after 15 s without a
+   reply.
+
+   **Firewall.** meshd never answers what it cannot verify, so on a host
+   with no firewall a scan shows the port as `open|filtered`, whereas a port
+   nothing listens on answers with ICMP port-unreachable (it looks *closed*).
+   If you want the port to blend in, run a host firewall that silently drops
+   unsolicited UDP by default and allows only this port to the machines that
+   need it; then a closed port and the meshd port look alike.
+
+   A lighthouse directory created before the obfuscation layer has no
+   `mesh.secret` and cannot be upgraded in place: make a new mesh with `init`
+   and re-join every machine.
 
 2. Run the daemon as a service. The unit hides `ca.key` from the daemon (the
    key is only read by `meshd approve` and `meshd revoke`, which you run by
@@ -104,8 +123,17 @@ below, `meshd join` keeps retrying until it hears the lighthouse.
 ## Enroll a machine on Ubuntu
 
 ```sh
-sudo meshd join 'meshd://vps.example.com:51820/<CA key>/<mesh secret>' --name studio
+# the join string is a secret: read it from stdin so it stays out of your
+# shell history and out of `ps`; paste it, then press Ctrl-D
+sudo meshd join - --name studio
+# or from a file that only you can read (mode 0600 or stricter):
+sudo meshd join --join-string-file /root/join.txt --name studio
 ```
+
+Giving the string as an argument (`meshd join 'meshd://...' --name studio`)
+also works, but it lands in your shell history and in `/proc/<pid>/cmdline`,
+which every local user can read for as long as `join` waits for approval (up to
+an hour); avoid it on a shared machine.
 
 `--name` is the machine's name on the mesh: 1 to 32 characters of `a-z`, `0-9`
 and `-`. `join` creates the machine's private key in `/etc/meshd` (mode 0700,
@@ -162,7 +190,7 @@ The interface is called `mesh0`. To use another name, set `interface = "..."` in
 The same, from Terminal (the files go to `/etc/meshd`, which needs root):
 
 ```sh
-sudo meshd join 'meshd://vps.example.com:51820/<CA key>/<mesh secret>' --name laptop
+sudo meshd join - --name laptop    # paste the join string, then Ctrl-D
 # approve on the VPS, then:
 sudo meshd up
 ```
@@ -315,7 +343,9 @@ uses that table, mark or priority), `refresh_secs` (30), `exit_strict`
 (false, below) and `pad_data` (0). With `pad_data = 256` the node rounds every
 datagram that carries tunnel data up to a multiple of 256 bytes, which hides
 packet sizes better at the price of bandwidth (0 adds no padding; the
-largest value is 1472). Handshake packets are always padded randomly. Two meshes on one host need distinct `runtime_dir`, `interface`,
+largest value is 1472). Handshake and enrollment packets are always padded
+into one common length range, and keepalives and other control messages get
+0 to 63 random bytes. Two meshes on one host need distinct `runtime_dir`, `interface`,
 `route_table`, `fwmark` and `rule_priority`. A second mesh can have subnet
 routes or be a router, but not use an exit node as well: each one's table rule
 would catch the other's tunnel packets.
@@ -415,7 +445,7 @@ no automatic renewal. When one expires, `meshd up` stops with a message that
 the certificate is not usable. On the machine:
 
 ```sh
-sudo meshd join 'meshd://vps.example.com:51820/<CA key>/<mesh secret>' --name studio
+sudo meshd join - --name studio    # paste the join string, then Ctrl-D
 ```
 
 It keeps its private key and settings, prints a verification code and waits;
@@ -611,10 +641,20 @@ restart meshd): that is the point of the option.
 - `config: ... unknown field`: `config.toml` rejects keys it does not know, so a
   typo cannot silently leave a setting at its default.
 - `join` or `up` never connects, though the lighthouse is up: the mesh secret
-  or the clock is wrong. meshd never answers a datagram it cannot verify, so
-  there is no error to show. On the node, `meshd status` prints
-  "obfuscation: N datagrams without a valid tag dropped, M stale" (N grows
-  with a wrong secret, or with scanners and noise; M counts datagrams that
-  were valid but carried a timestamp more than two minutes off: fix the
-  clock). Check `mesh.secret` against `meshd lighthouse join-string` on the
-  VPS. (The lighthouse keeps the same counts but does not print them.)
+  or a clock is wrong, a firewall is in the way, or the join string is old.
+  meshd never answers a datagram it cannot verify, so the machine itself gets
+  no error; after 15 s `join` and `up` print "no reply from the lighthouse:
+  check ...". Look at the *lighthouse*: its log (`journalctl -u
+  meshd-lighthouse`) says `the clock of <ip> differs from this machine's by N
+  s` when a machine with a bad clock reaches it (that line appears only for
+  machines that hold the right secret), and `sudo systemctl kill -s USR1
+  meshd-lighthouse` makes it print its counters: "N without a valid tag"
+  (wrong secret, scanners, noise), "M stale" (a clock more than two minutes
+  off, or an old recording), "replayed" (the same datagram twice). On a node,
+  `meshd status` shows the same drop counters. Check `mesh.secret` against
+  `meshd lighthouse join-string` on the VPS.
+- `meshd revoke` says the revocation list would not fit: a revocation list
+  travels in one datagram and holds at most 166 certificates. Revoked
+  certificates that have expired are dropped from it automatically; until
+  some expire, or if the mesh really has that many live revocations, start a
+  new mesh with `meshd lighthouse init`.

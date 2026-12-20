@@ -90,7 +90,8 @@ meshd lighthouse run --listen 0.0.0.0:51820      # runs until stopped
 `meshd://vps.example.com:51820/<CA key>/<mesh secret>` (again with `meshd
 lighthouse join-string`). **It is a secret**: the mesh secret makes every
 datagram look like random bytes and makes meshd ignore anyone without it, so a
-port scan of the lighthouse gets no answer; whoever holds the string can
+port scan of the lighthouse, or a replay of recorded traffic, gets no answer
+(the port looks filtered, not closed; see INSTALL.md "Firewall"); whoever holds the string can
 recognise the traffic and ask to join (approval with `--code` is still the
 gate). The daemon never reads `ca.key`; only `approve` and `revoke` do.
 Clocks must agree to within two minutes (the handshake carries a timestamp).
@@ -98,7 +99,7 @@ Clocks must agree to within two minutes (the handshake carries a timestamp).
 On each machine (as root, or give `--dir` a directory you own):
 
 ```sh
-meshd join 'meshd://vps.example.com:51820/...' --name studio
+meshd join - --name studio     # paste the join string on stdin (not as an argument: it is a secret)
 # Verification code: 1A2B-3C4D-5E6F-7A8B
 # Waiting for approval. On the lighthouse ...
 ```
@@ -148,5 +149,5 @@ Node settings live in `config.toml` (see DESIGN.md, "Commands and files"):
 `listen_port`, `runtime_dir`, `interface` (Linux; default `mesh0`),
 `route_table`, `fwmark` and `rule_priority` (Linux policy routing; 51900,
 51900 and 31900), `refresh_secs` (how often routes and rules are re-checked; 30)
-and `pad_data` (0: round every datagram carrying tunnel data up to a multiple
-of that many bytes, to hide packet sizes; see DESIGN.md, "Obfuscation").
+and `pad_data` (default 0, off; N rounds every datagram carrying tunnel data up to a
+multiple of N bytes, to hide packet sizes; see DESIGN.md, "Obfuscation").
