@@ -41,7 +41,7 @@ use crate::hs::{
 };
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{Drops, Obfs};
+use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, PadPolicy};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS};
@@ -536,7 +536,9 @@ enum Target {
 
 #[derive(Default)]
 struct Out {
-    udp: Vec<(SocketAddrV4, Vec<u8>)>,
+    /// Wire packets to send, each with the class that tells the obfuscation
+    /// layer how to pad it.
+    udp: Vec<(SocketAddrV4, Vec<u8>, PacketKind)>,
     dev: Vec<Vec<u8>>,
     /// HS1s that passed the cheap checks. The Diffie-Hellman work for the
     /// answer is done by the caller with the engine lock released, then
@@ -956,41 +958,50 @@ impl Engine {
         .ok()
     }
 
-    /// Send a ready wire packet to the lighthouse.
-    fn send_lighthouse(&mut self, msg: &Message, out: &mut Out) -> bool {
+    /// Send a message to the lighthouse; `kind` is how its datagram is
+    /// padded.
+    fn send_lighthouse(&mut self, msg: &Message, kind: PacketKind, out: &mut Out) -> bool {
         let (Some(idx), Some(addr)) = (self.lh.sess, self.lh.addr) else {
             return false;
         };
         match self.seal_wire(idx, msg) {
             Some(w) => {
-                out.udp.push((addr, w));
+                out.udp.push((addr, w, kind));
                 true
             }
             None => false,
         }
     }
 
-    /// Wrap a wire packet for `dst` in a RELAY through the lighthouse.
-    fn relay_wire(&mut self, dst: Ipv4Addr, inner: Vec<u8>, out: &mut Out) -> bool {
+    /// Wrap a wire packet for `dst` in a RELAY through the lighthouse. `kind`
+    /// is the class of the packet inside; the datagram to the lighthouse is
+    /// padded like one of that class.
+    fn relay_wire(
+        &mut self,
+        dst: Ipv4Addr,
+        inner: Vec<u8>,
+        kind: PacketKind,
+        out: &mut Out,
+    ) -> bool {
         if inner.len() > MAX_RELAY_INNER {
             return false;
         }
-        self.send_lighthouse(&Message::Relay { ip: dst, inner }, out)
+        self.send_lighthouse(&Message::Relay { ip: dst, inner }, kind, out)
     }
 
-    /// Deliver a wire packet along `path`.
-    fn send_path(&mut self, path: NetPath, wire: Vec<u8>, out: &mut Out) {
+    /// Deliver a wire packet of class `kind` along `path`.
+    fn send_path(&mut self, path: NetPath, wire: Vec<u8>, kind: PacketKind, out: &mut Out) {
         match path {
-            NetPath::Direct(a) => out.udp.push((a, wire)),
+            NetPath::Direct(a) => out.udp.push((a, wire, kind)),
             NetPath::Relay(ip) => {
-                self.relay_wire(ip, wire, out);
+                self.relay_wire(ip, wire, kind, out);
             }
         }
     }
 
     fn send_msg(&mut self, idx: u32, path: NetPath, msg: &Message, out: &mut Out) {
         if let Some(w) = self.seal_wire(idx, msg) {
-            self.send_path(path, w, out);
+            self.send_path(path, w, kind_of_message(msg), out);
         }
     }
 
@@ -1008,13 +1019,13 @@ impl Engine {
         match target {
             Target::Lighthouse => {
                 if let Some(a) = self.lh.addr {
-                    out.udp.push((a, wire.to_vec()));
+                    out.udp.push((a, wire.to_vec(), PacketKind::Handshake));
                     sent.push(a);
                 }
             }
             Target::Peer(ip) => {
                 if self.lh_usable() {
-                    self.relay_wire(ip, wire.to_vec(), out);
+                    self.relay_wire(ip, wire.to_vec(), PacketKind::Handshake, out);
                 }
                 if !self.relay_only {
                     let mut c = self
@@ -1028,7 +1039,7 @@ impl Engine {
                         }
                     }
                     for a in c {
-                        out.udp.push((a, wire.to_vec()));
+                        out.udp.push((a, wire.to_vec(), PacketKind::Handshake));
                         sent.push(a);
                     }
                 }
@@ -1107,7 +1118,7 @@ impl Engine {
         }
         let key = hs1_key(init_idx, msg);
         if let Some(hs2) = self.half_for(path).cached_hs2(&key).map(<[u8]>::to_vec) {
-            self.send_path(path, hs2, out);
+            self.send_path(path, hs2, PacketKind::Handshake, out);
             return;
         }
         let table = self.half_for(path);
@@ -1156,7 +1167,7 @@ impl Engine {
             job.path,
         );
         if stored {
-            self.send_path(job.path, wire, out);
+            self.send_path(job.path, wire, PacketKind::Handshake, out);
         }
     }
 
@@ -1658,7 +1669,7 @@ impl Engine {
     fn send_register(&mut self, now: Instant, out: &mut Out) {
         let mut endpoints = self.local_endpoints.clone();
         endpoints.truncate(MAX_ENDPOINTS);
-        if self.send_lighthouse(&Message::Register { endpoints }, out) {
+        if self.send_lighthouse(&Message::Register { endpoints }, PacketKind::Control, out) {
             self.lh.next_register = Some(now + self.jit(self.timing.register_interval));
         }
     }
@@ -2243,7 +2254,7 @@ impl Engine {
                 if let Some(p) = self.peers.get_mut(&ip) {
                     p.note_ping(nonce, a, now, ttl);
                 }
-                out.udp.push((a, w));
+                out.udp.push((a, w, PacketKind::Control));
             }
         }
         if direct.is_none() && self.lh_usable() {
@@ -2251,7 +2262,7 @@ impl Engine {
             // nonce is not remembered, since a PONG that comes back through
             // the relay proves nothing about a direct path.
             if let Some(w) = self.seal_wire(idx, &Message::Ping(rand::random())) {
-                self.relay_wire(ip, w, out);
+                self.relay_wire(ip, w, PacketKind::Control, out);
             }
         }
     }
@@ -2447,8 +2458,11 @@ impl Shared {
             e.finish(now);
             r
         };
-        for (to, pkt) in out.udp {
-            let Some(datagram) = self.obfs.seal_packet(&pkt, self.pad_data) else {
+        for (to, pkt, kind) in out.udp {
+            let pad = PadPolicy::Auto {
+                pad_data: self.pad_data,
+            };
+            let Some(datagram) = self.obfs.seal(kind, &pkt, pad) else {
                 continue;
             };
             if let Err(e) = self.sock.send_to(&datagram, to) {
@@ -3198,7 +3212,7 @@ mod tests {
             let (init_idx, msg1) = out
                 .udp
                 .iter()
-                .find_map(|(to, w)| match Packet::decode(w) {
+                .find_map(|(to, w, _)| match Packet::decode(w) {
                     Ok(Packet::Hs1 { init_idx, msg }) if *to == LH_ADDR => Some((init_idx, msg)),
                     _ => None,
                 })
@@ -3218,7 +3232,7 @@ mod tests {
             let msg3 = out
                 .udp
                 .iter()
-                .find_map(|(_, w)| match Packet::decode(w) {
+                .find_map(|(_, w, _)| match Packet::decode(w) {
                     Ok(Packet::Hs3 { msg, .. }) => Some(msg),
                     _ => None,
                 })
@@ -3259,7 +3273,7 @@ mod tests {
         /// What the engine addressed to the lighthouse.
         fn read(&mut self, out: &Out) -> Vec<Message> {
             let mut v = Vec::new();
-            for (to, w) in &out.udp {
+            for (to, w, _) in &out.udp {
                 if *to != LH_ADDR {
                     continue;
                 }
@@ -3289,11 +3303,11 @@ mod tests {
     fn sent(out: &Out, lh: Option<&mut FakeLh>) -> Vec<Sent> {
         let mut v = Vec::new();
         let mut lh = lh;
-        for (to, wire) in &out.udp {
+        for (to, wire, kind) in &out.udp {
             if *to == LH_ADDR {
                 if let Some(lh) = lh.as_deref_mut() {
                     let one = Out {
-                        udp: vec![(*to, wire.clone())],
+                        udp: vec![(*to, wire.clone(), *kind)],
                         ..Out::default()
                     };
                     for m in lh.read(&one) {
@@ -3739,8 +3753,8 @@ mod tests {
     fn pings_to(xs: &mut RemoteSess, out: &Out, to: SocketAddrV4) -> Vec<u64> {
         out.udp
             .iter()
-            .filter(|(a, _)| *a == to)
-            .filter_map(|(_, w)| match xs.open(w) {
+            .filter(|(a, _, _)| *a == to)
+            .filter_map(|(_, w, _)| match xs.open(w) {
                 Some(Message::Ping(n)) => Some(n),
                 _ => None,
             })
@@ -3969,8 +3983,8 @@ mod tests {
         let wires: Vec<&Vec<u8>> = out
             .udp
             .iter()
-            .filter(|(a, _)| cands.contains(a))
-            .map(|(_, w)| w)
+            .filter(|(a, _, _)| cands.contains(a))
+            .map(|(_, w, _)| w)
             .collect();
         assert_ne!(wires[0], wires[1], "not one packet sent twice");
         // the PONG that echoes B's nonce does not prove A, whoever sends it
@@ -4111,7 +4125,7 @@ mod tests {
         let hs3 = out
             .udp
             .iter()
-            .find_map(|(_, w)| {
+            .find_map(|(_, w, _)| {
                 matches!(Packet::decode(w), Ok(Packet::Hs3 { .. })).then(|| w.clone())
             })
             .unwrap();
@@ -4129,7 +4143,7 @@ mod tests {
         let got: Vec<_> = out
             .udp
             .iter()
-            .filter_map(|(a, w)| xs.open(w).map(|m| (*a, m)))
+            .filter_map(|(a, w, _)| xs.open(w).map(|m| (*a, m)))
             .collect();
         assert!(
             got.iter()
@@ -4173,7 +4187,7 @@ mod tests {
     fn count_hs2(out: &Out) -> usize {
         out.udp
             .iter()
-            .filter(|(_, w)| matches!(Packet::decode(w), Ok(Packet::Hs2 { .. })))
+            .filter(|(_, w, _)| matches!(Packet::decode(w), Ok(Packet::Hs2 { .. })))
             .count()
     }
 
@@ -4487,7 +4501,7 @@ mod tests {
     fn hs1_to_lighthouse(out: &Out) -> bool {
         out.udp
             .iter()
-            .any(|(to, w)| *to == LH_ADDR && matches!(Packet::decode(w), Ok(Packet::Hs1 { .. })))
+            .any(|(to, w, _)| *to == LH_ADDR && matches!(Packet::decode(w), Ok(Packet::Hs1 { .. })))
     }
 
     #[test]

@@ -14,7 +14,7 @@ use meshd::config::Config;
 use meshd::device::{mem_pair, MemOs};
 use meshd::lighthouse::{self, LighthouseHandle, LighthouseOpts};
 use meshd::node::{ExitInfo, Hooks, Node, NodeHandle, NodeOpts, RouteEntry, Timing};
-use meshd::obfs::Obfs;
+use meshd::obfs::{kind_of_message, Obfs, PacketKind, PadPolicy};
 use meshd::session::{generate_static_keypair, Initiator, Session, TrustAnchor};
 use meshd::wire::{Message, Packet};
 
@@ -112,6 +112,21 @@ pub fn secret_of(ca_dir: &Path) -> [u8; 32] {
     ca::load_mesh_secret(ca_dir).unwrap()
 }
 
+/// The class of a plain wire packet, from its type byte: how a test that
+/// builds packets by hand says what it is sending (the engine knows; the
+/// layer is told).
+pub fn kind_of(pkt: &[u8]) -> PacketKind {
+    match pkt.first() {
+        Some(0x01..=0x03 | 0x10..=0x13) => PacketKind::Handshake,
+        _ => PacketKind::Data,
+    }
+}
+
+/// `pkt` wrapped by `obfs` as `kind`, with the default padding.
+pub fn seal_as(obfs: &Obfs, kind: PacketKind, pkt: &[u8]) -> Option<Vec<u8>> {
+    obfs.seal(kind, pkt, PadPolicy::Auto { pad_data: 0 })
+}
+
 /// A socket that speaks the obfuscation layer: what a mesh member's raw
 /// client does. `send_to` wraps, `recv` unwraps (skipping what does not
 /// verify).
@@ -134,7 +149,7 @@ impl Wire {
 
     /// The datagram for `pkt` (a fresh one every call).
     pub fn seal(&self, pkt: &[u8]) -> Vec<u8> {
-        self.obfs.seal_packet(pkt, 0).unwrap()
+        seal_as(&self.obfs, kind_of(pkt), pkt).unwrap()
     }
 
     pub fn send_to(&self, pkt: &[u8], to: impl std::net::ToSocketAddrs) {
@@ -201,6 +216,7 @@ pub struct Mesh {
     pub lh_addr: SocketAddr,
     lh: Option<LighthouseHandle>,
     strict: bool,
+    lh_timing: lighthouse::Timing,
 }
 
 #[derive(Default)]
@@ -285,11 +301,20 @@ impl Mesh {
         Mesh::with(true)
     }
 
+    /// A mesh whose lighthouse runs with `timing`.
+    pub fn with_lighthouse_timing(timing: lighthouse::Timing) -> Mesh {
+        Mesh::build(false, timing)
+    }
+
     fn with(strict: bool) -> Mesh {
+        Mesh::build(strict, fast_lh_timing())
+    }
+
+    fn build(strict: bool, lh_timing: lighthouse::Timing) -> Mesh {
         let tmp = TempDir::new();
         let ca_dir = tmp.join("lh");
         let ca_pub = init_ca(&ca_dir);
-        let lh = start_lighthouse_with(&ca_dir, 0, fast_lh_timing(), !strict);
+        let lh = start_lighthouse_with(&ca_dir, 0, lh_timing.clone(), !strict);
         let lh_addr = lh.local_addr();
         let secret = secret_of(&ca_dir);
         Mesh {
@@ -300,6 +325,7 @@ impl Mesh {
             lh_addr,
             lh: Some(lh),
             strict,
+            lh_timing,
         }
     }
 
@@ -317,7 +343,7 @@ impl Mesh {
         self.lh = Some(start_lighthouse_with(
             &self.ca_dir,
             self.lh_addr.port(),
-            fast_lh_timing(),
+            self.lh_timing.clone(),
             !self.strict,
         ));
     }
@@ -489,7 +515,7 @@ impl Raw {
         .encode()
         .unwrap();
         let mut capture = Vec::new();
-        let d1 = obfs.seal_packet(&hs1, 0).unwrap();
+        let d1 = seal_as(&obfs, PacketKind::Handshake, &hs1).unwrap();
         sock.send_to(&d1, peer).unwrap();
         capture.push(d1);
         let mut buf = [0u8; 4096];
@@ -518,7 +544,7 @@ impl Raw {
             .ok()?;
         let (m3, sess, _) = acc.write_msg3().unwrap();
         let hs3 = Packet::Hs3 { resp_idx, msg: m3 }.encode().unwrap();
-        let d3 = obfs.seal_packet(&hs3, 0).unwrap();
+        let d3 = seal_as(&obfs, PacketKind::Handshake, &hs3).unwrap();
         sock.send_to(&d3, peer).unwrap();
         capture.push(d3);
         Some(Raw {
@@ -544,14 +570,17 @@ impl Raw {
         .unwrap()
     }
 
+    /// Send `msg` on the session, padded as a node would pad it.
     pub fn send(&mut self, msg: &Message) {
         let wire = self.wire_packet(msg);
-        self.send_packet(&wire);
+        let d = seal_as(&self.obfs, kind_of_message(msg), &wire).unwrap();
+        send_to(&self.sock, &d, self.peer);
+        self.capture.borrow_mut().push(d);
     }
 
     /// The datagram for an already encoded packet.
     pub fn datagram(&self, pkt: &[u8]) -> Vec<u8> {
-        self.obfs.seal_packet(pkt, 0).unwrap()
+        seal_as(&self.obfs, kind_of(pkt), pkt).unwrap()
     }
 
     /// Send an already encoded packet, wrapped in the obfuscation layer.

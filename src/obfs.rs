@@ -34,7 +34,7 @@ use chacha20::{XChaCha20, XNonce};
 use rand::Rng;
 use subtle::ConstantTimeEq;
 
-use crate::wire::{PKT_ENROLL_REQUEST, PKT_HS1};
+use crate::wire::{PKT_ENROLL_REQUEST, PKT_HS1, PKT_HS2, PKT_HS3};
 
 /// Random nonce at the start of every datagram.
 pub const NONCE_LEN: usize = 24;
@@ -49,11 +49,18 @@ pub const OVERHEAD: usize = NONCE_LEN + INNER_HEADER_LEN + TAG_LEN;
 pub const MAX_DATAGRAM: usize = 1472;
 /// The largest packet that can be wrapped.
 pub const MAX_PACKET: usize = MAX_DATAGRAM - OVERHEAD;
-/// Padding of handshake and enrollment packets is uniform in `0..=255`.
+/// Handshake-class datagrams (HS1, HS2, HS3, enrollment, and those wrapped
+/// in a RELAY) are padded up to at least [`HANDSHAKE_FLOOR`] bytes, and then
+/// by a uniform `0..=HANDSHAKE_PAD_MAX` more: whatever the type, the length
+/// is uniform over `HANDSHAKE_FLOOR..=HANDSHAKE_FLOOR + HANDSHAKE_PAD_MAX`.
 pub const HANDSHAKE_PAD_MAX: u8 = 255;
-/// HS1 and enrollment requests are refused when their `ts` is further than
-/// this from the receiver's clock.
-pub const TS_WINDOW_SECS: u32 = 120;
+/// The size of the largest handshake-class datagram without padding: a
+/// relayed HS2 or HS3 carrying a certificate with the longest name and the
+/// most routes (a test builds it with the real encoders and checks this).
+pub const HANDSHAKE_FLOOR: usize = 499;
+/// Control messages (PING, PONG, REGISTER, PEER, CRL) get uniform random
+/// padding `0..=CONTROL_PAD_MAX`, so keepalives are not a fixed-size pair.
+pub const CONTROL_PAD_MAX: u16 = 63;
 /// The largest `pad_data` accepted by the configuration.
 pub const MAX_PAD_DATA: u32 = MAX_DATAGRAM as u32;
 /// How long the nonce of an accepted HS1 or enrollment request is
@@ -67,31 +74,51 @@ pub const REPLAY_TTL: Duration = Duration::from_secs(2 * TS_WINDOW_SECS as u64 +
 /// enrollment requests are dropped (and counted); live entries are never
 /// evicted.
 pub const REPLAY_CAPACITY: usize = 65_536;
+/// HS1 and enrollment requests are refused when their `ts` is further than
+/// this from the receiver's clock.
+pub const TS_WINDOW_SECS: u32 = 120;
 
 const DOMAIN_MASK: &[u8] = b"meshd-obfs-v2 k_mask";
 const DOMAIN_TAG: &[u8] = b"meshd-obfs-v2 k_tag";
 
-/// What kind of packet is being wrapped; it only chooses the padding under
-/// [`PadPolicy::Auto`].
+/// What kind of datagram is being sent. The caller says (the layer cannot
+/// tell from what it is given: the contents of DATA are encrypted), and it
+/// only chooses the padding under [`PadPolicy::Auto`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketKind {
-    /// HS1, HS2, HS3.
+    /// HS1, HS2, HS3, the enrollment request and its replies, and a RELAY
+    /// that carries a handshake packet (both legs): one common length range.
     Handshake,
-    /// Enrollment request and replies.
-    Enroll,
-    /// Transport DATA.
+    /// PING, PONG, REGISTER, PEER, CRL (and a RELAY carrying a PING).
+    Control,
+    /// Transport DATA carrying IP packets (and a RELAY carrying them).
     Data,
 }
 
-impl PacketKind {
-    /// The kind of an encoded packet, from its type byte. Anything that is
-    /// not a handshake or enrollment packet counts as DATA.
-    pub fn of(packet: &[u8]) -> PacketKind {
-        match packet.first() {
-            Some(0x01..=0x03) => PacketKind::Handshake,
-            Some(0x10..=0x13) => PacketKind::Enroll,
-            _ => PacketKind::Data,
-        }
+/// The class of the wire packet inside a RELAY: HS1, HS2 and HS3 are
+/// [`PacketKind::Handshake`], anything else is DATA. Only for a caller that
+/// holds the inner packet in the clear (the sender, or the lighthouse after
+/// decrypting the RELAY).
+pub fn kind_of_relayed(inner: &[u8]) -> PacketKind {
+    match inner.first() {
+        Some(&PKT_HS1 | &PKT_HS2 | &PKT_HS3) => PacketKind::Handshake,
+        _ => PacketKind::Data,
+    }
+}
+
+/// The class of the datagram that carries `msg` in a DATA packet: IP packets
+/// are DATA, a RELAY takes the class of what it carries, everything else is
+/// control.
+pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
+    use crate::wire::Message;
+    match msg {
+        Message::Ip(_) => PacketKind::Data,
+        Message::Relay { inner, .. } => kind_of_relayed(inner),
+        Message::Ping(_)
+        | Message::Pong(_)
+        | Message::Register { .. }
+        | Message::Peer { .. }
+        | Message::Crl(_) => PacketKind::Control,
     }
 }
 
@@ -105,8 +132,15 @@ pub enum PadPolicy {
     /// Pad the whole datagram up to a multiple of this many bytes, but never
     /// beyond [`MAX_DATAGRAM`].
     Bucket(u16),
-    /// Handshake and enrollment packets: `Random(255)`. DATA: `Bucket` of
-    /// the node's `pad_data` (none when 0).
+    /// Pad the whole datagram up to `floor` bytes if it is shorter, then add
+    /// a uniform `0..=extra`.
+    Range {
+        floor: u16,
+        extra: u16,
+    },
+    /// By [`PacketKind`]: handshake class `Range { HANDSHAKE_FLOOR,
+    /// HANDSHAKE_PAD_MAX }`; control `Random(CONTROL_PAD_MAX)`; DATA and
+    /// (when `pad_data` is set) control `Bucket(pad_data)`, none when 0.
     Auto {
         pad_data: u16,
     },
@@ -115,11 +149,17 @@ pub enum PadPolicy {
 impl PadPolicy {
     fn resolve(self, kind: PacketKind) -> PadPolicy {
         match (self, kind) {
-            (PadPolicy::Auto { .. }, PacketKind::Handshake | PacketKind::Enroll) => {
-                PadPolicy::Random(u16::from(HANDSHAKE_PAD_MAX))
+            (PadPolicy::Auto { .. }, PacketKind::Handshake) => PadPolicy::Range {
+                floor: HANDSHAKE_FLOOR as u16,
+                extra: u16::from(HANDSHAKE_PAD_MAX),
+            },
+            (PadPolicy::Auto { pad_data: 0 }, PacketKind::Control) => {
+                PadPolicy::Random(CONTROL_PAD_MAX)
             }
             (PadPolicy::Auto { pad_data: 0 }, PacketKind::Data) => PadPolicy::None,
-            (PadPolicy::Auto { pad_data }, PacketKind::Data) => PadPolicy::Bucket(pad_data),
+            (PadPolicy::Auto { pad_data }, PacketKind::Control | PacketKind::Data) => {
+                PadPolicy::Bucket(pad_data)
+            }
             (p, _) => p,
         }
     }
@@ -343,12 +383,6 @@ impl Obfs {
         self.seal_at(kind, packet, pad, now_ts())
     }
 
-    /// [`Obfs::seal`] for a packet of the kind its type byte says, with the
-    /// default padding (`pad_data` as in the node configuration).
-    pub fn seal_packet(&self, packet: &[u8], pad_data: u16) -> Option<Vec<u8>> {
-        self.seal(PacketKind::of(packet), packet, PadPolicy::Auto { pad_data })
-    }
-
     /// [`Obfs::seal`] with an explicit `ts` (tests; a replay is a datagram
     /// whose `ts` has grown old).
     pub fn seal_at(
@@ -365,6 +399,11 @@ impl Obfs {
         let room = MAX_DATAGRAM - base;
         let pad_len = match pad.resolve(kind) {
             PadPolicy::None | PadPolicy::Auto { .. } => 0,
+            PadPolicy::Range { floor, extra } => {
+                let total = base.max(usize::from(floor))
+                    + rand::thread_rng().gen_range(0..=usize::from(extra));
+                total.min(MAX_DATAGRAM) - base
+            }
             PadPolicy::Random(max) => rand::thread_rng().gen_range(0..=usize::from(max).min(room)),
             PadPolicy::Bucket(0) => 0,
             PadPolicy::Bucket(n) => {
@@ -468,6 +507,19 @@ mod tests {
         Obfs::new(&[7u8; 32])
     }
 
+    /// The class of a plain wire packet in these tests, from its type byte.
+    fn kind_of(packet: &[u8]) -> PacketKind {
+        match packet.first() {
+            Some(0x01..=0x03 | 0x10..=0x13) => PacketKind::Handshake,
+            _ => PacketKind::Data,
+        }
+    }
+
+    /// `seal` with the class from the type byte and `Auto` padding.
+    fn seal_packet(o: &Obfs, packet: &[u8], pad_data: u16) -> Option<Vec<u8>> {
+        o.seal(kind_of(packet), packet, PadPolicy::Auto { pad_data })
+    }
+
     /// One encoded packet of every type the protocol has.
     fn every_packet() -> Vec<Vec<u8>> {
         let ps = [
@@ -512,7 +564,7 @@ mod tests {
                 PadPolicy::Random(255),
                 PadPolicy::Bucket(128),
             ] {
-                let d = o.seal(PacketKind::of(&pkt), &pkt, pad).unwrap();
+                let d = o.seal(kind_of(&pkt), &pkt, pad).unwrap();
                 let opened = o.open_at(&d, now).unwrap();
                 assert_eq!(opened.packet, pkt, "{pad:?}");
                 assert!(ts_in_window(opened.ts, now));
@@ -553,7 +605,7 @@ mod tests {
     fn any_flipped_bit_is_rejected() {
         let o = obfs();
         for pkt in every_packet() {
-            let d = o.seal_packet(&pkt, 0).unwrap();
+            let d = seal_packet(&o, &pkt, 0).unwrap();
             assert!(o.open(&d).is_some());
             for byte in 0..d.len() {
                 for bit in 0..8 {
@@ -573,7 +625,7 @@ mod tests {
         one_bit[31] ^= 1;
         let c = Obfs::new(&one_bit);
         for pkt in every_packet() {
-            let d = a.seal_packet(&pkt, 0).unwrap();
+            let d = seal_packet(&a, &pkt, 0).unwrap();
             assert!(a.open(&d).is_some());
             assert!(b.open(&d).is_none());
             assert!(c.open(&d).is_none());
@@ -587,7 +639,7 @@ mod tests {
         for n in 0..OVERHEAD {
             assert!(o.open(&vec![0u8; n]).is_none(), "{n}");
         }
-        let d = o.seal_packet(&every_packet()[0], 0).unwrap();
+        let d = seal_packet(&o, &every_packet()[0], 0).unwrap();
         for n in 0..d.len() {
             assert!(o.open(&d[..n]).is_none(), "prefix {n}");
         }
@@ -640,9 +692,7 @@ mod tests {
         let now = crate::cert::now_unix();
         let at = |pkt: &[u8], skew: i64| {
             let ts = (now as i64 + skew) as u32;
-            let d = o
-                .seal_at(PacketKind::of(pkt), pkt, PadPolicy::None, ts)
-                .unwrap();
+            let d = o.seal_at(kind_of(pkt), pkt, PadPolicy::None, ts).unwrap();
             o.open_at(&d, now)
         };
         let pkts = every_packet();
@@ -684,41 +734,86 @@ mod tests {
         assert!(!ts_in_window(1_000_000, 5));
     }
 
+    /// Every packet of the handshake class, including the enrollment
+    /// packets, from the smallest (a lone HS1) to the largest.
     #[test]
-    fn handshake_and_enrollment_padding_is_uniform_in_range() {
+    fn handshake_class_lengths_all_fall_in_one_common_range() {
         let o = obfs();
-        for pkt in every_packet() {
-            if PacketKind::of(&pkt) == PacketKind::Data {
-                continue;
-            }
+        let lo = HANDSHAKE_FLOOR;
+        let hi = HANDSHAKE_FLOOR + usize::from(HANDSHAKE_PAD_MAX);
+        let mut pkts: Vec<Vec<u8>> = every_packet()
+            .into_iter()
+            .filter(|p| kind_of(p) == PacketKind::Handshake)
+            .collect();
+        // a tiny one: a bare enrollment reply, 1 byte
+        assert!(pkts.iter().any(|p| p.len() < 5));
+        pkts.sort_by_key(Vec::len);
+        for pkt in &pkts {
             let (mut min, mut max) = (usize::MAX, 0);
             let mut seen = std::collections::HashSet::new();
-            for _ in 0..4000 {
-                let d = o.seal_packet(&pkt, 0).unwrap();
-                let pad = d.len() - OVERHEAD - pkt.len();
-                min = min.min(pad);
-                max = max.max(pad);
-                seen.insert(pad);
-                assert_eq!(o.open(&d).unwrap().packet, pkt);
+            for _ in 0..6000 {
+                let d = o
+                    .seal(PacketKind::Handshake, pkt, PadPolicy::Auto { pad_data: 0 })
+                    .unwrap();
+                min = min.min(d.len());
+                max = max.max(d.len());
+                seen.insert(d.len());
+                assert_eq!(o.open(&d).unwrap().packet, *pkt);
             }
-            assert_eq!(min, 0, "{:#04x}", pkt[0]);
-            assert_eq!(max, 255, "{:#04x}", pkt[0]);
-            assert_eq!(seen.len(), 256, "all 256 lengths occur");
+            let base = OVERHEAD + pkt.len();
+            if base <= lo {
+                // uniform over the common range, whatever the packet
+                assert_eq!((min, max), (lo, hi), "{:#04x} len {}", pkt[0], pkt.len());
+                assert_eq!(seen.len(), hi - lo + 1, "all lengths occur");
+            }
         }
+    }
+
+    #[test]
+    fn control_messages_get_up_to_63_bytes_of_random_padding() {
+        let o = obfs();
+        let ping = Message::Ping(7).encode().unwrap();
+        let wire = Packet::Data {
+            receiver_idx: 1,
+            counter: 2,
+            ciphertext: vec![0; ping.len() + AEAD_TAG_LEN],
+        }
+        .encode()
+        .unwrap();
+        let base = OVERHEAD + wire.len();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8000 {
+            let d = o
+                .seal(PacketKind::Control, &wire, PadPolicy::Auto { pad_data: 0 })
+                .unwrap();
+            assert!((base..=base + 63).contains(&d.len()), "{}", d.len());
+            seen.insert(d.len());
+            assert_eq!(o.open(&d).unwrap().packet, wire);
+        }
+        assert_eq!(seen.len(), 64, "every length 0..=63 of padding occurs");
+        // with pad_data set, control rounds up like DATA does
+        let d = o
+            .seal(
+                PacketKind::Control,
+                &wire,
+                PadPolicy::Auto { pad_data: 128 },
+            )
+            .unwrap();
+        assert_eq!(d.len() % 128, 0);
     }
 
     #[test]
     fn data_is_not_padded_by_default_and_buckets_with_pad_data() {
         let o = obfs();
         let data = every_packet()[3].clone();
-        let plain = o.seal_packet(&data, 0).unwrap();
+        let plain = seal_packet(&o, &data, 0).unwrap();
         assert_eq!(plain.len(), OVERHEAD + data.len());
         for n in [16u16, 64, 100, 512, 1024] {
             for len in [
                 1usize, 2, 15, 16, 17, 99, 100, 101, 500, 1000, 1300, 1330, 1400,
             ] {
                 let pkt = vec![PKT_DATA_BYTE; len];
-                let d = o.seal_packet(&pkt, n).unwrap();
+                let d = seal_packet(&o, &pkt, n).unwrap();
                 let want = (OVERHEAD + len).div_ceil(usize::from(n)) * usize::from(n);
                 assert_eq!(
                     d.len(),
@@ -730,10 +825,10 @@ mod tests {
         }
         // never beyond the maximum, even for a bucket that does not divide it
         let big = vec![PKT_DATA_BYTE; 1400];
-        assert_eq!(o.seal_packet(&big, 1000).unwrap().len(), MAX_DATAGRAM);
+        assert_eq!(seal_packet(&o, &big, 1000).unwrap().len(), MAX_DATAGRAM);
         // a full-size packet is left alone
         let full = vec![PKT_DATA_BYTE; MAX_PACKET];
-        assert_eq!(o.seal_packet(&full, 1472).unwrap().len(), MAX_DATAGRAM);
+        assert_eq!(seal_packet(&o, &full, 1472).unwrap().len(), MAX_DATAGRAM);
     }
 
     const PKT_DATA_BYTE: u8 = 0x04;
@@ -778,23 +873,22 @@ mod tests {
             data_packet(ip_message(MAX_IP_PACKET).len()).len(),
             crate::lighthouse::MAX_RELAY_INNER
         );
-        // with the largest handshake padding
-        let max_cert = 1 + 1 + 8 + 1 + 32 + 4 + 1 + 32 + 1 + 8 + 8 + 1 + 32 * 5 + 64;
-        let hs3 = 1 + 4 + 48 + max_cert + AEAD_TAG_LEN;
-        let hs2 = 1 + 4 + 4 + 32 + 48 + max_cert + AEAD_TAG_LEN;
-        assert!(OVERHEAD + usize::from(HANDSHAKE_PAD_MAX) + hs2.max(hs3) <= MAX_DATAGRAM);
+        // with the largest handshake padding: the top of the common range
+        // (which starts at the largest datagram of the class)
+        assert!(HANDSHAKE_FLOOR + usize::from(HANDSHAKE_PAD_MAX) <= MAX_DATAGRAM);
+        assert_eq!(HANDSHAKE_FLOOR, largest_unpadded_handshake_datagram());
         // sealing at the limit really produces a datagram of that size
         let o = obfs();
         let top = vec![PKT_DATA_BYTE; MAX_PACKET];
-        assert_eq!(o.seal_packet(&top, 0).unwrap().len(), MAX_DATAGRAM);
+        assert_eq!(seal_packet(&o, &top, 0).unwrap().len(), MAX_DATAGRAM);
     }
 
     #[test]
     fn nonces_are_fresh_and_output_hides_the_plaintext() {
         let o = obfs();
         let pkt = vec![PKT_DATA_BYTE; 100];
-        let a = o.seal_packet(&pkt, 0).unwrap();
-        let b = o.seal_packet(&pkt, 0).unwrap();
+        let a = seal_packet(&o, &pkt, 0).unwrap();
+        let b = seal_packet(&o, &pkt, 0).unwrap();
         assert_ne!(a[..NONCE_LEN], b[..NONCE_LEN]);
         assert_ne!(a, b);
         // no run of the plaintext survives
@@ -813,7 +907,7 @@ mod tests {
         let t = std::time::Instant::now();
         let mut last = Vec::new();
         for _ in 0..rounds {
-            last = o.seal_packet(&pkt, 0).unwrap();
+            last = seal_packet(&o, &pkt, 0).unwrap();
         }
         let seal = t.elapsed() / rounds;
         let t = std::time::Instant::now();
@@ -934,7 +1028,7 @@ mod tests {
         let (hs1, data) = hs1_and_data();
         let enroll = every_packet()[4].clone();
         for pkt in [&hs1, &enroll] {
-            let d = o.seal(PacketKind::of(pkt), pkt, PadPolicy::None).unwrap();
+            let d = o.seal(kind_of(pkt), pkt, PadPolicy::None).unwrap();
             assert!(o.open_at_mono(&d, now, t0).is_ok());
             // the same bytes again: from anywhere, a moment or a minute later
             assert_eq!(o.open_at_mono(&d, now, t0), Err(Reject::Replayed));
@@ -943,7 +1037,7 @@ mod tests {
                 Err(Reject::Replayed)
             );
             // a freshly sealed copy of the same packet is a new datagram
-            let again = o.seal(PacketKind::of(pkt), pkt, PadPolicy::None).unwrap();
+            let again = o.seal(kind_of(pkt), pkt, PadPolicy::None).unwrap();
             assert_ne!(d, again);
             assert!(o.open_at_mono(&again, now, t0).is_ok());
         }
@@ -953,7 +1047,7 @@ mod tests {
             assert!(o.open_at_mono(&d, now, t0).is_ok());
         }
         // an unauthentic copy is Invalid, not Replayed
-        let mut bad = o.seal(PacketKind::of(&hs1), &hs1, PadPolicy::None).unwrap();
+        let mut bad = o.seal(kind_of(&hs1), &hs1, PadPolicy::None).unwrap();
         assert!(o.open_at_mono(&bad, now, t0).is_ok());
         bad[40] ^= 1;
         assert_eq!(o.open_at_mono(&bad, now, t0), Err(Reject::Invalid));
@@ -1030,5 +1124,116 @@ mod tests {
         // a clone shares the cache (one cache per socket)
         let clone = o.clone();
         assert_eq!(clone.open_at_mono(&held[0], now, t0), Err(Reject::Replayed));
+    }
+
+    /// The largest handshake-class datagram without padding, built with the
+    /// real encoders and a real handshake between two certificates with the
+    /// longest name and the most routes.
+    fn largest_unpadded_handshake_datagram() -> usize {
+        use crate::cert::{Cert, Kind, MAX_NAME_LEN, MAX_ROUTES};
+        use crate::session::{generate_static_keypair, Initiator, Responder, TrustAnchor};
+        use ed25519_dalek::SigningKey;
+        use std::net::Ipv4Addr;
+        let ca = SigningKey::generate(&mut rand::rngs::OsRng);
+        let capub = ca.verifying_key().to_bytes();
+        let party = |last: u8| {
+            let kp = generate_static_keypair().unwrap();
+            let mut cert = Cert {
+                version: 1,
+                kind: Kind::Node,
+                serial: u64::MAX,
+                name: "a".repeat(MAX_NAME_LEN),
+                ip: Ipv4Addr::new(10, 77, 0, last),
+                prefix: 24,
+                pubkey: kp.public,
+                exit: true,
+                not_before: 0,
+                not_after: u64::MAX,
+                routes: (0..MAX_ROUTES as u8)
+                    .map(|i| (Ipv4Addr::new(172, 16, i, 0), 24))
+                    .collect(),
+                signature: [0; 64],
+            };
+            cert.sign(&ca).unwrap();
+            (kp, cert)
+        };
+        let (ka, ca_cert) = party(2);
+        let (kb, cb_cert) = party(3);
+        assert_eq!(ca_cert.encode().unwrap().len(), crate::cert::MAX_CERT_LEN);
+        let anchor = TrustAnchor {
+            ca_pub: &capub,
+            crl: None,
+            now: 100,
+        };
+        let mut i = Initiator::new(&ka.private, ca_cert.encode().unwrap()).unwrap();
+        let mut r = Responder::new(&kb.private, cb_cert.encode().unwrap()).unwrap();
+        let m1 = i.write_msg1().unwrap();
+        r.read_msg1(&m1).unwrap();
+        let m2 = r.write_msg2().unwrap();
+        let acc = i.read_msg2(&m2, &anchor, |_| Ok(())).unwrap();
+        let (m3, mut sess, _) = acc.write_msg3().unwrap();
+        let hs = [
+            Packet::Hs1 {
+                init_idx: 1,
+                msg: m1,
+            }
+            .encode()
+            .unwrap(),
+            Packet::Hs2 {
+                resp_idx: 2,
+                init_idx: 1,
+                msg: m2,
+            }
+            .encode()
+            .unwrap(),
+            Packet::Hs3 {
+                resp_idx: 2,
+                msg: m3,
+            }
+            .encode()
+            .unwrap(),
+        ];
+        let mut sizes = Vec::new();
+        for h in &hs {
+            sizes.push(OVERHEAD + h.len());
+            // the same inside a RELAY, which is itself a DATA packet
+            let relay = Message::Relay {
+                ip: Ipv4Addr::new(10, 77, 0, 3),
+                inner: h.clone(),
+            }
+            .encode()
+            .unwrap();
+            let (counter, ciphertext) = sess.seal(&relay).unwrap();
+            let outer = Packet::Data {
+                receiver_idx: 1,
+                counter,
+                ciphertext,
+            }
+            .encode()
+            .unwrap();
+            sizes.push(OVERHEAD + outer.len());
+        }
+        for p in [
+            Packet::EnrollRequest {
+                pubkey: [1; 32],
+                name: "a".repeat(MAX_NAME_LEN),
+            },
+            Packet::EnrollPending,
+            Packet::EnrollTaken,
+            Packet::EnrollIssued {
+                cert: ca_cert.encode().unwrap(),
+            },
+        ] {
+            sizes.push(OVERHEAD + p.encode().unwrap().len());
+        }
+        sizes.into_iter().max().unwrap()
+    }
+
+    #[test]
+    fn the_handshake_floor_is_the_largest_unpadded_handshake_datagram() {
+        let largest = largest_unpadded_handshake_datagram();
+        assert_eq!(HANDSHAKE_FLOOR, largest);
+        // and the top of the range still fits a datagram, with room to spare
+        assert!(HANDSHAKE_FLOOR + usize::from(HANDSHAKE_PAD_MAX) <= MAX_DATAGRAM);
     }
 }

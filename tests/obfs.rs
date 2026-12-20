@@ -107,7 +107,7 @@ fn attack(believed_secret: Option<[u8; 32]>, right_secret: &[u8; 32]) -> Attack 
             None => datagrams.push(p.clone()),
             Some(s) => datagrams.push(
                 Obfs::new(&s)
-                    .seal(PacketKind::of(p), p, PadPolicy::Auto { pad_data: 0 })
+                    .seal(kind_of(p), p, PadPolicy::Auto { pad_data: 0 })
                     .unwrap(),
             ),
         }
@@ -120,7 +120,7 @@ fn attack(believed_secret: Option<[u8; 32]>, right_secret: &[u8; 32]) -> Attack 
     for p in &plain {
         let old = meshd::obfs::now_ts().wrapping_sub(3600);
         datagrams.push(
-            real.seal_at(PacketKind::of(p), p, PadPolicy::Random(255), old)
+            real.seal_at(kind_of(p), p, PadPolicy::Random(255), old)
                 .unwrap(),
         );
         stale += 1;

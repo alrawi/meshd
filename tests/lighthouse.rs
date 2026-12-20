@@ -11,6 +11,7 @@ use meshd::ca;
 use meshd::cert::{Cert, Crl, Kind};
 use meshd::hs::LH_HALF_OPEN_PER_SOURCE;
 use meshd::limiter::Limit;
+use meshd::obfs::PacketKind;
 use meshd::session::{generate_static_keypair, Initiator};
 use meshd::wire::{Message, Packet, MAX_ENDPOINTS};
 
@@ -302,7 +303,7 @@ fn relay_caps_size_and_refuses_unknown_or_self_destinations() {
     }
     .encode()
     .unwrap();
-    assert!(x.obfs.seal_packet(&too_big, 0).is_none());
+    assert!(seal_as(&x.obfs, PacketKind::Data, &too_big).is_none());
     x.send(&Message::Relay {
         ip: Ipv4Addr::new(10, 77, 0, 200), // nobody
         inner: vec![0x04; 40],
@@ -653,7 +654,7 @@ fn lighthouse_ignores_garbage_and_unknown_sessions() {
         Packet::EnrollIssued { cert: vec![1; 10] }.encode().unwrap(),
     ] {
         // an empty packet cannot be wrapped at all
-        if let Some(d) = sock.obfs.seal_packet(&pkt, 0) {
+        if let Some(d) = seal_as(&sock.obfs, kind_of(&pkt), &pkt) {
             send_to(&sock.sock, &d, s.lh.local_addr());
         }
     }

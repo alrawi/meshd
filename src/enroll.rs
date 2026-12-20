@@ -155,7 +155,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
         // sealed afresh every time: new nonce, timestamp and padding
         let datagram = obfs
             .seal(
-                PacketKind::Enroll,
+                PacketKind::Handshake,
                 &request,
                 PadPolicy::Auto { pad_data: 0 },
             )

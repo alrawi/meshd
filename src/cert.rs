@@ -15,6 +15,10 @@ use crate::error::{Error, Result};
 pub const CERT_VERSION: u8 = 1;
 pub const MAX_NAME_LEN: usize = 32;
 pub const MAX_ROUTES: usize = 32;
+/// The longest encoded certificate: the longest name, the most routes, plus
+/// the signature (a test builds one and checks).
+pub const MAX_CERT_LEN: usize =
+    1 + 1 + 8 + 1 + MAX_NAME_LEN + 4 + 1 + 32 + 1 + 8 + 8 + 1 + 5 * MAX_ROUTES + 64;
 const CERT_DOMAIN: &[u8] = b"meshd-cert-v1";
 const CRL_DOMAIN: &[u8] = b"meshd-crl-v1";
 const FLAG_EXIT: u8 = 0x01;

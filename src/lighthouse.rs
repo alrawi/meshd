@@ -32,7 +32,7 @@ use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF_OPEN_PER_SOURCE};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{Drops, Obfs};
+use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, PadPolicy};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS, PKT_DATA};
 
@@ -122,6 +122,10 @@ pub struct LighthouseOpts {
     /// in-process tests run everything on 127.0.0.1. Defaults to false and is
     /// deliberately not read from any file or command-line flag.
     pub allow_loopback_endpoints: bool,
+    /// Round every DATA datagram the lighthouse sends (the relayed leg of
+    /// node traffic) up to a multiple of this many bytes; 0: off. The same
+    /// as a node's `pad_data`.
+    pub pad_data: u16,
 }
 
 impl LighthouseOpts {
@@ -131,6 +135,7 @@ impl LighthouseOpts {
             listen,
             timing: Timing::default(),
             allow_loopback_endpoints: false,
+            pad_data: 0,
         }
     }
 }
@@ -353,6 +358,8 @@ struct Core {
     /// endpoint.
     own_ips: Vec<Ipv4Addr>,
     allow_loopback: bool,
+    /// `pad_data` for the DATA datagrams this lighthouse sends.
+    pad_data: u16,
 }
 
 /// The lighthouse's own underlay addresses: its listening address if it has
@@ -433,6 +440,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         mesh: (cert_ip, cert_prefix),
         own_ips: own_addresses(&dir, &opts.listen, opts.allow_loopback_endpoints),
         allow_loopback: opts.allow_loopback_endpoints,
+        pad_data: opts.pad_data,
         timing: opts.timing.clone(),
         ctr: ctr.clone(),
         dir: dir.clone(),
@@ -517,11 +525,13 @@ fn enroll_worker(
                 continue;
             }
         };
-        if let Some(datagram) = reply
-            .encode()
-            .ok()
-            .and_then(|bytes| obfs.seal_packet(&bytes, 0))
-        {
+        if let Some(datagram) = reply.encode().ok().and_then(|bytes| {
+            obfs.seal(
+                PacketKind::Handshake,
+                &bytes,
+                PadPolicy::Auto { pad_data: 0 },
+            )
+        }) {
             let _ = sock.send_to(&datagram, job.src);
         }
     }
@@ -546,9 +556,12 @@ impl Core {
         v
     }
 
-    /// Wrap a packet in the obfuscation layer and send it.
-    fn send(&self, to: SocketAddrV4, packet: &[u8]) {
-        if let Some(datagram) = self.obfs.seal_packet(packet, 0) {
+    /// Wrap a packet of class `kind` in the obfuscation layer and send it.
+    fn send(&self, to: SocketAddrV4, packet: &[u8], kind: PacketKind) {
+        let pad = PadPolicy::Auto {
+            pad_data: self.pad_data,
+        };
+        if let Some(datagram) = self.obfs.seal(kind, packet, pad) {
             let _ = self.sock.send_to(&datagram, to);
         }
     }
@@ -603,7 +616,7 @@ impl Core {
         }
         let key = hs1_key(init_idx, msg);
         if let Some(hs2) = self.half.cached_hs2(&key).map(<[u8]>::to_vec) {
-            self.send(src, &hs2);
+            self.send(src, &hs2, PacketKind::Handshake);
             return;
         }
         self.half.purge(now);
@@ -632,7 +645,7 @@ impl Core {
             .half
             .insert(resp_idx, key, *src.ip(), r, wire.clone(), now, src)
         {
-            self.send(src, &wire);
+            self.send(src, &wire, PacketKind::Handshake);
         }
     }
 
@@ -804,7 +817,7 @@ impl Core {
         .encode() else {
             return false;
         };
-        self.send(to, &wire);
+        self.send(to, &wire, kind_of_message(msg));
         true
     }
 
