@@ -2,6 +2,7 @@
 //! shutting them down cleanly.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -453,7 +454,14 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
         handle.local_addr(),
         dir.display()
     );
-    while !shutdown.sleep(Duration::from_secs(1)) {}
+    // SIGUSR1 prints the counters (drop counters included) to stdout
+    let report = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGUSR1, report.clone())?;
+    while !shutdown.sleep(Duration::from_secs(1)) {
+        if report.swap(false, Ordering::Relaxed) {
+            println!("{}", handle.stats().report());
+        }
+    }
     println!("meshd: lighthouse shutting down");
     handle.shutdown();
     println!("meshd: lighthouse stopped");

@@ -122,10 +122,6 @@ pub struct LighthouseOpts {
     /// in-process tests run everything on 127.0.0.1. Defaults to false and is
     /// deliberately not read from any file or command-line flag.
     pub allow_loopback_endpoints: bool,
-    /// Round every DATA datagram the lighthouse sends (the relayed leg of
-    /// node traffic) up to a multiple of this many bytes; 0: off. The same
-    /// as a node's `pad_data`.
-    pub pad_data: u16,
 }
 
 impl LighthouseOpts {
@@ -135,7 +131,6 @@ impl LighthouseOpts {
             listen,
             timing: Timing::default(),
             allow_loopback_endpoints: false,
-            pad_data: 0,
         }
     }
 }
@@ -166,6 +161,39 @@ struct Counters {
 
 fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
+}
+
+impl Stats {
+    /// A multi-line report for `lighthouse run`'s SIGUSR1.
+    pub fn report(&self) -> String {
+        format!(
+            "meshd: lighthouse statistics\n\
+             \x20 nodes online {}, half-open {}, limiter entries {}\n\
+             \x20 handshakes ok {} rejected {} limited {}\n\
+             \x20 enrollment accepted {} limited {} queue full {} errors {}\n\
+             \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}\n\
+             \x20 obfuscation drops: {} without a valid tag, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)",
+            self.nodes_online,
+            self.half_open,
+            self.limiter_entries,
+            self.handshakes_ok,
+            self.handshakes_rejected,
+            self.handshakes_limited,
+            self.enroll_accepted,
+            self.enroll_limited,
+            self.enroll_queue_full,
+            self.enroll_errors,
+            self.relayed,
+            self.relayed_data,
+            self.relayed_handshake,
+            self.relay_dropped,
+            self.relay_limited,
+            self.obfs_invalid,
+            self.obfs_stale,
+            self.obfs_replayed,
+            self.obfs_replay_full
+        )
+    }
 }
 
 /// A snapshot of the lighthouse's counters.
@@ -358,8 +386,6 @@ struct Core {
     /// endpoint.
     own_ips: Vec<Ipv4Addr>,
     allow_loopback: bool,
-    /// `pad_data` for the DATA datagrams this lighthouse sends.
-    pad_data: u16,
 }
 
 /// The lighthouse's own underlay addresses: its listening address if it has
@@ -440,7 +466,6 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         mesh: (cert_ip, cert_prefix),
         own_ips: own_addresses(&dir, &opts.listen, opts.allow_loopback_endpoints),
         allow_loopback: opts.allow_loopback_endpoints,
-        pad_data: opts.pad_data,
         timing: opts.timing.clone(),
         ctr: ctr.clone(),
         dir: dir.clone(),
@@ -476,7 +501,11 @@ fn run(mut core: Core, sock: Arc<UdpSocket>, drops: Arc<Drops>, stop: Arc<Atomic
                 // and no parser, and is not answered.
                 match core.obfs.open_at(&buf[..n], now_unix()) {
                     Ok(o) => core.handle(Instant::now(), src, &o.packet),
-                    Err(r) => drops.count(r),
+                    Err(r) => {
+                        if let Some(line) = drops.reject(r, *src.ip(), "lighthouse") {
+                            eprintln!("{line}");
+                        }
+                    }
                 }
             }
             Ok(_) => {}
@@ -558,9 +587,7 @@ impl Core {
 
     /// Wrap a packet of class `kind` in the obfuscation layer and send it.
     fn send(&self, to: SocketAddrV4, packet: &[u8], kind: PacketKind) {
-        let pad = PadPolicy::Auto {
-            pad_data: self.pad_data,
-        };
+        let pad = PadPolicy::Auto { pad_data: 0 };
         if let Some(datagram) = self.obfs.seal(kind, packet, pad) {
             let _ = self.sock.send_to(&datagram, to);
         }

@@ -507,3 +507,26 @@ fn join_options_do_not_print_the_secret() {
         "{shown}"
     );
 }
+
+/// With nothing valid coming back, `join` says what to check once the wait
+/// passes its limit, and not on every poll.
+#[test]
+fn join_hints_at_the_clock_address_and_secret_when_nothing_answers() {
+    let e = env();
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let js = ca::make_join_string(
+        &silent.local_addr().unwrap().to_string(),
+        &e.ca_pub,
+        &e.secret,
+    );
+    let mut o = JoinOpts::new(&js, "mute", e.tmp.join("node-mute"));
+    o.poll_interval = Duration::from_millis(50);
+    o.timeout = Duration::from_millis(1200);
+    o.hint_after = Duration::from_millis(400);
+    let mut events = Vec::new();
+    let r = enroll::join(&o, |ev| events.push(ev));
+    assert!(r.is_err());
+    let hints = events.iter().filter(|e| **e == JoinEvent::NoReply).count();
+    assert_eq!(hints, 1, "{events:?}");
+    assert!(enroll::NO_REPLY_HINT.contains("clock is within two minutes"));
+}

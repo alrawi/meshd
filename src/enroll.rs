@@ -19,6 +19,12 @@ use crate::wire::Packet;
 
 /// How often the request is repeated.
 pub const DEFAULT_POLL: Duration = Duration::from_secs(3);
+/// After this long without any valid reply, `join` says what to check.
+pub const NO_REPLY_HINT_AFTER: Duration = Duration::from_secs(15);
+/// ...and repeats it this often while there is still none.
+pub const NO_REPLY_HINT_EVERY: Duration = Duration::from_secs(120);
+/// The hint text, shared by `join` and `up`.
+pub const NO_REPLY_HINT: &str = "no reply from the lighthouse: check the address/port and firewall, that this machine's clock is within two minutes of the lighthouse's, and that the join string is current";
 /// How long `join` waits for approval before giving up.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3600);
 
@@ -31,6 +37,8 @@ pub struct JoinOpts {
     pub dir: PathBuf,
     pub poll_interval: Duration,
     pub timeout: Duration,
+    /// How long without a valid reply before [`JoinEvent::NoReply`].
+    pub hint_after: Duration,
 }
 
 impl std::fmt::Debug for JoinOpts {
@@ -41,7 +49,7 @@ impl std::fmt::Debug for JoinOpts {
             .field("dir", &self.dir)
             .field("poll_interval", &self.poll_interval)
             .field("timeout", &self.timeout)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -53,6 +61,7 @@ impl JoinOpts {
             dir,
             poll_interval: DEFAULT_POLL,
             timeout: DEFAULT_TIMEOUT,
+            hint_after: NO_REPLY_HINT_AFTER,
         }
     }
 }
@@ -65,6 +74,38 @@ pub enum JoinEvent {
     Code(String),
     /// The lighthouse has the request and waits for the operator.
     Pending,
+    /// Nothing valid has come back for a while ([`NO_REPLY_HINT`]); repeated
+    /// every [`NO_REPLY_HINT_EVERY`] while that stays so.
+    NoReply,
+}
+
+/// Read the join string from a file, which must not be readable by group or
+/// others (it holds the mesh secret).
+pub fn read_join_string_file(path: &std::path::Path) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .map_err(|e| Error::state(format!("cannot read {}: {e}", path.display())))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(Error::state(format!(
+            "{} is readable by other users (mode {:03o}); it holds the mesh secret: run \
+             `chmod 600 {}`",
+            path.display(),
+            mode & 0o777,
+            path.display()
+        )));
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| Error::state(format!("cannot read {}: {e}", path.display())))?;
+    Ok(text.trim().to_owned())
+}
+
+/// Read the join string from standard input.
+pub fn read_join_string_stdin() -> Result<String> {
+    let mut text = String::new();
+    io::Read::read_to_string(&mut io::stdin().lock(), &mut text)?;
+    Ok(text.trim().to_owned())
 }
 
 fn resolve_v4(endpoint: &str) -> Result<SocketAddr> {
@@ -144,7 +185,10 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
 
     progress(JoinEvent::Code(verification_code(&opts.name, &public)));
 
-    let deadline = Instant::now() + opts.timeout;
+    let started = Instant::now();
+    let deadline = started + opts.timeout;
+    let mut heard = false;
+    let mut last_hint: Option<Instant> = None;
     let mut announced_pending = false;
     // An unauthenticated "name taken" must not end the join on one packet:
     // whoever can spoof the lighthouse's address could. It takes this many
@@ -199,6 +243,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
             let Ok(opened) = obfs.open_at(&buf[..n], now_unix()) else {
                 continue;
             };
+            heard = true;
             match Packet::decode(&opened.packet) {
                 Ok(Packet::EnrollPending) => {
                     pending_this_poll = true;
@@ -215,6 +260,14 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                 }
                 _ => {}
             }
+        }
+        let now = Instant::now();
+        if !heard
+            && now.saturating_duration_since(started) >= opts.hint_after
+            && last_hint.is_none_or(|t| now.saturating_duration_since(t) >= NO_REPLY_HINT_EVERY)
+        {
+            last_hint = Some(now);
+            progress(JoinEvent::NoReply);
         }
         if taken_this_poll && !pending_this_poll {
             taken_streak += 1;
@@ -257,4 +310,29 @@ fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> 
     config::write_mesh_secret(&opts.dir, &info.secret)?;
     config::write_node_cert(&opts.dir, cert)?;
     cfg.save(&cfg_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_join_string_file_must_be_private() {
+        let d = std::env::temp_dir().join(format!("meshd-js-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("join");
+        fs::write(&f, "meshd://x:1/a/b\n").unwrap();
+        for bad in [0o644, 0o640, 0o604, 0o660] {
+            fs::set_permissions(&f, fs::Permissions::from_mode(bad)).unwrap();
+            let e = read_join_string_file(&f).unwrap_err().to_string();
+            assert!(e.contains("chmod 600"), "{bad:o}: {e}");
+        }
+        for good in [0o600, 0o400] {
+            fs::set_permissions(&f, fs::Permissions::from_mode(good)).unwrap();
+            assert_eq!(read_join_string_file(&f).unwrap(), "meshd://x:1/a/b");
+        }
+        assert!(read_join_string_file(&d.join("missing")).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
 }

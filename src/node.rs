@@ -112,6 +112,11 @@ pub struct Timing {
     /// A PONG makes a peer direct only if it echoes the nonce of a PING sent
     /// to the address it came from within this long.
     pub ping_nonce_ttl: Duration,
+    /// With no session to the lighthouse after this long, say what to check
+    /// (the clock, the address, the join string), and again every
+    /// `no_reply_hint_every` while it stays so.
+    pub no_reply_hint_after: Duration,
+    pub no_reply_hint_every: Duration,
 }
 
 impl Default for Timing {
@@ -144,6 +149,8 @@ impl Default for Timing {
             jitter: DEFAULT_FRACTION,
             jitter_seed: None,
             ping_nonce_ttl: Duration::from_secs(5),
+            no_reply_hint_after: Duration::from_secs(15),
+            no_reply_hint_every: Duration::from_secs(120),
         }
     }
 }
@@ -741,6 +748,10 @@ struct LhState {
     /// When the next REGISTER is due (`None`: now).
     next_register: Option<Instant>,
     next_attempt: Instant,
+    /// Since when there has been no session to the lighthouse, and when the
+    /// "no reply" hint was last given.
+    waiting_since: Instant,
+    last_hint: Option<Instant>,
 }
 
 struct Engine {
@@ -851,6 +862,8 @@ impl Engine {
                 init: None,
                 next_register: None,
                 next_attempt: now,
+                waiting_since: now,
+                last_hint: None,
             },
             sessions: HashMap::new(),
             inits: HashMap::new(),
@@ -2102,7 +2115,31 @@ impl Engine {
         }
     }
 
+    /// The hint to print if the lighthouse has not answered for a while
+    /// (rate-limited: after `no_reply_hint_after`, then every
+    /// `no_reply_hint_every`).
+    fn no_reply_hint(&mut self, now: Instant) -> Option<&'static str> {
+        if self.lh.sess.is_some() {
+            self.lh.waiting_since = now;
+            self.lh.last_hint = None;
+            return None;
+        }
+        let waited = now.saturating_duration_since(self.lh.waiting_since);
+        let due = self
+            .lh
+            .last_hint
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.timing.no_reply_hint_every);
+        if waited >= self.timing.no_reply_hint_after && due {
+            self.lh.last_hint = Some(now);
+            return Some(crate::enroll::NO_REPLY_HINT);
+        }
+        None
+    }
+
     fn tick_lighthouse(&mut self, now: Instant, out: &mut Out) {
+        if let Some(h) = self.no_reply_hint(now) {
+            eprintln!("meshd: {h}");
+        }
         if let Some(last) = self.lh.last_rx {
             if now.saturating_duration_since(last) >= self.timing.lighthouse_dead_after {
                 eprintln!("meshd: lighthouse silent; reconnecting");
@@ -2116,6 +2153,7 @@ impl Engine {
                     self.remove_session(i);
                 }
                 self.lh.sess = None;
+                self.lh.waiting_since = now;
                 self.lh.last_rx = None;
                 self.lh.next_attempt = now;
             }
@@ -2514,7 +2552,11 @@ fn udp_loop(sh: Arc<Shared>) {
                 // table, or gets a reply.
                 match sh.obfs.open_at(&buf[..n], now_unix()) {
                     Ok(o) => sh.with(|e, now, out| e.on_udp(now, src, &o.packet, out)),
-                    Err(r) => sh.drops.count(r),
+                    Err(r) => {
+                        if let Some(line) = sh.drops.reject(r, *src.ip(), "node") {
+                            eprintln!("{line}");
+                        }
+                    }
                 }
             }
             Ok(_) => {}
@@ -4580,5 +4622,37 @@ mod tests {
         );
         // ... but only for the same setting
         assert_eq!(initial_lighthouse(&d, "other.invalid:51820", wait), None);
+    }
+
+    #[test]
+    fn the_no_reply_hint_comes_after_the_wait_and_is_repeated_sparingly() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let t0 = w.at(0);
+        let (after, every) = (
+            f.e.timing.no_reply_hint_after,
+            f.e.timing.no_reply_hint_every,
+        );
+        assert_eq!(
+            f.e.no_reply_hint(t0 + after - Duration::from_millis(1)),
+            None
+        );
+        let hint = f.e.no_reply_hint(t0 + after).expect("the hint");
+        for needle in [
+            "address/port",
+            "firewall",
+            "clock",
+            "two minutes",
+            "join string",
+        ] {
+            assert!(hint.contains(needle), "{hint}");
+        }
+        // not again until `every` has passed
+        assert_eq!(
+            f.e.no_reply_hint(t0 + after + every - Duration::from_millis(1)),
+            None
+        );
+        assert!(f.e.no_reply_hint(t0 + after + every).is_some());
     }
 }

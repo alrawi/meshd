@@ -219,7 +219,14 @@ pub struct Drops {
     stale: AtomicU64,
     replayed: AtomicU64,
     replay_full: AtomicU64,
+    skew_log: Mutex<std::collections::HashMap<std::net::Ipv4Addr, Instant>>,
 }
+
+/// At most one clock-skew line per source this often.
+pub const SKEW_LOG_EVERY: Duration = Duration::from_secs(60);
+/// Sources remembered by the skew log; when full, no further source is
+/// logged until entries age out.
+const SKEW_LOG_MAX: usize = 1024;
 
 impl Drops {
     pub fn count(&self, r: Reject) {
@@ -230,6 +237,45 @@ impl Drops {
             Reject::ReplayFull => &self.replay_full,
         };
         c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a refused datagram from `src`. For a stale one (its tag was
+    /// valid, so the sender holds the secret) this also returns a line to log
+    /// saying how far the sender's clock is off, at most one per source per
+    /// [`SKEW_LOG_EVERY`]; nothing is ever logged for an invalid tag.
+    pub fn reject(&self, r: Reject, src: std::net::Ipv4Addr, who: &str) -> Option<String> {
+        self.count(r);
+        let Reject::Stale { skew_secs } = r else {
+            return None;
+        };
+        self.skew_line(src, skew_secs, who, Instant::now())
+    }
+
+    /// The rate-limited skew line (the clock is a parameter for tests).
+    pub fn skew_line(
+        &self,
+        src: std::net::Ipv4Addr,
+        skew_secs: i64,
+        who: &str,
+        now: Instant,
+    ) -> Option<String> {
+        let mut log = self.skew_log.lock().unwrap_or_else(PoisonError::into_inner);
+        if log.len() >= SKEW_LOG_MAX {
+            log.retain(|_, t| now.saturating_duration_since(*t) < SKEW_LOG_EVERY);
+        }
+        match log.get(&src) {
+            Some(t) if now.saturating_duration_since(*t) < SKEW_LOG_EVERY => return None,
+            None if log.len() >= SKEW_LOG_MAX => return None,
+            _ => {}
+        }
+        log.insert(src, now);
+        let n = skew_secs.unsigned_abs();
+        let dir = if skew_secs < 0 { "behind" } else { "ahead of" };
+        Some(format!(
+            "meshd: {who}: the clock of {src} differs from this machine's by {n} s (it is {dir} \
+             ours); handshakes and join requests more than {TS_WINDOW_SECS} s off are refused. \
+             Fix the clock on {src}."
+        ))
     }
 
     /// Datagrams without a valid tag, or malformed.
@@ -1235,5 +1281,42 @@ mod tests {
         assert_eq!(HANDSHAKE_FLOOR, largest);
         // and the top of the range still fits a datagram, with room to spare
         assert!(HANDSHAKE_FLOOR + usize::from(HANDSHAKE_PAD_MAX) <= MAX_DATAGRAM);
+    }
+
+    #[test]
+    fn the_skew_line_is_rate_limited_per_source_and_bounded() {
+        let d = Drops::default();
+        let t0 = Instant::now();
+        let a = std::net::Ipv4Addr::new(1, 2, 3, 4);
+        let b = std::net::Ipv4Addr::new(1, 2, 3, 5);
+        let line = d.skew_line(a, -431, "lighthouse", t0).unwrap();
+        assert!(line.contains("431 s") && line.contains("behind") && line.contains("1.2.3.4"));
+        assert!(d
+            .skew_line(a, -431, "lighthouse", t0 + Duration::from_secs(59))
+            .is_none());
+        assert!(d
+            .skew_line(b, 500, "lighthouse", t0 + Duration::from_secs(1))
+            .unwrap()
+            .contains("ahead"));
+        assert!(d
+            .skew_line(a, -431, "lighthouse", t0 + SKEW_LOG_EVERY)
+            .is_some());
+        // many sources: the table stays bounded
+        for i in 0..5000u32 {
+            let ip = std::net::Ipv4Addr::from(0x0a00_0000 + i);
+            d.skew_line(ip, 999, "x", t0 + Duration::from_secs(200));
+        }
+        assert!(d.skew_log.lock().unwrap().len() <= SKEW_LOG_MAX);
+        // only a stale datagram (valid tag) yields a line; an invalid one never does
+        assert!(d.reject(Reject::Invalid, a, "x").is_none());
+        assert!(d.reject(Reject::Replayed, a, "x").is_none());
+        assert!(d
+            .reject(
+                Reject::Stale { skew_secs: 300 },
+                std::net::Ipv4Addr::new(9, 9, 9, 9),
+                "x"
+            )
+            .is_some());
+        assert_eq!(d.invalid(), 1);
     }
 }
