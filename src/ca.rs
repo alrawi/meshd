@@ -30,7 +30,7 @@
 //! serial in `revoked/`, and the CRL version never goes backwards because a
 //! floor is kept in `crl.version`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -45,7 +45,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cert::{
     check_pubkey, format_cidr, format_date, net_contains, nets_overlap, normalize_code, now_unix,
-    parse_cidr, validate_name, verification_code, Cert, Crl, Kind, CERT_VERSION, MAX_ROUTES,
+    parse_cidr, validate_name, verification_code, Cert, Crl, Kind, CERT_VERSION, MAX_CRL_SERIALS,
+    MAX_ROUTES,
 };
 use crate::error::{Error, Result};
 use crate::fsutil::{
@@ -169,7 +170,8 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
         .ok_or_else(|| Error::invalid("join string is missing the CA key"))?;
     let secret = parts.next().ok_or_else(|| {
         Error::invalid(
-            "join string is missing the mesh secret (it should end in /<secret>; get a new one              from `meshd lighthouse join-string` on the lighthouse)",
+            "join string is missing the mesh secret (it should end in /<secret>; get a new one \
+             from `meshd lighthouse join-string` on the lighthouse)",
         )
     })?;
     if parts.next().is_some() {
@@ -886,6 +888,9 @@ pub fn approve_at(dir: &Path, name: &str, opts: ApproveOpts, now: u64) -> Result
 
 // ---------- revoke ----------
 
+/// How long after its `not_after` a revoked certificate's serial is kept.
+const CRL_PRUNE_MARGIN_SECS: u64 = 86_400;
+
 /// Revoke the certificate issued to `name` and publish a new signed CRL.
 ///
 /// The new list is the union of the current CRL, every serial in `revoked/`
@@ -905,9 +910,31 @@ pub fn revoke(dir: &Path, name: &str) -> Result<Crl> {
         .as_ref()
         .map(|c| c.serials.clone())
         .unwrap_or_default();
-    serials.extend(list_revoked(dir)?.iter().map(|c| c.serial));
+    let revoked = list_revoked(dir)?;
+    serials.extend(revoked.iter().map(|c| c.serial));
     serials.push(cert.serial);
+    // A certificate that has expired is refused anyway, so its serial need
+    // not stay on the list (the list must fit one datagram). Only serials
+    // whose not_after is known (from `revoked/`) are pruned, and only a day
+    // after expiry, to allow for clocks that run slow.
+    let now = now_unix();
+    let expired: HashSet<u64> = revoked
+        .iter()
+        .chain(std::iter::once(&cert))
+        .filter(|c| c.not_after.saturating_add(CRL_PRUNE_MARGIN_SECS) < now)
+        .map(|c| c.serial)
+        .collect();
+    serials.retain(|s| !expired.contains(s));
     let mut crl = Crl::new(0, serials);
+    if crl.serials.len() > MAX_CRL_SERIALS {
+        return Err(Error::state(format!(
+            "cannot revoke {name:?}: the revocation list would hold {} certificates, and at \
+             most {MAX_CRL_SERIALS} fit in one datagram (expired certificates are dropped \
+             from it automatically). Nothing was changed. Wait for revoked certificates to \
+             expire, or start a new mesh with `meshd lighthouse init`",
+            crl.serials.len()
+        )));
+    }
 
     match existing {
         // Already published (we crashed before moving the certificate).
@@ -1775,5 +1802,75 @@ mod tests {
         fs::write(d.join("pending/b.req"), "not toml ===").unwrap();
         let err = list_pending(&d).unwrap_err().to_string();
         assert!(err.contains("b.req"), "{err}");
+    }
+
+    /// A certificate file in `revoked/` as an earlier `revoke` would have
+    /// left it, with the given serial and expiry.
+    fn plant_revoked(d: &Path, name: &str, serial: u64, not_after: u64) {
+        let key = load_ca_key(d).unwrap();
+        let mut c = Cert {
+            version: CERT_VERSION,
+            kind: Kind::Node,
+            serial,
+            name: name.into(),
+            ip: Ipv4Addr::new(10, 77, 0, 200),
+            prefix: 24,
+            pubkey: [3; 32],
+            exit: false,
+            not_before: 1,
+            not_after,
+            routes: vec![],
+            signature: [0; 64],
+        };
+        c.sign(&key).unwrap();
+        ensure_dir(&d.join("revoked")).unwrap();
+        fs::write(
+            d.join("revoked").join(format!("{name}.{serial}.cert")),
+            c.encode().unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn revoke_drops_serials_of_certificates_that_have_expired() {
+        let (d, _) = setup();
+        enroll(&d, "keep", 1);
+        let keep = approve(&d, "keep", ApproveOpts::default()).unwrap();
+        let far = now_unix() + 100 * 86_400;
+        plant_revoked(&d, "old", 9_001, 1_000); // long expired
+        plant_revoked(&d, "recent", 9_002, now_unix() - 3_600); // within the margin
+        plant_revoked(&d, "live", 9_003, far);
+        let crl = revoke(&d, "keep").unwrap();
+        assert_eq!(
+            crl.serials,
+            vec![keep.serial, 9_002, 9_003]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert!(!crl.contains(9_001));
+        assert_eq!(load_crl(&d).unwrap().unwrap().serials, crl.serials);
+    }
+
+    #[test]
+    fn revoke_refuses_a_list_that_would_not_fit_one_datagram() {
+        let (d, _) = setup();
+        enroll(&d, "next", 1);
+        approve(&d, "next", ApproveOpts::default()).unwrap();
+        let far = now_unix() + 100 * 86_400;
+        for i in 0..MAX_CRL_SERIALS as u64 {
+            plant_revoked(&d, &format!("r{i}"), 5_000 + i, far);
+        }
+        // exactly the limit is one too many once `next` is added
+        let err = revoke(&d, "next").unwrap_err().to_string();
+        assert!(err.contains(&format!("at most {MAX_CRL_SERIALS}")), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(load_crl(&d).unwrap().is_none(), "no list was published");
+        assert!(lookup_issued(&d, "next").unwrap().is_some(), "still issued");
+        // one fewer on record: it fits, and is the limit exactly
+        fs::remove_file(d.join("revoked").join("r0.5000.cert")).unwrap();
+        let crl = revoke(&d, "next").unwrap();
+        assert_eq!(crl.serials.len(), MAX_CRL_SERIALS);
     }
 }

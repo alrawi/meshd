@@ -172,7 +172,8 @@ impl Stats {
              \x20 handshakes ok {} rejected {} limited {}\n\
              \x20 enrollment accepted {} limited {} queue full {} errors {}\n\
              \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}\n\
-             \x20 obfuscation drops: {} without a valid tag, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)",
+             \x20 obfuscation drops: {} without a valid tag, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
+             \x20 packets too large for one datagram, not sent: {}",
             self.nodes_online,
             self.half_open,
             self.limiter_entries,
@@ -191,7 +192,8 @@ impl Stats {
             self.obfs_invalid,
             self.obfs_stale,
             self.obfs_replayed,
-            self.obfs_replay_full
+            self.obfs_replay_full,
+            self.oversize
         )
     }
 }
@@ -238,6 +240,8 @@ pub struct Stats {
     /// Authentic, fresh HS1 / enrollment requests refused because the replay
     /// cache was full.
     pub obfs_replay_full: u64,
+    /// Packets not sent because they did not fit one datagram.
+    pub oversize: u64,
     /// Half-open handshakes held now.
     pub half_open: usize,
     /// Source addresses tracked by the rate limiters now.
@@ -282,6 +286,7 @@ impl LighthouseHandle {
             obfs_stale: self.drops.stale(),
             obfs_replayed: self.drops.replayed(),
             obfs_replay_full: self.drops.replay_full(),
+            oversize: self.drops.oversize_count(),
             half_open: c.half_open.load(Ordering::Relaxed),
             limiter_entries: c.limiter_entries.load(Ordering::Relaxed),
         }
@@ -361,6 +366,7 @@ fn file_key(path: &Path) -> Option<FileKey> {
 struct Core {
     sock: Arc<UdpSocket>,
     obfs: Arc<Obfs>,
+    drops: Arc<Drops>,
     dir: PathBuf,
     key: [u8; 32],
     cert: Cert,
@@ -447,6 +453,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let core = Core {
         sock: sock.clone(),
         obfs: obfs.clone(),
+        drops: drops.clone(),
         key,
         cert_bytes: cert.encode()?,
         cert,
@@ -590,6 +597,8 @@ impl Core {
         let pad = PadPolicy::Auto { pad_data: 0 };
         if let Some(datagram) = self.obfs.seal(kind, packet, pad) {
             let _ = self.sock.send_to(&datagram, to);
+        } else if let Some(line) = self.drops.oversize(packet.len()) {
+            eprintln!("{line}");
         }
     }
 

@@ -219,6 +219,9 @@ pub struct Drops {
     stale: AtomicU64,
     replayed: AtomicU64,
     replay_full: AtomicU64,
+    /// Packets this side could not send because they do not fit a datagram.
+    oversize: AtomicU64,
+    oversize_logged: Mutex<Option<Instant>>,
     skew_log: Mutex<std::collections::HashMap<std::net::Ipv4Addr, Instant>>,
 }
 
@@ -249,6 +252,32 @@ impl Drops {
             return None;
         };
         self.skew_line(src, skew_secs, who, Instant::now())
+    }
+
+    /// Count a packet that could not be sent for its size (`seal` returned
+    /// `None`). Returns a line to log, at most one per minute.
+    pub fn oversize(&self, len: usize) -> Option<String> {
+        self.oversize.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let mut last = self
+            .oversize_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| now.saturating_duration_since(t) < SKEW_LOG_EVERY) {
+            return None;
+        }
+        *last = Some(now);
+        Some(format!(
+            "meshd: dropped a {len}-byte packet that does not fit one datagram (at most \
+             {MAX_PACKET} bytes); counted as `oversize`. A revocation list longer than {} \
+             serials is the usual cause.",
+            crate::cert::MAX_CRL_SERIALS
+        ))
+    }
+
+    /// Packets not sent because they were too large.
+    pub fn oversize_count(&self) -> u64 {
+        self.oversize.load(Ordering::Relaxed)
     }
 
     /// The rate-limited skew line (the clock is a parameter for tests).
@@ -1318,5 +1347,30 @@ mod tests {
             )
             .is_some());
         assert_eq!(d.invalid(), 1);
+    }
+
+    /// The most serials a CRL can hold and still be sent: found with the
+    /// real encoders, a CRL of `n` serials in a CRL message in a DATA
+    /// packet, sealed (with the largest control padding it may be given).
+    #[test]
+    fn max_crl_serials_is_the_largest_list_that_seals() {
+        let seals = |n: usize| {
+            let crl = crate::cert::Crl::new(1, (1..=n as u64).collect())
+                .encode()
+                .unwrap();
+            let msg = Message::Crl(crl).encode().unwrap();
+            let wire = Packet::Data {
+                receiver_idx: 1,
+                counter: 1,
+                ciphertext: vec![0; msg.len() + AEAD_TAG_LEN],
+            }
+            .encode()
+            .unwrap();
+            obfs()
+                .seal(PacketKind::Control, &wire, PadPolicy::Auto { pad_data: 0 })
+                .is_some_and(|d| d.len() <= MAX_DATAGRAM)
+        };
+        assert!(seals(crate::cert::MAX_CRL_SERIALS));
+        assert!(!seals(crate::cert::MAX_CRL_SERIALS + 1));
     }
 }

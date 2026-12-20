@@ -676,3 +676,36 @@ fn lighthouse_ignores_garbage_and_unknown_sessions() {
     assert!(x.recv(SHORT).is_none(), "replayed packet must be ignored");
     let _ = &s.tmp;
 }
+
+/// A revocation list too long for one datagram is not sent, and the
+/// lighthouse says so in its counters instead of dropping it silently.
+#[test]
+fn a_crl_too_long_for_one_datagram_is_counted_not_lost_silently() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
+    let n = meshd::cert::MAX_CRL_SERIALS as u64 + 30;
+    let mut crl = Crl::new(1, (1..=n).collect());
+    crl.sign(&ca::load_ca_key(&ca_dir).unwrap()).unwrap();
+    std::fs::write(ca_dir.join("crl"), crl.encode().unwrap()).unwrap();
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    let (cert, key) = issue(&ca_dir, "x", &[], false);
+    let mut x = Raw::connect(
+        lh.local_addr(),
+        &secret,
+        &cert,
+        &key,
+        &ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
+    x.send(&Message::Register { endpoints: vec![] });
+    let msgs = x.recv_all(Duration::from_millis(400));
+    assert!(msgs.iter().any(|m| matches!(m, Message::Pong(0))));
+    assert!(
+        !msgs.iter().any(|m| matches!(m, Message::Crl(_))),
+        "an over-long CRL cannot be delivered"
+    );
+    assert!(lh.stats().oversize >= 1, "{:?}", lh.stats());
+}

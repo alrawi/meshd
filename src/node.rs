@@ -415,6 +415,8 @@ pub struct Counters {
     /// ones refused because the replay cache was full.
     pub drop_obfs_replayed: u64,
     pub drop_obfs_replay_full: u64,
+    /// Packets this node could not send because they do not fit one datagram.
+    pub drop_oversize: u64,
     /// Gauges: half-open handshakes held, and source addresses tracked by
     /// the HS1 rate limiters, at the time of the snapshot.
     pub half_open: u64,
@@ -2423,6 +2425,7 @@ impl Engine {
                 c.drop_obfs_stale = self.drops.stale();
                 c.drop_obfs_replayed = self.drops.replayed();
                 c.drop_obfs_replay_full = self.drops.replay_full();
+                c.drop_oversize = self.drops.oversize_count();
                 c.half_open = (self.half_direct.len() + self.half_relayed.len()) as u64;
                 c.limiter_entries = (self.hs1_ip.len() + self.hs1_relayed.len()) as u64;
                 c
@@ -2501,6 +2504,9 @@ impl Shared {
                 pad_data: self.pad_data,
             };
             let Some(datagram) = self.obfs.seal(kind, &pkt, pad) else {
+                if let Some(line) = self.drops.oversize(pkt.len()) {
+                    eprintln!("{line}");
+                }
                 continue;
             };
             if let Err(e) = self.sock.send_to(&datagram, to) {
