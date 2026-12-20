@@ -1337,6 +1337,7 @@ mod tests {
         }
         assert!(d.skew_log.lock().unwrap().len() <= SKEW_LOG_MAX);
         // only a stale datagram (valid tag) yields a line; an invalid one never does
+        let d = Drops::default();
         assert!(d.reject(Reject::Invalid, a, "x").is_none());
         assert!(d.reject(Reject::Replayed, a, "x").is_none());
         assert!(d
