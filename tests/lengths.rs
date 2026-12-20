@@ -152,21 +152,21 @@ fn handshake_and_enrollment_datagrams_share_one_length_range() {
     y.recv_all(Duration::from_millis(300));
     let before_x = x.capture.borrow().len();
     let before_y = y.capture.borrow().len();
+    let mut got = 0;
     for _ in 0..320 {
         x.send(&Message::Relay {
             ip: ycert.ip,
             inner: vec![0x01, 1, 2, 3, 4], // looks like a handshake packet
         });
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let mut got = 0;
-    while got < 320 {
-        match y.recv(Duration::from_secs(2)) {
-            Some(Message::Relay { .. }) => got += 1,
-            Some(_) => {}
-            None => panic!("only {got} relayed handshakes arrived"),
+        // read as we go: the socket buffer would not hold them all
+        while let Some(m) = y.recv(Duration::from_millis(20)) {
+            if matches!(m, Message::Relay { .. }) {
+                got += 1;
+                break;
+            }
         }
     }
+    assert_eq!(got, 320, "relayed handshakes that arrived");
     let leg_in: Vec<usize> = x.capture.borrow()[before_x..]
         .iter()
         .map(Vec::len)
@@ -298,7 +298,7 @@ fn keepalive_lengths_do_not_form_a_small_alphabet() {
         }
         // the peer pings too, as a real node does
         n += 1;
-        if n % 3 == 0 {
+        if n.is_multiple_of(3) {
             xe.send(&Message::Ping(n));
         }
     }
