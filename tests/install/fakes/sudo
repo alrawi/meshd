@@ -1,6 +1,10 @@
 #!/bin/sh
 # fake sudo: log, then run the command as the current user
 echo "sudo $*" >> "${FAKE_LOG:-/dev/null}"
+# A cloud image's default user: a password rule (group sudo) plus a NOPASSWD
+# rule, and no password. `sudo CMD` works, `sudo -v` asks for a password.
+if [ -n "${FAKE_SUDO_CLOUD:-}" ] && [ "${1:-}" = -v ]; then echo "sudo: a password is required" >&2; exit 1; fi
+if [ -n "${FAKE_SUDO_DENY:-}" ]; then echo "sudo: a password is required" >&2; exit 1; fi
 while [ $# -gt 0 ]; do
   case "$1" in -v) exit 0 ;; -n|-E|-H) shift ;; --) shift; break ;; -*) shift ;; *) break ;; esac
 done

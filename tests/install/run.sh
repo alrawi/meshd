@@ -471,7 +471,7 @@ FAKE_UID=1000; FAKE_RUN=1; MESHD_PROBE_TRIES=40; export FAKE_UID FAKE_RUN MESHD_
 run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
 a_rc 0 "exit 0"
 a_out "I will run those steps with sudo" "explains before using sudo"
-a_log "sudo -v" "asks for sudo up front"
+a_log "sudo -n true" "asks for sudo up front"
 a_log "sudo $T/bin/meshd lighthouse init" "init runs through sudo"
 a_log "sudo systemctl enable --now meshd-lighthouse" "service control through sudo"
 stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
@@ -592,7 +592,7 @@ EOS
 RC=0
 # shellcheck disable=SC2016
 env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY=/dev/tty python3 -I "$HERE/pty_run.py" "$T/out" "$T/script" -- \
-  sh -c 'cat "$1" | sh -s -- --binary "$2" --packaging "$3" --dir "$4"' sh "$ROOT/install.sh" "$SHIM" "$PKG" "$T/bin" || RC=$?
+  sh -c 'cat "$1" | sh -s -- --binary "$2" --packaging "$3" --dir "$4"' sh "$SCRIPT" "$SHIM" "$PKG" "$T/bin" || RC=$?
 a_rc 0 "exit 0"
 a_file "$T/lh/ca.pub" "answers typed at the terminal reached the piped script"
 a_file "$T/units/meshd-lighthouse.service" "service installed"
@@ -607,6 +607,22 @@ EOS
 run_pty "$T/script"
 if [ "$RC" = 130 ]; then pass "exit 130 and echo restored (pty_run returns 126 otherwise)"; else fail "exit $RC" "$(tail -n 8 "$T/out")"; fi
 a_nofile "$T/node" "nothing created"
+fi
+
+# ---------------------------------------------------------------- review findings
+if want B1; then
+new_test "B1: a sudo user with NOPASSWD and no password (cloud image) is not locked out"
+FAKE_UID=1000; FAKE_SUDO_CLOUD=1; export FAKE_UID FAKE_SUDO_CLOUD
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "exit 0"
+a_file "$T/lh/ca.pub" "the lighthouse was created"
+a_nolog "sudo -v" "sudo -v is not used"
+rm -rf "$T/lh"
+FAKE_SUDO_DENY=1; export FAKE_SUDO_DENY
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "a user without sudo rights: fails"
+a_out "sudo did not work" "and says why"
+a_nofile "$T/lh" "nothing created"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

@@ -335,7 +335,10 @@ ensure_root() {
   have sudo || die "this needs administrator rights and sudo is not installed; run it as root instead"
   say "Setting up meshd changes system files and services, so it needs administrator"
   say "rights. I will run those steps with sudo (it may ask for your password)."
-  sudo -v || die "sudo did not work; run again as root, or with a user that may use sudo"
+  # Not `sudo -v`: it wants a password unless EVERY rule that matches the user is
+  # NOPASSWD, and the default user of a cloud server has no password. Run a
+  # command instead: without a prompt when sudo allows it, else with one.
+  sudo -n true 2>/dev/null || sudo true || die "sudo did not work" "run it again as root, or as a user that may use sudo"
   ROOT_OK=1
 }
 # priv CMD ARGS...: run as root. Call ensure_root first (never in a $(...)).

@@ -11,6 +11,8 @@ REAL_MESHD="$MESHD_REAL"; export REAL_MESHD
 SHIM="$FAKE_BIN/meshd-shim"
 PKG="${PKG:-$ROOT/packaging}"
 BASEPATH="$PATH"
+# the script under test (another copy can be named, to see a test fail on it)
+SCRIPT="${MESHD_TEST_SCRIPT:-$ROOT/install.sh}"
 WORK=$(mktemp -d)
 BGPIDS=""
 trap 'for p in $BGPIDS; do kill "$p" 2>/dev/null; done; rm -rf "$WORK"' EXIT
@@ -42,7 +44,7 @@ new_test() { # name
   export MESHD_STATE_DIR MESHD_NODE_DIR MESHD_UNIT_DIR
   MESHD_TEST_SYSTEMD=1; MESHD_POLL_SLEEP=0; MESHD_PROBE_TRIES=6; export MESHD_PROBE_TRIES; MESHD_TTY=/nonexistent/tty
   export MESHD_TEST_SYSTEMD MESHD_POLL_SLEEP MESHD_TTY
-  unset FAKE_RUN FAKE_JOIN FAKE_UID FAKE_UNAME_S FAKE_UNAME_M FAKE_DNS_FAIL FAKE_NTP FAKE_SKEW FAKE_SRC FAKE_HOSTNAME FAKE_PUBLIC_IP NO_COLOR
+  unset FAKE_RUN FAKE_JOIN FAKE_SUDO_CLOUD FAKE_SUDO_DENY FAKE_UID FAKE_UNAME_S FAKE_UNAME_M FAKE_DNS_FAIL FAKE_NTP FAKE_SKEW FAKE_SRC FAKE_HOSTNAME FAKE_PUBLIC_IP NO_COLOR
   LANG=C.UTF-8; export LANG
   next_port
   BGPIDS_T=""
@@ -51,26 +53,26 @@ new_test() { # name
 # run the installer: --binary/--packaging/--dir point at test doubles
 run_installer() {
   RC=0
-  env PATH="$FAKE_BIN:$BASEPATH" sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+  env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
     >"$T/out" 2>&1 </dev/null || RC=$?
 }
 # with stdin from a file (for --join-string -)
 run_installer_in() { # stdinfile args...
   RC=0; ri_in="$1"; shift
-  env PATH="$FAKE_BIN:$BASEPATH" sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+  env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
     >"$T/out" 2>&1 <"$ri_in" || RC=$?
 }
 # TTY from an answers file: one answer per line
 run_answers() { # answersfile args...
   RC=0; ra_in="$1"; shift
-  env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$ra_in" sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+  env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$ra_in" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
     >"$T/out" 2>&1 </dev/null || RC=$?
 }
 # on a pseudo-terminal: SCRIPTFILE then args
 run_pty() {
   RC=0; rp_s="$1"; shift
   env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY=/dev/tty python3 -I "$HERE/pty_run.py" "$T/out" "$rp_s" -- \
-    sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" || RC=$?
+    sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" || RC=$?
 }
 
 # a real lighthouse in the background: init (unless done) and run on loopback
@@ -104,7 +106,7 @@ tree_sum() { find "$@" -type f 2>/dev/null | sort | while read -r f; do printf '
 # run the installer in its own process group for SECS seconds, then stop it
 run_installer_for() { # secs args...
   rf_s="$1"; shift
-  env PATH="$FAKE_BIN:$BASEPATH" python3 -I -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+  env PATH="$FAKE_BIN:$BASEPATH" python3 -I -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
     >"$T/out" 2>&1 </dev/null &
   rf_pid=$!
   sleep "$rf_s"
