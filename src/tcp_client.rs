@@ -31,6 +31,8 @@ use crate::tcp::{SendQueue, DEFAULT_QUEUE_BYTES};
 use crate::transport::Backoff;
 
 const NONCE_LEN: usize = 24;
+/// How often the threads look at the stop and reconnect flags.
+const POLL: Duration = Duration::from_millis(50);
 
 /// Tunables; the defaults are what a node uses, tests shorten them.
 #[derive(Clone, Debug)]
@@ -291,7 +293,7 @@ fn manager(inner: &Arc<Inner>) {
             (st.wanted, st.target, st.fwmark, st.bound_if, st.generation)
         };
         let (true, Some(target)) = (wanted, target) else {
-            inner.wait(Duration::from_millis(250));
+            inner.wait(POLL);
             continue;
         };
         let started = Instant::now();
@@ -326,7 +328,7 @@ fn manager(inner: &Arc<Inner>) {
             if now >= until || inner.lock().generation != generation {
                 break;
             }
-            inner.wait((until - now).min(Duration::from_millis(250)));
+            inner.wait((until - now).min(POLL));
         }
     }
 }
@@ -342,7 +344,7 @@ fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
     };
     let mut rstream = stream;
     let _ = wstream.set_write_timeout(Some(inner.timing.write_stall));
-    let _ = rstream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = rstream.set_read_timeout(Some(POLL));
     let dead = Arc::new(AtomicBool::new(false));
     let mut nonce = [0u8; NONCE_LEN];
     rand::thread_rng().fill(&mut nonce[..]);
@@ -476,7 +478,7 @@ fn write_loop(
             }
             out.clear();
         }
-        let Some(batch) = q.take_batch(Duration::from_millis(250)) else {
+        let Some(batch) = q.take_batch(POLL) else {
             return;
         };
         if inner.stop.load(Ordering::Relaxed) || dead.load(Ordering::Relaxed) {

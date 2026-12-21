@@ -654,7 +654,7 @@ fn rekey_does_not_take_the_epoch_of_a_join_string_on_trust() {
     // pin the node above every future rotation: nobody answers under that
     // secret, so nothing is installed
     let forged = string_for(&mesh, &[7u8; 32], u32::MAX);
-    let e = enroll::rekey_online(&dir, &forged, Duration::from_secs(3))
+    let e = enroll::rekey_online(&dir, &forged, Duration::from_secs(3), None)
         .unwrap_err()
         .to_string();
     assert!(e.contains("no answer"), "{e}");
@@ -679,7 +679,7 @@ fn an_online_rekey_installs_the_lighthouses_epoch_not_the_strings() {
     let dir = d.join("n");
     enrolled_dir(&mesh, &dir, "n", &SecretSet::initial(mesh.secret));
     let edited = string_for(&mesh, cur.current(), 45);
-    let (outcome, _) = enroll::rekey_online(&dir, &edited, WAIT).unwrap();
+    let (outcome, _) = enroll::rekey_online(&dir, &edited, WAIT, None).unwrap();
     assert_eq!(
         outcome,
         enroll::RekeyOutcome::Installed {
@@ -697,7 +697,7 @@ fn an_online_rekey_installs_the_lighthouses_epoch_not_the_strings() {
     let high = SecretSet::from_parts(45, *cur.current(), None).unwrap();
     enrolled_dir(&mesh, &dir2, "m", &high);
     let ok = string_for(&mesh, cur.current(), cur.epoch());
-    let (outcome, note) = enroll::rekey_online(&dir2, &ok, WAIT).unwrap();
+    let (outcome, note) = enroll::rekey_online(&dir2, &ok, WAIT, None).unwrap();
     assert_eq!(
         outcome,
         enroll::RekeyOutcome::Installed {
@@ -744,7 +744,7 @@ fn rekey_against_a_lighthouse_of_another_ca_installs_nothing() {
     // the string names the other lighthouse and its secret, but this mesh's
     // CA: that lighthouse cannot prove a certificate from our CA
     let s = ca::make_join_string_at(&other.lh_addr.to_string(), &mesh.ca_pub, &other.secret, 2);
-    let e = enroll::rekey_online(&dir, &s, Duration::from_secs(3)).unwrap_err();
+    let e = enroll::rekey_online(&dir, &s, Duration::from_secs(3), None).unwrap_err();
     assert!(!e.to_string().is_empty());
     assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);
     assert_eq!(other.lh().stats().secrets_sent, 0);

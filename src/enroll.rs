@@ -6,6 +6,8 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::ca::parse_join_string;
@@ -16,6 +18,8 @@ use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::obfs::{Obfs, PacketKind, PadPolicy};
 use crate::secrets::{self, SecretSet};
 use crate::session::generate_static_keypair;
+use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
+use crate::transport::{AutoTiming, Transport, TransportCtl, TransportMode};
 use crate::wire::Packet;
 
 /// How often the request is repeated.
@@ -40,6 +44,13 @@ pub struct JoinOpts {
     pub timeout: Duration,
     /// How long without a valid reply before [`JoinEvent::NoReply`].
     pub hint_after: Duration,
+    /// UDP, TCP, or UDP first and TCP as well when UDP stays silent (the
+    /// default). `None`: take the join string's word for it, which is `auto`.
+    pub transport: Option<TransportMode>,
+    /// `auto`: with no reply over UDP for this long, connect over TCP too.
+    pub tcp_fallback_after: Duration,
+    /// Timers of the TCP connection.
+    pub tcp_timing: ClientTiming,
 }
 
 impl std::fmt::Debug for JoinOpts {
@@ -63,6 +74,9 @@ impl JoinOpts {
             poll_interval: DEFAULT_POLL,
             timeout: DEFAULT_TIMEOUT,
             hint_after: NO_REPLY_HINT_AFTER,
+            transport: None,
+            tcp_fallback_after: Duration::from_secs(10),
+            tcp_timing: ClientTiming::default(),
         }
     }
 }
@@ -107,6 +121,20 @@ pub fn read_join_string_stdin() -> Result<String> {
     let mut text = String::new();
     io::Read::read_to_string(&mut io::stdin().lock(), &mut text)?;
     Ok(text.trim().to_owned())
+}
+
+/// The lighthouse's TCP endpoint for a join string: its `?tcp=` part (a
+/// port, or `host:port`), else port 443 on the host of the lighthouse.
+pub(crate) fn tcp_endpoint_of(info: &crate::ca::JoinInfo) -> String {
+    let host = info
+        .endpoint
+        .rsplit_once(':')
+        .map_or(info.endpoint.as_str(), |(h, _)| h);
+    match &info.tcp {
+        Some(t) if t.bytes().all(|b| b.is_ascii_digit()) => format!("{host}:{t}"),
+        Some(t) => t.clone(),
+        None => format!("{host}:{}", config::DEFAULT_TCP_PORT),
+    }
 }
 
 fn resolve_v4(endpoint: &str) -> Result<SocketAddr> {
@@ -180,6 +208,43 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     let lighthouse = resolve_v4(&info.endpoint)?;
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.connect(lighthouse)?; // the kernel then drops datagrams from anyone else
+    let mode = opts.transport.unwrap_or_default();
+    let mut ctl = TransportCtl::new(
+        mode,
+        AutoTiming {
+            fallback_after: opts.tcp_fallback_after,
+            reprobe_every: Duration::from_secs(300),
+        },
+        Instant::now(),
+    );
+    let obfs = Arc::new(obfs);
+    // the TCP connection, made when the transport asks for it; what it
+    // delivers comes through a channel and is handled with the UDP replies
+    let (tcp_tx, tcp_rx) = channel::<ClientEvent>();
+    let tcp = if mode == TransportMode::Udp {
+        None
+    } else {
+        let target = resolve_v4(&crate::enroll::tcp_endpoint_of(&info));
+        let key_obfs = obfs.clone();
+        let tx = Mutex::new(tcp_tx);
+        let c = TcpClient::start(
+            opts.tcp_timing.clone(),
+            move || Some(key_obfs.newest_stream_key()),
+            move |ev| {
+                let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(ev);
+            },
+        )?;
+        match target {
+            Ok(SocketAddr::V4(a)) => c.set_target(Some(a)),
+            Ok(_) => {}
+            // a name that does not resolve is the same as a lighthouse that
+            // does not answer: UDP carries on, and the error is the hint
+            Err(e) if mode == TransportMode::Tcp => return Err(e),
+            Err(_) => {}
+        }
+        Some(c)
+    };
+    let udp_ok = mode != TransportMode::Tcp;
     let request = Packet::EnrollRequest {
         pubkey: public,
         name: opts.name.clone(),
@@ -198,25 +263,36 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     // polls in a row (a real lighthouse repeats it every poll).
     let mut taken_streak = 0u32;
     let mut buf = vec![0u8; 2048];
+    // sealed afresh every time: new nonce, timestamp and padding
+    let seal_request = || {
+        obfs.seal(
+            PacketKind::Handshake,
+            &request,
+            PadPolicy::Auto { pad_data: 0 },
+        )
+        .ok_or_else(|| Error::state("enrollment request too large to send"))
+    };
     while Instant::now() < deadline {
-        // sealed afresh every time: new nonce, timestamp and padding
-        let datagram = obfs
-            .seal(
-                PacketKind::Handshake,
-                &request,
-                PadPolicy::Auto { pad_data: 0 },
-            )
-            .ok_or_else(|| Error::state("enrollment request too large to send"))?;
-        match sock.send(&datagram) {
-            Ok(_) => {}
-            // an ICMP "port unreachable" from the previous round: the
-            // lighthouse is not up yet, keep trying until the deadline
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                ) => {}
-            Err(e) => return Err(e.into()),
+        ctl.tick(Instant::now(), heard);
+        if let Some(c) = &tcp {
+            c.set_wanted(ctl.tcp_wanted());
+        }
+        let route = ctl.route();
+        if route.udp && udp_ok {
+            match sock.send(&seal_request()?) {
+                Ok(_) => {}
+                // an ICMP "port unreachable" from the previous round: the
+                // lighthouse is not up yet, keep trying until the deadline
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let (Some(c), true) = (&tcp, route.tcp) {
+            c.send(seal_request()?, false);
         }
         let round_end = (Instant::now() + jitter.apply(opts.poll_interval)).min(deadline);
         let (mut taken_this_poll, mut pending_this_poll) = (false, false);
@@ -225,43 +301,65 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
             if now >= round_end {
                 break;
             }
-            sock.set_read_timeout(Some((round_end - now).max(Duration::from_millis(1))))?;
-            let n = match sock.recv(&mut buf) {
-                Ok(n) => n,
+            // with a TCP connection in play, wait in short slices so that
+            // what it delivers is not left for a whole round
+            let slice = if tcp.is_some() {
+                Duration::from_millis(50)
+            } else {
+                round_end - now
+            };
+            sock.set_read_timeout(Some(slice.max(Duration::from_millis(1))))?;
+            let mut incoming: Vec<(Transport, Vec<u8>)> = Vec::new();
+            match sock.recv(&mut buf) {
+                Ok(n) => incoming.push((Transport::Udp, buf[..n].to_vec())),
                 Err(e) => match e.kind() {
                     io::ErrorKind::WouldBlock
                     | io::ErrorKind::TimedOut
-                    | io::ErrorKind::Interrupted => continue,
+                    | io::ErrorKind::Interrupted => {}
                     // The lighthouse is not up (yet); keep trying until the
                     // deadline instead of failing the whole join.
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => {
                         std::thread::sleep(Duration::from_millis(50));
-                        continue;
                     }
                     _ => return Err(e.into()),
                 },
-            };
-            // Anything that is not from a holder of the mesh secret (an
-            // attacker's reply, noise) is dropped here, unread.
-            let Ok(opened) = obfs.open_at(&buf[..n], now_unix()) else {
-                continue;
-            };
-            heard = true;
-            match Packet::decode(&opened.packet) {
-                Ok(Packet::EnrollPending) => {
-                    pending_this_poll = true;
-                    if !announced_pending {
-                        announced_pending = true;
-                        progress(JoinEvent::Pending);
+            }
+            while let Ok(ev) = tcp_rx.try_recv() {
+                match ev {
+                    // the request is the first frame of the stream
+                    ClientEvent::Up => {
+                        if let Some(c) = &tcp {
+                            c.send(seal_request()?, false);
+                        }
                     }
+                    ClientEvent::Down => {}
+                    ClientEvent::Datagram(d) => incoming.push((Transport::Tcp, d)),
                 }
-                Ok(Packet::EnrollTaken) => taken_this_poll = true,
-                Ok(Packet::EnrollIssued { cert }) => {
-                    let cert = check_issued(&cert, &info.ca_pub, &public, &opts.name)?;
-                    save(opts, &info, &cert)?;
-                    return Ok(cert);
+            }
+            for (via, datagram) in incoming {
+                // Anything that is not from a holder of the mesh secret (an
+                // attacker's reply, noise) is dropped here, unread.
+                let Ok(opened) = obfs.open_at(&datagram, now_unix()) else {
+                    continue;
+                };
+                heard = true;
+                ctl.heard(via, Instant::now(), Duration::from_secs(300));
+                match Packet::decode(&opened.packet) {
+                    Ok(Packet::EnrollPending) => {
+                        pending_this_poll = true;
+                        if !announced_pending {
+                            announced_pending = true;
+                            progress(JoinEvent::Pending);
+                        }
+                    }
+                    Ok(Packet::EnrollTaken) => taken_this_poll = true,
+                    Ok(Packet::EnrollIssued { cert }) => {
+                        let cert = check_issued(&cert, &info.ca_pub, &public, &opts.name)?;
+                        save(opts, &info, &cert)?;
+                        return Ok(cert);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         let now = Instant::now();
@@ -362,6 +460,10 @@ fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> 
     let cfg = match fs::read_to_string(&cfg_path) {
         Ok(_) => {
             let mut c = Config::load(&cfg_path)?;
+            if c.lighthouse != endpoint {
+                // a TCP endpoint kept for another lighthouse is no use
+                c.lighthouse_tcp = None;
+            }
             c.lighthouse = endpoint.to_owned();
             c.ca_pubkey = Config::new(endpoint, ca_pub).ca_pubkey;
             c
@@ -369,6 +471,15 @@ fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> 
         Err(e) if e.kind() == io::ErrorKind::NotFound => Config::new(endpoint, ca_pub),
         Err(e) => return Err(e.into()),
     };
+    let mut cfg = cfg;
+    // the string's TCP endpoint, when it names one (without, port 443 on the
+    // lighthouse's host stays the default); `--transport` is kept
+    if info.tcp.is_some() {
+        cfg.lighthouse_tcp = Some(tcp_endpoint_of(info));
+    }
+    if let Some(t) = opts.transport {
+        cfg.transport = t;
+    }
     // secrets first, config last: a half-finished join leaves no config that
     // names a lighthouse the node cannot talk to
     if plan == SecretPlan::Fresh {
@@ -504,9 +615,8 @@ pub fn rekey_online(
     dir: &std::path::Path,
     join_string: &str,
     timeout: Duration,
+    transport: Option<TransportMode>,
 ) -> Result<(RekeyOutcome, Option<String>)> {
-    use std::sync::Arc;
-
     use crate::device::NullDevice;
     use crate::node::{bind_socket, Node, NodeMode, NodeOpts, SocketOpts};
 
@@ -522,17 +632,32 @@ pub fn rekey_online(
     };
     // the string's address is the freshest, and whichever it is, the
     // lighthouse must prove a certificate from our CA
+    // The TCP endpoint of the string is the freshest too; a string without
+    // one, for another lighthouse address, leaves the default (port 443).
+    if info.tcp.is_some() {
+        cfg.lighthouse_tcp = info.tcp.as_ref().map(|_| tcp_endpoint_of(&info));
+    } else if cfg.lighthouse != info.endpoint {
+        cfg.lighthouse_tcp = None;
+    }
     cfg.lighthouse = info.endpoint.clone();
+    if let Some(t) = transport {
+        cfg.transport = t;
+    }
     let held = SecretSet::from_parts(info.epoch, info.secret, None)?;
-    let sock = {
-        // Linux: marked like the daemon's own socket, so that an exit node's
-        // policy rules do not send it into the tunnel (needs privilege; the
-        // node directory is private to root anyway)
-        let marked = SocketOpts {
-            fwmark: cfg!(target_os = "linux").then_some(cfg.fwmark),
-            bound_if: None,
-        };
-        bind_socket(0, marked).or_else(|_| bind_socket(0, SocketOpts::default()))?
+    // Linux: marked like the daemon's own sockets (the UDP one and the TCP
+    // connection), so that an exit node's policy rules do not send them into
+    // the tunnel (needs privilege; the node directory is private to root
+    // anyway)
+    let marked = SocketOpts {
+        fwmark: cfg!(target_os = "linux").then_some(cfg.fwmark),
+        bound_if: None,
+    };
+    let (sock, socket_opts) = match bind_socket(0, marked) {
+        Ok(s) => (s, marked),
+        Err(_) => (
+            bind_socket(0, SocketOpts::default())?,
+            SocketOpts::default(),
+        ),
     };
     let mut opts = NodeOpts::new(
         dir.to_path_buf(),
@@ -543,6 +668,7 @@ pub fn rekey_online(
         Arc::new(NullDevice::default()),
     );
     opts.mode = NodeMode::Rekey;
+    opts.socket = socket_opts;
     opts.bound_socket = Some(sock);
     opts.lighthouse_hint = Some(lighthouse);
     let node = Node::start(opts)?;

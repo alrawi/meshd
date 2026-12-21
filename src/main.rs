@@ -11,6 +11,7 @@ use meshd::config::{self, Config, DEFAULT_NODE_DIR};
 use meshd::enroll::{self, JoinEvent, JoinOpts};
 use meshd::lighthouse::LighthouseOpts;
 use meshd::pad::PadData;
+use meshd::transport::TransportMode;
 use meshd::{errln, out, outln, Error, Result};
 
 /// A status file older than this is probably from a daemon that is gone.
@@ -138,6 +139,10 @@ enum Command {
         /// Give up after this many seconds
         #[arg(long, hide = true, default_value_t = 3_600)]
         timeout_secs: u64,
+        /// How to reach the lighthouse: `auto` (UDP, and TCP too when UDP
+        /// gets no answer; the default), `udp` or `tcp`
+        #[arg(long, value_name = "auto|udp|tcp")]
+        transport: Option<TransportMode>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -168,6 +173,10 @@ enum Command {
             conflicts_with = "offline"
         )]
         timeout: u64,
+        /// How to reach the lighthouse: `auto` (the default: the node's
+        /// config.toml says), `udp` or `tcp`
+        #[arg(long, value_name = "auto|udp|tcp", conflicts_with = "offline")]
+        transport: Option<TransportMode>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -512,12 +521,14 @@ fn run(cli: Cli) -> Result<()> {
             name,
             poll_ms,
             timeout_secs,
+            transport,
             dir,
         } => {
             let join_string = read_join_arg(join_string, join_string_file)?;
             let mut opts = JoinOpts::new(&join_string, &name, dir.dir.clone());
             opts.poll_interval = Duration::from_millis(poll_ms.max(1));
             opts.timeout = Duration::from_secs(timeout_secs);
+            opts.transport = transport;
             let cert = enroll::join(&opts, |ev| match ev {
                 JoinEvent::Code(code) => {
                     outln!("Verification code: {code}");
@@ -543,6 +554,7 @@ fn run(cli: Cli) -> Result<()> {
             join_string_file,
             offline,
             timeout,
+            transport,
             dir,
         } => {
             let join_string = read_join_arg(join_string, join_string_file)?;
@@ -550,7 +562,12 @@ fn run(cli: Cli) -> Result<()> {
                 enroll::rekey_offline(&dir.dir, &join_string)?
             } else {
                 outln!("Asking the lighthouse for the current mesh secret...");
-                enroll::rekey_online(&dir.dir, &join_string, Duration::from_secs(timeout.max(1)))?
+                enroll::rekey_online(
+                    &dir.dir,
+                    &join_string,
+                    Duration::from_secs(timeout.max(1)),
+                    transport,
+                )?
             };
             match outcome {
                 enroll::RekeyOutcome::Installed {

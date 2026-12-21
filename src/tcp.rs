@@ -62,6 +62,12 @@ pub struct TcpLimits {
     pub write_stall: Duration,
     /// Bytes of datagrams queued for one connection.
     pub queue_bytes: usize,
+    /// `SO_SNDBUF` of accepted connections. `None` (the default): the
+    /// kernel's own, which autotunes up to megabytes: on a link that stalls,
+    /// that much old data sits in the kernel before the queue above starts
+    /// dropping. A smaller value drops sooner and also caps the throughput
+    /// of a long, fast path (about `buffer / round-trip time`).
+    pub send_buffer: Option<usize>,
 }
 
 impl Default for TcpLimits {
@@ -77,6 +83,7 @@ impl Default for TcpLimits {
             idle_timeout: Duration::from_secs(90),
             write_stall: Duration::from_secs(15),
             queue_bytes: DEFAULT_QUEUE_BYTES,
+            send_buffer: None,
         }
     }
 }
@@ -653,8 +660,11 @@ fn linger(inner: &Inner, stream: &mut TcpStream, deadline: Instant, closed: Opti
     }
 }
 
-fn tune(stream: &TcpStream) {
+fn tune(stream: &TcpStream, send_buffer: Option<usize>) {
     let _ = stream.set_nodelay(true);
+    if let Some(n) = send_buffer {
+        let _ = socket2::SockRef::from(stream).set_send_buffer_size(n);
+    }
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
@@ -739,7 +749,7 @@ enum FirstFailure {
 
 fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
     let ip = *peer.ip();
-    tune(&stream);
+    tune(&stream, inner.limits.send_buffer);
     let deadline = Instant::now() + rand_between(inner.limits.handshake_deadline);
     let authed = match first_frame(inner, &mut stream, peer, deadline) {
         Ok(a) => a,
