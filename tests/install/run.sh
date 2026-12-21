@@ -665,6 +665,87 @@ a_rc 1 "exit 1"
 a_out "FAILED" "a die() ends in FAILED too"
 fi
 
+if want B3; then
+no_tun() { rm -f "$T/tun"; printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"; }
+no_tun_run() { run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes; }
+new_test "B3: no TUN device in an LXC container: explained, FAILED, no service, nothing joined"
+no_tun; FAKE_VIRT=lxc; export FAKE_VIRT
+no_tun_run
+a_rc 1 "exit 1"
+a_out "LXC container without a TUN device" "explains"
+a_out "lxc.cgroup2.devices.allow = c 10:200 rwm" "first host setting"
+a_out "lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file" "second host setting"
+a_out "FAILED" "end state"
+a_nofile "$T/units/meshd.service" "no unit installed"
+a_nolog "meshd join" "no join request"
+a_log "modprobe tun" "tried to load the module first"
+
+new_test "B3: Docker, OpenVZ, WSL1 and a plain machine each get their own explanation"
+no_tun; FAKE_VIRT=docker; export FAKE_VIRT; no_tun_run
+a_out "--device /dev/net/tun --cap-add NET_ADMIN" "docker"
+a_noout "lxc." "and only that one"
+FAKE_VIRT=openvz; no_tun_run; a_out "OpenVZ" "openvz"
+FAKE_VIRT=wsl; echo '4.4.0-19041-Microsoft' > "$T/proc/sys/kernel/osrelease"; no_tun_run; a_out "Use WSL2" "wsl1"
+rm -f "$T/proc/sys/kernel/osrelease"; FAKE_VIRT=none
+printf 'HOME=/\000container=lxc\000' > "$T/proc/1/environ"; no_tun_run; a_out "LXC container" "found in /proc/1/environ"
+rm -f "$T/proc/1/environ"; no_tun_run; a_out "cannot be loaded" "no container: kernel/provider advice"
+
+new_test "B3: a loadable module is loaded and persisted without a question"
+node_setup; rm -f "$T/tun"; touch "$T/fake/modprobe-works"
+no_tun_run
+a_rc 0 "exit 0"
+a_out "loaded the 'tun' kernel module" "told the user"
+a_grep '^tun$' "$T/modules-load.d/meshd.conf" "persisted"
+run_installer --uninstall
+a_nofile "$T/modules-load.d/meshd.conf" "uninstall removes it"
+stop_bg "$LH_PID"
+
+new_test "B3: a unit that exits after starting is not 'running'; the TUN cause is named"
+node_setup; touch "$T/fake/flap"
+echo "meshd: error: i/o error: cannot open /dev/net/tun (is meshd running as root, and is the tun module loaded?): No such file or directory (os error 2)" > "$T/fake/journal"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_out "does not stay running" "says so"
+a_noout "is running and stays up" "no success line"
+a_out "cannot open /dev/net/tun" "prints the log line"
+a_out "cause: meshd cannot create its network interface (TUN)" "translated"
+a_out "FAILED" "end state"
+a_noout "is on the mesh" "no false success"
+stop_bg "$LH_PID"
+
+new_test "B3: a unit that systemd keeps restarting is caught by its restart counter"
+node_setup; echo 0 > "$T/fake/restarting"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_out "does not stay running" "says so"
+stop_bg "$LH_PID"
+
+new_test "B3: causes are recognised"
+"$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "203.0.113.5:$P" --dir "$T/lh" >/dev/null
+touch "$T/fake/flap"
+for pair in "Address already in use (os error 98)|another program already uses the port" \
+  "x/mesh.toml: TOML parse error at line 1|a configuration file is broken" \
+  "certificate has expired|certificate has expired. On" \
+  "cannot open secrets: Permission denied (os error 13)|it has to run as root" \
+  "no reply from the lighthouse: check|cause: the lighthouse does not answer"; do
+  rm -f "$T/fake"/active.* "$T/fake"/seen.*
+  echo "meshd: error: ${pair%%|*}" > "$T/fake/journal"
+  run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  a_out "${pair#*|}" "cause for: ${pair%%|*}"
+done
+
+new_test "B3: macOS: the same checks read /var/log/meshd.log, new lines only"
+FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
+node_setup
+echo "meshd: error: certificate has expired (an OLD run)" > "$T/meshd.log"
+rm -f "$T/fake/status.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+a_rc 1 "exit 1"
+a_out "FAILED" "end state"
+a_noout "an OLD run" "errors of an earlier run are not blamed"
+stop_bg "$LH_PID"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

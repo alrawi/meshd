@@ -1,4 +1,7 @@
 #!/bin/sh
 echo "journalctl $*" >> "${FAKE_LOG:-/dev/null}"
+[ -f "$FAKE_STATE/journal-unreadable" ] && exit 1
+# journal.inv: what the current run logged; journal: everything
+case "$*" in *INVOCATION_ID=*) [ -f "$FAKE_STATE/journal.inv" ] && { cat "$FAKE_STATE/journal.inv"; exit 0; } ;; esac
 [ -f "$FAKE_STATE/journal" ] && cat "$FAKE_STATE/journal"
 exit 0

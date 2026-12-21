@@ -41,6 +41,14 @@ NODE_DIR="${MESHD_NODE_DIR:-/etc/meshd}"
 UNIT_DIR="${MESHD_UNIT_DIR:-}"
 TTY_DEV="${MESHD_TTY:-/dev/tty}"
 POLL_SLEEP="${MESHD_POLL_SLEEP:-1}"
+# seconds a service must stay up: longer than the units' RestartSec=5
+SETTLE="${MESHD_SETTLE:-8}"
+# (the paths below are overridden by the tests only)
+TUN_DEV="${MESHD_TUN_DEV:-/dev/net/tun}"
+MODULES_DIR="${MESHD_MODULES_DIR:-/etc/modules-load.d}"
+PROC_DIR="${MESHD_PROC:-/proc}"
+DOCKERENV="${MESHD_DOCKERENV:-/.dockerenv}"
+MAC_LOG="${MESHD_LOG_FILE:-/var/log/meshd.log}"
 
 LH_UNIT="meshd-lighthouse"
 NODE_UNIT="meshd"
@@ -643,6 +651,188 @@ svc_active() { # linux unit name
 mac_loaded() { launchctl print "system/$MAC_LABEL" >/dev/null 2>&1; }
 mac_running() { launchctl print "system/$MAC_LABEL" 2>/dev/null | grep -Eq 'state = running|"PID" = [0-9]'; }
 
+# --- does the service stay up, and if not, why ----------------------------------
+# Set just before a service is (re)started, so that old errors are not blamed.
+RUN_START=0
+MAC_LOG_MARK=0
+FRESH=0
+mark_start() {
+  RUN_START=$(date +%s)
+  if [ "$OS" = Darwin ]; then
+    MAC_LOG_MARK=$( (priv cat "$MAC_LOG" 2>/dev/null || true) | wc -c | tr -d ' ')
+  fi
+}
+
+is_up() { if [ "$OS" = Darwin ]; then mac_running; else svc_active "$1"; fi; }
+# changes when the service was restarted behind our back
+up_mark() {
+  if [ "$OS" = Darwin ]; then
+    launchctl print "system/$MAC_LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -n 1
+  else
+    systemctl show -p NRestarts --value "$1" 2>/dev/null || true
+  fi
+}
+# Type=simple units look active for a moment even when they exit at once, so a
+# service counts only if it is still the same process after RestartSec.
+stays_up() { # unit
+  poll 12 is_up "$1" || return 1
+  su_first=$(up_mark "$1")
+  # we have just (re)started it: any automatic restart already counted is a crash
+  if [ "$OS" != Darwin ] && [ "$FRESH" = 1 ]; then
+    case "$su_first" in ''|0) ;; *) return 1 ;; esac
+  fi
+  su_n=$SETTLE
+  while [ "$su_n" -gt 0 ]; do
+    sleep "$POLL_SLEEP"
+    is_up "$1" || return 1
+    [ "$(up_mark "$1")" = "$su_first" ] || return 1
+    su_n=$((su_n - 1))
+  done
+}
+
+# The log of the current run only. Fails when the log cannot be read.
+unit_log() { # unit
+  if [ "$OS" = Darwin ]; then
+    ul_all=$(priv tail -c "+$((MAC_LOG_MARK + 1))" "$MAC_LOG" 2>/dev/null) || return 1
+    # nothing new (it was already running): the last lines
+    [ -n "$ul_all" ] || [ "$FRESH" = 1 ] || ul_all=$(priv tail -n 20 "$MAC_LOG" 2>/dev/null) || return 1
+    printf '%s\n' "$ul_all" | tail -n 40
+    return 0
+  fi
+  ul_id=$(systemctl show -p InvocationID --value "$1" 2>/dev/null) || ul_id=""
+  if [ -n "$ul_id" ]; then
+    priv journalctl "_SYSTEMD_INVOCATION_ID=$ul_id" + "INVOCATION_ID=$ul_id" -n 40 --no-pager -o cat 2>/dev/null
+  else
+    priv journalctl -u "$1" -n 20 --no-pager -o cat 2>/dev/null
+  fi
+}
+error_lines() { grep -Ei 'meshd: error|panic|fatal|failed to|Failed with|Main process exited' || true; }
+
+# Print the last error lines and, when recognised, the cause. Sets CAUSE_NEXT.
+CAUSE_NEXT=""
+explain_failure() { # unit
+  CAUSE_NEXT=""
+  if ! ef_log=$(unit_log "$1"); then
+    say "      could not read the log."
+    return 0
+  fi
+  ef_err=$(printf '%s\n' "$ef_log" | grep -E 'meshd: error|panic|no reply from the lighthouse|certificate' | tail -n 3)
+  # a unit that is restarting may have a new, still empty run: look further back
+  if [ -z "$ef_err" ] && [ "$OS" != Darwin ] && [ "$RUN_START" != 0 ]; then
+    ef_log=$(priv journalctl -u "$1" --since "@$RUN_START" -n 40 --no-pager -o cat 2>/dev/null) || ef_log=""
+    ef_err=$(printf '%s\n' "$ef_log" | grep -E 'meshd: error|panic|no reply from the lighthouse|certificate' | tail -n 3)
+  fi
+  [ -n "$ef_err" ] || ef_err=$(printf '%s\n' "$ef_log" | grep . | tail -n 3)
+  [ -n "$ef_err" ] || { say "      the log is empty."; return 0; }
+  say "      the last lines of its log:"
+  printf '%s\n' "$ef_err" | cut -c1-240 | sed 's/^/        /'
+  case "$ef_err" in
+    */dev/net/tun*|*"cannot create interface"*"not permitted"*|*"utun"*)
+      say "      cause: meshd cannot create its network interface (TUN). In a container the"
+      say "      host must allow it (Docker: --device /dev/net/tun --cap-add NET_ADMIN)."
+      CAUSE_NEXT="give this machine /dev/net/tun and NET_ADMIN, then run:  $SETUP_CMD" ;;
+    *"Address already in use"*|*"address already in use"*)
+      say "      cause: another program already uses the port meshd needs."
+      say "      see which:  sudo ss -ulnp"
+      CAUSE_NEXT="stop the program that uses the port, then run:  $SETUP_CMD" ;;
+    *"TOML parse error"*|*"unknown field"*|*config.toml*|*mesh.toml*)
+      say "      cause: a configuration file is broken or missing. Fix the file named above."
+      CAUSE_NEXT="fix that file, then run:  $SETUP_CMD" ;;
+    *"certificate has expired"*)
+      say "      cause: this machine's certificate has expired. On the lighthouse it must be"
+      say "      approved again (docs/INSTALL.md, 'Renewing an expired certificate')."
+      CAUSE_NEXT="approve this computer again (docs/INSTALL.md, Renewing an expired certificate)" ;;
+    *"certificate has been revoked"*)
+      say "      cause: the lighthouse has revoked this machine's certificate."
+      CAUSE_NEXT="ask whoever runs the lighthouse why it was revoked" ;;
+    *"no reply from the lighthouse"*)
+      say "      cause: the lighthouse does not answer: check that it is running, its firewall,"
+      say "      and (after the mesh secret was rotated) use a new join string in the menu."
+      CAUSE_NEXT="on the lighthouse run 'sudo meshd-setup' and choose 'show status'" ;;
+    *"Permission denied"*|*"Operation not permitted"*|*"running as root"*)
+      say "      cause: meshd is not allowed to do this; it has to run as root (in a container:"
+      say "      with the NET_ADMIN capability)."
+      CAUSE_NEXT="run this as root:  $SETUP_CMD" ;;
+  esac
+}
+
+# --- TUN: without it a node cannot run at all (Linux) ----------------------------
+tun_opens() {
+  [ -e "$TUN_DEV" ] || return 1
+  # shellcheck disable=SC2016
+  priv sh -c 'exec 3<>"$1"' sh "$TUN_DEV" 2>/dev/null
+}
+# what kind of container this is, or nothing
+container_kind() {
+  ck=""
+  if have systemd-detect-virt; then ck=$(systemd-detect-virt -c 2>/dev/null) || ck=""; fi
+  [ "$ck" != none ] || ck=""
+  if [ -z "$ck" ]; then
+    ck=$( (priv cat "$PROC_DIR/1/environ" 2>/dev/null || true) | tr '\000' '\n' | sed -n 's/^container=//p' | head -n 1)
+  fi
+  if [ -z "$ck" ] && [ -e "$DOCKERENV" ]; then ck=docker; fi
+  if [ -z "$ck" ] && [ -e "$PROC_DIR/user_beancounters" ]; then ck=openvz; fi
+  case "$(cat "$PROC_DIR/sys/kernel/osrelease" 2>/dev/null || true)" in
+    *WSL2*|*microsoft-standard*) ck=wsl2 ;;
+    *Microsoft*) ck=wsl1 ;;
+  esac
+  printf '%s' "$ck"
+}
+explain_no_tun() {
+  say ""
+  case "$(container_kind)" in
+    lxc*)
+      say "  This machine is an LXC container without a TUN device. Only the HOST can grant"
+      say "  it. On the host (Proxmox: /etc/pve/lxc/<container id>.conf) add these two lines"
+      say "  and restart the container:"
+      say ""
+      say "    lxc.cgroup2.devices.allow = c 10:200 rwm"
+      say "    lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file" ;;
+    docker|podman|container-other|oci)
+      say "  This machine is a Docker (or Podman) container without a TUN device. The host"
+      say "  must grant it: create the container again with these options:"
+      say ""
+      say "    --device /dev/net/tun --cap-add NET_ADMIN" ;;
+    openvz)
+      say "  This machine is an OpenVZ container without a TUN device. The host must grant"
+      say "  it: switch on 'TUN/TAP' in your hosting control panel, or ask your provider." ;;
+    wsl1)
+      say "  This is Windows Subsystem for Linux version 1, which has no TUN device and is"
+      say "  not supported. Use WSL2 (in Windows:  wsl --set-version <distribution> 2)." ;;
+    wsl2)
+      say "  This is WSL2, but it has no usable TUN device. Update it from Windows with"
+      say "  'wsl --update', then restart WSL with 'wsl --shutdown'." ;;
+    ?*)
+      say "  This machine is a container without a TUN device. The host must grant it"
+      say "  /dev/net/tun and the NET_ADMIN capability; ask whoever runs the host." ;;
+    *)
+      say "  This kernel offers no TUN device and the 'tun' module cannot be loaded. On a"
+      say "  rented server, ask the provider to enable TUN/TAP. If you just updated the"
+      say "  kernel, restart the machine and try again." ;;
+  esac
+  say ""
+  say "  meshd cannot run without it, so I have not installed a service that would only"
+  say "  crash and restart."
+}
+check_tun() {
+  [ "$OS" = Linux ] || return 0
+  tun_opens && return 0
+  priv modprobe tun >/dev/null 2>&1 || true
+  if tun_opens; then
+    ok "loaded the 'tun' kernel module (meshd needs it)"
+    printf 'tun\n' > "$tmp/modules.conf"
+    if put_file "$tmp/modules.conf" "$MODULES_DIR/meshd.conf"; then
+      say "  it will be loaded at every boot ($MODULES_DIR/meshd.conf)"
+      did "wrote $MODULES_DIR/meshd.conf (loads 'tun' at boot)"
+    else
+      warn "could not write $MODULES_DIR/meshd.conf; after a reboot run: sudo modprobe tun"
+    fi
+    return 0
+  fi
+  explain_no_tun
+  die "this machine has no usable TUN device ($TUN_DEV)" "give this machine a TUN device (see above), then run:  $SETUP_CMD"
+}
+
 # --- step: lighthouse ----------------------------------------------------------------------
 lh_exists() { [ -f "$STATE_DIR/ca.pub" ] || [ -f "$STATE_DIR/ca.key" ]; }
 node_exists() { [ -f "$NODE_DIR/node.cert" ] || { [ "$MY_UID" != 0 ] && [ "$ROOT_OK" = 1 ] && priv test -f "$NODE_DIR/node.cert"; }; }
@@ -808,14 +998,23 @@ lh_verify() { # port
   lv_port="$1"; lv_fail=0
   LH_NEXT="sudo journalctl -u $LH_UNIT -e"
   head1 "Checking that it works"
-  if poll 12 svc_active "$LH_UNIT"; then ok "the service is running ($LH_UNIT)"
-  else bad "the service is not running"; check_hint "see why: journalctl -u $LH_UNIT -e"; lv_fail=1; fi
+  say "  watching the service for a few seconds$WAITM"
+  if stays_up "$LH_UNIT"; then ok "the service is running and stays up ($LH_UNIT)"
+  else
+    bad "the service is not running, or does not stay running"
+    explain_failure "$LH_UNIT"
+    LH_NEXT="${CAUSE_NEXT:-$LH_NEXT}"
+    check_hint "see why: sudo journalctl -u $LH_UNIT -e"; lv_fail=1
+  fi
   if poll 8 port_bound "$lv_port"; then ok "UDP port $lv_port is open on this server"
   else bad "nothing is listening on UDP $lv_port"; say "      fix: see what holds the port:  sudo ss -ulnp | grep $lv_port"; lv_fail=1; fi
-  lv_log=$(priv journalctl -u "$LH_UNIT" -n 20 --no-pager -o cat 2>/dev/null || true)
-  lv_err=$(printf '%s\n' "$lv_log" | grep -Ei 'meshd: error|panic|fatal|failed to|Failed with|Main process exited' || true)
-  if [ -z "$lv_err" ]; then ok "no errors in the log"
-  else bad "the log shows errors:"; printf '%s\n' "$lv_err" | sed 's/^/        /'; say "      fix: read the whole log:  journalctl -u $LH_UNIT -e"; lv_fail=1; fi
+  if lv_log=$(unit_log "$LH_UNIT"); then
+    lv_err=$(printf '%s\n' "$lv_log" | error_lines)
+    if [ -z "$lv_err" ]; then ok "no errors in the log"
+    else bad "the log shows errors:"; printf '%s\n' "$lv_err" | sed 's/^/        /'; say "      fix: read the whole log:  sudo journalctl -u $LH_UNIT -e"; lv_fail=1; fi
+  else
+    say "  ? could not read the log, so I did not check it for errors"
+  fi
   if [ "$lv_fail" = 0 ]; then
     lv_js=$(priv "$MESHD" lighthouse join-string --dir "$STATE_DIR" 2>/dev/null | grep -o 'meshd://[^[:space:]]*' | head -n 1) || lv_js=""
     if [ -n "$lv_js" ]; then
@@ -918,6 +1117,7 @@ lh_service_step() { # port
   fi
   ensure_packaging
   make_lh_unit "$tmp/lh.service"
+  mark_start
   lu_dest="$UNIT_DIR/$LH_UNIT.service"
   was_active=0
   if svc_active "$LH_UNIT"; then was_active=1; fi
@@ -929,9 +1129,10 @@ lh_service_step() { # port
   else
     ok "the service file is already up to date"
   fi
+  [ "$was_active" = 1 ] && [ "$CHANGED" = 0 ] || FRESH=1
   priv systemctl daemon-reload || die "systemctl daemon-reload failed"
-  priv systemctl enable --now "$LH_UNIT" || die "could not start the service; look at: journalctl -u $LH_UNIT -e"
-  if [ "$CHANGED" = 1 ] && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || die "could not restart the service"; fi
+  priv systemctl enable --now "$LH_UNIT" || die "could not start the service" "sudo journalctl -u $LH_UNIT -e"
+  if [ "$CHANGED" = 1 ] && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || die "could not restart the service" "sudo journalctl -u $LH_UNIT -e"; fi
   [ "$CHANGED" = 0 ] || did "enabled and started $LH_UNIT"
 }
 
@@ -1170,6 +1371,8 @@ do_node() {
   head1 "2. This computer"
   case "$OS" in Linux|Darwin) ;; esac
   ensure_root
+  # before asking anything: a machine without TUN cannot be a node
+  check_tun
   if node_exists; then
     nd_name=$(cert_name)
     ok "this machine already joined the mesh${nd_name:+ as $nd_name}; keeping its keys"
@@ -1240,9 +1443,12 @@ node_service_step() {
   ensure_packaging
   if [ "$OS" = Darwin ]; then
     make_plist "$tmp/meshd.plist"
+    mark_start
+    mac_loaded || FRESH=1
     ns_dest="$UNIT_DIR/$MAC_LABEL.plist"
     put_file "$tmp/meshd.plist" "$ns_dest" || die "could not write $ns_dest"
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the launchd file is already up to date"; fi
+    [ "$CHANGED" = 0 ] || FRESH=1
     if mac_loaded && [ "$CHANGED" = 1 ]; then priv launchctl bootout "system/$MAC_LABEL" >/dev/null 2>&1 || true; fi
     if ! mac_loaded; then
       priv launchctl bootstrap system "$ns_dest" || die "launchctl could not load $ns_dest"
@@ -1254,11 +1460,13 @@ node_service_step() {
     make_node_unit "$tmp/meshd.service"
     ns_dest="$UNIT_DIR/$NODE_UNIT.service"
     ns_was=0; svc_active "$NODE_UNIT" && ns_was=1
+    mark_start
     put_file "$tmp/meshd.service" "$ns_dest" || die "could not write $ns_dest"
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the service file is already up to date"; fi
+    [ "$ns_was" = 1 ] && [ "$CHANGED" = 0 ] || FRESH=1
     priv systemctl daemon-reload || die "systemctl daemon-reload failed"
-    priv systemctl enable --now "$NODE_UNIT" || die "could not start the service; look at: journalctl -u $NODE_UNIT -e"
-    if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then priv systemctl restart "$NODE_UNIT" || die "could not restart the service"; fi
+    priv systemctl enable --now "$NODE_UNIT" || die "could not start the service" "sudo journalctl -u $NODE_UNIT -e"
+    if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then priv systemctl restart "$NODE_UNIT" || die "could not restart the service" "sudo journalctl -u $NODE_UNIT -e"; fi
     [ "$CHANGED" = 0 ] || did "enabled and started $NODE_UNIT"
     undo_hint "stop and remove it: sh install.sh --uninstall"
   fi
@@ -1282,15 +1490,25 @@ node_verify() {
   nv_fail=0
   if [ "$OS" = Darwin ]; then ND_NEXT="sudo tail -n 40 /var/log/meshd.log"
   else ND_NEXT="sudo journalctl -u $NODE_UNIT -e"; fi
-  if [ "$OS" = Darwin ]; then
-    if poll 12 mac_running; then ok "the launchd service is running ($MAC_LABEL)"
-    else bad "the service is not running"; say "      fix: tail /var/log/meshd.log"; nv_fail=1; fi
+  say "  watching the service for a few seconds$WAITM"
+  nv_unit="$NODE_UNIT"
+  [ "$OS" != Darwin ] || nv_unit="$MAC_LABEL"
+  if [ "$OS" = Darwin ]; then nv_what="launchd service"; else nv_what="service"; fi
+  if stays_up "$nv_unit"; then ok "the $nv_what is running and stays up ($nv_unit)"
   else
-    if poll 12 svc_active "$NODE_UNIT"; then ok "the service is running ($NODE_UNIT)"
-    else bad "the service is not running"; say "      fix: journalctl -u $NODE_UNIT -e"; nv_fail=1; fi
+    bad "the service is not running, or does not stay running"
+    explain_failure "$nv_unit"
+    ND_NEXT="${CAUSE_NEXT:-$ND_NEXT}"
+    return 1
   fi
   if poll 20 lh_up; then ok "connected to the lighthouse"
-  else bad "not connected to the lighthouse yet"; say "      fix: run  sudo $MESHD status  and read the line 'lighthouse:'; see docs/INSTALL.md, Troubleshooting"; nv_fail=1; fi
+  else
+    bad "not connected to the lighthouse yet"
+    say "      fix: run  sudo $MESHD status  and read the line 'lighthouse:'; see docs/INSTALL.md, Troubleshooting"
+    explain_failure "$nv_unit"
+    ND_NEXT="${CAUSE_NEXT:-$ND_NEXT}"
+    nv_fail=1
+  fi
   if node_ip; then
     if iface_has_ip "$ND_IP"; then ok "mesh address $ND_IP is on the network interface"
     else bad "mesh address $ND_IP is not on any interface"; nv_fail=1; fi
@@ -1347,6 +1565,7 @@ do_uninstall() {
     done
     [ "$HAVE_SYSTEMD" != 1 ] || { [ "$un_any" = 0 ] || priv systemctl daemon-reload || true; }
   fi
+  if [ -f "$MODULES_DIR/meshd.conf" ]; then priv rm -f "$MODULES_DIR/meshd.conf"; ok "removed $MODULES_DIR/meshd.conf"; un_any=1; fi
   INSTALL_DIR_RESOLVED="$INSTALL_DIR"
   case "$INSTALL_DIR_RESOLVED" in /*) ;; *) INSTALL_DIR_RESOLVED="$(pwd)/$INSTALL_DIR_RESOLVED" ;; esac
   un_bin="$INSTALL_DIR_RESOLVED/meshd"
