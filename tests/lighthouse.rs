@@ -11,7 +11,8 @@ use meshd::ca;
 use meshd::cert::{Cert, Crl, Kind};
 use meshd::hs::LH_HALF_OPEN_PER_SOURCE;
 use meshd::limiter::Limit;
-use meshd::obfs::PacketKind;
+use meshd::obfs::{PacketKind, PadPolicy};
+use meshd::pad::PadData;
 use meshd::session::{generate_static_keypair, Initiator};
 use meshd::wire::{Message, Packet, MAX_ENDPOINTS};
 
@@ -30,11 +31,20 @@ fn setup() -> Setup {
 }
 
 fn setup_with(allow_loopback: bool) -> Setup {
+    setup_full(allow_loopback, None)
+}
+
+/// A lighthouse running with `--pad-data pad`.
+fn setup_padded(pad: PadData) -> Setup {
+    setup_full(true, Some(pad))
+}
+
+fn setup_full(allow_loopback: bool, pad: Option<PadData>) -> Setup {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     let ca_pub = init_ca(&ca_dir);
     let secret = secret_of(&ca_dir);
-    let lh = start_lighthouse_with(&ca_dir, 0, fast_lh_timing(), allow_loopback);
+    let lh = start_lighthouse_padded(&ca_dir, 0, fast_lh_timing(), allow_loopback, pad);
     Setup {
         tmp,
         ca_dir,
@@ -834,4 +844,183 @@ fn a_relay_with_malformed_padding_is_dropped_and_a_good_one_is_relayed_with_its_
     // 38 + 13 + 16 + 7 + 50 + 40 (and only that: the lighthouse is not
     // padding)
     assert_eq!(leg, 38 + 13 + 16 + 7 + 50 + 40);
+}
+
+// ---------------------------------------------------------------------------
+// A padding lighthouse is not an amplifier
+// ---------------------------------------------------------------------------
+
+/// What a hostile mesh member (a certificate and the secret, nothing else)
+/// gets out of a lighthouse that pads. Every reply is held to the larger of
+/// its natural length and the datagram that caused it.
+fn assert_no_bigger_than_the_request(what: &str, trigger: usize, got: &[(usize, usize)]) {
+    assert!(!got.is_empty(), "{what}: no reply");
+    for &(len, natural) in got {
+        assert!(
+            len <= natural.max(trigger),
+            "{what}: a {trigger}-byte request got a {len}-byte reply (natural length {natural})"
+        );
+    }
+}
+
+/// A small PING gets a PONG no larger than the PING, whatever `pad_data` is
+/// (it was 76 bytes in, 1404 out with `mtu`).
+#[test]
+fn a_small_ping_gets_a_pong_no_larger_than_the_ping() {
+    for pad in [PadData::Mtu, PadData::Bucket(256), PadData::Bucket(1472)] {
+        let s = setup_padded(pad);
+        let (mut x, _cx) = s.client("x");
+        x.recv_all(SHORT);
+        let sent = x.send_unpadded(&Message::Ping(7));
+        let got = x.recv_lengths(SHORT);
+        assert_eq!(got.len(), 1, "{pad}: {got:?}");
+        assert_no_bigger_than_the_request(&format!("PING, pad_data {pad}"), sent, &got);
+    }
+}
+
+/// A small REGISTER gets replies (PEER, the default, PONG) and pushes to the
+/// others that are not padded past it: 75 bytes in, 3 x 1404 out before.
+#[test]
+fn a_small_register_gets_replies_not_padded_past_it() {
+    for pad in [PadData::Mtu, PadData::Bucket(256)] {
+        let s = setup_padded(pad);
+        let (mut x, _cx) = s.client("x");
+        let (mut y, _cy) = s.client("y");
+        x.recv_all(SHORT);
+        y.recv_all(SHORT);
+        let sent = x.send_unpadded(&Message::Register {
+            endpoints: eps(&["198.51.100.7:4000"]),
+        });
+        let got = x.recv_lengths(SHORT);
+        assert!(got.len() >= 3, "PEER, PadData and PONG: {got:?}");
+        assert_no_bigger_than_the_request(&format!("REGISTER, pad_data {pad}"), sent, &got);
+        // the push to the other node (x's endpoints changed) is held to the
+        // REGISTER that caused it as well
+        let pushed = y.recv_lengths(SHORT);
+        assert_no_bigger_than_the_request(&format!("PEER push, pad_data {pad}"), sent, &pushed);
+    }
+}
+
+/// Nodes that pad their requests as the mesh default says (which every
+/// well-behaved node does) keep getting replies of the same size: the cap
+/// is only ever the size of what they sent.
+#[test]
+fn a_padded_request_gets_a_reply_as_padded() {
+    let s = setup_padded(PadData::Mtu);
+    let (mut x, _cx) = s.client("x");
+    x.recv_all(SHORT);
+    let size = meshd::pad::relayed_max();
+    let sent = x.send_padded(&Message::Ping(1), PadPolicy::To(size as u16));
+    assert_eq!(sent, size);
+    let got = x.recv_lengths(SHORT);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, size, "{got:?}");
+    let sent = x.send_padded(
+        &Message::Register {
+            endpoints: eps(&["198.51.100.7:4000"]),
+        },
+        PadPolicy::To(size as u16),
+    );
+    assert_eq!(sent, size);
+    let got = x.recv_lengths(SHORT);
+    assert!(got.len() >= 2, "{got:?}");
+    assert!(got.iter().all(|&(l, _)| l == size), "{got:?}");
+
+    let s = setup_padded(PadData::Bucket(256));
+    let (mut x, _cx) = s.client("x");
+    x.recv_all(SHORT);
+    x.send_padded(&Message::Ping(1), PadPolicy::Bucket(256));
+    let got = x.recv_lengths(SHORT);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0 % 256, 0, "{got:?}");
+}
+
+/// A flood of tiny relayed DATA packets cannot be turned into a flood of
+/// full-size ones: the padding the lighthouse adds of its own comes out of a
+/// per-sender budget (256 KiB burst, 64 KiB/s), and once it is used up the
+/// packets are relayed as their sender sent them, none dropped.
+#[test]
+fn a_flood_of_tiny_relays_gets_padding_only_from_the_budget() {
+    let s = setup_padded(PadData::Mtu);
+    let (mut x, _cx) = s.client("x");
+    let (mut y, cy) = s.client("y");
+    x.recv_all(SHORT);
+    y.recv_all(SHORT);
+    let timing = meshd::lighthouse::Timing::default();
+    let (burst, rate) = (
+        timing.relay_pad_budget.burst,
+        timing.relay_pad_budget.per_sec,
+    );
+    const N: usize = 600;
+    let t0 = std::time::Instant::now();
+    let (mut received, mut added, mut full) = (0usize, 0usize, 0usize);
+    for chunk in 0..N / 50 {
+        for i in 0..50 {
+            // the smallest DATA packet there is: a datagram of 75 bytes
+            x.send_unpadded(&Message::Relay {
+                ip: cy.ip,
+                inner: vec![0x04],
+                pad: 0,
+            });
+            let _ = (chunk, i);
+        }
+        for (len, natural) in y.recv_lengths(Duration::from_millis(100)) {
+            received += 1;
+            added += len - natural;
+            full += usize::from(len > 1000);
+        }
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    let st = s.lh.stats();
+    println!(
+        "{N} tiny relays in {elapsed:.1} s: {added} bytes of lighthouse padding, \
+         {full} datagrams over 1000 bytes, {} without it",
+        st.pad_budget_exhausted
+    );
+    assert_eq!(st.relayed_data as usize, N, "none dropped by the lighthouse");
+    assert_eq!(received, N, "all of them were delivered");
+    assert!(
+        added as f64 <= burst + rate * elapsed + 1500.0,
+        "{added} bytes of padding added in {elapsed:.1} s (budget {burst} + {rate}/s)"
+    );
+    assert!(
+        added as f64 >= burst * 0.7,
+        "the budget was used at all: {added}"
+    );
+    assert!(st.pad_budget_exhausted > 0, "{st:?}");
+    assert!(full < N, "not every packet was padded to full size");
+}
+
+/// Relays are charged to the node that sent them: one node using up its
+/// budget leaves another node's untouched.
+#[test]
+fn the_padding_budget_is_per_sending_node() {
+    let s = setup_padded(PadData::Mtu);
+    let (mut x, _cx) = s.client("x");
+    let (mut y, cy) = s.client("y");
+    let (mut z, cz) = s.client("z");
+    for r in [&mut x, &mut y, &mut z] {
+        r.recv_all(SHORT);
+    }
+    for _ in 0..8 {
+        for _ in 0..50 {
+            x.send_unpadded(&Message::Relay {
+                ip: cy.ip,
+                inner: vec![0x04],
+                pad: 0,
+            });
+        }
+        y.recv_lengths(Duration::from_millis(100));
+    }
+    assert!(s.lh.stats().pad_budget_exhausted > 0, "x used its budget up");
+    // z, never heard from, still gets its packet padded in full
+    z.send_unpadded(&Message::Relay {
+        ip: cy.ip,
+        inner: vec![0x04],
+        pad: 0,
+    });
+    let got = y.recv_lengths(SHORT);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, meshd::pad::relayed_max(), "{got:?}");
+    let _ = cz;
 }

@@ -617,6 +617,37 @@ impl Raw {
         self.capture.borrow_mut().push(d);
     }
 
+    /// Send `msg` with no padding at all (what a hostile member does to get
+    /// the biggest answer for the smallest request); the datagram's length.
+    pub fn send_unpadded(&mut self, msg: &Message) -> usize {
+        self.send_padded(msg, PadPolicy::None)
+    }
+
+    /// Send `msg` with exactly `pad` as its padding; the datagram's length.
+    pub fn send_padded(&mut self, msg: &Message, pad: PadPolicy) -> usize {
+        let wire = self.wire_packet(msg);
+        let d = self.obfs.seal(kind_of_message(msg), &wire, pad).unwrap();
+        send_to(&self.sock, &d, self.peer);
+        self.capture.borrow_mut().push(d.clone());
+        d.len()
+    }
+
+    /// Every datagram that arrives until `quiet` passes with nothing new,
+    /// as `(datagram length, length without any padding)`: the second is
+    /// what the packet inside would have taken on the wire unpadded.
+    pub fn recv_lengths(&self, quiet: Duration) -> Vec<(usize, usize)> {
+        let mut v = Vec::new();
+        self.sock.set_read_timeout(Some(quiet)).unwrap();
+        let mut buf = [0u8; 4096];
+        while let Ok((n, _)) = self.sock.recv_from(&mut buf) {
+            self.capture.borrow_mut().push(buf[..n].to_vec());
+            if let Some(o) = self.obfs.open(&buf[..n]) {
+                v.push((n, meshd::obfs::OVERHEAD + o.packet.len()));
+            }
+        }
+        v
+    }
+
     /// The datagram for an already encoded packet.
     pub fn datagram(&self, pkt: &[u8]) -> Vec<u8> {
         seal_as(&self.obfs, kind_of(pkt), pkt).unwrap()
