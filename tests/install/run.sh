@@ -927,6 +927,16 @@ for rule in "PORT/udp                  ALLOW       Anywhere" "PORT              
 done
 fi
 
+if want S7; then
+new_test "S7: errors of an earlier run do not fail a successful repair"
+echo "meshd: error: cannot bind: Address already in use (os error 98)" > "$T/fake/journal"
+echo "meshd: lighthouse listening" > "$T/fake/journal.inv"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "exit 0"
+a_out "no errors in the log" "only this run is read"
+a_log "_SYSTEMD_INVOCATION_ID=0123abcd" "filtered by the current invocation"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
