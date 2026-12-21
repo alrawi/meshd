@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -
 `wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`
 works where there is no `curl`. If you would rather read a script before
 running it, download it first (`curl -fsSLO .../install.sh`, then
-`sh install.sh`); it is about 150 lines. Upgrading is the same line again,
+`sh install.sh`); it is under 200 lines. Upgrading is the same line again,
 lighthouse first, then `sudo systemctl restart` the service.
 
 ### By hand
