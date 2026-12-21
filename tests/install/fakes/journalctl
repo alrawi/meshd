@@ -1,0 +1,4 @@
+#!/bin/sh
+echo "journalctl $*" >> "${FAKE_LOG:-/dev/null}"
+[ -f "$FAKE_STATE/journal" ] && cat "$FAKE_STATE/journal"
+exit 0

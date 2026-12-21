@@ -1,0 +1,37 @@
+#!/bin/sh
+# fake systemctl. With FAKE_RUN=1 it really starts the lighthouse unit's
+# ExecStart in the background so that tests can talk to a real daemon.
+echo "systemctl $*" >> "${FAKE_LOG:-/dev/null}"
+unitfile() { echo "$MESHD_UNIT_DIR/$1.service"; }
+start_unit() {
+  u="$1"; touch "$FAKE_STATE/active.$u"
+  [ -f "$FAKE_STATE/fail-start" ] && rm -f "$FAKE_STATE/active.$u"
+  f=$(unitfile "$u")
+  port=$(sed -n 's/.*--listen 0.0.0.0:\([0-9]*\).*/\1/p' "$f" 2>/dev/null | head -n 1)
+  if [ -n "$port" ] && [ ! -f "$FAKE_STATE/fail-bind" ] && [ -f "$FAKE_STATE/active.$u" ]; then
+    echo "UNCONN 0 0 0.0.0.0:$port 0.0.0.0:*" > "$FAKE_STATE/bound"
+  fi
+  if [ "${FAKE_RUN:-}" = 1 ] && [ -n "$port" ] && [ -f "$FAKE_STATE/active.$u" ]; then
+    [ -f "$FAKE_STATE/pid.$u" ] && { kill "$(cat "$FAKE_STATE/pid.$u")" 2>/dev/null; sleep 0.5; }
+    exe=$(sed -n 's/^ExecStart=//p' "$f" | head -n 1)
+    ( exec $exe >> "$FAKE_STATE/journal" 2>&1 ) </dev/null &
+    echo $! > "$FAKE_STATE/pid.$u"
+    sleep 1
+  fi
+}
+cmd="$1"; shift
+case "$cmd" in
+  is-active) while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+             [ -f "$FAKE_STATE/active.$1" ] ;;
+  enable) u=""; now=0; for a in "$@"; do case "$a" in --now) now=1 ;; -*) ;; *) u="$a" ;; esac; done
+          [ "$now" = 1 ] && [ ! -f "$FAKE_STATE/active.$u" ] && start_unit "$u"; exit 0 ;;
+  restart|start) start_unit "$1" ;;
+  disable) u=""; for a in "$@"; do case "$a" in -*) ;; *) u="$a" ;; esac; done
+           rm -f "$FAKE_STATE/active.$u"; [ -f "$FAKE_STATE/pid.$u" ] && kill "$(cat "$FAKE_STATE/pid.$u")" 2>/dev/null
+           rm -f "$FAKE_STATE/pid.$u" "$FAKE_STATE/bound"; exit 0 ;;
+  kill) u=""; for a in "$@"; do case "$a" in -*|USR1) ;; *) u="$a" ;; esac; done
+        if [ -f "$FAKE_STATE/pid.$u" ]; then kill -USR1 "$(cat "$FAKE_STATE/pid.$u")"; fi
+        [ -f "$FAKE_STATE/stats" ] && cat "$FAKE_STATE/stats" >> "$FAKE_STATE/journal"
+        exit 0 ;;
+  *) exit 0 ;;
+esac

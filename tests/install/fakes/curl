@@ -1,0 +1,8 @@
+#!/bin/sh
+# fake curl: the public-IP lookup and the Date header; anything else is refused
+echo "curl $*" >> "${FAKE_LOG:-/dev/null}"
+case "$*" in
+  *ipify*) echo "${FAKE_PUBLIC_IP:-203.0.113.9}" ;;
+  *google*) d=$(( $(date +%s) + ${FAKE_SKEW:-0} )); printf 'HTTP/2 200\r\ndate: %s\r\n\r\n' "$(date -u -d "@$d" '+%a, %d %b %Y %H:%M:%S GMT')" ;;
+  *) exit 7 ;;
+esac

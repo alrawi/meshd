@@ -1,0 +1,4 @@
+#!/bin/sh
+# fake id: pretend to be an ordinary user when FAKE_UID is set
+if [ -n "${FAKE_UID:-}" ] && [ "${1:-}" = "-u" ]; then echo "$FAKE_UID"; exit 0; fi
+PATH=$(printf '%s' "$PATH" | sed "s|^$FAKE_BIN:||"); exec id "$@"

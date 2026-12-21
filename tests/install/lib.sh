@@ -1,0 +1,101 @@
+# Test helpers, sourced by run.sh. POSIX sh.
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+FAKE_BIN="$HERE/fakes"
+export FAKE_BIN
+PASS=0; FAIL=0; TESTNO=0
+
+: "${MESHD_REAL:?set MESHD_REAL to a real meshd binary (the v0.3.0 release)}"
+REAL_MESHD="$MESHD_REAL"; export REAL_MESHD
+SHIM="$FAKE_BIN/meshd-shim"
+PKG="${PKG:-$ROOT/packaging}"
+BASEPATH="$PATH"
+WORK=$(mktemp -d)
+BGPIDS=""
+trap 'for p in $BGPIDS; do kill "$p" 2>/dev/null; done; rm -rf "$WORK"' EXIT
+
+pass() { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
+fail() { FAIL=$((FAIL + 1)); printf '  FAIL %s\n' "$1"; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/       | /' | head -n 40; }
+
+# assertions look at $OUT (installer output), $RC, $T (test dir)
+a_rc() { if [ "$RC" = "$1" ]; then pass "$2"; else fail "$2 (exit $RC, wanted $1)" "$(tail -n 25 "$T/out")"; fi; }
+a_out() { if grep -Fq -- "$1" "$T/out"; then pass "$2"; else fail "$2 (output lacks: $1)" "$(tail -n 25 "$T/out")"; fi; }
+a_noout() { if grep -Fq -- "$1" "$T/out"; then fail "$2 (output has: $1)" "$(grep -F -- "$1" "$T/out")"; else pass "$2"; fi; }
+a_log() { if grep -Fq -- "$1" "$FAKE_LOG"; then pass "$2"; else fail "$2 (tool log lacks: $1)" "$(cat "$FAKE_LOG")"; fi; }
+a_nolog() { if grep -Fq -- "$1" "$FAKE_LOG"; then fail "$2 (tool log has: $1)" "$(grep -F -- "$1" "$FAKE_LOG")"; else pass "$2"; fi; }
+a_file() { if [ -e "$1" ]; then pass "$2"; else fail "$2 (missing $1)"; fi; }
+a_nofile() { if [ -e "$1" ]; then fail "$2 (exists: $1)"; else pass "$2"; fi; }
+a_grep() { if grep -Eq -- "$1" "$2"; then pass "$3"; else fail "$3 (no match for /$1/ in $2)" "$(tail -n 15 "$2")"; fi; }
+a_nogrep() { if grep -Eq -- "$1" "$2"; then fail "$3 (found /$1/ in $2)"; else pass "$3"; fi; }
+
+PORTN=0
+next_port() { PORTN=$((PORTN + 1)); P=$((21000 + ($$ % 4000) * 5 + PORTN)); }
+
+new_test() { # name
+  TESTNO=$((TESTNO + 1))
+  printf '\n[%s] %s\n' "$TESTNO" "$1"
+  T="$WORK/t$TESTNO"; mkdir -p "$T/bin" "$T/units" "$T/fake"
+  FAKE_STATE="$T/fake"; FAKE_LOG="$T/fake/calls.log"; : > "$FAKE_LOG"
+  export FAKE_STATE FAKE_LOG
+  MESHD_STATE_DIR="$T/lh"; MESHD_NODE_DIR="$T/node"; MESHD_UNIT_DIR="$T/units"
+  export MESHD_STATE_DIR MESHD_NODE_DIR MESHD_UNIT_DIR
+  MESHD_TEST_SYSTEMD=1; MESHD_POLL_SLEEP=0; MESHD_TTY=/nonexistent/tty
+  export MESHD_TEST_SYSTEMD MESHD_POLL_SLEEP MESHD_TTY
+  unset FAKE_RUN FAKE_JOIN FAKE_UID FAKE_UNAME_S FAKE_UNAME_M FAKE_DNS_FAIL FAKE_NTP FAKE_SKEW FAKE_SRC FAKE_HOSTNAME FAKE_PUBLIC_IP NO_COLOR
+  LANG=C.UTF-8; export LANG
+  next_port
+  BGPIDS_T=""
+}
+
+# run the installer: --binary/--packaging/--dir point at test doubles
+run_installer() {
+  RC=0
+  env PATH="$FAKE_BIN:$BASEPATH" sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+    >"$T/out" 2>&1 </dev/null || RC=$?
+}
+# with stdin from a file (for --join-string -)
+run_installer_in() { # stdinfile args...
+  RC=0; ri_in="$1"; shift
+  env PATH="$FAKE_BIN:$BASEPATH" sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+    >"$T/out" 2>&1 <"$ri_in" || RC=$?
+}
+# TTY from an answers file: one answer per line
+run_answers() { # answersfile args...
+  RC=0; ra_in="$1"; shift
+  env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$ra_in" sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+    >"$T/out" 2>&1 </dev/null || RC=$?
+}
+# on a pseudo-terminal: SCRIPTFILE then args
+run_pty() {
+  RC=0; rp_s="$1"; shift
+  env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY=/dev/tty python3 -I "$HERE/pty_run.py" "$T/out" "$rp_s" -- \
+    sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" || RC=$?
+}
+
+# a real lighthouse in the background: init (unless done) and run on loopback
+start_lighthouse() { # dir port
+  "$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$2" --dir "$1" >/dev/null
+  "$REAL_MESHD" lighthouse run --dir "$1" --listen "127.0.0.1:$2" >"$T/lh.log" 2>&1 &
+  BGPIDS="$BGPIDS $!"; LH_PID=$!
+  sleep 1
+}
+stop_bg() { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
+join_string() { "$REAL_MESHD" lighthouse join-string --dir "$1" | grep -o 'meshd://[^ ]*'; }
+
+# approves every request that appears, with the code the node shows
+start_approver() { # lhdir
+  (
+    while :; do
+      "$REAL_MESHD" pending --dir "$1" 2>/dev/null | sed -n 's/^\([a-z0-9-]*\) *code \([0-9A-F-]*\).*/\1 \2/p' | while read -r n c; do
+        case "$n" in meshd-selftest) continue ;; esac
+        "$REAL_MESHD" approve "$n" --code "$c" --dir "$1" >/dev/null 2>&1
+      done
+      sleep 1
+    done
+  ) &
+  BGPIDS="$BGPIDS $!"; APPROVER=$!
+}
+
+# sample every process's argv while a command runs; fails if $2 appears
+snapshot_ps() { while :; do ps -eo args >> "$1"; sleep 0.2; done; }
+tree_sum() { find "$@" -type f 2>/dev/null | sort | while read -r f; do printf '%s %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$f"; done; }

@@ -1,0 +1,4 @@
+#!/bin/sh
+echo "ss $*" >> "${FAKE_LOG:-/dev/null}"
+[ -f "$FAKE_STATE/bound" ] && cat "$FAKE_STATE/bound"
+exit 0

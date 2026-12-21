@@ -1,0 +1,28 @@
+#!/bin/sh
+# Test double for the installed binary: everything goes to the real meshd
+# ($REAL_MESHD) except `status` (canned) and, with FAKE_JOIN set, `join`.
+echo "meshd $(printf '%s' "$*" | cut -c1-200)" >> "${FAKE_LOG:-/dev/null}"
+case "${1:-}" in
+  status)
+    if [ -f "$FAKE_STATE/status.txt" ]; then cat "$FAKE_STATE/status.txt"; exit 0; fi
+    echo "meshd: error: no status (is meshd running?)" >&2; exit 1 ;;
+  join)
+    case "${FAKE_JOIN:-}" in
+      noreply)
+        cat >/dev/null
+        echo "Verification code: AAAA-BBBB-CCCC-DDDD"
+        echo "Waiting for approval. On the lighthouse, check that \`meshd pending\` shows this code"
+        echo "meshd: no reply from the lighthouse: check the address/port and firewall, ..."
+        sleep 40; exit 1 ;;
+      slow)
+        cat >/dev/null
+        echo "Verification code: AAAA-BBBB-CCCC-DDDD"
+        echo "meshd: no reply from the lighthouse: check the address/port and firewall, ..."
+        sleep 7
+        shift; dir=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && dir="$2"; shift; done
+        mkdir -p "$dir"; echo cert > "$dir/node.cert"
+        echo "Approved: slow is 10.77.0.2 on the mesh (certificate expires 2099-01-01)."
+        exit 0 ;;
+    esac ;;
+esac
+exec "$REAL_MESHD" "$@"

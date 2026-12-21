@@ -1,0 +1,8 @@
+#!/bin/sh
+echo "launchctl $*" >> "${FAKE_LOG:-/dev/null}"
+case "$1" in
+  print) [ -f "$FAKE_STATE/loaded" ] || exit 113; echo "system/com.meshd = {"; echo "	state = running"; echo "}" ;;
+  bootstrap) [ -f "$FAKE_STATE/loaded" ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }; touch "$FAKE_STATE/loaded" ;;
+  bootout) rm -f "$FAKE_STATE/loaded" ;;
+esac
+exit 0
