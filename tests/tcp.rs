@@ -898,6 +898,16 @@ fn throwaway_first_flight(mesh: &Mesh) -> Vec<u8> {
     out
 }
 
+/// A loopback source address other than 127.0.0.1 (Linux has all of
+/// 127.0.0.0/8; macOS only 127.0.0.1).
+fn other_loopback() -> [u8; 4] {
+    if cfg!(target_os = "linux") {
+        [127, 0, 0, 2]
+    } else {
+        [127, 0, 0, 1]
+    }
+}
+
 /// Connect from the loopback address `from` and send `flight`.
 fn connect_from(from: [u8; 4], to: std::net::SocketAddr, flight: &[u8]) -> TcpStream {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -942,7 +952,8 @@ fn read_to_end(mut s: TcpStream, patience: Duration) -> (usize, Option<Duration>
 fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
     let limits = meshd::tcp::TcpLimits {
         max_unauth: 100,
-        unauth_per_ip: 8,
+        // macOS has only 127.0.0.1: all 32 connections come from it there
+        unauth_per_ip: if cfg!(target_os = "linux") { 8 } else { 100 },
         max_auth: 6,
         auth_per_ip: 3,
         handshake_deadline: (Duration::from_secs(20), Duration::from_secs(30)),
@@ -952,8 +963,14 @@ fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
     // 4 source addresses with 8 connections each: more than every
     // authenticated cap (6 in all, 3 per address) allows
     let mut held = Vec::new();
-    for host in 2..=5u8 {
-        for _ in 0..8 {
+    let hosts = if cfg!(target_os = "linux") {
+        2..=5u8
+    } else {
+        1..=1u8
+    };
+    let per_host = if cfg!(target_os = "linux") { 8 } else { 32 };
+    for host in hosts {
+        for _ in 0..per_host {
             held.push(connect_from(
                 [127, 0, 0, host],
                 mesh.tcp_addr(),
@@ -987,7 +1004,7 @@ fn a_valid_hs1_without_a_certificate_is_closed_at_the_deadline() {
         .map(|_| {
             let (addr, flight) = (mesh.tcp_addr(), throwaway_first_flight(&mesh));
             thread::spawn(move || {
-                let s = connect_from([127, 0, 0, 2], addr, &flight);
+                let s = connect_from(other_loopback(), addr, &flight);
                 read_to_end(s, Duration::from_secs(8))
             })
         })

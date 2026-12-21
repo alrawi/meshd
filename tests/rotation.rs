@@ -611,7 +611,11 @@ fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
         1,
         "an expired certificate was sent the secret"
     );
-    assert_eq!(mesh.lh().stats().secrets_sent, 1, "only b was sent it");
+    // b is sent it once, or twice when its REGISTER (still on epoch 1)
+    // crosses the scheduled push on a slow machine; the expired node never
+    // (its epoch, checked above, is the evidence that matters)
+    let sent = mesh.lh().stats().secrets_sent;
+    assert!((1..=2).contains(&sent), "only b was sent it: {sent}");
 }
 
 // ---------------------------------------------------------------------------
