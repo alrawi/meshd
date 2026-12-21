@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! <dir>/node.key     base64 X25519 private key, mode 0600
-//! <dir>/mesh.secret  base64 mesh secret of the obfuscation layer, mode 0600
+//! <dir>/mesh.secrets TOML: mesh secret epoch, current and previous secret (see
+//!                    `secrets`), mode 0600. A bare `mesh.secret` (meshd 0.2) is epoch 1.
 //! <dir>/node.cert    certificate issued by the CA
 //! <dir>/config.toml  settings below
 //! <dir>/crl          newest revocation list seen (written by the daemon)
@@ -23,6 +24,7 @@ use crate::cert::{validate_name, Cert};
 use crate::error::{Error, Result};
 use crate::fsutil::{atomic_write, MODE_PRIVATE, MODE_PUBLIC};
 use crate::pad::PadData;
+use crate::secrets::{self, SecretSet};
 
 pub const DEFAULT_NODE_DIR: &str = "/etc/meshd";
 pub const DEFAULT_RUNTIME_DIR: &str = "/var/run/meshd";
@@ -249,10 +251,6 @@ pub fn key_path(dir: &Path) -> PathBuf {
     dir.join("node.key")
 }
 
-pub fn secret_path(dir: &Path) -> PathBuf {
-    dir.join("mesh.secret")
-}
-
 pub fn cert_path(dir: &Path) -> PathBuf {
     dir.join("node.cert")
 }
@@ -306,16 +304,17 @@ pub fn create_node_key(dir: &Path, private: &[u8; 32]) -> io::Result<()> {
     crate::fsutil::write_new(&key_path(dir), &key_text(private), MODE_PRIVATE)
 }
 
-/// Load `mesh.secret`, refusing a file that group or others can access.
-pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
-    read_private_key32(&secret_path(dir))
+/// Load the mesh secrets (`mesh.secrets`, or a bare legacy `mesh.secret` as
+/// epoch 1), refusing a file that group or others can access. A previous
+/// secret whose grace has passed is not returned.
+pub fn load_secrets(dir: &Path) -> Result<SecretSet> {
+    Ok(secrets::load(dir)?.expired(crate::cert::now_unix()))
 }
 
-/// Write `mesh.secret` (mode 0600 from the first byte, atomically), replacing
-/// an older one.
-pub fn write_mesh_secret(dir: &Path, secret: &[u8; 32]) -> Result<()> {
-    let path = secret_path(dir);
-    atomic_write(&path, &key_text(secret), MODE_PRIVATE).map_err(|e| io_ctx(&path, e))
+/// Write the mesh secrets (mode 0600 from the first byte, atomically),
+/// replacing an older file and removing a legacy `mesh.secret`.
+pub fn write_secrets(dir: &Path, set: &SecretSet) -> Result<()> {
+    secrets::save(dir, set)
 }
 
 pub fn load_node_cert(dir: &Path) -> Result<Cert> {
@@ -334,7 +333,7 @@ pub struct NodeFiles {
     pub config: Config,
     pub cert: Cert,
     pub key: [u8; 32],
-    pub secret: [u8; 32],
+    pub secrets: SecretSet,
 }
 
 pub fn load_node(dir: &Path) -> Result<NodeFiles> {
@@ -342,7 +341,7 @@ pub fn load_node(dir: &Path) -> Result<NodeFiles> {
         config: Config::load(&config_path(dir))?,
         cert: load_node_cert(dir)?,
         key: load_node_key(dir)?,
-        secret: load_mesh_secret(dir)?,
+        secrets: load_secrets(dir)?,
     })
 }
 

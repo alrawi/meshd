@@ -11,8 +11,8 @@
 //! datagram = nonce [24, random] | masked | tag [8]
 //! masked   = XChaCha20(k_mask, nonce) XOR ( ts u32 BE | len u16 BE | packet | padding )
 //! tag      = BLAKE2s-MAC(k_tag, nonce | masked)[..8]
-//! k_mask   = BLAKE2s-MAC(secret, "meshd-obfs-v3 k_mask")
-//! k_tag    = BLAKE2s-MAC(secret, "meshd-obfs-v3 k_tag")
+//! k_mask   = BLAKE2s-MAC(secret, "meshd-obfs-v4 k_mask")
+//! k_tag    = BLAKE2s-MAC(secret, "meshd-obfs-v4 k_tag")
 //! ```
 //!
 //! [`Obfs::open`] verifies the tag, in constant time, before it looks at
@@ -23,7 +23,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use blake2::digest::Mac;
@@ -33,7 +33,9 @@ use chacha20::Key;
 use chacha20::{XChaCha20, XNonce};
 use rand::Rng;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
+use crate::secrets::SecretSet;
 use crate::wire::{PKT_ENROLL_REQUEST, PKT_HS1, PKT_HS2, PKT_HS3};
 
 /// Random nonce at the start of every datagram.
@@ -82,12 +84,13 @@ pub const TS_WINDOW_SECS: u32 = 120;
 /// a release that changes the wire format bumps it, so that a peer of
 /// another release is not misread but refused at the first datagram (and
 /// recognised, see [`Reject::OtherVersion`]). v3: the RELAY message carries
-/// a `pad` field.
-const DOMAIN_MASK: &[u8] = b"meshd-obfs-v3 k_mask";
-const DOMAIN_TAG: &[u8] = b"meshd-obfs-v3 k_tag";
+/// a `pad` field. v4: REGISTER carries the secret epoch, and there is a SECRET
+/// message (mesh secret rotation).
+const DOMAIN_MASK: &[u8] = b"meshd-obfs-v4 k_mask";
+const DOMAIN_TAG: &[u8] = b"meshd-obfs-v4 k_tag";
 /// The tag label of the previous wire version, used only to recognise a
 /// peer that speaks it (never to accept its datagrams).
-const DOMAIN_TAG_PREVIOUS: &[u8] = b"meshd-obfs-v2 k_tag";
+const DOMAIN_TAG_PREVIOUS: &[u8] = b"meshd-obfs-v3 k_tag";
 /// Datagrams without a valid tag are checked against the previous version
 /// at most this often (a second MAC per junk datagram would be a cost to
 /// the junk's sender no more).
@@ -135,7 +138,8 @@ pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
         | Message::Register { .. }
         | Message::Peer { .. }
         | Message::Crl(_)
-        | Message::PadData(_) => PacketKind::Control,
+        | Message::PadData(_)
+        | Message::Secret { .. } => PacketKind::Control,
     }
 }
 
@@ -215,6 +219,13 @@ pub struct Opened {
     pub ts: u32,
     /// The wrapped packet, padding removed.
     pub packet: Vec<u8>,
+    /// The epoch of the key whose tag verified. Local knowledge, never on the
+    /// wire: a reply to this datagram is sealed under it, so a peer that
+    /// has not learned a new secret can still read the answer that brings
+    /// it (see [`Obfs::seal_under`]).
+    pub epoch: u32,
+    /// The tag verified under the previous key, not the current one.
+    pub previous: bool,
 }
 
 /// Why a datagram was refused. Never sent to anyone.
@@ -268,6 +279,9 @@ pub struct Drops {
     /// Datagrams from a peer that speaks the previous wire version.
     other_version: AtomicU64,
     version_log: Mutex<std::collections::HashMap<std::net::Ipv4Addr, Instant>>,
+    /// Datagrams accepted under the previous mesh secret (a rotation's grace
+    /// window): nodes that have not updated yet, or have no way to.
+    previous_key: AtomicU64,
     /// Packets this side could not send because they do not fit a datagram.
     oversize: AtomicU64,
     oversize_logged: Mutex<Option<Instant>>,
@@ -382,6 +396,16 @@ impl Drops {
         ))
     }
 
+    /// Count a datagram that was accepted under the previous mesh secret.
+    pub fn count_previous_key(&self) {
+        self.previous_key.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Datagrams accepted under the previous mesh secret.
+    pub fn previous_key(&self) -> u64 {
+        self.previous_key.load(Ordering::Relaxed)
+    }
+
     /// Datagrams without a valid tag, or malformed.
     pub fn invalid(&self) -> u64 {
         self.invalid.load(Ordering::Relaxed)
@@ -477,15 +501,111 @@ impl ReplayCache {
     }
 }
 
-/// The two keys derived from the mesh secret.
+/// The keys derived from one mesh secret, wiped when dropped.
+struct KeySet {
+    epoch: u32,
+    k_mask: [u8; 32],
+    k_tag: [u8; 32],
+    /// The tag key of the previous wire version, to recognise a peer that
+    /// speaks it. Only the current secret has one.
+    k_old_wire: Option<[u8; 32]>,
+}
+
+impl Drop for KeySet {
+    fn drop(&mut self) {
+        self.k_mask.zeroize();
+        self.k_tag.zeroize();
+        if let Some(k) = &mut self.k_old_wire {
+            k.zeroize();
+        }
+    }
+}
+
+fn derive(secret: &[u8; 32], domain: &[u8]) -> [u8; 32] {
+    let mut mac = <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(*secret));
+    mac.update(domain);
+    mac.finalize().into_bytes().into()
+}
+
+/// The first [`TAG_LEN`] bytes of BLAKE2s-MAC(`key`, `body`).
+fn mac_tag(key: &[u8; 32], body: &[u8]) -> [u8; TAG_LEN] {
+    let mut mac = <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(*key));
+    mac.update(body);
+    let full = mac.finalize().into_bytes();
+    let mut t = [0u8; TAG_LEN];
+    t.copy_from_slice(&full[..TAG_LEN]);
+    t
+}
+
+impl KeySet {
+    fn new(epoch: u32, secret: &[u8; 32], recognise_old_wire: bool) -> KeySet {
+        KeySet {
+            epoch,
+            k_mask: derive(secret, DOMAIN_MASK),
+            k_tag: derive(secret, DOMAIN_TAG),
+            k_old_wire: recognise_old_wire.then(|| derive(secret, DOMAIN_TAG_PREVIOUS)),
+        }
+    }
+
+    fn mask(&self, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
+        // Key and nonce sizes are fixed by the types, so there is no error
+        // path that could leave `data` unmasked.
+        let mut c = XChaCha20::new(&Key::from(self.k_mask), &XNonce::from(*nonce));
+        c.apply_keystream(data);
+    }
+
+    fn tag_of(&self, body: &[u8]) -> [u8; TAG_LEN] {
+        mac_tag(&self.k_tag, body)
+    }
+}
+
+/// The keys in use: the current one and, during the grace window of a
+/// rotation, the previous one with the Unix time it stops being accepted.
+/// A datagram is tried against the current key and then the previous key, so
+/// a datagram without a valid tag costs two MAC checks at most.
+struct Ring {
+    current: KeySet,
+    previous: Option<(KeySet, u64)>,
+}
+
+impl Ring {
+    fn from_set(set: &SecretSet, now: u64) -> Ring {
+        Ring {
+            current: KeySet::new(set.epoch(), set.current(), true),
+            previous: set.live_previous(now).map(|(secret, until)| {
+                (
+                    KeySet::new(set.epoch().saturating_sub(1), secret, false),
+                    until,
+                )
+            }),
+        }
+    }
+
+    /// The previous key if it is still accepted at `now`.
+    fn live_previous(&self, now: u64) -> Option<&KeySet> {
+        self.previous
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(k, _)| k)
+    }
+
+    /// The key to seal with: the one of `epoch` if the caller names one we
+    /// still hold, else the newest.
+    fn key_for(&self, epoch: Option<u32>, now: u64) -> &KeySet {
+        match (epoch, self.live_previous(now)) {
+            (Some(e), Some(prev)) if e == prev.epoch && e != self.current.epoch => prev,
+            _ => &self.current,
+        }
+    }
+}
+
+/// The obfuscation layer's keys and replay cache. Clones share both, so one
+/// socket's threads see one key ring and one cache, and a key ring updated
+/// through one clone (a rotation) is updated for all.
 #[derive(Clone)]
 pub struct Obfs {
-    k_mask: [u8; 32],
-    /// The tag MAC keyed with `k_tag`, cloned for every datagram.
-    tag_mac: Blake2sMac256,
-    /// The same for the previous wire version: only to recognise its peers.
-    previous_tag_mac: Blake2sMac256,
-    /// When the previous version was last checked (milliseconds since
+    ring: Arc<RwLock<Ring>>,
+    /// When the previous wire version was last checked (milliseconds since
     /// [`epoch`]); shared by clones.
     previous_checked: Arc<AtomicU64>,
     /// Nonces of accepted HS1s and enrollment requests. Shared by every
@@ -499,46 +619,86 @@ impl std::fmt::Debug for Obfs {
     }
 }
 
-fn derive(secret: &[u8; 32], domain: &[u8]) -> [u8; 32] {
-    let mut mac = <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(*secret));
-    mac.update(domain);
-    mac.finalize().into_bytes().into()
-}
-
 impl Obfs {
+    /// A layer for a mesh at epoch 1 with this secret.
     pub fn new(secret: &[u8; 32]) -> Obfs {
         Obfs::with_replay_cache(secret, REPLAY_CAPACITY, REPLAY_TTL)
     }
 
     /// [`Obfs::new`] with another replay cache size and lifetime (tests).
     pub fn with_replay_cache(secret: &[u8; 32], capacity: usize, ttl: Duration) -> Obfs {
-        let k_tag = derive(secret, DOMAIN_TAG);
-        let k_previous = derive(secret, DOMAIN_TAG_PREVIOUS);
+        Obfs::from_set_with_cache(
+            &SecretSet::initial(*secret),
+            crate::cert::now_unix(),
+            capacity,
+            ttl,
+        )
+    }
+
+    /// A layer for `set`: its current key, and its previous key while it is
+    /// still within its grace at the clock of this machine.
+    pub fn with_secrets(set: &SecretSet) -> Obfs {
+        Obfs::from_set_with_cache(set, crate::cert::now_unix(), REPLAY_CAPACITY, REPLAY_TTL)
+    }
+
+    fn from_set_with_cache(set: &SecretSet, now: u64, capacity: usize, ttl: Duration) -> Obfs {
         Obfs {
-            k_mask: derive(secret, DOMAIN_MASK),
-            tag_mac: <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(
-                k_tag,
-            )),
-            previous_tag_mac: <Blake2sMac256 as Mac>::new(
-                &blake2::digest::Key::<Blake2sMac256>::from(k_previous),
-            ),
+            ring: Arc::new(RwLock::new(Ring::from_set(set, now))),
             previous_checked: Arc::new(AtomicU64::new(u64::MAX)),
             replay: Arc::new(Mutex::new(ReplayCache::new(capacity, ttl))),
         }
     }
 
-    fn tag_of(&self, body: &[u8]) -> [u8; TAG_LEN] {
-        let mut mac = self.tag_mac.clone();
-        mac.update(body);
-        let full = mac.finalize().into_bytes();
-        let mut t = [0u8; TAG_LEN];
-        t.copy_from_slice(&full[..TAG_LEN]);
-        t
+    fn ring(&self) -> RwLockReadGuard<'_, Ring> {
+        self.ring.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Switch to the keys of `set` (a rotation arrived): the replay cache
+    /// is kept, the old keys are wiped as soon as the last datagram being
+    /// opened under them is done. A previous key that is already past its
+    /// time is not installed.
+    pub fn install(&self, set: &SecretSet) {
+        self.install_at(set, crate::cert::now_unix());
+    }
+
+    pub fn install_at(&self, set: &SecretSet, now: u64) {
+        let new = Ring::from_set(set, now);
+        let old = {
+            let mut g = self.ring.write().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *g, new)
+        };
+        drop(old); // wipes
+    }
+
+    /// Wipe the previous key if its time has come at `now`. True if one was
+    /// wiped. (A previous key past its time is never accepted anyway, see
+    /// [`Obfs::open_at`]; this is what takes it out of memory.)
+    pub fn expire(&self, now: u64) -> bool {
+        let old = {
+            let mut g = self.ring.write().unwrap_or_else(PoisonError::into_inner);
+            if g.previous.as_ref().is_some_and(|(_, until)| now >= *until) {
+                g.previous.take()
+            } else {
+                None
+            }
+        };
+        old.is_some()
+    }
+
+    /// The epoch of the current key.
+    pub fn epoch(&self) -> u32 {
+        self.ring().current.epoch
+    }
+
+    /// The epoch and end of the previous key, if one is held.
+    pub fn previous(&self) -> Option<(u32, u64)> {
+        self.ring().previous.as_ref().map(|(k, u)| (k.epoch, *u))
     }
 
     /// Is this datagram's tag valid under the previous wire version? Asked
-    /// only about datagrams that failed the current one, and at most once
-    /// per [`PREVIOUS_CHECK_GAP`] (shared by clones).
+    /// only about datagrams that failed both current keys, and at most once
+    /// per [`PREVIOUS_CHECK_GAP`] (shared by clones). Judged under the
+    /// current secret only.
     fn is_previous_version(&self, datagram: &[u8]) -> bool {
         if !(OVERHEAD..=MAX_DATAGRAM).contains(&datagram.len()) {
             return false;
@@ -551,21 +711,15 @@ impl Obfs {
         }
         self.previous_checked.store(now, Ordering::Relaxed);
         let (body, tag) = datagram.split_at(datagram.len() - TAG_LEN);
-        let mut mac = self.previous_tag_mac.clone();
-        mac.update(body);
-        let full = mac.finalize().into_bytes();
-        bool::from(full[..TAG_LEN].ct_eq(tag))
+        let ring = self.ring();
+        let Some(k) = &ring.current.k_old_wire else {
+            return false;
+        };
+        bool::from(mac_tag(k, body).ct_eq(tag))
     }
 
-    fn mask(&self, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
-        // Key and nonce sizes are fixed by the types, so there is no error
-        // path that could leave `data` unmasked.
-        let mut c = XChaCha20::new(&Key::from(self.k_mask), &XNonce::from(*nonce));
-        c.apply_keystream(data);
-    }
-
-    /// Wrap `packet` with the clock of this machine. `None` only if the
-    /// packet is longer than [`MAX_PACKET`].
+    /// Wrap `packet` with the clock of this machine, under the newest key.
+    /// `None` only if the packet is longer than [`MAX_PACKET`].
     pub fn seal(&self, kind: PacketKind, packet: &[u8], pad: PadPolicy) -> Option<Vec<u8>> {
         self.seal_at(kind, packet, pad, now_ts())
     }
@@ -574,6 +728,21 @@ impl Obfs {
     /// whose `ts` has grown old).
     pub fn seal_at(
         &self,
+        kind: PacketKind,
+        packet: &[u8],
+        pad: PadPolicy,
+        ts: u32,
+    ) -> Option<Vec<u8>> {
+        self.seal_under(None, kind, packet, pad, ts)
+    }
+
+    /// [`Obfs::seal_at`] under the key of `epoch`, if that is the previous
+    /// key and it is still accepted: how a reply is made to a peer that has
+    /// not learned the new secret yet. Any other `epoch` means the newest
+    /// key, so asking for a key that is gone can only ever fall forward.
+    pub fn seal_under(
+        &self,
+        epoch: Option<u32>,
         kind: PacketKind,
         packet: &[u8],
         pad: PadPolicy,
@@ -593,37 +762,67 @@ impl Obfs {
         out.extend_from_slice(&u16::try_from(packet.len()).ok()?.to_be_bytes());
         out.extend_from_slice(packet);
         out.resize(NONCE_LEN + inner_len, 0);
-        self.mask(&nonce, &mut out[NONCE_LEN..]);
-        let tag = self.tag_of(&out);
+        let ring = self.ring();
+        let key = ring.key_for(epoch, crate::cert::now_unix());
+        key.mask(&nonce, &mut out[NONCE_LEN..]);
+        let tag = key.tag_of(&out);
+        drop(ring);
         out.extend_from_slice(&tag);
         Some(out)
     }
 
-    /// Unwrap a datagram: the tag is checked first and in constant time; a
-    /// datagram that does not pass yields `None` and nothing else about it is
-    /// looked at. The `ts` is returned, not judged (see [`Obfs::open_at`]).
+    /// Unwrap a datagram: the tag is checked first and in constant time,
+    /// against the current key and then, within its grace, the previous one;
+    /// a datagram that passes neither yields `None` and nothing else about
+    /// it is looked at. The `ts` is returned, not judged (see
+    /// [`Obfs::open_at`]).
     pub fn open(&self, datagram: &[u8]) -> Option<Opened> {
+        self.open_counting(datagram, crate::cert::now_unix()).0
+    }
+
+    /// [`Obfs::open`] and how many MAC checks it took (at most two).
+    fn open_counting(&self, datagram: &[u8], now: u64) -> (Option<Opened>, u8) {
         if !(OVERHEAD..=MAX_DATAGRAM).contains(&datagram.len()) {
-            return None;
+            return (None, 0);
         }
         let (body, tag) = datagram.split_at(datagram.len() - TAG_LEN);
-        if !bool::from(self.tag_of(body).ct_eq(tag)) {
-            return None;
+        let ring = self.ring();
+        let mut macs = 1;
+        let mut key = &ring.current;
+        if !bool::from(key.tag_of(body).ct_eq(tag)) {
+            let Some(prev) = ring.live_previous(now) else {
+                return (None, macs);
+            };
+            macs = 2;
+            if !bool::from(prev.tag_of(body).ct_eq(tag)) {
+                return (None, macs);
+            }
+            key = prev;
         }
         let (nonce, masked) = body.split_at(NONCE_LEN);
-        let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
+        let Ok(nonce) = <[u8; NONCE_LEN]>::try_from(nonce) else {
+            return (None, macs);
+        };
         let mut inner = masked.to_vec();
-        self.mask(&nonce, &mut inner);
-        let ts = u32::from_be_bytes(inner.get(0..4)?.try_into().ok()?);
-        let len = usize::from(u16::from_be_bytes(inner.get(4..6)?.try_into().ok()?));
-        let packet = inner.get(INNER_HEADER_LEN..INNER_HEADER_LEN + len)?;
-        if packet.is_empty() {
-            return None;
-        }
-        Some(Opened {
-            ts,
-            packet: packet.to_vec(),
-        })
+        key.mask(&nonce, &mut inner);
+        let epoch = key.epoch;
+        let previous = epoch != ring.current.epoch;
+        drop(ring);
+        let parsed = (|| {
+            let ts = u32::from_be_bytes(inner.get(0..4)?.try_into().ok()?);
+            let len = usize::from(u16::from_be_bytes(inner.get(4..6)?.try_into().ok()?));
+            let packet = inner.get(INNER_HEADER_LEN..INNER_HEADER_LEN + len)?;
+            if packet.is_empty() {
+                return None;
+            }
+            Some(Opened {
+                ts,
+                packet: packet.to_vec(),
+                epoch,
+                previous,
+            })
+        })();
+        (parsed, macs)
     }
 
     /// [`Obfs::open`] plus the replay rules at `now` (Unix seconds): after
@@ -631,7 +830,9 @@ impl Obfs {
     /// and a nonce this socket has not accepted in the last [`REPLAY_TTL`].
     /// Only those two kinds are checked (everything else is protected by the
     /// Noise replay windows), and only a datagram that passed both is
-    /// remembered.
+    /// remembered. The rules are the same whichever key opened the
+    /// datagram, and `now` also decides whether the previous key still
+    /// counts.
     pub fn open_at(&self, datagram: &[u8], now: u64) -> Result<Opened, Reject> {
         self.open_at_mono(datagram, now, Instant::now())
     }
@@ -639,7 +840,7 @@ impl Obfs {
     /// [`Obfs::open_at`] with the monotonic clock of the replay cache given
     /// (tests).
     pub fn open_at_mono(&self, datagram: &[u8], now: u64, mono: Instant) -> Result<Opened, Reject> {
-        let Some(o) = self.open(datagram) else {
+        let Some(o) = self.open_counting(datagram, now).0 else {
             return Err(if self.is_previous_version(datagram) {
                 Reject::OtherVersion
             } else {
@@ -768,7 +969,7 @@ mod tests {
         assert_eq!(OVERHEAD, 38);
         // undo the mask by hand, from the keys as documented
         let secret = [7u8; 32];
-        let k_mask = derive(&secret, b"meshd-obfs-v3 k_mask");
+        let k_mask = derive(&secret, b"meshd-obfs-v4 k_mask");
         let mut inner = d[NONCE_LEN..d.len() - TAG_LEN].to_vec();
         let nonce: [u8; NONCE_LEN] = d[..NONCE_LEN].try_into().unwrap();
         XChaCha20::new(&Key::from(k_mask), &XNonce::from(nonce)).apply_keystream(&mut inner);
@@ -776,7 +977,7 @@ mod tests {
         assert_eq!(&inner[4..6], &[0, 50]);
         assert_eq!(&inner[6..], &pkt[..]);
         // and the tag, with the documented key
-        let k_tag = derive(&secret, b"meshd-obfs-v3 k_tag");
+        let k_tag = derive(&secret, b"meshd-obfs-v4 k_tag");
         let mut mac =
             <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(k_tag));
         mac.update(&d[..d.len() - TAG_LEN]);
@@ -786,13 +987,13 @@ mod tests {
         );
     }
 
-    /// A datagram of the previous wire version (`meshd-obfs-v2` labels).
+    /// A datagram of the previous wire version (`meshd-obfs-v3` labels).
     fn previous_version_datagram(secret: &[u8; 32], packet: &[u8]) -> Vec<u8> {
         let nonce = [9u8; NONCE_LEN];
         let mut inner = 5u32.to_be_bytes().to_vec();
         inner.extend_from_slice(&(packet.len() as u16).to_be_bytes());
         inner.extend_from_slice(packet);
-        let k_mask = derive(secret, b"meshd-obfs-v2 k_mask");
+        let k_mask = derive(secret, b"meshd-obfs-v3 k_mask");
         XChaCha20::new(&Key::from(k_mask), &XNonce::from(nonce)).apply_keystream(&mut inner);
         let mut d = nonce.to_vec();
         d.extend_from_slice(&inner);
@@ -909,7 +1110,7 @@ mod tests {
         // holder of the secret can make one, and it must still not panic.
         let o = obfs();
         let secret = [7u8; 32];
-        let k_mask = derive(&secret, b"meshd-obfs-v3 k_mask");
+        let k_mask = derive(&secret, b"meshd-obfs-v4 k_mask");
         for (len, body) in [(100u16, 10usize), (0, 10), (u16::MAX, 40)] {
             let mut d = vec![9u8; NONCE_LEN];
             let mut inner = vec![0u8; INNER_HEADER_LEN + body];
@@ -917,7 +1118,7 @@ mod tests {
             let nonce: [u8; NONCE_LEN] = d[..NONCE_LEN].try_into().unwrap();
             XChaCha20::new(&Key::from(k_mask), &XNonce::from(nonce)).apply_keystream(&mut inner);
             d.extend_from_slice(&inner);
-            let tag = o.tag_of(&d);
+            let tag = mac_tag(&derive(&secret, DOMAIN_TAG), &d);
             d.extend_from_slice(&tag);
             assert!(o.open(&d).is_none(), "len {len}");
         }
@@ -1537,5 +1738,226 @@ mod tests {
         };
         assert!(seals(crate::cert::MAX_CRL_SERIALS));
         assert!(!seals(crate::cert::MAX_CRL_SERIALS + 1));
+    }
+
+    // ----- secret rotation: the key ring -----
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn two_epochs(grace: u64) -> (Obfs, SecretSet, SecretSet) {
+        let old = SecretSet::initial([1u8; 32]);
+        let new = old.rotate([2u8; 32], grace, NOW, false).unwrap();
+        (Obfs::with_secrets(&new), old, new)
+    }
+
+    /// `Obfs` for `set` with the clock pinned to `NOW`.
+    fn ring_at(set: &SecretSet) -> Obfs {
+        let o = Obfs::new(&[0u8; 32]);
+        o.install_at(set, NOW);
+        o
+    }
+
+    fn sealed(set: &SecretSet, pkt: &[u8]) -> Vec<u8> {
+        let o = ring_at(set);
+        o.seal_at(kind_of(pkt), pkt, PadPolicy::None, NOW as u32)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_ring_opens_under_the_current_key_and_then_the_previous_one() {
+        let (_, old, new) = two_epochs(600);
+        let o = ring_at(&new);
+        assert_eq!((o.epoch(), o.previous()), (2, Some((1, NOW + 600))));
+        let pkt = [0x04u8; 40];
+        // a datagram from a node that has the new secret
+        let n = o.open_counting(&sealed(&new, &pkt), NOW);
+        let opened = n.0.expect("current key");
+        assert_eq!((opened.epoch, opened.previous, n.1), (2, false, 1));
+        // and one from a node that only has the old one
+        let p = o.open_counting(&sealed(&old, &pkt), NOW);
+        let opened = p.0.expect("previous key");
+        assert_eq!((opened.epoch, opened.previous, p.1), (1, true, 2));
+        assert_eq!(opened.packet, pkt);
+        // a third secret opens under neither
+        let other = SecretSet::initial([3u8; 32]);
+        assert!(o.open_counting(&sealed(&other, &pkt), NOW).0.is_none());
+    }
+
+    #[test]
+    fn a_datagram_that_opens_under_neither_key_costs_at_most_two_mac_checks() {
+        let (_, _, new) = two_epochs(600);
+        let o = ring_at(&new);
+        let junk = vec![0x5Au8; 120];
+        assert_eq!(o.open_counting(&junk, NOW), (None, 2), "grace: both keys");
+        // out of range lengths cost nothing
+        assert_eq!(o.open_counting(&[0u8; 10], NOW).1, 0);
+        assert_eq!(o.open_counting(&vec![0u8; MAX_DATAGRAM + 1], NOW).1, 0);
+        // after the grace only the current key is tried
+        assert_eq!(o.open_counting(&junk, NOW + 600), (None, 1));
+        // and with no previous key at all, one
+        let solo = ring_at(&SecretSet::initial([1u8; 32]));
+        assert_eq!(solo.open_counting(&junk, NOW), (None, 1));
+        // the whole receive path for junk: the two checks, plus the
+        // rate-limited look for an older wire version, never more
+        assert_eq!(o.open_at(&junk, NOW), Err(Reject::Invalid));
+    }
+
+    #[test]
+    fn the_previous_key_stops_counting_at_its_time_on_the_receivers_clock() {
+        let (_, old, new) = two_epochs(600);
+        let o = ring_at(&new);
+        let pkt = [0x04u8; 40];
+        let d = sealed(&old, &pkt);
+        assert!(o.open_at(&d, NOW + 599).is_ok());
+        // the timer has not run, yet the key is no longer accepted
+        assert_eq!(o.open_at(&d, NOW + 600), Err(Reject::Invalid));
+        assert_eq!(o.open_at(&d, NOW + 100_000), Err(Reject::Invalid));
+        assert!(o.previous().is_some(), "still in memory until expire()");
+        // the current key is unaffected
+        assert!(o.open_at(&sealed(&new, &pkt), NOW + 100_000).is_ok());
+    }
+
+    #[test]
+    fn expiry_erases_the_previous_key_and_only_then() {
+        let (_, old, new) = two_epochs(600);
+        let o = ring_at(&new);
+        assert!(!o.expire(NOW + 599));
+        assert!(o.previous().is_some());
+        assert!(o.expire(NOW + 600));
+        assert_eq!(o.previous(), None);
+        assert!(!o.expire(NOW + 601), "nothing left");
+        // gone for good: even at a time inside the old window
+        let d = sealed(&old, &[0x04u8; 40]);
+        assert!(o.open_counting(&d, NOW).0.is_none());
+        assert_eq!(o.epoch(), 2);
+    }
+
+    #[test]
+    fn install_swaps_the_keys_and_keeps_the_replay_cache() {
+        let o = Obfs::new(&[1u8; 32]);
+        let old = SecretSet::initial([1u8; 32]);
+        let now = crate::cert::now_unix();
+        let hs1 = [0x01u8, 0, 0, 0, 1, 9, 9, 9];
+        let d = o
+            .seal_at(PacketKind::Handshake, &hs1, PadPolicy::None, now as u32)
+            .unwrap();
+        assert!(o.open_at(&d, now).is_ok());
+        // rotate underneath it
+        let new = old.rotate([2u8; 32], 600, now, false).unwrap();
+        o.install_at(&new, now);
+        assert_eq!((o.epoch(), o.previous()), (2, Some((1, now + 600))));
+        // a clone sees the same ring
+        let c = o.clone();
+        assert_eq!(c.epoch(), 2);
+        // the datagram accepted before is still a replay under the old key,
+        // which is the previous key now
+        assert_eq!(o.open_at(&d, now), Err(Reject::Replayed));
+        // a grace-0 install leaves no previous key
+        let z = new.rotate([3u8; 32], 0, now + 1, true).unwrap();
+        o.install_at(&z, now + 1);
+        assert_eq!((o.epoch(), o.previous()), (3, None));
+        assert!(o.open_at(&d, now).is_err());
+        // an expired previous key is not even installed
+        let mut stale = new.clone();
+        stale.expire(now + 10_000);
+        o.install_at(&new, now + 10_000);
+        assert_eq!(o.previous(), None);
+        let _ = stale;
+    }
+
+    #[test]
+    fn the_replay_and_ts_rules_are_the_same_under_either_key() {
+        let (_, old, new) = two_epochs(600);
+        let o = ring_at(&new);
+        let now = NOW;
+        let hs1 = [0x01u8, 0, 0, 0, 1, 7, 7, 7, 7];
+        let enroll_req = {
+            let mut v = vec![0x10u8];
+            v.extend_from_slice(&[5u8; 32]);
+            v.push(1);
+            v.push(b'a');
+            v
+        };
+        for (set, label) in [(&new, "current"), (&old, "previous")] {
+            let ring = ring_at(set);
+            for pkt in [&hs1[..], &enroll_req[..]] {
+                // fresh: accepted once, then a replay
+                let d = ring
+                    .seal_at(PacketKind::Handshake, pkt, PadPolicy::None, now as u32)
+                    .unwrap();
+                assert!(o.open_at(&d, now).is_ok(), "{label}");
+                assert_eq!(o.open_at(&d, now), Err(Reject::Replayed), "{label}");
+                // a recording from long ago: stale, not remembered
+                let old_ts = ring
+                    .seal_at(
+                        PacketKind::Handshake,
+                        pkt,
+                        PadPolicy::None,
+                        (now - 500) as u32,
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(o.open_at(&old_ts, now), Err(Reject::Stale { .. })),
+                    "{label}"
+                );
+            }
+            // DATA ignores `ts`, as ever
+            let data = ring
+                .seal_at(PacketKind::Data, &[4u8; 30], PadPolicy::None, 7)
+                .unwrap();
+            assert!(o.open_at(&data, now).is_ok(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_reply_is_sealed_under_the_key_the_request_used_while_that_key_lasts() {
+        let (_, old, new) = two_epochs(600);
+        let o = ring_at(&new);
+        let pkt = [0x04u8; 40];
+        let seal_under = |e: Option<u32>| {
+            let ring = ring_at(&new);
+            ring.seal_under(e, PacketKind::Data, &pkt, PadPolicy::None, NOW as u32)
+                .unwrap()
+        };
+        let reader_old = ring_at(&old);
+        let reader_new = ring_at(&SecretSet::from_parts(2, [2u8; 32], None).unwrap());
+        // asked for epoch 1 (the previous key): only an old-key reader opens it
+        let d = seal_under(Some(1));
+        assert!(reader_old.open_counting(&d, NOW).0.is_some());
+        assert!(reader_new.open_counting(&d, NOW).0.is_none());
+        // epoch 2, unknown epochs and no preference: the newest key
+        for e in [Some(2), Some(9), Some(0), None] {
+            let d = seal_under(e);
+            assert!(reader_new.open_counting(&d, NOW).0.is_some(), "{e:?}");
+            assert!(reader_old.open_counting(&d, NOW).0.is_none(), "{e:?}");
+        }
+        // after the previous key expires, asking for it falls forward
+        assert!(o.expire(NOW + 600));
+        let d = o
+            .seal_under(Some(1), PacketKind::Data, &pkt, PadPolicy::None, NOW as u32)
+            .unwrap();
+        assert!(reader_new.open_counting(&d, NOW).0.is_some());
+        assert!(reader_old.open_counting(&d, NOW).0.is_none());
+    }
+
+    #[test]
+    fn the_other_wire_version_is_still_recognised_with_a_previous_key_held() {
+        let (_, _, new) = two_epochs(600);
+        let o = ring_at(&new);
+        let old = previous_version_datagram(&[2u8; 32], &[0x04; 40]);
+        assert_eq!(o.open_at(&old, NOW), Err(Reject::OtherVersion));
+        // judged under the current secret only
+        std::thread::sleep(PREVIOUS_CHECK_GAP * 2);
+        let under_prev = previous_version_datagram(&[1u8; 32], &[0x04; 40]);
+        assert_eq!(o.open_at(&under_prev, NOW), Err(Reject::Invalid));
+    }
+
+    #[test]
+    fn previous_key_acceptances_are_counted() {
+        let d = Drops::default();
+        assert_eq!(d.previous_key(), 0);
+        d.count_previous_key();
+        d.count_previous_key();
+        assert_eq!(d.previous_key(), 2);
     }
 }

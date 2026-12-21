@@ -29,8 +29,9 @@ use crate::wire::AEAD_TAG_LEN;
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 /// Names the wire format; changes with it, together with the labels in
-/// `obfs` (v3: RELAY carries `pad`).
-const PROLOGUE: &[u8] = b"meshd-v3";
+/// `obfs` (v3: RELAY carries `pad`; v4: REGISTER carries the secret epoch and
+/// SECRET exists).
+const PROLOGUE: &[u8] = b"meshd-v4";
 const MAX_NOISE_MSG: usize = 65535;
 
 /// X25519 static key pair.

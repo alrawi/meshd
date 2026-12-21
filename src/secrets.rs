@@ -89,6 +89,13 @@ impl Clone for SecretSet {
     }
 }
 
+impl From<[u8; 32]> for SecretSet {
+    /// A mesh at epoch 1 with this secret.
+    fn from(secret: [u8; 32]) -> SecretSet {
+        SecretSet::initial(secret)
+    }
+}
+
 impl Drop for SecretSet {
     fn drop(&mut self) {
         self.current.zeroize();

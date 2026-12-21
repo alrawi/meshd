@@ -35,6 +35,27 @@ struct LhDir {
 }
 
 #[derive(Args)]
+struct RotationArgs {
+    /// How long the old secret is still accepted after a rotation: `0` (cut
+    /// over at once), or a number and a unit (`12h`, `7d`, `1d12h`); default
+    /// 7d. Nodes
+    /// that are online get the new secret within seconds; ones that are
+    /// offline for longer than this need `meshd rekey`
+    #[arg(long, value_name = "DURATION", value_parser = parse_grace_arg)]
+    grace: Option<u64>,
+    /// Rotate even though the previous secret is still in its grace period,
+    /// dropping it (nodes that never got the secret in between are cut off)
+    #[arg(long)]
+    force: bool,
+}
+
+impl RotationArgs {
+    fn grace(&self) -> u64 {
+        self.grace.unwrap_or(meshd::secrets::DEFAULT_GRACE_SECS)
+    }
+}
+
+#[derive(Args)]
 struct NodeDir {
     /// Node configuration directory
     #[arg(long, default_value = DEFAULT_NODE_DIR)]
@@ -81,6 +102,13 @@ enum Command {
     /// Revoke an issued certificate (VPS)
     Revoke {
         name: String,
+        /// Also rotate the mesh secret, so the revoked machine can no longer
+        /// produce validly tagged datagrams once the grace period is over
+        /// (see `meshd lighthouse rotate-secret`)
+        #[arg(long)]
+        rotate_secret: bool,
+        #[command(flatten)]
+        rotation: RotationArgs,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -104,6 +132,19 @@ enum Command {
         /// Give up after this many seconds
         #[arg(long, hide = true, default_value_t = 3_600)]
         timeout_secs: u64,
+        #[command(flatten)]
+        dir: NodeDir,
+    },
+    /// Install the mesh secret of a fresh join string on a machine that is
+    /// already enrolled (after a rotation it missed), keeping its key and
+    /// certificate
+    Rekey {
+        /// meshd://host:port/<CA key>/<mesh secret>/<epoch> from `meshd
+        /// lighthouse join-string`, or `-` to read it from standard input
+        join_string: Option<String>,
+        /// Read the join string from this file (not readable by group/others)
+        #[arg(long, value_name = "PATH", conflicts_with = "join_string")]
+        join_string_file: Option<PathBuf>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -147,6 +188,14 @@ enum LighthouseCommand {
         #[command(flatten)]
         dir: LhDir,
     },
+    /// Replace the mesh secret by a new one. Online nodes switch by
+    /// themselves; the old secret stays accepted for the grace period
+    RotateSecret {
+        #[command(flatten)]
+        rotation: RotationArgs,
+        #[command(flatten)]
+        dir: LhDir,
+    },
     /// Run the lighthouse daemon
     Run {
         /// UDP address to listen on
@@ -163,12 +212,57 @@ enum LighthouseCommand {
     },
 }
 
+fn parse_grace_arg(s: &str) -> std::result::Result<u64, String> {
+    meshd::secrets::parse_grace(s)
+}
+
 fn parse_pad_arg(s: &str) -> std::result::Result<PadData, String> {
     s.parse()
 }
 
 fn parse_cidr_arg(s: &str) -> std::result::Result<(Ipv4Addr, u8), String> {
     parse_cidr(s).map_err(|e| e.to_string())
+}
+
+/// The join string from the command line: `-` for standard input, a file, or
+/// the argument itself.
+fn read_join_arg(arg: Option<String>, file: Option<PathBuf>) -> Result<String> {
+    match (arg.as_deref(), file) {
+        (Some("-"), None) => enroll::read_join_string_stdin(),
+        (Some(s), None) => Ok(s.to_owned()),
+        (None, Some(path)) => enroll::read_join_string_file(&path),
+        _ => Err(Error::state(
+            "give the join string as `-` (standard input), --join-string-file PATH, or as an \
+             argument",
+        )),
+    }
+}
+
+fn print_rotation(r: &ca::Rotation, grace_secs: u64) {
+    let set = &r.secrets;
+    outln!("Rotated the mesh secret: now epoch {}.", set.epoch());
+    match set.previous_not_after() {
+        Some(until) => outln!(
+            "The previous secret (epoch {}) is accepted until {} ({} from now). Nodes that are \
+             online get the new one from the lighthouse within seconds, without re-enrolling; \
+             a node that stays offline longer than that must run `meshd rekey` with the join \
+             string below.",
+            set.epoch() - 1,
+            meshd::cert::format_time(until),
+            meshd::secrets::describe_secs(grace_secs)
+        ),
+        None => outln!(
+            "The previous secret is not accepted any more (--grace 0). Nodes that are online \
+             right now get the new one from the lighthouse; every node that is offline, or \
+             misses it, is cut off until `meshd rekey` is run on it with the join string below."
+        ),
+    }
+    outln!(
+        "The running lighthouse picks the change up within a second or two; a lighthouse that is \
+         not running starts with it.\n\nNew join string (a SECRET; give it to new machines, \
+         and to nodes that need `meshd rekey`):\n\n  {}\n",
+        r.join_string
+    );
 }
 
 fn describe(c: &Cert) -> String {
@@ -215,6 +309,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             LighthouseCommand::JoinString { dir } => {
                 outln!("{}", ca::join_string(&dir.dir)?);
+                Ok(())
+            }
+            LighthouseCommand::RotateSecret { rotation, dir } => {
+                let grace = rotation.grace();
+                let r = ca::rotate_secret(&dir.dir, grace, rotation.force)?;
+                print_rotation(&r, grace);
                 Ok(())
             }
             LighthouseCommand::Run {
@@ -276,7 +376,27 @@ fn run(cli: Cli) -> Result<()> {
             outln!("Denied {name}.");
             Ok(())
         }
-        Command::Revoke { name, dir } => {
+        Command::Revoke {
+            name,
+            rotate_secret,
+            rotation,
+            dir,
+        } => {
+            if !rotate_secret && (rotation.force || rotation.grace.is_some()) {
+                return Err(Error::state(
+                    "--grace and --force only apply together with --rotate-secret",
+                ));
+            }
+            if rotate_secret {
+                let grace = rotation.grace();
+                let (crl, r) = ca::revoke_and_rotate(&dir.dir, &name, grace, rotation.force)?;
+                outln!(
+                    "Revoked {name}; revocation list is now version {}.",
+                    crl.version
+                );
+                print_rotation(&r, grace);
+                return Ok(());
+            }
             let crl = ca::revoke(&dir.dir, &name)?;
             outln!(
                 "Revoked {name}; revocation list is now version {}.",
@@ -302,16 +422,7 @@ fn run(cli: Cli) -> Result<()> {
             timeout_secs,
             dir,
         } => {
-            let join_string =
-                match (join_string.as_deref(), join_string_file) {
-                    (Some("-"), None) => enroll::read_join_string_stdin()?,
-                    (Some(s), None) => s.to_owned(),
-                    (None, Some(path)) => enroll::read_join_string_file(&path)?,
-                    _ => return Err(Error::state(
-                        "give the join string as `-` (standard input), --join-string-file PATH, \
-                         or as an argument",
-                    )),
-                };
+            let join_string = read_join_arg(join_string, join_string_file)?;
             let mut opts = JoinOpts::new(&join_string, &name, dir.dir.clone());
             opts.poll_interval = Duration::from_millis(poll_ms.max(1));
             opts.timeout = Duration::from_secs(timeout_secs);
@@ -333,6 +444,36 @@ fn run(cli: Cli) -> Result<()> {
                 format_date(cert.not_after)
             );
             outln!("Wrote key, certificate and config to {}", dir.dir.display());
+            Ok(())
+        }
+        Command::Rekey {
+            join_string,
+            join_string_file,
+            dir,
+        } => {
+            let join_string = read_join_arg(join_string, join_string_file)?;
+            let (outcome, note) = enroll::rekey(&dir.dir, &join_string)?;
+            match outcome {
+                enroll::RekeyOutcome::Installed {
+                    from_epoch,
+                    to_epoch,
+                } => {
+                    outln!(
+                        "Installed mesh secret epoch {to_epoch} (was {from_epoch}); the key, \
+                         certificate and settings are unchanged."
+                    );
+                    outln!(
+                        "A running `meshd up` picks it up within a few seconds; otherwise it \
+                         is used the next time meshd starts."
+                    );
+                }
+                enroll::RekeyOutcome::AlreadyCurrent { epoch } => {
+                    outln!("This machine already has mesh secret epoch {epoch}; nothing to do.");
+                }
+            }
+            if let Some(n) = note {
+                errln!("meshd: note: {n}");
+            }
             Ok(())
         }
         Command::Up {

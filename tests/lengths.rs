@@ -150,8 +150,14 @@ fn handshake_and_enrollment_datagrams_share_one_length_range() {
     // consume the lighthouse's confirming PINGs
     x.recv_all(Duration::from_millis(300));
     y.recv_all(Duration::from_millis(300));
-    x.send(&Message::Register { endpoints: vec![] });
-    y.send(&Message::Register { endpoints: vec![] });
+    x.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
+    y.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     x.recv_all(Duration::from_millis(300));
     y.recv_all(Duration::from_millis(300));
     let before_x = x.capture.borrow().len();
@@ -294,7 +300,10 @@ fn keepalive_lengths_do_not_form_a_small_alphabet() {
         Kind::Lighthouse,
     )
     .expect("handshake with the lighthouse");
-    xl.send(&Message::Register { endpoints: vec![r] });
+    xl.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![r],
+    });
     let end = Instant::now() + Duration::from_secs(60);
     let mut n = 0u64;
     while xe.capture.borrow().len() < 1200 && Instant::now() < end {
@@ -817,7 +826,10 @@ fn a_node_pads_what_it_sends_straight_to_a_peer() {
             Kind::Lighthouse,
         )
         .expect("handshake with the lighthouse");
-        xl.send(&Message::Register { endpoints: vec![r] });
+        xl.send(&Message::Register {
+            epoch: 1,
+            endpoints: vec![r],
+        });
         let mut delivered = 0;
         let sizes = [24usize, 100, 700, 1100, 1300];
         let mut next = 0;

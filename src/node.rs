@@ -34,16 +34,17 @@ use crate::config::{self, public_from_private, Config};
 use crate::device::Device;
 use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
-use crate::fsutil::{atomic_write, ensure_dir, MODE_PUBLIC};
+use crate::fsutil::{atomic_write, ensure_dir, file_key, FileKey, MODE_PUBLIC};
 use crate::hs::{
     hs1_key, HalfOpen, HalfOpenTable, Hs1Key, HALF_OPEN_EXPIRY, NODE_HALF_OPEN_DIRECT,
     NODE_HALF_OPEN_PER_SOURCE, NODE_HALF_OPEN_RELAYED,
 };
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind};
+use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
+use crate::secrets::{self, SecretSet};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS};
 
@@ -118,6 +119,9 @@ pub struct Timing {
     /// `no_reply_hint_every` while it stays so.
     pub no_reply_hint_after: Duration,
     pub no_reply_hint_every: Duration,
+    /// How often `mesh.secrets` is checked for a change made behind the
+    /// daemon's back (`meshd rekey`).
+    pub secrets_file_check: Duration,
 }
 
 impl Default for Timing {
@@ -152,6 +156,7 @@ impl Default for Timing {
             ping_nonce_ttl: Duration::from_secs(5),
             no_reply_hint_after: Duration::from_secs(15),
             no_reply_hint_every: Duration::from_secs(120),
+            secrets_file_check: Duration::from_secs(2),
         }
     }
 }
@@ -198,8 +203,8 @@ pub struct NodeOpts {
     pub cert: Cert,
     /// Our X25519 private key.
     pub key: [u8; 32],
-    /// The mesh secret of the obfuscation layer (`mesh.secret`).
-    pub secret: [u8; 32],
+    /// The mesh secrets of the obfuscation layer (`mesh.secrets`).
+    pub secrets: SecretSet,
     pub device: Arc<dyn Device>,
     pub hooks: Arc<dyn Hooks>,
     /// Addresses of our interfaces, reported to the lighthouse together with
@@ -313,7 +318,7 @@ impl NodeOpts {
         config: Config,
         cert: Cert,
         key: [u8; 32],
-        secret: [u8; 32],
+        secrets: impl Into<SecretSet>,
         device: Arc<dyn Device>,
     ) -> Self {
         NodeOpts {
@@ -321,7 +326,7 @@ impl NodeOpts {
             config,
             cert,
             key,
-            secret,
+            secrets: secrets.into(),
             device,
             hooks: Arc::new(NoHooks),
             local_ips: Vec::new(),
@@ -418,6 +423,13 @@ pub struct Counters {
     pub drop_obfs_replay_full: u64,
     /// Packets this node could not send because they do not fit one datagram.
     pub drop_oversize: u64,
+    /// Datagrams accepted under the previous mesh secret (the grace window
+    /// of a rotation), counted by the socket thread.
+    pub rx_previous_key: u64,
+    /// SECRET messages from the lighthouse that were adopted, and ones that
+    /// were ignored (not newer than what this node has).
+    pub secrets_adopted: u64,
+    pub secrets_ignored: u64,
     /// Gauges: half-open handshakes held, and source addresses tracked by
     /// the HS1 rate limiters, at the time of the snapshot.
     pub half_open: u64,
@@ -440,6 +452,10 @@ pub struct Status {
     /// The `pad_data` in effect and where it comes from.
     pub pad_data: PadData,
     pub pad_source: PadSource,
+    /// The mesh secret epoch in use and, in the grace window of a rotation,
+    /// the Unix time until which the previous secret is still accepted.
+    pub secret_epoch: u32,
+    pub secret_previous_until: Option<u64>,
     /// Unix time of the snapshot.
     pub updated: u64,
     /// The daemon's process id and start time: a status file that does not
@@ -508,6 +524,14 @@ impl Status {
             p => p.to_string(),
         };
         let _ = writeln!(s, "pad_data: {pad} (source: {})", self.pad_source);
+        let _ = writeln!(s, "mesh secret: epoch {}", self.secret_epoch);
+        if let Some(until) = self.secret_previous_until {
+            let _ = writeln!(
+                s,
+                "previous secret accepted until {}",
+                crate::cert::format_time(until)
+            );
+        }
         let c = &self.counters;
         let _ = writeln!(
             s,
@@ -565,6 +589,15 @@ struct Out {
     /// A newer CRL to save (version, encoded). The engine never does I/O; the
     /// caller writes it once the lock is released.
     persist_crl: Option<(u64, Vec<u8>)>,
+    /// New mesh secrets for the key ring, and whether they are to be
+    /// written to `mesh.secrets` (not when they were read from it). Applied
+    /// by the caller before anything in `udp` is sealed.
+    secrets: Option<(SecretSet, bool)>,
+    /// What this call answers: the address a datagram came from and the
+    /// epoch of the key it came under. Datagrams to that address are sealed
+    /// under that key while it is held, so a node that has not learned a
+    /// new mesh secret yet can read the answer.
+    reply_key: Option<(SocketAddrV4, u32)>,
 }
 
 /// An admitted HS1 waiting for its HS2 to be computed.
@@ -574,6 +607,7 @@ struct Hs1Job {
     msg: Vec<u8>,
     key: Hs1Key,
     src: Ipv4Addr,
+    reply_key: Option<(SocketAddrV4, u32)>,
 }
 
 /// Our long-term secrets, immutable, so the handshake math can run without
@@ -803,6 +837,9 @@ struct Engine {
     drops: Arc<Drops>,
     /// `pad_data`: this node's own setting and the lighthouse's default.
     pad: PadChoice,
+    /// The mesh secrets this node holds (the key ring of the socket layer
+    /// is kept in step by [`Shared::locked`] through `Out::secrets`).
+    secrets: SecretSet,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -819,6 +856,7 @@ struct EngineParams<'a> {
     allow_loopback: bool,
     events: Option<Sender<HookEvent>>,
     drops: Arc<Drops>,
+    secrets: SecretSet,
     now: Instant,
 }
 
@@ -848,6 +886,7 @@ impl Engine {
             allow_loopback,
             events,
             drops,
+            secrets,
             now,
         } = p;
         let local_endpoints: Vec<SocketAddrV4> = local_ips
@@ -907,6 +946,7 @@ impl Engine {
                 local: config.pad_data,
                 advertised: None,
             },
+            secrets,
             timing,
         })
     }
@@ -1104,6 +1144,21 @@ impl Engine {
         self.on_wire(now, NetPath::Direct(src), buf, out);
     }
 
+    /// [`Engine::on_udp`] for a datagram that opened under the key of
+    /// `epoch`: whatever goes back to `src` meanwhile is sealed under that
+    /// key.
+    fn on_udp_keyed(
+        &mut self,
+        now: Instant,
+        src: SocketAddrV4,
+        epoch: u32,
+        buf: &[u8],
+        out: &mut Out,
+    ) {
+        out.reply_key = Some((src, epoch));
+        self.on_udp(now, src, buf, out);
+    }
+
     fn on_wire(&mut self, now: Instant, path: NetPath, buf: &[u8], out: &mut Out) {
         let Ok(pkt) = Packet::decode(buf) else {
             return;
@@ -1183,6 +1238,7 @@ impl Engine {
             msg: msg.to_vec(),
             key,
             src,
+            reply_key: out.reply_key,
         });
     }
 
@@ -1198,6 +1254,7 @@ impl Engine {
         let Some((responder, m2)) = computed else {
             return;
         };
+        out.reply_key = job.reply_key;
         let resp_idx = self.alloc_idx();
         let Ok(wire) = (Packet::Hs2 {
             resp_idx,
@@ -1674,6 +1731,14 @@ impl Engine {
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
             Message::Crl(bytes) => self.on_crl(&bytes, out),
             Message::PadData(p) => self.pad.advertised = Some(p),
+            // On the lighthouse session only: `lh_rx` is reached through a
+            // session that was set up with a lighthouse certificate, never
+            // through a relayed packet (see `on_data`).
+            Message::Secret {
+                epoch,
+                current,
+                previous_not_after,
+            } => self.on_secret(epoch, current.0, previous_not_after, out),
             Message::Relay { ip, inner, .. } => {
                 // Only the lighthouse relays, and only once: anything it
                 // relays is processed like a UDP packet from that peer.
@@ -1717,10 +1782,57 @@ impl Engine {
         }
     }
 
+    /// The lighthouse sent the mesh secret of a newer epoch. Taken only if
+    /// the epoch is strictly above ours (see [`SecretSet::adopt`]); the key
+    /// ring and the file follow through `out`.
+    fn on_secret(&mut self, epoch: u32, current: [u8; 32], previous_not_after: u64, out: &mut Out) {
+        let Some(next) = self
+            .secrets
+            .adopt(epoch, current, previous_not_after, now_unix())
+        else {
+            self.ctr.secrets_ignored += 1;
+            return;
+        };
+        self.ctr.secrets_adopted += 1;
+        crate::errln!(
+            "meshd: the mesh secret was rotated: now epoch {}{}",
+            next.epoch(),
+            match next.previous_not_after() {
+                Some(t) => format!(
+                    " (the previous one is still accepted until {})",
+                    crate::cert::format_time(t)
+                ),
+                None => String::new(),
+            }
+        );
+        self.secrets = next.clone();
+        out.secrets = Some((next, true));
+    }
+
+    /// `mesh.secrets` changed on disk (`meshd rekey`): adopt it if it is
+    /// newer than what this node holds. Never goes back.
+    fn on_secrets_file(&mut self, set: SecretSet, out: &mut Out) {
+        if set.epoch() <= self.secrets.epoch() {
+            return;
+        }
+        crate::errln!(
+            "meshd: mesh.secrets changed: now epoch {} (was {})",
+            set.epoch(),
+            self.secrets.epoch()
+        );
+        self.secrets = set.clone();
+        out.secrets = Some((set, false));
+    }
+
     fn send_register(&mut self, now: Instant, out: &mut Out) {
         let mut endpoints = self.local_endpoints.clone();
         endpoints.truncate(MAX_ENDPOINTS);
-        if self.send_lighthouse(&Message::Register { endpoints }, PacketKind::Control, out) {
+        let epoch = self.secrets.epoch();
+        if self.send_lighthouse(
+            &Message::Register { epoch, endpoints },
+            PacketKind::Control,
+            out,
+        ) {
             self.lh.next_register = Some(now + self.jit(self.timing.register_interval));
         }
     }
@@ -2084,6 +2196,13 @@ impl Engine {
     }
 
     fn tick(&mut self, now: Instant, out: &mut Out) {
+        // The previous mesh secret stops being accepted at its time on this
+        // machine's clock (the key ring checks that itself on every
+        // datagram); this is what wipes it from memory and from the file.
+        if self.secrets.expire(now_unix()) {
+            crate::errln!("meshd: the previous mesh secret has expired and is no longer accepted");
+            out.secrets = Some((self.secrets.clone(), true));
+        }
         self.half_direct.purge(now);
         self.half_relayed.purge(now);
         self.tick_inits(now, out);
@@ -2462,12 +2581,18 @@ impl Engine {
                 c.drop_obfs_replayed = self.drops.replayed();
                 c.drop_obfs_replay_full = self.drops.replay_full();
                 c.drop_oversize = self.drops.oversize_count();
+                c.rx_previous_key = self.drops.previous_key();
                 c.half_open = (self.half_direct.len() + self.half_relayed.len()) as u64;
                 c.limiter_entries = (self.hs1_ip.len() + self.hs1_relayed.len()) as u64;
                 c
             },
             pad_data: self.pad.effective().0,
             pad_source: self.pad.effective().1,
+            secret_epoch: self.secrets.epoch(),
+            secret_previous_until: self
+                .secrets
+                .live_previous(now_unix())
+                .map(|(_, until)| until),
             updated: now_unix(),
             pid: std::process::id(),
             started: self.started,
@@ -2485,6 +2610,9 @@ struct Shared {
     /// Node directory (the CRL is saved there) and the version last saved.
     dir: PathBuf,
     crl_saved: Mutex<u64>,
+    /// `mesh.secrets` as last seen on disk (written by us or read), and when
+    /// to look again: `meshd rekey` replaces the file under a running node.
+    secrets_key: Mutex<Option<FileKey>>,
     /// Wakes the resolver thread; `resolving` is set while a lookup is due or
     /// running so the timer asks only once.
     resolve_tx: Sender<()>,
@@ -2536,13 +2664,25 @@ impl Shared {
             e.finish(now);
             (r, e.pad.effective().0, e.lh.addr)
         };
+        // New mesh secrets first: everything sealed below, the REGISTER
+        // that tells the lighthouse the new epoch included, uses them.
+        if let Some((set, persist)) = out.secrets.take() {
+            self.obfs.install(&set);
+            if persist {
+                self.save_secrets(&set);
+            }
+        }
         for (to, pkt, kind) in out.udp {
             let link = if Some(to) == lighthouse {
                 Link::Lighthouse
             } else {
                 Link::Peer
             };
-            let Some(datagram) = self.obfs.seal(kind, &pkt, pad.policy(kind, link)) else {
+            let epoch = out.reply_key.filter(|(a, _)| *a == to).map(|(_, e)| e);
+            let Some(datagram) =
+                self.obfs
+                    .seal_under(epoch, kind, &pkt, pad.policy(kind, link), now_ts())
+            else {
                 if let Some(line) = self.drops.oversize(pkt.len()) {
                     crate::errln!("{line}");
                 }
@@ -2564,6 +2704,45 @@ impl Shared {
             self.save_crl(version, &bytes);
         }
         (r, out.jobs)
+    }
+
+    /// Write `mesh.secrets` (after a SECRET arrived, or a previous secret
+    /// expired), and remember the file so that the watcher does not take it
+    /// for someone else's change.
+    fn save_secrets(&self, set: &SecretSet) {
+        let mut key = self
+            .secrets_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match config::write_secrets(&self.dir, set) {
+            Ok(()) => *key = file_key(&secrets::path(&self.dir)),
+            Err(e) => crate::errln!(
+                "meshd: cannot save the mesh secrets in {}: {e}; the new secret is in use but a \
+                 restart would start from the old file (the lighthouse sends it again)",
+                self.dir.display()
+            ),
+        }
+    }
+
+    /// `meshd rekey` (or an operator) replaced `mesh.secrets`: adopt it if
+    /// it is newer. Called a few times a second at most from the timer.
+    fn check_secrets_file(&self) {
+        let path = secrets::path(&self.dir);
+        let now_key = file_key(&path);
+        {
+            let mut key = self
+                .secrets_key
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *key == now_key {
+                return;
+            }
+            *key = now_key;
+        }
+        match config::load_secrets(&self.dir) {
+            Ok(set) => self.with(|e, _, out| e.on_secrets_file(set, out)),
+            Err(e) => crate::errln!("meshd: cannot read mesh.secrets: {e}"),
+        }
     }
 
     /// Write the CRL file, never replacing it with an older version.
@@ -2596,7 +2775,12 @@ fn udp_loop(sh: Arc<Shared>) {
                 // tag never takes the engine lock, reaches a limiter or a
                 // table, or gets a reply.
                 match sh.obfs.open_at(&buf[..n], now_unix()) {
-                    Ok(o) => sh.with(|e, now, out| e.on_udp(now, src, &o.packet, out)),
+                    Ok(o) => {
+                        if o.previous {
+                            sh.drops.count_previous_key();
+                        }
+                        sh.with(|e, now, out| e.on_udp_keyed(now, src, o.epoch, &o.packet, out));
+                    }
                     Err(r) => {
                         if let Some(line) = sh.drops.reject(r, *src.ip(), "node") {
                             crate::errln!("{line}");
@@ -2723,6 +2907,7 @@ fn write_status(sh: &Shared, ensured: &mut bool) {
 
 fn timer_loop(sh: Arc<Shared>) {
     let mut next_status = Instant::now();
+    let mut next_secrets_file = Instant::now();
     let mut dir_ready = false;
     while !sh.stopping() {
         thread::sleep(sh.timing.tick);
@@ -2733,6 +2918,10 @@ fn timer_loop(sh: Arc<Shared>) {
             let _ = sh.resolve_tx.send(());
         }
         sh.with(|e, now, out| e.tick(now, out));
+        if now >= next_secrets_file {
+            next_secrets_file = now + sh.timing.secrets_file_check;
+            sh.check_secrets_file();
+        }
         if now >= next_status {
             next_status = now + sh.timing.status_interval;
             write_status(&sh, &mut dir_ready);
@@ -2840,7 +3029,7 @@ impl Node {
             config,
             cert,
             key,
-            secret,
+            secrets,
             device,
             hooks,
             local_ips,
@@ -2881,6 +3070,17 @@ impl Node {
         let port = addr.port();
         let (tx, rx) = channel();
         let drops = Arc::new(Drops::default());
+        // A previous secret whose time has passed is not used, and is taken
+        // out of the file now (best effort: the node can run from a
+        // read-only directory).
+        let mut secrets = secrets;
+        if secrets.expire(now_unix()) {
+            if let Err(e) = config::write_secrets(&engine_dir, &secrets) {
+                crate::errln!(
+                    "meshd: cannot remove the expired previous mesh secret from the file: {e}"
+                );
+            }
+        }
         let engine = Engine::new(EngineParams {
             cert: &cert,
             key,
@@ -2894,21 +3094,24 @@ impl Node {
             allow_loopback: opts_allow_loopback,
             events: Some(tx),
             drops: drops.clone(),
+            secrets: secrets.clone(),
             now: Instant::now(),
         })?;
         let mut engine = engine;
         engine.lh.addr = lighthouse_hint;
         let (resolve_tx, resolve_rx) = channel();
         let crl_version = engine.crl.as_ref().map_or(0, |c| c.version);
+        let secrets_key = file_key(&secrets::path(&engine_dir));
         let shared = Arc::new(Shared {
             creds: engine.creds.clone(),
             dir: engine_dir,
             crl_saved: Mutex::new(crl_version),
+            secrets_key: Mutex::new(secrets_key),
             resolve_tx,
             resolving: AtomicBool::new(false),
             state: Mutex::new(engine),
             sock,
-            obfs: Obfs::new(&secret),
+            obfs: Obfs::with_secrets(&secrets),
             drops,
             device,
             hooks: hooks.clone(),
@@ -3272,6 +3475,7 @@ mod tests {
             allow_loopback: false,
             events: Some(tx),
             drops: Arc::default(),
+            secrets: SecretSet::initial([7u8; 32]),
             now: w.t0,
         })
         .unwrap();

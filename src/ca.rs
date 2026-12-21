@@ -3,7 +3,7 @@
 //! Layout of the state directory:
 //!
 //! ```text
-//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.secret  mesh.toml  crl  crl.version  ca.lock
+//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.secrets  mesh.toml  crl  crl.version  ca.lock
 //! pending/<name>.req   issued/<name>.cert
 //! revoked/<name>.<serial>.cert   expired/<name>.<serial>.cert
 //! ```
@@ -54,6 +54,7 @@ use crate::fsutil::{
     FileLock, MODE_PRIVATE, MODE_PUBLIC,
 };
 use crate::pad::PadData;
+use crate::secrets::{self, SecretSet};
 use crate::session::generate_static_keypair;
 
 pub const DEFAULT_DIR: &str = "/var/lib/meshd";
@@ -117,6 +118,9 @@ pub struct JoinInfo {
     /// The mesh secret of the obfuscation layer (see `obfs`). Whoever holds
     /// the join string holds it.
     pub secret: [u8; 32],
+    /// Its epoch: 1 for the secret `init` made (and for a join string
+    /// without one), one more per rotation. Local knowledge, never sent.
+    pub epoch: u32,
 }
 
 impl std::fmt::Debug for JoinInfo {
@@ -125,6 +129,7 @@ impl std::fmt::Debug for JoinInfo {
             .field("endpoint", &self.endpoint)
             .field("ca_pub", &self.ca_pub)
             .field("secret", &"<redacted>")
+            .field("epoch", &self.epoch)
             .finish()
     }
 }
@@ -146,14 +151,32 @@ pub(crate) fn validate_endpoint(ep: &str) -> Result<()> {
     }
 }
 
-/// `meshd://host:port/<base64url CA public key>/<base64url mesh secret>`.
-/// The string is a secret: see DESIGN.md, "Obfuscation".
+/// `meshd://host:port/<base64url CA public key>/<base64url mesh secret>`, for
+/// a mesh at epoch 1. The string is a secret: see DESIGN.md, "Obfuscation".
 pub fn make_join_string(endpoint: &str, ca_pub: &[u8; 32], secret: &[u8; 32]) -> String {
-    format!(
+    make_join_string_at(endpoint, ca_pub, secret, 1)
+}
+
+/// The join string of a mesh at `epoch`: the form above, with `/<epoch>`
+/// appended from epoch 2 on (a string without one is epoch 1, so every
+/// join string of meshd 0.2 stays valid). The epoch is what lets a node
+/// tell a newer string from an older one (`meshd rekey`); it is not part of
+/// the secret and not on the wire.
+pub fn make_join_string_at(
+    endpoint: &str,
+    ca_pub: &[u8; 32],
+    secret: &[u8; 32],
+    epoch: u32,
+) -> String {
+    let mut s = format!(
         "meshd://{endpoint}/{}/{}",
         URL_SAFE_NO_PAD.encode(ca_pub),
         URL_SAFE_NO_PAD.encode(secret)
-    )
+    );
+    if epoch > 1 {
+        s.push_str(&format!("/{epoch}"));
+    }
+    s
 }
 
 fn decode_key_part(part: &str, what: &str) -> Result<[u8; 32]> {
@@ -164,7 +187,7 @@ fn decode_key_part(part: &str, what: &str) -> Result<[u8; 32]> {
         .map_err(|_| Error::invalid(format!("{what} in join string has the wrong length")))
 }
 
-/// Parse `meshd://host:port/<base64url CA public key>/<base64url secret>`.
+/// Parse `meshd://host:port/<base64url CA public key>/<base64url secret>[/<epoch>]`.
 pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     let rest = s
         .strip_prefix("meshd://")
@@ -180,6 +203,24 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
              from `meshd lighthouse join-string` on the lighthouse)",
         )
     })?;
+    let epoch = match parts.next() {
+        None => 1,
+        Some(e) => {
+            if e.is_empty() || e.len() > 10 || !e.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::invalid(
+                    "the epoch in the join string is not a number",
+                ));
+            }
+            match e.parse::<u32>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    return Err(Error::invalid(
+                        "the epoch in the join string is out of range",
+                    ))
+                }
+            }
+        }
+    };
     if parts.next().is_some() {
         return Err(Error::invalid("join string has trailing parts"));
     }
@@ -188,6 +229,7 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
         endpoint: endpoint.to_owned(),
         ca_pub: decode_key_part(ca, "CA key")?,
         secret: decode_key_part(secret, "mesh secret")?,
+        epoch,
     })
 }
 
@@ -259,20 +301,30 @@ pub fn load_lighthouse_key(dir: &Path) -> Result<[u8; 32]> {
     read_private_key32(&p(dir, "lighthouse.key"))
 }
 
-/// Load the mesh secret (`mesh.secret`). The lighthouse daemon needs it; it
-/// is not the CA key. Refuses a file that group or others can access.
-pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
-    read_private_key32(&p(dir, "mesh.secret"))
+/// The mesh secrets of the lighthouse directory: `mesh.secrets`, or the
+/// bare `mesh.secret` of meshd 0.2 as epoch 1. A previous secret whose
+/// grace has passed is left out (and not removed from the file: only the
+/// daemon and `rotate-secret` write it). The lighthouse daemon needs this;
+/// it is not the CA key. Refuses a file that group or others can access.
+pub fn load_secrets(dir: &Path) -> Result<SecretSet> {
+    Ok(secrets::load(dir)?.expired(now_unix()))
 }
 
-/// The join string of an initialised lighthouse directory (reads
-/// `mesh.toml`, `ca.pub` and `mesh.secret`, never `ca.key`).
+/// The current mesh secret (see [`load_secrets`]).
+pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
+    Ok(*load_secrets(dir)?.current())
+}
+
+/// The join string of an initialised lighthouse directory, for the current
+/// secret (reads `mesh.toml`, `ca.pub` and the secrets, never `ca.key`).
 pub fn join_string(dir: &Path) -> Result<String> {
     let mesh = load_mesh(dir)?;
-    Ok(make_join_string(
+    let set = load_secrets(dir)?;
+    Ok(make_join_string_at(
         &mesh.endpoint,
         &load_ca_pub(dir)?,
-        &load_mesh_secret(dir)?,
+        set.current(),
+        set.epoch(),
     ))
 }
 
@@ -356,9 +408,8 @@ fn init_staged(
     )?;
     atomic_write(&stage.join("ca.pub"), &key_text(&ca_pub), MODE_PUBLIC)?;
 
-    let mut secret = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut OsRng, &mut secret);
-    atomic_write(&stage.join("mesh.secret"), &key_text(&secret), MODE_PRIVATE)?;
+    let secret = secrets::generate();
+    secrets::save(stage, &SecretSet::initial(secret))?;
 
     let kp = generate_static_keypair()?;
     atomic_write(
@@ -399,7 +450,7 @@ fn init_staged(
         "ca.pub",
         "lighthouse.key",
         "lighthouse.cert",
-        "mesh.secret",
+        secrets::FILE,
         "mesh.toml",
         "pending",
         "issued",
@@ -900,6 +951,11 @@ const CRL_PRUNE_MARGIN_SECS: u64 = 86_400;
 pub fn revoke(dir: &Path, name: &str) -> Result<Crl> {
     validate_name(name)?;
     let _lock = lock_ca(dir)?;
+    revoke_locked(dir, name)
+}
+
+/// [`revoke`] with `ca.lock` already held by the caller.
+fn revoke_locked(dir: &Path, name: &str) -> Result<Crl> {
     let cert = lookup_issued(dir, name)?
         .ok_or_else(|| Error::state(format!("no issued certificate for {name:?}")))?;
     let key = load_ca_key(dir)?;
@@ -970,6 +1026,73 @@ pub fn revoke(dir: &Path, name: &str) -> Result<Crl> {
     Ok(crl)
 }
 
+// ---------- mesh secret rotation ----------
+
+/// What a rotation produced.
+#[derive(Debug)]
+pub struct Rotation {
+    /// The secrets as they are now: the new current one and, with a grace,
+    /// the old one as previous.
+    pub secrets: SecretSet,
+    /// The join string for the new secret.
+    pub join_string: String,
+}
+
+fn rotation_result(dir: &Path, set: SecretSet) -> Result<Rotation> {
+    let join_string = make_join_string_at(
+        &load_mesh(dir)?.endpoint,
+        &load_ca_pub(dir)?,
+        set.current(),
+        set.epoch(),
+    );
+    Ok(Rotation {
+        secrets: set,
+        join_string,
+    })
+}
+
+/// Rotate the mesh secret: a new one becomes current at the next epoch and
+/// the old one is kept as the previous secret for `grace_secs` (none for 0:
+/// an immediate cut-over). Refuses while a previous secret is still in
+/// grace unless `force`, which drops it. Holds the CA lock, writes
+/// `mesh.secrets` atomically; the running lighthouse notices the file and
+/// switches without a restart. Does not need `ca.key`.
+pub fn rotate_secret(dir: &Path, grace_secs: u64, force: bool) -> Result<Rotation> {
+    let _lock = lock_ca(dir)?;
+    let now = now_unix();
+    let cur = secrets::load(dir)?.expired(now);
+    let next = cur.rotate(secrets::generate(), grace_secs, now, force)?;
+    secrets::save(dir, &next)?;
+    rotation_result(dir, next)
+}
+
+/// `revoke` and `rotate-secret` in one step, under one hold of the CA lock.
+/// The rotation is checked first, so a refusal (a previous secret still in
+/// grace, without `force`) changes nothing; then the revocation list is
+/// published, then the new secrets. That order is what a running
+/// lighthouse relies on: when it sees the new secrets, the list that
+/// excludes the revoked machine from the distribution is already there.
+pub fn revoke_and_rotate(
+    dir: &Path,
+    name: &str,
+    grace_secs: u64,
+    force: bool,
+) -> Result<(Crl, Rotation)> {
+    validate_name(name)?;
+    let _lock = lock_ca(dir)?;
+    let now = now_unix();
+    let cur = secrets::load(dir)?.expired(now);
+    let next = cur.rotate(secrets::generate(), grace_secs, now, force)?;
+    let crl = revoke_locked(dir, name)?;
+    if let Err(e) = secrets::save(dir, &next) {
+        return Err(Error::state(format!(
+            "{name} is revoked (revocation list version {}), but the mesh secret could not be              rotated: {e}. Run `meshd lighthouse rotate-secret` once that is fixed",
+            crl.version
+        )));
+    }
+    Ok((crl, rotation_result(dir, next)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,7 +1136,7 @@ mod tests {
             "ca.pub",
             "lighthouse.key",
             "lighthouse.cert",
-            "mesh.secret",
+            "mesh.secrets",
             "mesh.toml",
             "ca.lock",
         ] {
@@ -1024,8 +1147,18 @@ mod tests {
         }
         assert_eq!(mode(&d.join("ca.key")), 0o600);
         assert_eq!(mode(&d.join("lighthouse.key")), 0o600);
-        assert_eq!(mode(&d.join("mesh.secret")), 0o600);
+        assert_eq!(mode(&d.join("mesh.secrets")), 0o600);
+        assert!(
+            !d.join("mesh.secret").exists(),
+            "init writes the new form only"
+        );
         let info = parse_join_string(&js).unwrap();
+        assert_eq!(info.epoch, 1);
+        assert_eq!(
+            js.matches('/').count(),
+            4,
+            "epoch 1 has no epoch part: {js}"
+        );
         assert_eq!(info.endpoint, "vps.example.com:4242");
         assert_eq!(info.ca_pub, load_ca_pub(&d).unwrap());
         assert_eq!(info.secret, load_mesh_secret(&d).unwrap());
@@ -1075,8 +1208,31 @@ mod tests {
                 endpoint: "1.2.3.4:99".into(),
                 ca_pub: key,
                 secret,
+                epoch: 1,
             }
         );
+        // the epoch is the optional fourth part; from 2 on it is written
+        let s2 = make_join_string_at("1.2.3.4:99", &key, &secret, 2);
+        assert_eq!(s2, format!("{s}/2"));
+        assert_eq!(parse_join_string(&s2).unwrap().epoch, 2);
+        assert_eq!(make_join_string_at("1.2.3.4:99", &key, &secret, 1), s);
+        assert_eq!(
+            parse_join_string(&format!("{s}/4294967295")).unwrap().epoch,
+            u32::MAX
+        );
+        for bad in [
+            "",
+            "0",
+            "+2",
+            "-2",
+            "02x",
+            "4294967296",
+            "99999999999",
+            "1/2",
+            " 2",
+        ] {
+            assert!(parse_join_string(&format!("{s}/{bad}")).is_err(), "{bad:?}");
+        }
         // the secret does not show up when the parsed string is printed
         let shown = format!("{:?}", parse_join_string(&s).unwrap());
         assert!(!shown.contains("9, 9"), "{shown}");
@@ -1581,14 +1737,14 @@ mod tests {
             let err = load_lighthouse_key(&d).unwrap_err().to_string();
             assert!(err.contains("lighthouse.key"), "{err}");
             set("lighthouse.key", 0o600);
-            set("mesh.secret", bad);
+            set("mesh.secrets", bad);
             let err = load_mesh_secret(&d).unwrap_err().to_string();
             assert!(
-                err.contains("mesh.secret") && err.contains("chmod 600"),
+                err.contains("mesh.secrets") && err.contains("chmod 600"),
                 "{err}"
             );
             assert!(join_string(&d).is_err());
-            set("mesh.secret", 0o600);
+            set("mesh.secrets", 0o600);
         }
         assert!(load_mesh_secret(&d).is_ok() && join_string(&d).is_ok());
         assert_eq!(list_pending(&d).unwrap().len(), 1, "nothing was signed");

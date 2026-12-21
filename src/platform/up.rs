@@ -177,7 +177,7 @@ fn run_node(
         config,
         cert,
         key,
-        secret,
+        secrets,
     } = files;
     let runtime_dir: PathBuf = config.runtime_dir.clone();
     // One instance per runtime directory: a second one would remove the
@@ -331,7 +331,7 @@ fn run_node(
         config.clone(),
         cert.clone(),
         key,
-        secret,
+        secrets,
         device,
     );
     opts.hooks = routes.clone();
