@@ -855,7 +855,7 @@ new_test "S1: one stray datagram to a real lighthouse leaves the verdict healthy
 FAKE_RUN=1; MESHD_PROBE_TRIES=40; export FAKE_RUN MESHD_PROBE_TRIES
 run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
 python3 -I -c 'import socket,sys; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x"*40, ("127.0.0.1", int(sys.argv[1])))' "$P"
-sleep 1; : > "$T/fake/journal"; echo 2 > "$T/ans"
+sleep 1; : > "$T/fake/journal"; echo 2 > "$T/ans"; MESHD_POLL_SLEEP=1; export MESHD_POLL_SLEEP
 run_answers "$T/ans"
 a_out "1 datagrams without a valid tag" "the packet is counted"
 a_out "Verdict: healthy" "and the verdict is healthy"
