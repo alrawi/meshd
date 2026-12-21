@@ -102,7 +102,7 @@ jobs:
           sudo test -f /var/lib/meshd/ca.key
           grep -q 'was answered by the lighthouse' lighthouse.out
           sudo meshd pending | grep -q 'No pending'
-      - name: The wizard's "show status" on the live lighthouse (driven on a pseudo-terminal)
+      - name: Show status on the live lighthouse (menu driven on a pseudo-terminal)
         run: |
           set -eu
           printf 'What next?\t2\nVerdict\t%%WAIT%%\n' > status.script
@@ -190,7 +190,7 @@ jobs:
           nohup "$MESHD_REAL" lighthouse run --dir "$RUNNER_TEMP/lh" --listen 127.0.0.1:51820 > "$RUNNER_TEMP/lh.log" 2>&1 &
           nohup sh -c 'for i in $(seq 1 120); do "$0" pending --dir "$1" 2>/dev/null | sed -n "s/^\([a-z0-9-]*\) *code \([0-9A-F-]*\).*/\1 \2/p" | while read -r n c; do "$0" approve "$n" --code "$c" --dir "$1" >/dev/null 2>&1; done; sleep 1; done' "$MESHD_REAL" "$RUNNER_TEMP/lh" > "$RUNNER_TEMP/approver.log" 2>&1 &
           sleep 2
-      - name: Node path: join, launchd daemon, verification
+      - name: Node path (join, launchd daemon, verification)
         run: |
           set -eu
           sh install.sh --binary "$MESHD_REAL" --packaging "$REL/packaging" --dir /usr/local/bin \
