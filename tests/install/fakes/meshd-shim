@@ -13,7 +13,7 @@ case "${1:-}" in
         echo "Verification code: AAAA-BBBB-CCCC-DDDD"
         echo "Waiting for approval. On the lighthouse, check that \`meshd pending\` shows this code"
         echo "meshd: no reply from the lighthouse: check the address/port and firewall, ..."
-        sleep 40; exit 1 ;;
+        sleep 8; exit 1 ;;
       slow)
         cat >/dev/null
         echo "Verification code: AAAA-BBBB-CCCC-DDDD"

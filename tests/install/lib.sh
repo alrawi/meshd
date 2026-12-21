@@ -39,7 +39,7 @@ new_test() { # name
   export FAKE_STATE FAKE_LOG
   MESHD_STATE_DIR="$T/lh"; MESHD_NODE_DIR="$T/node"; MESHD_UNIT_DIR="$T/units"
   export MESHD_STATE_DIR MESHD_NODE_DIR MESHD_UNIT_DIR
-  MESHD_TEST_SYSTEMD=1; MESHD_POLL_SLEEP=0; MESHD_TTY=/nonexistent/tty
+  MESHD_TEST_SYSTEMD=1; MESHD_POLL_SLEEP=0; MESHD_PROBE_TRIES=6; export MESHD_PROBE_TRIES; MESHD_TTY=/nonexistent/tty
   export MESHD_TEST_SYSTEMD MESHD_POLL_SLEEP MESHD_TTY
   unset FAKE_RUN FAKE_JOIN FAKE_UID FAKE_UNAME_S FAKE_UNAME_M FAKE_DNS_FAIL FAKE_NTP FAKE_SKEW FAKE_SRC FAKE_HOSTNAME FAKE_PUBLIC_IP NO_COLOR
   LANG=C.UTF-8; export LANG
@@ -99,3 +99,14 @@ start_approver() { # lhdir
 # sample every process's argv while a command runs; fails if $2 appears
 snapshot_ps() { while :; do ps -eo args >> "$1"; sleep 0.2; done; }
 tree_sum() { find "$@" -type f 2>/dev/null | sort | while read -r f; do printf '%s %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$f"; done; }
+
+# run the installer in its own process group for SECS seconds, then stop it
+run_installer_for() { # secs args...
+  rf_s="$1"; shift
+  env PATH="$FAKE_BIN:$BASEPATH" setsid sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+    >"$T/out" 2>&1 </dev/null &
+  rf_pid=$!
+  sleep "$rf_s"
+  kill -TERM -- "-$rf_pid" 2>/dev/null
+  wait "$rf_pid" 2>/dev/null; RC=$?
+}

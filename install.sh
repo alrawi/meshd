@@ -745,9 +745,9 @@ self_test_probe() { # JOIN_STRING in $1
   ( printf '%s\n' "$1" | timeout 20 "$MESHD" join - --name meshd-selftest --dir "$st_dir" >"$st_log" 2>&1 ) &
   st_pid=$!
   st_n=0
-  while [ "$st_n" -lt 15 ]; do
+  while [ "$st_n" -lt "${MESHD_PROBE_TRIES:-40}" ]; do
     if grep -q 'has your request' "$st_log" 2>/dev/null; then PROBE=yes; break; fi
-    st_n=$((st_n + 1)); sleep "$POLL_SLEEP"
+    st_n=$((st_n + 1)); sleep 0.25
   done
   kill "$st_pid" 2>/dev/null || true
   wait "$st_pid" 2>/dev/null || true
@@ -1072,7 +1072,8 @@ diagnose_no_reply() { # host port
     if dg_skew=$(web_clock_skew); then
       dg_abs=${dg_skew#-}
       if [ "$dg_abs" -gt 90 ]; then
-        bad "this computer's clock is off by about $dg_skew seconds"
+        if [ "$dg_skew" -lt 0 ]; then dg_dir="behind"; else dg_dir="ahead"; fi
+        bad "this computer's clock is off by about $dg_abs seconds ($dg_dir the web server)"
         say "      The lighthouse ignores machines whose clock is off by more than 2 minutes."
         if [ "$OS" = Darwin ]; then say "      fix: sudo sntp -sS time.apple.com     then run the installer again"
         else say "      fix: sudo timedatectl set-ntp true     then run the installer again"; fi
