@@ -1277,7 +1277,11 @@ done
 nsx nat3 nft delete table ip udpblock
 eventually "E's status shows the lighthouse over udp again (UDP probe within the re-probe window)" 90 status_has e '^lighthouse: .* up (udp)'
 eventually "E still pings A" 30 has_ping e "$A_IP"
-if ! has_ping e "$A_IP"; then   # diagnostics for a failure
+if ! status_has e '^lighthouse: .* up (udp)' || ! has_ping e "$A_IP"; then   # diagnostics for a failure
+  for ns in e a inet; do
+    echo "---- UDP to/from the lighthouse port seen in $ns (first and last)"
+    tcpdump -nn -tt -r "$WORK/udp-back-$ns.pcap" port 51820 2>/dev/null | sed -n '1,30p;$p'
+  done
   echo "---- E status"; cat "$WORK/run/e/status" 2>/dev/null
   echo "---- A status"; cat "$WORK/run/a/status" 2>/dev/null
   echo "---- lighthouse counters"; kill -USR1 "${PID[lighthouse]}"; sleep 1; tail -n 45 "$LOG/lighthouse.log"

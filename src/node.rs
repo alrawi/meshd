@@ -2682,6 +2682,13 @@ impl Engine {
                 self.probe_udp(now, pings, out);
             }
         }
+        if let Some(f) = self.ctl.take_failed_round() {
+            crate::errln!(
+                "meshd: UDP probe not confirmed ({} replies), staying on tcp; next probe in about {} s",
+                f.replies,
+                f.next_in.as_secs()
+            );
+        }
         // With a known address the handshake does not wait for the resolver
         // (which runs in parallel and may take long, or never answer).
         if (self.lh.addr.is_some() || self.ctl.tcp_is_up()) && self.lh_wants_handshake(now) {

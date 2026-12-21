@@ -881,7 +881,14 @@ lighthouse has TCP enabled, and a 0.3 parser rejects it loudly).
   re-probe over UDP also makes the lighthouse see the node's UDP address
   as its latest path, so a few relayed packets can go to a UDP path that is
   being tested and be lost; the node's REGISTER over TCP one second after
-  each probe puts the lighthouse's idea right again. This is what keeps a
+  each probe puts the lighthouse's idea right again. **Worst case to
+  return to UDP** once it works again, with no network change to reset the
+  back-off: the longest jittered interval (1.2 x 1 h), one silent round that
+  was under way (6 s) and the confirmation (10 s + one 2 s gap), about
+  **72 min** after UDP has been blocked for hours; about 6 min if no
+  probe round has failed yet (5 min x 1.2 plus the confirmation). A network change brings it to about
+  15 s. A node that cannot wait is restarted. A failed round is logged
+  (`UDP probe not confirmed (N replies) ...`). This is what keeps a
   network that lets a few unknown UDP packets through and then throttles
   them (stateful DPI) from costing a failed return, a 45 s outage and
   another fallback every re-probe.

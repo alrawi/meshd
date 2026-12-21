@@ -165,6 +165,16 @@ pub struct TransportCtl {
     reprobe_cur: Duration,
     /// The jitter factor last given, for the intervals set from `tick`.
     jf: f64,
+    /// A round that failed and has not been reported yet.
+    failed: Option<FailedRound>,
+}
+
+/// A round of UDP probing that did not confirm UDP (for the log).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailedRound {
+    pub replies: u32,
+    /// The re-probe interval now (before jitter).
+    pub next_in: Duration,
 }
 
 impl TransportCtl {
@@ -181,6 +191,7 @@ impl TransportCtl {
             next_probe: None,
             proof: None,
             jf: 1.0,
+            failed: None,
         }
     }
 
@@ -342,8 +353,13 @@ impl TransportCtl {
         if now.saturating_duration_since(since) < self.timing.confirm_silence {
             return;
         }
+        let replies = p.replies;
         self.proof = None;
         self.reprobe_cur = (self.reprobe_cur * 2).min(self.timing.reprobe_cap);
+        self.failed = Some(FailedRound {
+            replies,
+            next_in: self.reprobe_cur,
+        });
         if self.active == Some(Transport::Tcp) {
             self.next_probe = Some(now + self.interval());
         }
@@ -395,6 +411,11 @@ impl TransportCtl {
             }
             _ => 0,
         }
+    }
+
+    /// The round that failed since the last call, if any.
+    pub fn take_failed_round(&mut self) -> Option<FailedRound> {
+        self.failed.take()
     }
 
     pub fn reprobe_every(&self) -> Duration {
@@ -639,6 +660,56 @@ mod tests {
             "capped at an hour"
         );
         assert_eq!(c.active(), Some(Transport::Tcp));
+    }
+
+    /// UDP is blocked for a long time (every probe round fails and the
+    /// interval reaches its cap), then unblocked at an arbitrary moment: the
+    /// node is back on UDP within a bounded time. The bound is the longest
+    /// (jittered) capped interval, one silent round that was under way, and
+    /// the confirmation.
+    #[test]
+    fn udp_blocked_for_hours_and_then_unblocked_is_back_within_a_bounded_time() {
+        // the defaults, and what tests/e2e/netns.sh runs E with
+        for (every, cap, max_return) in [
+            (300, 3600, 3600 * 12 / 10 + 6 + 10 + 2),
+            (20, 30, 30 * 12 / 10 + 6 + 10 + 2),
+        ] {
+            let timing = AutoTiming {
+                reprobe_every: Duration::from_secs(every),
+                reprobe_cap: Duration::from_secs(cap),
+                ..AutoTiming::default()
+            };
+            for offset in (0..cap * 2 + 40).step_by(7) {
+                let t0 = Instant::now();
+                let mut c = TransportCtl::new(TransportMode::Auto, timing, t0);
+                c.tick(at(t0, 10), false);
+                c.tcp_connected();
+                c.heard(Transport::Tcp, at(t0, 11), 1.2);
+                let unblocked = 6 * 3600 + offset;
+                let mut back = None;
+                for s in 12..unblocked + 2 * max_return {
+                    let now = at(t0, s);
+                    c.tick(now, true);
+                    let pings = c.probe_udp_due(now, 1.2);
+                    if s >= unblocked {
+                        for _ in 0..pings {
+                            c.heard(Transport::Udp, now, 1.2);
+                        }
+                    }
+                    if c.active() == Some(Transport::Udp) {
+                        back = Some(s);
+                        break;
+                    }
+                }
+                let back = back.expect("never returned to UDP");
+                assert!(back >= unblocked, "returned while UDP was blocked");
+                assert!(
+                    back - unblocked <= max_return,
+                    "every {every} cap {cap} offset {offset}: {} s > {max_return} s",
+                    back - unblocked
+                );
+            }
+        }
     }
 
     #[test]
