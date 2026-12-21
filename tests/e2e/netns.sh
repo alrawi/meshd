@@ -30,7 +30,9 @@
 # host, a foreign rule at one of meshd's priorities; 3 exit node unavailable
 # (fail open, exit_strict); 3b the lighthouse given by name with DNS off the
 # LAN (exit_strict, remembered address, both sessions lost); 4 iptables
-# fallback (and its re-assertion); 5 relay only and a hard NAT; 6 crashes and
+# fallback (and its re-assertion); 5 relay only and a hard NAT; 5c the
+# lighthouse padding what it relays (--pad-data 256: pings and TCP through the
+# relay, only multiples of 256 on the wire in both directions); 6 crashes and
 # kills (kill -9 of an exit client and of a router, ip_forward restored, a
 # corrupt or implausible state file, the runtime directory's ownership,
 # second instance refused, interface deleted, second signal, other
@@ -243,7 +245,11 @@ sees() {
   [ "$got" = "$2" ] && return 0
   SAW="saw '${got:-nothing}'"; return 1
 }
-ping_from() { nsx "$1" ping -c1 -W2 "$2"; }
+# The payload size varies from ping to ping: the lighthouse's capture would
+# otherwise hold hundreds of identical 84-byte echoes (one fixed-size relayed
+# datagram each, DATA is not padded here), which is the test's own doing and
+# not what the length check on that capture is meant to judge.
+ping_from() { nsx "$1" ping -c1 -W2 -s $((8 + RANDOM % 900)) "$2"; }
 
 # baseline state, to prove nothing is left behind
 for n in a b c; do
@@ -281,7 +287,8 @@ eventually "the lighthouse is listening" 10 grep -q "listening on" "$LOG/lightho
 # the port gets no reply.
 LH_PCAP=$WORK/lighthouse.pcap
 ip netns exec "$P-inet" tcpdump -i any -nn -U -s 0 -w "$LH_PCAP" udp port 51820 >"$LOG/tcpdump.log" 2>&1 &
-EXTRA_PIDS+=($!)
+LH_TCPDUMP=$!
+EXTRA_PIDS+=($LH_TCPDUMP)
 eventually "tcpdump is capturing on the lighthouse side" 10 grep -q "listening on" "$LOG/tcpdump.log"
 
 declare -A JOINPID
@@ -1035,6 +1042,103 @@ eventually "b is connected again" 30 lh_up b
 eventually "with the normal NAT back, A and B are direct again" 60 direct_to a b
 
 # ---------------------------------------------------------------------------
+# the wire looked like noise throughout: judge everything the lighthouse's port
+# carried since before enrollment (enrollment, handshakes, REGISTERs, PINGs,
+# relayed traffic, restarts) in phases 1 to 5b, none of which pads DATA
+# ---------------------------------------------------------------------------
+info "the captured lighthouse traffic (phases 1 to 5b, no padding)"
+kill -TERM "$LH_TCPDUMP" 2>/dev/null; wait "$LH_TCPDUMP" 2>/dev/null
+eventually "at least 200 meshd datagrams were captured at the lighthouse (enrollment, handshakes, pings)" 90 python3 "$PCHECK" "$LH_PCAP" 51820 count 200
+# No length may be more than 5% of the datagrams: the keepalives (relayed ones
+# included: the sender pads the packet it relays by class, so the lighthouse's
+# leg to the destination is not a fixed size either) and the REGISTERs all
+# have lengths of their own, and the tests' pings (see ping_from) vary in size.
+# The unit and integration tests hold keepalives to the same 5%. What is left
+# of this capture's most common length is the relayed handshake and PEER
+# traffic of the phases; it measured about 3% over 2400 datagrams.
+# Show why, if it fails (no pipefail: the status of the check itself is below).
+python3 "$PCHECK" "$LH_PCAP" 51820 random 0.05 2>&1 | sed 's/^/  pcap_check: /'
+ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length is more than 5%" python3 "$PCHECK" "$LH_PCAP" 51820 random 0.05
+
+# ---------------------------------------------------------------------------
+# phase 5c: the lighthouse pads what it relays (--pad-data 256), relay only
+# ---------------------------------------------------------------------------
+# The lighthouse is restarted with --pad-data 256 and the nodes have no
+# pad_data of their own, so the mesh-wide default reaches them. Once the
+# relayed path is up, a capture of the lighthouse's port covers pings of several
+# sizes and TCP transfers in both directions through the relay; the handshakes
+# are over by then, so every datagram in it carries DATA, and each of them has
+# to be a multiple of 256, to and from the lighthouse. (The mesh interface of
+# both ends is set to an MTU of 1160 first: with the default 1300 a full-size
+# TCP segment is a 1404-byte datagram, which is above the last multiple of 256
+# that fits (1280) and is sent as 1472, by design.)
+info "phase 5c: relay_only, the lighthouse pads with --pad-data 256"
+restart_lighthouse() { # [lighthouse run arguments...]
+  local pid=${PID[lighthouse]} i before
+  before=$(grep -c "listening on" "$LOG/lighthouse.log")
+  kill -TERM "$pid" 2>/dev/null
+  for i in $(seq 1 15); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid"; fail "the lighthouse exits within 15 s of SIGTERM"; fi
+  wait "$pid" 2>/dev/null
+  ip netns exec "$P-inet" "$MESHD" lighthouse run --dir "$WORK/lh" --listen "$LH_IP:51820" "$@" >>"$LOG/lighthouse.log" 2>&1 &
+  PID[lighthouse]=$!
+  eventually "the lighthouse is listening again${1:+ ($*)}" 10 bash -c "[ \$(grep -c 'listening on' '$LOG/lighthouse.log') -gt $before ]"
+}
+stop_node a
+stop_node b
+stop_node c
+restart_lighthouse --pad-data 256
+ok "the lighthouse says it pads with 256" grep -q "lighthouse pad_data: 256" "$LOG/lighthouse.log"
+start_node c
+start_node a --relay-only
+start_node b --relay-only
+for n in a b c; do eventually "$n is connected to the padding lighthouse" 30 lh_up "$n"; done
+for n in a b c; do eventually "$n has the mesh-wide pad_data from the lighthouse (status)" 30 status_has "$n" "pad_data: 256 (source: lighthouse)"; done
+eventually "padded relay: A pings B" 60 has_ping a "$B_IP"
+eventually "padded relay: meshd status on A shows B relayed" 40 is_path a b relayed
+eventually "padded relay: B pings A" 40 has_ping b "$A_IP"
+nsx a ip link set dev mesh0 mtu 1160
+nsx b ip link set dev mesh0 mtu 1160
+mkdir -p "$WORK/blob-a" "$WORK/blob-b"
+head -c 3145728 /dev/urandom >"$WORK/blob-a/blob"
+head -c 3145728 /dev/urandom >"$WORK/blob-b/blob"
+ip netns exec "$P-a" python3 -m http.server 8083 --bind "$A_IP" --directory "$WORK/blob-a" >"$LOG/a-blob.log" 2>&1 &
+EXTRA_PIDS+=($!); BLOB_A_PID=$!
+ip netns exec "$P-b" python3 -m http.server 8083 --bind "$B_IP" --directory "$WORK/blob-b" >"$LOG/b-blob.log" 2>&1 &
+EXTRA_PIDS+=($!); BLOB_B_PID=$!
+eventually "the web servers on A and B answer through the relay" 20 bash -c "ip netns exec $P-a curl -s --max-time 5 -o /dev/null http://$B_IP:8083/blob && ip netns exec $P-b curl -s --max-time 5 -o /dev/null http://$A_IP:8083/blob"
+sleep 3
+PAD_PCAP=$WORK/lighthouse-padded.pcap
+ip netns exec "$P-inet" tcpdump -i any -nn -U -s 0 -w "$PAD_PCAP" udp port 51820 >"$LOG/tcpdump-padded.log" 2>&1 &
+PAD_TCPDUMP=$!
+EXTRA_PIDS+=($PAD_TCPDUMP)
+eventually "tcpdump is capturing the padded relay" 10 grep -q "listening on" "$LOG/tcpdump-padded.log"
+for size in 8 56 200 500 900 1100; do
+  ok "padded relay: A pings B with $size bytes of payload" nsx a ping -c 3 -i 0.2 -W 2 -s "$size" "$B_IP"
+  ok "padded relay: B pings A with $size bytes of payload" nsx b ping -c 3 -i 0.2 -W 2 -s "$size" "$A_IP"
+done
+nsx a curl -s --max-time 90 -o "$WORK/blob-from-b" "http://$B_IP:8083/blob"
+ok "padded relay: a 3 MB TCP transfer from B to A arrives byte for byte" cmp "$WORK/blob-from-b" "$WORK/blob-b/blob"
+nsx b curl -s --max-time 90 -o "$WORK/blob-from-a" "http://$A_IP:8083/blob"
+ok "padded relay: a 3 MB TCP transfer from A to B arrives byte for byte" cmp "$WORK/blob-from-a" "$WORK/blob-a/blob"
+sleep 12   # a few keepalive rounds and REGISTERs after the transfers
+kill -TERM "$PAD_TCPDUMP" 2>/dev/null; wait "$PAD_TCPDUMP" 2>/dev/null
+kill -TERM "$BLOB_A_PID" "$BLOB_B_PID" 2>/dev/null
+python3 "$PCHECK" "$PAD_PCAP" 51820 buckets 256 1000 2>&1 | sed 's/^/  pcap_check: /'
+ok "every datagram to and from the lighthouse (DATA only: pings, TCP, keepalives) is a multiple of 256, in both directions" python3 "$PCHECK" "$PAD_PCAP" 51820 buckets 256 1000
+ok "padded relay: A still pings B" has_ping a "$B_IP"
+stop_node a
+stop_node b
+stop_node c
+restart_lighthouse
+start_node c
+start_node a
+start_node b
+for n in a b c; do eventually "$n is connected to the lighthouse again (no padding)" 30 lh_up "$n"; done
+ok "without --pad-data the nodes pad nothing: status says off (not set anywhere)" status_has a "pad_data: off (source: off)"
+eventually "A and B are direct again after the padded phase" 60 direct_to a b
+
+# ---------------------------------------------------------------------------
 # phase 6: crashes, kills and other things that go wrong
 # ---------------------------------------------------------------------------
 info "phase 6: kill -9 of an exit client"
@@ -1201,21 +1305,6 @@ eventually "A and B are direct again" 60 direct_to a b
 stop_node b
 start_node b
 eventually "b is connected again" 30 lh_up b
-
-# ---------------------------------------------------------------------------
-# the wire looked like noise throughout: judge everything the lighthouse's port
-# carried since before enrollment (enrollment, handshakes, REGISTERs, PINGs,
-# relayed traffic, restarts)
-# ---------------------------------------------------------------------------
-info "the captured lighthouse traffic"
-eventually "at least 200 meshd datagrams were captured at the lighthouse (enrollment, handshakes, pings)" 90 python3 "$PCHECK" "$LH_PCAP" 51820 count 200
-# The capture also holds the tests' own tunnel traffic (DATA is not padded by
-# default, so identical pings over the relay all have one length): the share
-# allowed for one length is 20% here; the in-process length test holds
-# keepalives to 5%. A fixed keepalive alphabet (76/76/206 bytes) is far above 20%.
-# Show why, if it fails (no pipefail: the status of the check itself is below).
-python3 "$PCHECK" "$LH_PCAP" 51820 random 0.20 2>&1 | sed 's/^/  pcap_check: /'
-ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length dominates" python3 "$PCHECK" "$LH_PCAP" 51820 random 0.20
 
 # ---------------------------------------------------------------------------
 # phase 7: revocation

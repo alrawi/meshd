@@ -13,6 +13,10 @@
         the `random` check must pass on synthetic obfuscated-looking traffic
         and FAIL on synthetic plain v1-style packets (fixed type byte, zero
         bytes, fixed lengths); run in CI so the check cannot go vacuous
+    pcap_check.py FILE PORT buckets N MIN
+        every UDP datagram to or from PORT has a payload whose length is a
+        multiple of N, and at least MIN datagrams were captured in each
+        direction (to PORT, from PORT); for a capture that holds DATA only
     pcap_check.py FILE PORT scan SCANPORT
         datagrams from SCANPORT reached PORT, and PORT never sent anything
         back to SCANPORT
@@ -90,6 +94,23 @@ def check_random(payloads, max_share=0.05):
     return None
 
 
+def check_buckets(lens, n, need):
+    """`lens` is (towards_port, length) per datagram. None if all are multiples of n."""
+    for towards, name in ((True, "to"), (False, "from")):
+        got = [l for t, l in lens if t == towards]
+        if len(got) < need:
+            return "only %d datagrams %s the port, wanted %d" % (len(got), name, need)
+    off = {}
+    for towards, l in lens:
+        if l % n:
+            off[(towards, l)] = off.get((towards, l), 0) + 1
+    if off:
+        worst = sorted(off.items(), key=lambda kv: -kv[1])[:5]
+        return "%d datagrams are not a multiple of %d, e.g. %s (direction, length: count)" % (
+            sum(off.values()), n, worst)
+    return None
+
+
 def selftest():
     import os
     import random
@@ -126,11 +147,21 @@ def selftest():
         if not check_random(payloads):
             sys.exit("selftest: the check missed: " + name)
     # the old keepalive alphabet (PING/PONG 76, REGISTER 69, PEER 206 bytes) is
-    # caught even at the loose 20% the end-to-end capture is judged with
+    # caught even at a loose 20%
     alphabet = [os.urandom(rnd.choice([76, 76, 76, 76, 69, 206])) for _ in range(1000)]
     if not check_random(alphabet, 0.20):
         sys.exit("selftest: a three-length keepalive alphabet passed at 20%")
     print("selftest: ok (%d regressions caught)" % len(cases))
+    # the bucket check passes on bucketed traffic and catches one stray length
+    # or a silent direction
+    padded = [(rnd.random() < 0.5, 256 * rnd.randint(1, 5)) for _ in range(2000)]
+    if check_buckets(padded, 256, 100):
+        sys.exit("selftest: bucketed traffic was rejected: " + check_buckets(padded, 256, 100))
+    if not check_buckets(padded + [(True, 1404)], 256, 100):
+        sys.exit("selftest: a 1404-byte datagram passed the bucket check")
+    if not check_buckets([x for x in padded if x[0]], 256, 100):
+        sys.exit("selftest: a capture with one direction only passed the bucket check")
+    print("selftest: bucket check ok")
 
 
 def main():
@@ -150,6 +181,17 @@ def main():
             sys.exit(why)
         print("%d datagrams: nonce, masked header and tag bytes all vary; no dominant length"
               % len(pkts))
+    elif mode == "buckets":
+        n, need = int(sys.argv[4]), int(sys.argv[5])
+        why = check_buckets([(d == port, len(p)) for _, d, p in pkts], n, need)
+        if why:
+            sys.exit(why)
+        to_lh = [len(p) for _, d, p in pkts if d == port]
+        from_lh = [len(p) for _, d, p in pkts if d != port]
+        print("%d datagrams to the lighthouse (%d distinct lengths, max %d), %d from it (%d distinct, "
+              "max %d): all multiples of %d" % (
+                  len(to_lh), len(set(to_lh)), max(to_lh), len(from_lh), len(set(from_lh)),
+                  max(from_lh), n))
     elif mode == "scan":
         scan = int(sys.argv[4])
         sent = [1 for s, d, _ in pkts if s == scan and d == port]

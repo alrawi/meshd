@@ -89,6 +89,30 @@ Everything below runs as root on the VPS.
    `mesh.secret` and cannot be upgraded in place: make a new mesh with `init`
    and re-join every machine.
 
+   **Padding (optional).** By default the lengths of data packets are not
+   hidden. `--pad-data` on `init` (or `pad_data` in `/var/lib/meshd/mesh.toml`,
+   or the same flag on `lighthouse run`, which wins) makes the lighthouse pad
+   every datagram it sends, the ones it relays included, and tells every node
+   that has no `pad_data` of its own to do the same:
+
+   ```sh
+   sudo meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820 --pad-data 256
+   ```
+
+   `--pad-data N` (2 to 1472) rounds each datagram up to a multiple of `N`
+   bytes, about `N/2` bytes extra per datagram on average; `--pad-data mtu`
+   makes every datagram one constant size (1404 bytes on the link between a
+   node and the lighthouse, 1368 between nodes), which costs nothing for bulk
+   transfers but 8 to 15 times the traffic for small packets and about 47 MB a
+   day for every idle pair of peers; `0` is off. Use a bucket size of 128 to
+   512 to blur the sizes of ordinary traffic cheaply, and `mtu` when sizes
+   must tell nothing and the bandwidth is there. A node's own `pad_data` in
+   `config.toml` (even `0`) always wins over the mesh-wide default, and
+   `meshd status` shows which one is in effect. See
+   [DESIGN.md](DESIGN.md), "Padding and overhead". A change in `mesh.toml` or
+   the flag takes effect when the lighthouse is restarted, and reaches nodes
+   within about 10 seconds after that.
+
 2. Run the daemon as a service. The unit hides `ca.key` from the daemon (the
    key is only read by `meshd approve` and `meshd revoke`, which you run by
    hand) and lets it write only `pending/` and `ca.lock`, so a bug in the
@@ -340,12 +364,21 @@ meshd's is left alone with a warning), recording each in its state file.
 The settings, all in `config.toml`: `route_table`, `fwmark` and `rule_priority`
 (defaults 51900, 51900 and 31900; change them if something else on the machine
 uses that table, mark or priority), `refresh_secs` (30), `exit_strict`
-(false, below) and `pad_data` (0). With `pad_data = 256` the node rounds every
-datagram that carries tunnel data up to a multiple of 256 bytes, which hides
-packet sizes better at the price of bandwidth (0 adds no padding; the
-largest value is 1472). Handshake and enrollment packets are always padded
-into one common length range, and keepalives and other control messages get
-0 to 63 random bytes. Two meshes on one host need distinct `runtime_dir`, `interface`,
+(false, below) and `pad_data` (not set). Padding of the lengths of
+datagrams that carry tunnel data: `pad_data = 256` rounds every datagram up to
+a multiple of 256 bytes (any value from 2 to 1472), `pad_data = "mtu"` pads
+every datagram to one constant size (1368 bytes to a peer, 1404 to the
+lighthouse), `pad_data = 0` turns it off. Not set, the node follows the
+lighthouse's mesh-wide default (`--pad-data` on the lighthouse), and with none
+there is no padding; whatever is set in `config.toml`, `0` included, wins.
+`meshd status` shows the value in use and where it comes from (`config`,
+`lighthouse` or `off`). The price is bandwidth: a bucket adds about half its
+size to each datagram, the constant size costs nothing for bulk transfers of
+full-size packets but 8 to 15 times the traffic for small ones and about 47 MB
+a day per idle peer in each direction. Handshake and enrollment packets are
+always padded into one common length range, and when `pad_data` is off
+keepalives and other control messages get 0 to 63 random bytes. Padding never
+takes a datagram past 1472 bytes. See DESIGN.md, "Padding and overhead". Two meshes on one host need distinct `runtime_dir`, `interface`,
 `route_table`, `fwmark` and `rule_priority`. A second mesh can have subnet
 routes or be a router, but not use an exit node as well: each one's table rule
 would catch the other's tunnel packets.

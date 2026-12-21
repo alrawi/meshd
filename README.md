@@ -84,6 +84,9 @@ On the VPS (the lighthouse and certificate authority):
 ```sh
 meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
 meshd lighthouse run --listen 0.0.0.0:51820      # runs until stopped
+# optional: pad the lengths of data packets for the whole mesh, relayed ones
+# included (a number, or `mtu` for one constant size; see below)
+meshd lighthouse init ... --pad-data 256
 ```
 
 `init` prints a join string,
@@ -149,5 +152,13 @@ Node settings live in `config.toml` (see DESIGN.md, "Commands and files"):
 `listen_port`, `runtime_dir`, `interface` (Linux; default `mesh0`),
 `route_table`, `fwmark` and `rule_priority` (Linux policy routing; 51900,
 51900 and 31900), `refresh_secs` (how often routes and rules are re-checked; 30)
-and `pad_data` (default 0, off; N rounds every datagram carrying tunnel data up to a
-multiple of N bytes, to hide packet sizes; see DESIGN.md, "Obfuscation").
+and `pad_data` (to hide packet sizes: `N`, 2 to 1472, rounds every datagram that
+carries tunnel data up to a multiple of `N` bytes, `"mtu"` pads every datagram
+to one constant size, `0` is off; not set, the node follows the lighthouse's
+mesh-wide default, set by `meshd lighthouse init --pad-data` or `lighthouse run
+--pad-data`, and with none there is no padding; the node's own setting, `0`
+included, always wins). Use a bucket size such as 256 to blur sizes at the
+price of about N/2 bytes per datagram; `"mtu"` hides them entirely, costs nothing for bulk
+transfers of full-size packets, but 8 to 15 times the traffic for small
+packets and about 47 MB a day per idle peer. `meshd status` shows the value in
+use and where it came from. See DESIGN.md, "Padding and overhead".
