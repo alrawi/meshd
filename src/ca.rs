@@ -1161,13 +1161,23 @@ pub fn lighthouse_running(dir: &Path) -> Running {
 // ---------- mesh secret rotation ----------
 
 /// What a rotation produced.
-#[derive(Debug)]
 pub struct Rotation {
     /// The secrets as they are now: the new current one and, with a grace,
     /// the old one as previous.
     pub secrets: SecretSet,
     /// The join string for the new secret.
     pub join_string: String,
+}
+
+/// The join string holds the new secret: never in a `{:?}` (a log line, a
+/// failed `assert`, a panic message).
+impl std::fmt::Debug for Rotation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rotation")
+            .field("secrets", &self.secrets)
+            .field("join_string", &"<redacted>")
+            .finish()
+    }
 }
 
 fn rotation_result(dir: &Path, set: SecretSet, ca_pub: &[u8; 32]) -> Result<Rotation> {
@@ -2122,6 +2132,18 @@ mod tests {
             fs::read_to_string(d.join("crl.version")).unwrap().trim(),
             v4.version.to_string()
         );
+    }
+
+    #[test]
+    fn a_rotation_does_not_print_its_secret_in_debug_output() {
+        let (d, _js) = setup();
+        let r = rotate_secret(&d, 0, false).unwrap();
+        let shown = format!("{r:?} {:#?}", r);
+        assert!(!shown.contains("meshd://"), "{shown}");
+        let hex: String = r.secrets.current().iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!shown.contains(&hex), "{shown}");
+        assert!(!shown.contains(&format!("{:?}", r.secrets.current())), "{shown}");
+        assert!(shown.contains("redacted"), "{shown}");
     }
 
     #[test]

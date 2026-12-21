@@ -880,3 +880,19 @@ fn nobody_gets_a_new_secret_while_the_revocation_list_cannot_be_read() {
     });
     wait_until("a on epoch 2", WAIT, || epoch_of(&a) == 2);
 }
+
+#[test]
+fn the_cli_can_tell_whether_the_lighthouse_daemon_runs() {
+    // a state directory nothing ever ran on: cannot tell
+    let fresh = TempDir::new();
+    let dir = fresh.join("lh");
+    init_ca(&dir);
+    assert_eq!(ca::lighthouse_running(&dir), ca::Running::Unknown);
+
+    let mut mesh = Mesh::new();
+    assert_eq!(ca::lighthouse_running(&mesh.ca_dir), ca::Running::Yes);
+    mesh.stop_lighthouse();
+    assert_eq!(ca::lighthouse_running(&mesh.ca_dir), ca::Running::No);
+    mesh.start_lighthouse_again();
+    assert_eq!(ca::lighthouse_running(&mesh.ca_dir), ca::Running::Yes);
+}
