@@ -46,6 +46,8 @@ use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::secrets::{self, SecretSet};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
+use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
+use crate::transport::{AutoTiming, Route, Transport, TransportCtl, TransportMode};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS};
 
 pub use crate::routing::{ExitInfo, RouteEntry};
@@ -122,6 +124,13 @@ pub struct Timing {
     /// How often `mesh.secrets` is checked for a change made behind the
     /// daemon's back (`meshd rekey`).
     pub secrets_file_check: Duration,
+    /// `transport = "auto"`: with no session to the lighthouse for this
+    /// long, bring TCP up as well.
+    pub tcp_fallback_after: Duration,
+    /// While on TCP: probe UDP again about this often (jittered).
+    pub tcp_reprobe_every: Duration,
+    /// The TCP connection's own timers.
+    pub tcp_client: ClientTiming,
 }
 
 impl Default for Timing {
@@ -157,6 +166,9 @@ impl Default for Timing {
             no_reply_hint_after: Duration::from_secs(15),
             no_reply_hint_every: Duration::from_secs(120),
             secrets_file_check: Duration::from_secs(2),
+            tcp_fallback_after: Duration::from_secs(10),
+            tcp_reprobe_every: Duration::from_secs(300),
+            tcp_client: ClientTiming::default(),
         }
     }
 }
@@ -461,6 +473,8 @@ pub struct Status {
     pub relay_only: bool,
     pub lighthouse_addr: Option<SocketAddrV4>,
     pub lighthouse: LighthouseState,
+    /// How the lighthouse is reached right now (once it has been heard).
+    pub lighthouse_transport: Option<Transport>,
     pub lighthouse_heard_secs: Option<u64>,
     pub peers: Vec<PeerStatus>,
     pub routes: Vec<RouteEntry>,
@@ -503,6 +517,10 @@ impl Status {
         let addr = self
             .lighthouse_addr
             .map_or_else(|| "unresolved".to_owned(), |a| a.to_string());
+        let lh = match (self.lighthouse, self.lighthouse_transport) {
+            (LighthouseState::Up, Some(t)) => format!("{lh} ({t})"),
+            _ => lh.to_owned(),
+        };
         let heard = self
             .lighthouse_heard_secs
             .map_or_else(String::new, |h| format!(", heard {h}s ago"));
@@ -582,6 +600,9 @@ impl Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NetPath {
     Direct(SocketAddrV4),
+    /// The TCP stream to the lighthouse (only the lighthouse is ever at the
+    /// other end: a TCP node reaches peers through the relay).
+    LhTcp,
     /// Inside a RELAY from the lighthouse; the address is the sender's mesh
     /// IP, filled in by the lighthouse from its authenticated session.
     Relay(Ipv4Addr),
@@ -615,6 +636,13 @@ struct Out {
     /// under that key while it is held, so a node that has not learned a
     /// new mesh secret yet can read the answer.
     reply_key: Option<(SocketAddrV4, u32)>,
+    /// Datagrams for the lighthouse over the TCP stream, with their class
+    /// (sealed and queued by the caller like `udp`).
+    tcp: Vec<(Vec<u8>, PacketKind)>,
+    /// The epoch of the key the datagram being answered over TCP came under.
+    tcp_reply_epoch: Option<u32>,
+    /// Drop the TCP connection and make a new one.
+    tcp_reset: bool,
 }
 
 /// An admitted HS1 waiting for its HS2 to be computed.
@@ -689,8 +717,27 @@ struct PendingInit {
     /// Direct addresses this HS1 went to; a direct HS2 is accepted only from
     /// one of them.
     sent_to: Vec<SocketAddrV4>,
+    /// The HS1 of a lighthouse handshake also went over the TCP stream (an
+    /// HS2 is accepted from there then).
+    sent_tcp: bool,
     /// Immediate restarts after a wrong-peer answer (see `on_hs2`).
     restarts: u8,
+}
+
+/// Where the lighthouse's TCP endpoint is.
+struct TcpSpec {
+    /// The host of the lighthouse, so its address (resolved for UDP) is
+    /// used.
+    same_host: bool,
+    host: String,
+    port: u16,
+}
+
+/// What a lighthouse-bound send reached.
+#[derive(Default)]
+struct Reached {
+    udp: Vec<SocketAddrV4>,
+    tcp: bool,
 }
 
 /// Addresses remembered per pending handshake.
@@ -814,6 +861,11 @@ struct LhState {
     /// "no reply" hint was last given.
     waiting_since: Instant,
     last_hint: Option<Instant>,
+    /// The resolved TCP endpoint (see [`TcpSpec`]).
+    tcp_addr: Option<SocketAddrV4>,
+    /// The first frame of the current TCP connection (an HS1) has been
+    /// queued: nothing else may go before it.
+    tcp_hello: bool,
 }
 
 struct Engine {
@@ -831,6 +883,10 @@ struct Engine {
     local_endpoints: Vec<SocketAddrV4>,
     crl: Option<Crl>,
     lh: LhState,
+    /// Which way lighthouse packets go (UDP, TCP or both); see
+    /// [`TransportCtl`].
+    ctl: TransportCtl,
+    tcp: Option<TcpSpec>,
     sessions: HashMap<u32, Sess>,
     inits: HashMap<u32, PendingInit>,
     /// Half-open handshakes by how the HS1 arrived: over UDP, or relayed by
@@ -879,6 +935,21 @@ struct EngineParams<'a> {
     secrets: SecretSet,
     mode: NodeMode,
     now: Instant,
+}
+
+fn tcp_spec(config: &Config) -> Option<TcpSpec> {
+    if config.transport == TransportMode::Udp {
+        return None;
+    }
+    let ep = config.tcp_endpoint();
+    let (host, port) = ep.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    let lh_host = config.lighthouse.rsplit_once(':').map_or("", |(h, _)| h);
+    Some(TcpSpec {
+        same_host: host == lh_host,
+        host: host.to_owned(),
+        port,
+    })
 }
 
 fn push_unique(v: &mut Vec<SocketAddrV4>, a: SocketAddrV4, cap: usize) -> bool {
@@ -938,7 +1009,18 @@ impl Engine {
                 next_attempt: now,
                 waiting_since: now,
                 last_hint: None,
+                tcp_addr: None,
+                tcp_hello: false,
             },
+            ctl: TransportCtl::new(
+                config.transport,
+                AutoTiming {
+                    fallback_after: timing.tcp_fallback_after,
+                    reprobe_every: timing.tcp_reprobe_every,
+                },
+                now,
+            ),
+            tcp: tcp_spec(config),
             sessions: HashMap::new(),
             inits: HashMap::new(),
             half_direct: HalfOpenTable::new(
@@ -991,8 +1073,9 @@ impl Engine {
             .lh
             .addr
             .map(|a| *a.ip())
-            .filter(|ip| !(self.allow_loopback && ip.is_loopback()))
             .into_iter()
+            .chain(self.lh.tcp_addr.map(|a| *a.ip()))
+            .filter(|ip| !(self.allow_loopback && ip.is_loopback()))
             .collect();
         endpoint_allowed(
             e,
@@ -1036,7 +1119,36 @@ impl Engine {
     }
 
     fn lh_usable(&self) -> bool {
-        self.lh.sess.is_some() && self.lh.addr.is_some()
+        self.lh.sess.is_some() && (self.lh.addr.is_some() || self.ctl.tcp_is_up())
+    }
+
+    /// Where a lighthouse-bound packet goes now: the transports in play,
+    /// limited to what can carry it (a UDP address; a connected stream).
+    fn lh_route(&self) -> Route {
+        let r = self.ctl.route();
+        Route {
+            udp: r.udp && self.lh.addr.is_some(),
+            tcp: r.tcp && self.ctl.tcp_is_up(),
+        }
+    }
+
+    /// Put `wire` on the transports of `route`. `hello`: the datagram is an
+    /// HS1, which may open a TCP connection (nothing else may).
+    fn push_lh(&mut self, wire: Vec<u8>, kind: PacketKind, hello: bool, out: &mut Out) -> Reached {
+        let route = self.lh_route();
+        let mut reached = Reached::default();
+        if route.tcp && (hello || self.lh.tcp_hello) {
+            self.lh.tcp_hello = true;
+            reached.tcp = true;
+            out.tcp.push((wire.clone(), kind));
+        }
+        if route.udp {
+            if let Some(a) = self.lh.addr {
+                out.udp.push((a, wire, kind));
+                reached.udp.push(a);
+            }
+        }
+        reached
     }
 
     fn seal_wire(&mut self, idx: u32, msg: &Message) -> Option<Vec<u8>> {
@@ -1055,13 +1167,16 @@ impl Engine {
     /// Send a message to the lighthouse; `kind` is how its datagram is
     /// padded.
     fn send_lighthouse(&mut self, msg: &Message, kind: PacketKind, out: &mut Out) -> bool {
-        let (Some(idx), Some(addr)) = (self.lh.sess, self.lh.addr) else {
+        let Some(idx) = self.lh.sess else {
             return false;
         };
+        if !self.lh_usable() {
+            return false;
+        }
         match self.seal_wire(idx, msg) {
             Some(w) => {
-                out.udp.push((addr, w, kind));
-                true
+                let r = self.push_lh(w, kind, false, out);
+                r.tcp || !r.udp.is_empty()
             }
             None => false,
         }
@@ -1107,6 +1222,11 @@ impl Engine {
     fn send_path(&mut self, path: NetPath, wire: Vec<u8>, kind: PacketKind, out: &mut Out) {
         match path {
             NetPath::Direct(a) => out.udp.push((a, wire, kind)),
+            NetPath::LhTcp => {
+                if self.lh.tcp_hello && self.ctl.tcp_is_up() {
+                    out.tcp.push((wire, kind));
+                }
+            }
             NetPath::Relay(ip) => {
                 self.relay_wire(ip, wire, kind, out);
             }
@@ -1128,14 +1248,14 @@ impl Engine {
         wire: &[u8],
         extra: Option<SocketAddrV4>,
         out: &mut Out,
-    ) -> Vec<SocketAddrV4> {
-        let mut sent = Vec::new();
+    ) -> Reached {
+        let mut sent = Reached::default();
         match target {
             Target::Lighthouse => {
-                if let Some(a) = self.lh.addr {
-                    out.udp.push((a, wire.to_vec(), PacketKind::Handshake));
-                    sent.push(a);
-                }
+                // an HS1 may open a TCP connection; HS3 and the rest only
+                // follow it
+                let hello = matches!(Packet::decode(wire), Ok(Packet::Hs1 { .. }));
+                sent = self.push_lh(wire.to_vec(), PacketKind::Handshake, hello, out);
             }
             Target::Peer(ip) => {
                 if self.lh_usable() {
@@ -1154,7 +1274,7 @@ impl Engine {
                     }
                     for a in c {
                         out.udp.push((a, wire.to_vec(), PacketKind::Handshake));
-                        sent.push(a);
+                        sent.udp.push(a);
                     }
                 }
             }
@@ -1183,6 +1303,86 @@ impl Engine {
         self.on_udp(now, src, buf, out);
     }
 
+    /// A datagram of the lighthouse that arrived over the TCP stream and
+    /// opened under the key of `epoch`. Only the answer to our HS1 and
+    /// transport DATA make sense there (a node never answers handshakes on
+    /// the stream, and handshakes with peers go through the relay).
+    fn on_tcp_keyed(&mut self, now: Instant, epoch: u32, buf: &[u8], out: &mut Out) {
+        out.tcp_reply_epoch = Some(epoch);
+        match Packet::decode(buf) {
+            Ok(Packet::Hs2 {
+                resp_idx,
+                init_idx,
+                msg,
+            }) => self.on_hs2(now, NetPath::LhTcp, resp_idx, init_idx, &msg, out),
+            Ok(Packet::Data {
+                receiver_idx,
+                counter,
+                ciphertext,
+            }) => self.on_data(now, NetPath::LhTcp, receiver_idx, counter, &ciphertext, out),
+            _ => {}
+        }
+    }
+
+    /// The TCP connection to the lighthouse is up. Its first frame has to
+    /// be an HS1, so a new lighthouse handshake starts at once (whatever
+    /// session there is goes on until the new one takes over).
+    fn on_tcp_up(&mut self, now: Instant, out: &mut Out) {
+        self.ctl.tcp_connected();
+        self.lh.tcp_hello = false;
+        if let Some(old) = self.lh.init.take() {
+            self.inits.remove(&old);
+        }
+        self.start_handshake(Target::Lighthouse, now, out);
+    }
+
+    fn on_tcp_down(&mut self) {
+        self.ctl.tcp_lost();
+        self.lh.tcp_hello = false;
+    }
+
+    /// Where the TCP endpoint is, once the lighthouse address is known (or
+    /// it was resolved on its own).
+    fn update_tcp_addr(&mut self) {
+        if let Some(spec) = &self.tcp {
+            if spec.same_host {
+                self.lh.tcp_addr = self.lh.addr.map(|a| SocketAddrV4::new(*a.ip(), spec.port));
+            }
+        }
+    }
+
+    /// The name to resolve for the TCP endpoint when it is not on the
+    /// lighthouse's host (`host:port`).
+    fn tcp_name(&self) -> Option<String> {
+        self.tcp
+            .as_ref()
+            .filter(|t| !t.same_host)
+            .map(|t| format!("{}:{}", t.host, t.port))
+    }
+
+    fn lh_tcp_resolved(&mut self, addr: Option<SocketAddrV4>) {
+        if self.tcp.as_ref().is_some_and(|t| !t.same_host) && addr.is_some() {
+            self.lh.tcp_addr = addr;
+        }
+    }
+
+    /// While on TCP: ask the lighthouse over UDP too. An authenticated
+    /// answer on UDP moves the node back to it; and if UDP does not
+    /// answer, the next REGISTER over TCP puts the lighthouse's idea of
+    /// our path right again.
+    fn probe_udp(&mut self, now: Instant, out: &mut Out) {
+        let (Some(idx), Some(addr)) = (self.lh.sess, self.lh.addr) else {
+            return;
+        };
+        for _ in 0..3 {
+            if let Some(w) = self.seal_wire(idx, &Message::Ping(rand::random())) {
+                out.udp.push((addr, w, PacketKind::Control));
+            }
+        }
+        let soon = now + Duration::from_secs(1).min(self.timing.register_interval);
+        self.lh.next_register = Some(soon);
+    }
+
     fn on_wire(&mut self, now: Instant, path: NetPath, buf: &[u8], out: &mut Out) {
         let Ok(pkt) = Packet::decode(buf) else {
             return;
@@ -1209,7 +1409,7 @@ impl Engine {
 
     fn half_for(&mut self, path: NetPath) -> &mut HalfOpenTable<NetPath> {
         match path {
-            NetPath::Direct(_) => &mut self.half_direct,
+            NetPath::Direct(_) | NetPath::LhTcp => &mut self.half_direct,
             NetPath::Relay(_) => &mut self.half_relayed,
         }
     }
@@ -1232,10 +1432,11 @@ impl Engine {
         }
         let src = match path {
             NetPath::Direct(a) => *a.ip(),
+            NetPath::LhTcp => return,
             NetPath::Relay(ip) => ip,
         };
         let allowed = match path {
-            NetPath::Direct(_) => {
+            NetPath::Direct(_) | NetPath::LhTcp => {
                 let global = self.timing.hs1_direct_global;
                 self.hs1_ip.allow(src, now) && self.hs1_global.allow(global, now)
             }
@@ -1354,7 +1555,7 @@ impl Engine {
             .into_iter()
             .filter_map(|p| match p {
                 NetPath::Relay(ip) => Some(ip),
-                NetPath::Direct(_) => None,
+                NetPath::Direct(_) | NetPath::LhTcp => None,
             })
             .collect();
         let res = {
@@ -1497,7 +1698,7 @@ impl Engine {
                 None => return,
             },
         }
-        let sent_to = self.send_hs(target, &wire, None, out);
+        let sent = self.send_hs(target, &wire, None, out);
         let next = now + self.jit(self.timing.handshake_retry);
         self.inits.insert(
             idx,
@@ -1507,7 +1708,8 @@ impl Engine {
                 target,
                 tries: 1,
                 next,
-                sent_to,
+                sent_to: sent.udp,
+                sent_tcp: sent.tcp,
                 restarts,
             },
         );
@@ -1562,7 +1764,9 @@ impl Engine {
         let allowed = match (target, path) {
             // a direct HS2 only from an address this HS1 was sent to
             (Target::Lighthouse, NetPath::Direct(a)) => pi.sent_to.contains(&a),
+            (Target::Lighthouse, NetPath::LhTcp) => pi.sent_tcp,
             (Target::Lighthouse, NetPath::Relay(_)) => false,
+            (Target::Peer(_), NetPath::LhTcp) => false,
             (Target::Peer(_), NetPath::Direct(a)) => !self.relay_only && pi.sent_to.contains(&a),
             (Target::Peer(ip), NetPath::Relay(src)) => src == ip,
         };
@@ -1576,6 +1780,7 @@ impl Engine {
             tries,
             next,
             sent_to,
+            sent_tcp,
             restarts,
         }) = self.inits.remove(&init_idx)
         else {
@@ -1603,6 +1808,7 @@ impl Engine {
                         tries,
                         next,
                         sent_to,
+                        sent_tcp,
                         restarts,
                     },
                 );
@@ -1638,6 +1844,9 @@ impl Engine {
             self.on_init_failed(target, now);
             return;
         };
+        if target == Target::Lighthouse {
+            self.heard_lighthouse(path, now);
+        }
         let hs3_next = now + self.jit(self.timing.handshake_retry);
         self.ctr.handshakes_completed += 1;
         self.sessions.insert(
@@ -1699,6 +1908,7 @@ impl Engine {
         // Which paths may carry this session?
         match (s.target, path) {
             (Target::Lighthouse, NetPath::Relay(_)) => return,
+            (Target::Peer(_), NetPath::LhTcp) => return,
             (Target::Peer(_), NetPath::Direct(_)) if relay_only => return,
             (Target::Peer(ip), NetPath::Relay(src)) if src != ip => return,
             _ => {}
@@ -1731,6 +1941,16 @@ impl Engine {
         }
     }
 
+    /// An authenticated packet of the lighthouse arrived on `path`.
+    fn heard_lighthouse(&mut self, path: NetPath, now: Instant) {
+        let t = match path {
+            NetPath::LhTcp => Transport::Tcp,
+            _ => Transport::Udp,
+        };
+        let reprobe = self.jit(self.timing.tcp_reprobe_every);
+        self.ctl.heard(t, now, reprobe);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lh_rx(
         &mut self,
@@ -1743,6 +1963,7 @@ impl Engine {
         out: &mut Out,
     ) {
         self.lh.last_rx = Some(now);
+        self.heard_lighthouse(path, now);
         let newest = self
             .lh
             .sess
@@ -2243,6 +2464,7 @@ impl Engine {
         };
         if self.lh.addr != Some(addr) {
             self.lh.addr = Some(addr);
+            self.update_tcp_addr();
             self.dirty = true;
             self.refilter_endpoints();
         }
@@ -2280,6 +2502,7 @@ impl Engine {
         }
         self.half_direct.purge(now);
         self.half_relayed.purge(now);
+        self.ctl.tick(now, self.lh.sess.is_some());
         self.tick_inits(now, out);
         self.tick_hs3(now, out);
         self.tick_lighthouse(now, out);
@@ -2310,7 +2533,8 @@ impl Engine {
             let (wire, target) = (p.hs1.clone(), p.target);
             let sent = self.send_hs(target, &wire, None, out);
             if let Some(p) = self.inits.get_mut(&idx) {
-                for a in sent {
+                p.sent_tcp |= sent.tcp;
+                for a in sent.udp {
                     if !p.sent_to.contains(&a) && p.sent_to.len() < MAX_SENT_TO {
                         p.sent_to.push(a);
                     }
@@ -2388,11 +2612,21 @@ impl Engine {
                 self.lh.waiting_since = now;
                 self.lh.last_rx = None;
                 self.lh.next_attempt = now;
+                // the fallback clock starts now, and a stream that carried
+                // the silence is not trusted either
+                self.ctl.session_lost(now);
+                out.tcp_reset = self.ctl.tcp_is_up();
+            }
+        }
+        if self.lh.sess.is_some() {
+            let next = self.jit(self.timing.tcp_reprobe_every);
+            if self.ctl.probe_udp_due(now, next) {
+                self.probe_udp(now, out);
             }
         }
         // With a known address the handshake does not wait for the resolver
         // (which runs in parallel and may take long, or never answer).
-        if self.lh.addr.is_some() && self.lh_wants_handshake(now) {
+        if (self.lh.addr.is_some() || self.ctl.tcp_is_up()) && self.lh_wants_handshake(now) {
             self.start_handshake(Target::Lighthouse, now, out);
         }
         if self.lh_usable() && self.lh.next_register.is_none_or(|t| now >= t) {
@@ -2639,7 +2873,12 @@ impl Engine {
             ip: self.policy.ip,
             prefix: self.policy.prefix,
             relay_only: self.relay_only,
-            lighthouse_addr: self.lh.addr,
+            lighthouse_addr: if self.ctl.active() == Some(Transport::Tcp) {
+                self.lh.tcp_addr.or(self.lh.addr)
+            } else {
+                self.lh.addr
+            },
+            lighthouse_transport: self.ctl.active().filter(|_| self.lh_usable()),
             lighthouse: if self.lh_usable() {
                 LighthouseState::Up
             } else {
@@ -2712,6 +2951,11 @@ struct Shared {
     /// [`NodeMode::Rekey`]: write nothing to the node directory or the
     /// runtime directory.
     ephemeral: bool,
+    /// The TCP connection to the lighthouse (not with `transport = "udp"`).
+    tcp: Option<TcpClient>,
+    /// `SO_MARK` of the sockets, for a TCP socket made later.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fwmark: Option<u32>,
 }
 
 fn lock(m: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
@@ -2736,12 +2980,24 @@ impl Shared {
     fn locked<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> (R, Vec<Hs1Job>) {
         let mut out = Out::default();
         let now = Instant::now();
-        let (r, pad, lighthouse) = {
+        let (r, pad, lighthouse, tcp_want) = {
             let mut e = lock(&self.state);
             let r = f(&mut e, now, &mut out);
             e.finish(now);
-            (r, e.pad.effective().0, e.lh.addr)
+            (
+                r,
+                e.pad.effective().0,
+                e.lh.addr,
+                (e.ctl.tcp_wanted(), e.lh.tcp_addr),
+            )
         };
+        if let Some(c) = &self.tcp {
+            c.set_target(tcp_want.1);
+            c.set_wanted(tcp_want.0);
+            if out.tcp_reset {
+                c.reconnect();
+            }
+        }
         // New mesh secrets first: everything sealed below, the REGISTER
         // that tells the lighthouse the new epoch included, uses them.
         if let Some((set, persist)) = out.secrets.take() {
@@ -2771,6 +3027,27 @@ impl Shared {
                     self.net_error.store(true, Ordering::Relaxed);
                 }
             }
+        }
+        for (pkt, kind) in out.tcp {
+            let Some(c) = &self.tcp else {
+                continue;
+            };
+            let Some(datagram) = self.obfs.seal_under(
+                out.tcp_reply_epoch,
+                kind,
+                &pkt,
+                pad.policy(kind, Link::Lighthouse),
+                now_ts(),
+            ) else {
+                if let Some(line) = self.drops.oversize(pkt.len()) {
+                    crate::errln!("{line}");
+                }
+                continue;
+            };
+            c.send(
+                datagram,
+                matches!(kind, PacketKind::Data | PacketKind::Sized),
+            );
         }
         for pkt in out.dev {
             if let Err(e) = self.device.send(&pkt) {
@@ -2896,6 +3173,52 @@ fn udp_loop(sh: Arc<Shared>) {
                 | io::ErrorKind::ConnectionRefused => {}
                 _ => thread::sleep(Duration::from_millis(10)),
             },
+        }
+    }
+}
+
+/// The TCP client of a node: what its connection tells the engine.
+fn start_tcp_client(
+    sh: Weak<Shared>,
+    timing: ClientTiming,
+    fwmark: Option<u32>,
+    bound_if: Option<u32>,
+) -> Option<TcpClient> {
+    let keys = sh.clone();
+    let key = move || keys.upgrade().map(|s| s.obfs.newest_stream_key());
+    let on_event = move |ev: ClientEvent| {
+        let Some(sh) = sh.upgrade() else {
+            return;
+        };
+        if sh.stopping() {
+            return;
+        }
+        match ev {
+            ClientEvent::Up => sh.with(|e, now, out| e.on_tcp_up(now, out)),
+            ClientEvent::Down => sh.with(|e, _, _| e.on_tcp_down()),
+            ClientEvent::Datagram(d) => match sh.obfs.open_at(&d, now_unix()) {
+                Ok(o) => {
+                    if o.previous {
+                        sh.drops.count_previous_key();
+                    }
+                    sh.with(|e, now, out| e.on_tcp_keyed(now, o.epoch, &o.packet, out));
+                }
+                Err(r) => {
+                    if let Some(line) = sh.drops.reject(r, Ipv4Addr::UNSPECIFIED, "node") {
+                        crate::errln!("{line}");
+                    }
+                }
+            },
+        }
+    };
+    match TcpClient::start(timing, key, on_event) {
+        Ok(c) => {
+            c.set_socket_opts(fwmark, bound_if);
+            Some(c)
+        }
+        Err(e) => {
+            crate::errln!("meshd: cannot start the TCP client: {e}");
+            None
         }
     }
 }
@@ -3052,6 +3375,7 @@ fn resolver_loop(
     rx: Receiver<()>,
     sh: Weak<Shared>,
     host: String,
+    tcp_host: Option<String>,
     resolver: Resolver,
     mut remember: Remember,
 ) {
@@ -3060,10 +3384,15 @@ fn resolver_loop(
         if let Some(a) = addr {
             remember.update(&host, a);
         }
+        // the TCP endpoint, when it is on another host than the lighthouse
+        let tcp_addr = tcp_host.as_deref().and_then(|h| resolver(h));
         let Some(sh) = sh.upgrade() else {
             return;
         };
         if !sh.stopping() {
+            if tcp_addr.is_some() {
+                sh.with(|e, _, _| e.lh_tcp_resolved(tcp_addr));
+            }
             sh.with(|e, now, out| e.lh_resolved(now, addr, out));
         }
         sh.resolving.store(false, Ordering::SeqCst);
@@ -3203,30 +3532,48 @@ impl Node {
         })?;
         let mut engine = engine;
         engine.lh.addr = lighthouse_hint;
+        engine.update_tcp_addr();
+        if let Some(a) = engine
+            .tcp_name()
+            .and_then(|n| n.parse::<SocketAddrV4>().ok())
+        {
+            engine.lh_tcp_resolved(Some(a));
+        }
+        let tcp_name = engine.tcp_name();
+        let want_tcp = engine.tcp.is_some();
         let (resolve_tx, resolve_rx) = channel();
         let crl_version = engine.crl.as_ref().map_or(0, |c| c.version);
         let secrets_key = file_key(&secrets::path(&engine_dir));
-        let shared = Arc::new(Shared {
-            creds: engine.creds.clone(),
-            dir: engine_dir,
-            crl_saved: Mutex::new(crl_version),
-            secrets_key: Mutex::new(secrets_key),
-            resolve_tx,
-            resolving: AtomicBool::new(false),
-            state: Mutex::new(engine),
-            sock,
-            obfs: Obfs::with_secrets(&secrets),
-            drops,
-            device,
-            hooks: hooks.clone(),
-            stop: AtomicBool::new(false),
-            fatal: Mutex::new(None),
-            net_error: AtomicBool::new(false),
-            dev_read_log: LogLimit::new(Duration::from_secs(5)),
-            dev_write_log: LogLimit::new(Duration::from_secs(5)),
-            runtime_dir: config.runtime_dir.clone(),
-            timing,
-            ephemeral: mode == NodeMode::Rekey,
+        let tcp_timing = timing.tcp_client.clone();
+        let fwmark = socket_opts.fwmark;
+        let shared = Arc::new_cyclic(|weak: &Weak<Shared>| {
+            let tcp = want_tcp
+                .then(|| start_tcp_client(weak.clone(), tcp_timing, fwmark, socket_opts.bound_if))
+                .flatten();
+            Shared {
+                tcp,
+                fwmark,
+                creds: engine.creds.clone(),
+                dir: engine_dir,
+                crl_saved: Mutex::new(crl_version),
+                secrets_key: Mutex::new(secrets_key),
+                resolve_tx,
+                resolving: AtomicBool::new(false),
+                state: Mutex::new(engine),
+                sock,
+                obfs: Obfs::with_secrets(&secrets),
+                drops,
+                device,
+                hooks: hooks.clone(),
+                stop: AtomicBool::new(false),
+                fatal: Mutex::new(None),
+                net_error: AtomicBool::new(false),
+                dev_read_log: LogLimit::new(Duration::from_secs(5)),
+                dev_write_log: LogLimit::new(Duration::from_secs(5)),
+                runtime_dir: config.runtime_dir.clone(),
+                timing,
+                ephemeral: mode == NodeMode::Rekey,
+            }
         });
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             thread::Builder::new().name(name.into()).spawn(f)
@@ -3250,7 +3597,7 @@ impl Node {
         };
         let resolver_thread = spawn(
             "meshd-resolver",
-            Box::new(move || resolver_loop(resolve_rx, weak, host, resolver, remember)),
+            Box::new(move || resolver_loop(resolve_rx, weak, host, tcp_name, resolver, remember)),
         )?;
         let debounce = shared.timing.hook_debounce;
         let hook_thread = spawn(
@@ -3318,6 +3665,13 @@ impl NodeHandle {
         lock(&self.shared.state).lh.sess.is_some()
     }
 
+    /// How the lighthouse is reached now (UDP or TCP), once it has been
+    /// heard.
+    pub fn lighthouse_transport(&self) -> Option<Transport> {
+        let e = lock(&self.shared.state);
+        e.ctl.active().filter(|_| e.lh_usable())
+    }
+
     /// The UDP address the node listens on (port is the bound one).
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
@@ -3368,6 +3722,10 @@ impl NodeHandle {
     pub fn bind_interface(&self, index: Option<u32>) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
+            // the TCP connection (if any) is made again on the new interface
+            if let Some(c) = &self.shared.tcp {
+                c.set_socket_opts(self.shared.fwmark, index);
+            }
             socket2::SockRef::from(&self.shared.sock)
                 .bind_device_by_index_v4(index.and_then(std::num::NonZeroU32::new))
         }
@@ -3386,6 +3744,9 @@ impl NodeHandle {
     fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.device.close();
+        if let Some(c) = &self.shared.tcp {
+            c.shutdown();
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }

@@ -247,6 +247,8 @@ pub struct Mesh {
     lh_timing: lighthouse::Timing,
     lh_pad: Option<PadData>,
     lh_hold: Option<Arc<AtomicBool>>,
+    /// The lighthouse also listens on TCP (loopback); its port once started.
+    tcp: Option<u16>,
 }
 
 #[derive(Default)]
@@ -277,9 +279,31 @@ pub struct NodeCfg {
     /// The node's whole secret state (wins over `secret`): a node that
     /// was enrolled at another epoch.
     pub secrets: Option<SecretSet>,
+    /// `transport` of the node's configuration.
+    pub transport: Option<meshd::transport::TransportMode>,
+    /// `lighthouse_tcp` of the node's configuration; `Mesh::with_tcp`
+    /// meshes fill in the lighthouse's TCP address when it is `None` and
+    /// the transport is not `udp`.
+    pub lighthouse_tcp: Option<String>,
 }
 
 impl NodeCfg {
+    /// A node that uses the TCP fallback only.
+    pub fn tcp() -> NodeCfg {
+        NodeCfg {
+            transport: Some(meshd::transport::TransportMode::Tcp),
+            ..NodeCfg::default()
+        }
+    }
+
+    /// A node on `auto` (the default), with short fallback timers.
+    pub fn auto() -> NodeCfg {
+        NodeCfg {
+            transport: Some(meshd::transport::TransportMode::Auto),
+            ..NodeCfg::default()
+        }
+    }
+
     pub fn relay_only() -> NodeCfg {
         NodeCfg {
             relay_only: true,
@@ -355,6 +379,23 @@ impl Mesh {
         Mesh::build(strict, fast_lh_timing(), None)
     }
 
+    /// A mesh whose lighthouse also listens on TCP (127.0.0.1, any port).
+    pub fn with_tcp() -> Mesh {
+        Mesh::with_tcp_limits(meshd::tcp::TcpLimits::default())
+    }
+
+    /// [`Mesh::with_tcp`] with the TCP limits of the lighthouse.
+    pub fn with_tcp_limits(limits: meshd::tcp::TcpLimits) -> Mesh {
+        let mut m = Mesh::build_tcp(false, fast_lh_timing(), None, None, Some(limits));
+        m.tcp = Some(m.lh().tcp_addrs()[0].port());
+        m
+    }
+
+    /// Where the lighthouse listens for TCP.
+    pub fn tcp_addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.tcp.expect("no TCP listener")))
+    }
+
     fn build(strict: bool, lh_timing: lighthouse::Timing, lh_pad: Option<PadData>) -> Mesh {
         Mesh::build_held(strict, lh_timing, lh_pad, None)
     }
@@ -384,18 +425,32 @@ impl Mesh {
         lh_pad: Option<PadData>,
         lh_hold: Option<Arc<AtomicBool>>,
     ) -> Mesh {
+        Mesh::build_tcp(strict, lh_timing, lh_pad, lh_hold, None)
+    }
+
+    fn build_tcp(
+        strict: bool,
+        lh_timing: lighthouse::Timing,
+        lh_pad: Option<PadData>,
+        lh_hold: Option<Arc<AtomicBool>>,
+        tcp: Option<meshd::tcp::TcpLimits>,
+    ) -> Mesh {
         let tmp = TempDir::new();
         let ca_dir = tmp.join("lh");
         let ca_pub = init_ca(&ca_dir);
-        let lh = lighthouse::start(Mesh::lh_opts(
+        let mut o = Mesh::lh_opts(
             &ca_dir,
             0,
             lh_timing.clone(),
             !strict,
             lh_pad,
             lh_hold.clone(),
-        ))
-        .unwrap();
+        );
+        if let Some(l) = tcp {
+            o.listen_tcp = vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)];
+            o.tcp = l;
+        }
+        let lh = lighthouse::start(o).unwrap();
         let lh_addr = lh.local_addr();
         let secret = secret_of(&ca_dir);
         Mesh {
@@ -409,6 +464,7 @@ impl Mesh {
             lh_timing,
             lh_pad,
             lh_hold,
+            tcp: None,
         }
     }
 
@@ -423,17 +479,18 @@ impl Mesh {
     /// Start the lighthouse again on the port it had.
     pub fn start_lighthouse_again(&mut self) {
         assert!(self.lh.is_none());
-        self.lh = Some(
-            lighthouse::start(Mesh::lh_opts(
-                &self.ca_dir,
-                self.lh_addr.port(),
-                self.lh_timing.clone(),
-                !self.strict,
-                self.lh_pad,
-                self.lh_hold.clone(),
-            ))
-            .unwrap(),
+        let mut o = Mesh::lh_opts(
+            &self.ca_dir,
+            self.lh_addr.port(),
+            self.lh_timing.clone(),
+            !self.strict,
+            self.lh_pad,
+            self.lh_hold.clone(),
         );
+        if let Some(p) = self.tcp {
+            o.listen_tcp = vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, p)];
+        }
+        self.lh = Some(lighthouse::start(o).unwrap());
     }
 
     /// Issue a certificate and start a node with it.
@@ -466,6 +523,14 @@ impl Mesh {
         config.forward = cfg.forward;
         config.runtime_dir = runtime.clone();
         config.pad_data = cfg.pad_data;
+        if let Some(t) = cfg.transport {
+            config.transport = t;
+        }
+        config.lighthouse_tcp = cfg.lighthouse_tcp.clone().or_else(|| {
+            self.tcp
+                .map(|p| format!("127.0.0.1:{p}"))
+                .filter(|_| config.transport != meshd::transport::TransportMode::Udp)
+        });
         let (dev, os) = mem_pair(&format!("mem-{name}"));
         let secrets = cfg
             .secrets
