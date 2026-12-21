@@ -70,9 +70,9 @@ holds `meshd`, `README.md`, `docs/INSTALL.md` and `packaging/` (the systemd unit
 `meshd.service` and `meshd-lighthouse.service`, and the launchd plist
 `com.meshd.plist`), which the sections below refer to.
 
-macOS binaries are signed ad hoc, not notarized. `gh` downloads are not
-quarantined, but a browser download is, and macOS will refuse to run it. Clear the
-flag once:
+macOS binaries are signed ad hoc, not notarized. Downloads made with `curl`
+(or `gh`) are not quarantined, but a browser download is, and macOS will refuse
+to run it. Clear the flag once:
 
 ```sh
 xattr -d com.apple.quarantine meshd
