@@ -1511,6 +1511,13 @@ impl Core {
         // TCP connection: the latest authenticated path wins).
         rec.observed = src;
         rec.last_seen = now;
+        // ... and its session: another process with the same identity (a
+        // `meshd rekey` next to the daemon, an earlier run that was killed)
+        // may have completed a handshake after this one; what the lighthouse
+        // sends the node (relayed packets, PEER pushes) must be sealed in a
+        // session somebody is still using, or the node hears nothing until
+        // the dead one times out.
+        rec.current = idx;
         self.bind_conn(ip, src);
         let Ok(msg) = Message::decode(&plain) else {
             return;

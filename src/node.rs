@@ -1203,9 +1203,6 @@ impl Engine {
         if inner.len() > MAX_RELAY_INNER {
             return false;
         }
-        if kind == PacketKind::Handshake {
-            crate::errln!("DBG relay out to {dst} first={:?} len={}", inner.first(), inner.len());
-        }
         let (pad, kind) = if kind == PacketKind::Handshake {
             (0, kind)
         } else {
@@ -1390,7 +1387,6 @@ impl Engine {
 
     fn on_wire(&mut self, now: Instant, path: NetPath, buf: &[u8], out: &mut Out) {
         let Ok(pkt) = Packet::decode(buf) else {
-            crate::errln!("DBG undecodable {path:?} len={}", buf.len());
             return;
         };
         match pkt {
@@ -1783,7 +1779,6 @@ impl Engine {
         out: &mut Out,
     ) {
         let Some(pi) = self.inits.get(&init_idx) else {
-            crate::errln!("DBG hs2 for unknown init {init_idx} via {path:?}");
             return;
         };
         let target = pi.target;
@@ -1797,7 +1792,6 @@ impl Engine {
             (Target::Peer(ip), NetPath::Relay(src)) => src == ip,
         };
         if !allowed {
-            crate::errln!("DBG hs2 not allowed {target:?} via {path:?}");
             return;
         }
         let Some(PendingInit {
@@ -1823,8 +1817,7 @@ impl Engine {
         };
         let accepted = match res {
             Ok(a) => a,
-            Err(ReadFailure::Unchanged(init, e)) => {
-                crate::errln!("DBG hs2 unchanged {target:?} via {path:?}: {e:?}");
+            Err(ReadFailure::Unchanged(init, _)) => {
                 // Garbage, or a forged copy: not an answer to our HS1. The
                 // handshake and everything queued behind it carry on.
                 self.inits.insert(
@@ -2048,7 +2041,6 @@ impl Engine {
             Message::Relay { ip, inner, .. } => {
                 // Only the lighthouse relays, and only once: anything it
                 // relays is processed like a UDP packet from that peer.
-                crate::errln!("DBG relay from {ip} first={:?} len={}", inner.first(), inner.len());
                 self.on_wire(now, NetPath::Relay(ip), &inner, out);
             }
             _ => {}

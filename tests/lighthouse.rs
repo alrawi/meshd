@@ -1072,3 +1072,70 @@ fn the_padding_budget_is_per_sending_node() {
     assert_eq!(got[0].0, meshd::pad::relayed_max(), "{got:?}");
     let _ = cz;
 }
+
+/// A second process with the same identity (`meshd rekey` next to the
+/// daemon, a daemon that was restarted) completes a handshake after the
+/// first one and then goes away or stays quiet. What the lighthouse sends
+/// the node afterwards must go to the session that is still in use, not to
+/// the newest handshake: found in a netns run where a node never heard a
+/// relayed HS2 after three `meshd rekey` runs on its identity.
+#[test]
+fn relayed_packets_follow_the_session_the_node_is_still_using() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "x", &[], false);
+    let connect = |s: &Setup| {
+        let mut raw = Raw::connect(
+            s.lh.local_addr(),
+            &s.secret,
+            &cert,
+            &key,
+            &s.ca_pub,
+            Kind::Lighthouse,
+        )
+        .expect("handshake with the lighthouse");
+        assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
+        raw
+    };
+    let mut daemon = connect(&s);
+    let (mut y, _cy) = s.client("y");
+    // a second process with the same identity, newer than the daemon's session
+    let mut other = connect(&s);
+
+    // the daemon speaks (as it does every few seconds): from then on the
+    // lighthouse talks to it
+    daemon.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
+    let _ = daemon.recv_all(SHORT);
+    for round in 0..5u8 {
+        y.send(&Message::Relay {
+            ip: cert.ip,
+            inner: vec![0x01, round, 2, 3],
+            pad: 0,
+        });
+        let got = loop {
+            match daemon
+                .recv(WAIT)
+                .expect("relayed packet reaches the daemon")
+            {
+                Message::Relay { inner, .. } => break inner,
+                _ => continue,
+            }
+        };
+        assert_eq!(got, vec![0x01, round, 2, 3]);
+    }
+
+    // and when the other one speaks, it gets them (the latest speaker wins)
+    other.send(&Message::Ping(1));
+    let _ = other.recv_all(SHORT);
+    y.send(&Message::Relay {
+        ip: cert.ip,
+        inner: vec![0x01, 9, 9, 9],
+        pad: 0,
+    });
+    assert!(other
+        .recv_all(SHORT)
+        .iter()
+        .any(|m| matches!(m, Message::Relay { .. })));
+}
