@@ -1388,6 +1388,13 @@ read_join_string() {
     IFS= read -r JOIN_STRING || true
   elif [ -n "$JOIN_FILE" ]; then
     [ -f "$JOIN_FILE" ] || die "--join-string-file: no such file: $JOIN_FILE"
+    # meshd itself refuses such a file; piping it must not get round that
+    # shellcheck disable=SC2012
+    case "$(ls -ldL "$JOIN_FILE" | cut -c5-10)" in
+      ------) ;;
+      *) die "$JOIN_FILE holds a secret, but other users can read or change it" \
+           "run:  chmod 600 $JOIN_FILE   then try again" ;;
+    esac
     IFS= read -r JOIN_STRING < "$JOIN_FILE" || true
   elif [ "$INTERACTIVE" = 1 ]; then
     say "Paste the join string from your lighthouse. It stays hidden while you type."

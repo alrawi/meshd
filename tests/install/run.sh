@@ -209,7 +209,7 @@ fi
 if want diagnos; then
 new_test "diagnosis: DNS failure is named"
 FAKE_JOIN=noreply; FAKE_DNS_FAIL=nonexistent.invalid; export FAKE_JOIN FAKE_DNS_FAIL
-printf 'meshd://nonexistent.invalid:51820/AAAAAAAA/BBBBBBBB\n' > "$T/join.txt"
+printf 'meshd://nonexistent.invalid:51820/AAAAAAAA/BBBBBBBB\n' > "$T/join.txt"; chmod 600 "$T/join.txt"
 run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
 a_out "cannot look up 'nonexistent.invalid'" "names DNS as the cause"
 a_noout "not answering on" "and only that cause"
@@ -217,7 +217,7 @@ a_out "Contacting the lighthouse" "still waiting"
 
 new_test "diagnosis: unsynchronised clock is named"
 FAKE_JOIN=noreply; FAKE_NTP=no; export FAKE_JOIN FAKE_NTP
-printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
 run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
 a_out "clock is not synchronised" "names the clock"
 a_out "sudo timedatectl set-ntp true" "gives the fix"
@@ -226,7 +226,7 @@ a_nolog "set-ntp" "not changed without being asked"
 
 new_test "diagnosis: web clock check (asked first) finds a 5 minute skew"
 FAKE_JOIN=noreply; FAKE_SKEW=300; export FAKE_JOIN FAKE_SKEW
-printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
 printf 'y\ny\n' > "$T/ans"
 run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea --service no
 a_out "contacts a third party" "asks before contacting a third party"
@@ -236,7 +236,7 @@ a_log "curl -fsSI" "contacted the web server only after consent"
 
 new_test "diagnosis: consent refused -> no third party is contacted"
 FAKE_JOIN=noreply; export FAKE_JOIN
-printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
 printf 'y\nn\n' > "$T/ans"
 run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea --service no
 a_nolog "curl" "no request to a third party"
@@ -244,7 +244,7 @@ a_out "not answering on 127.0.0.1:$P" "falls back to the lighthouse hint"
 
 new_test "diagnosis: nothing found -> the lighthouse is blamed, with the exact next steps"
 FAKE_JOIN=noreply; export FAKE_JOIN
-printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
 run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
 a_out "the lighthouse is not answering on 127.0.0.1:$P" "one clear cause"
 a_out "sudo meshd-setup" "points at the lighthouse wizard"
@@ -255,7 +255,7 @@ a_noout "clock" "no unrelated causes"
 
 new_test "diagnosis: a reply arriving later continues automatically"
 FAKE_JOIN=slow; export FAKE_JOIN
-printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
 canned_status "$P"
 run_installer --role node --join-string-file "$T/join.txt" --name slow --yes
 a_rc 0 "exit 0"
@@ -268,7 +268,7 @@ a_out "RUNNING" "final box"
 new_test "diagnosis: the real binary's no-reply message triggers it"
 # a join string for a lighthouse that is not running
 "$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$P" --dir "$T/dead" >/dev/null
-join_string "$T/dead" > "$T/join.txt"
+join_string "$T/dead" > "$T/join.txt"; chmod 600 "$T/join.txt"
 sed -i.bak "s/:$P\//:$((P + 1))\//" "$T/join.txt" 2>/dev/null; rm -f "$T/join.txt.bak"
 FAKE_NTP=yes; export FAKE_NTP
 run_installer_for 24 --binary "$REAL_MESHD" --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
@@ -1034,6 +1034,15 @@ run_installer --role lighthouse --yes
 a_rc 1 "exit 1"
 a_out "cannot read the lighthouse's address" "says why"
 a_nofile "$T/units/meshd-lighthouse.service" "no unit written"
+fi
+
+if want S13; then
+new_test "S13: a join string file others can read is refused, with the fix"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 644 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_out "chmod 600 $T/join.txt" "the fix"
+a_nolog "meshd join" "not used"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
