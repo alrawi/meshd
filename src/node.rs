@@ -1714,7 +1714,15 @@ impl Engine {
             s.hs3 = None;
         }
         let (target, created) = (s.target, s.created);
-        let Ok(msg) = Message::decode(&plain) else {
+        let decoded = Message::decode(&plain);
+        let mut plain = plain;
+        if matches!(target, Target::Lighthouse) {
+            // a SECRET message is the mesh secret in the clear: do not leave
+            // the decrypted datagram in freed memory (the message wipes its
+            // own copy when dropped)
+            zeroize::Zeroize::zeroize(&mut plain);
+        }
+        let Ok(msg) = decoded else {
             return;
         };
         match target {

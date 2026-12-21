@@ -1144,10 +1144,16 @@ impl Core {
         let Some(s) = self.sessions.get_mut(&idx) else {
             return false;
         };
-        let Ok(plain) = msg.encode() else {
+        let Ok(mut plain) = msg.encode() else {
             return false;
         };
-        let Ok((counter, ct)) = s.s.seal(&plain) else {
+        let sealed = s.s.seal(&plain);
+        // the encoded SECRET message is the mesh secret in the clear: do not
+        // leave it in freed memory (the message itself wipes its own copy)
+        if matches!(msg, Message::Secret { .. }) {
+            zeroize::Zeroize::zeroize(&mut plain);
+        }
+        let Ok((counter, ct)) = sealed else {
             return false;
         };
         let Ok(wire) = (Packet::Data {
