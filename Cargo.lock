@@ -432,6 +432,7 @@ dependencies = [
  "socket2",
  "subtle",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

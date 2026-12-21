@@ -21,6 +21,9 @@ socket2 = { version = "0.6.7", features = ["all"] }
 chacha20 = "0.9.1"
 blake2 = "0.10.6"
 subtle = "2.6.1"
+# Erases secrets on drop (rotated mesh secrets, src/secrets.rs). Already in the tree through
+# ed25519-dalek and snow.
+zeroize = "1"
 
 [profile.release]
 lto = true

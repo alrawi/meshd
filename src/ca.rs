@@ -31,10 +31,10 @@
 //! floor is kept in `crl.version`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -237,25 +237,7 @@ fn read_key32(path: &Path) -> Result<[u8; 32]> {
 /// The mode is taken from the opened file, so it cannot change between the
 /// check and the read.
 pub(crate) fn read_private_key32(path: &Path) -> Result<[u8; 32]> {
-    let mut f = File::open(path).map_err(|e| io_ctx(path, e))?;
-    let meta = f.metadata().map_err(|e| io_ctx(path, e))?;
-    if !meta.is_file() {
-        return Err(Error::state(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(Error::state(format!(
-            "{} has mode {mode:04o}, but it holds a private key and must not be \
-             accessible to group or others (try: chmod 600 {})",
-            path.display(),
-            path.display()
-        )));
-    }
-    let mut s = String::new();
-    f.read_to_string(&mut s).map_err(|e| io_ctx(path, e))?;
+    let s = crate::secrets::read_private_text(path)?;
     parse_key32(&s).map_err(|e| file_ctx(path, e))
 }
 
