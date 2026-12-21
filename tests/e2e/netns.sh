@@ -36,7 +36,13 @@
 # kills (kill -9 of an exit client and of a router, ip_forward restored, a
 # corrupt or implausible state file, the runtime directory's ownership,
 # second instance refused, interface deleted, second signal, other
-# firewall's drop policy); 7 revocation; 8 shutdown leaves nothing behind.
+# firewall's drop policy); 7 revocation; 7a rotation of the mesh secret with a
+# grace period while A pings B (all nodes switch, pings go on, the previous
+# secret disappears from every file after the grace); 7b revoke B with
+# --rotate-secret --grace 0, as the revocation of phase 7 (a capture shows the lighthouse sends nothing back
+# to B), then A, stopped across two rotations, is silent until `meshd rekey`
+# gives it the new secret (key and certificate untouched); 8 shutdown leaves
+# nothing behind.
 #
 # Prints PASS/FAIL per assertion; exits non-zero if any failed. Everything is
 # cleaned up on exit; KEEP=1 keeps the working directory (state and logs).
@@ -1324,11 +1330,112 @@ eventually "a is connected again" 30 lh_up a
 eventually "b is connected again" 30 lh_up b
 eventually "A pings B again" 40 has_ping a "$B_IP"
 eventually "A and B are direct again" 40 direct_to a b
-"$MESHD" revoke b --dir "$WORK/lh" >"$LOG/revoke.log" 2>&1
-ok "revoke b succeeded" test $? -eq 0
+
+lh_stat() { kill -USR1 "${PID[lighthouse]}"; sleep 1; tail -n 40 "$LOG/lighthouse.log" | grep -q -- "$1"; }
+no_previous() { ! status_of "$1" | grep -q 'previous secret'; }
+no_pending() { [ -z "$(pending_code "$1")" ]; }
+
+# ---------------------------------------------------------------------------
+# phase 7a: mesh secret rotation with a grace period, while A and B talk
+# ---------------------------------------------------------------------------
+info "phase 7a: rotate the mesh secret (grace 12 s) while A pings B"
+for n in a b c; do
+  ok "$n starts on mesh secret epoch 1" status_has "$n" '^mesh secret: epoch 1$'
+  ok "$n shows no previous secret" bash -c "! ip netns exec $P-$n '$MESHD' status --dir '$WORK/nodes/$n' | grep -q 'previous secret'"
+done
+ok "the lighthouse's join string has no epoch part yet (epoch 1)" bash -c "[ \$('$MESHD' lighthouse join-string --dir '$WORK/lh' | awk -F/ '{print NF}') = 5 ]"
+nsx a ping -i 0.2 -c 120 -W1 "$B_IP" >"$LOG/rotation-ping.log" 2>&1 &
+ROT_PING=$!
+EXTRA_PIDS+=($ROT_PING)
+sleep 3
+"$MESHD" lighthouse rotate-secret --grace 12s --dir "$WORK/lh" >"$LOG/rotate1.log" 2>&1
+ok "rotate-secret --grace 12s succeeded" test $? -eq 0
+ok "... and printed the new join string with an epoch" grep -Eq 'meshd://[^ ]*/2$' "$LOG/rotate1.log"
+"$MESHD" lighthouse rotate-secret --dir "$WORK/lh" >"$LOG/rotate-refused.log" 2>&1
+ok "a second rotation inside the grace is refused without --force" test $? -ne 0
+ok "... and says how to force it" grep -q -- '--force' "$LOG/rotate-refused.log"
+for n in a b c; do
+  eventually "$n picked up epoch 2 without a restart" 15 status_has "$n" '^mesh secret: epoch 2$'
+done
+ok "during the grace A says the previous secret is still accepted" status_has a '^previous secret accepted until'
+ok "... and so do B and C" bash -c "ip netns exec $P-b '$MESHD' status --dir '$WORK/nodes/b' | grep -q 'previous secret accepted' && ip netns exec $P-c '$MESHD' status --dir '$WORK/nodes/c' | grep -q 'previous secret accepted'"
+eventually "the lighthouse reports epoch 2 with all three nodes on it" 20 lh_stat 'mesh secret: epoch 2.*3 of 3 online nodes on the current epoch'
+SEC2=$(grep -o 'meshd://[^ ]*' "$LOG/rotate1.log" | head -1 | awk -F/ '{print $5}')
+ok "the new secret is not in any status output" bash -c "[ -n '$SEC2' ] && ! { for n in a b c; do ip netns exec $P-\$n '$MESHD' status --dir '$WORK/nodes/'\$n; done; } | grep -qF -- '$SEC2'"
+ok "... nor in any daemon log" bash -c "! grep -qF -- '$SEC2' '$LOG/a.log' '$LOG/b.log' '$LOG/c.log' '$LOG/lighthouse.log'"
+wait "$ROT_PING"
+SENT=$(awk '/packets transmitted/ { print $1 }' "$LOG/rotation-ping.log")
+GOT=$(awk '/packets transmitted/ { print $4 }' "$LOG/rotation-ping.log")
+echo "pings across the rotation and the end of the grace: $GOT of $SENT"
+ok "pings from A to B went on through the rotation and the end of the grace ($GOT of $SENT answered)" test "${SENT:-0}" -gt 0 -a "$((${GOT:-0} * 100 / ${SENT:-1}))" -ge 80
+for n in a b c; do
+  ok "after the grace $n no longer lists a previous secret" no_previous "$n"
+  ok "... and its mesh.secrets file holds no previous secret" bash -c "! grep -q '^previous' '$WORK/nodes/$n/mesh.secrets'"
+done
+ok "the lighthouse's file holds no previous secret either" bash -c "! grep -q '^previous' '$WORK/lh/mesh.secrets'"
+ok "A and B are still direct" direct_to a b
+
+info "phase 7: revoke B, rotating the mesh secret at once (--rotate-secret --grace 0)"
+"$MESHD" revoke b --rotate-secret --grace 0 --dir "$WORK/lh" >"$LOG/revoke.log" 2>&1
+ok "revoke b --rotate-secret --grace 0 succeeded" test $? -eq 0
+ok "... and printed the new join string (epoch 3)" grep -Eq 'meshd://[^ ]*/3$' "$LOG/revoke.log"
 eventually_fails "after revoking B, A can no longer ping B" 45 has_ping a "$B_IP"
 ok "A can still ping C" has_ping a "$C_IP"
 ok "A still reaches the LAN through C" has_ping a "$LAN_HOST"
+
+# ---------------------------------------------------------------------------
+# phase 7b: the revoked B is not answered; a node that missed two rotations
+# ---------------------------------------------------------------------------
+info "phase 7b: the revoked B, with the old secret, gets no reply to anything"
+sleep 3
+ROT_PCAP=$WORK/rotation.pcap
+ip netns exec "$P-inet" tcpdump -i any -nn -U -s 0 -w "$ROT_PCAP" udp port 51820 >"$LOG/tcpdump-rotation.log" 2>&1 &
+ROT_TCPDUMP=$!
+EXTRA_PIDS+=($ROT_TCPDUMP)
+eventually "tcpdump is capturing for the rotation check" 10 grep -q "listening on" "$LOG/tcpdump-rotation.log"
+sleep 20
+kill -TERM "$ROT_TCPDUMP" 2>/dev/null; wait "$ROT_TCPDUMP" 2>/dev/null
+FROM_B=$(tcpdump -nn -r "$ROT_PCAP" 'udp and src host 198.51.100.6 and dst host 203.0.113.1' 2>/dev/null | wc -l)
+TO_B=$(tcpdump -nn -r "$ROT_PCAP" 'udp and src host 203.0.113.1 and dst host 198.51.100.6' 2>/dev/null | wc -l)
+echo "capture after the cut-over: $FROM_B datagrams from B to the lighthouse, $TO_B back"
+ok "B kept sending to the lighthouse during the capture ($FROM_B datagrams; the check is not vacuous)" test "$FROM_B" -gt 0
+ok "the lighthouse sent nothing at all back to B ($TO_B datagrams)" test "$TO_B" -eq 0
+ok "B is still on epoch 2 (it was never given the new secret)" status_has b '^mesh secret: epoch 2$'
+for n in a c; do
+  eventually "$n is on epoch 3" 15 status_has "$n" '^mesh secret: epoch 3$'
+done
+ok "A and C still talk" has_ping a "$C_IP"
+ok "A still reaches the LAN through C" has_ping a "$LAN_HOST"
+
+info "phase 7b: A is down while the secret rotates twice; it cannot come back until meshd rekey"
+stop_node a
+CERT_SUM=$(sha256sum "$WORK/nodes/a/node.cert" "$WORK/nodes/a/node.key" | awk '{print $1}' | tr -d '\n')
+"$MESHD" lighthouse rotate-secret --grace 1h --dir "$WORK/lh" >"$LOG/rotate2.log" 2>&1
+ok "rotate-secret --grace 1h (epoch 4)" grep -Eq 'meshd://[^ ]*/4$' "$LOG/rotate2.log"
+"$MESHD" lighthouse rotate-secret --grace 0 --dir "$WORK/lh" >"$LOG/rotate3-refused.log" 2>&1
+ok "rotating again inside the 1 h grace is refused" test $? -ne 0
+"$MESHD" lighthouse rotate-secret --grace 0 --force --dir "$WORK/lh" >"$LOG/rotate3.log" 2>&1
+ok "... and goes through with --force (epoch 5, no grace)" grep -Eq 'meshd://[^ ]*/5$' "$LOG/rotate3.log"
+sleep 2
+start_node a
+sleep 12
+ok "A (epoch 3 only) gets no answer: it is not connected to the lighthouse" bash -c "! grep -q '^lighthouse: .* up' '$WORK/run/a/status'"
+ok "... and the log does not claim a connection" bash -c "! tail -n +$((${LOGMARK[a]} + 1)) $LOG/a.log | grep -q 'connected to lighthouse'"
+ok "A is still on epoch 3" status_has a '^mesh secret: epoch 3$'
+eventually "the lighthouse is on epoch 5 and has not heard from A: C is its only online node" 60 lh_stat 'mesh secret: epoch 5.*1 of 1 online nodes on the current epoch'
+JOIN5=$("$MESHD" lighthouse join-string --dir "$WORK/lh")
+"$MESHD" rekey "$JOIN5" --dir "$WORK/nodes/a" >"$LOG/rekey-a.log" 2>&1
+ok "meshd rekey on A succeeded" test $? -eq 0
+ok "A's key and certificate are untouched" bash -c "[ \"\$(sha256sum '$WORK/nodes/a/node.cert' '$WORK/nodes/a/node.key' | awk '{print \$1}' | tr -d '\n')\" = '$CERT_SUM' ]"
+ok "rekey needed no approval (no request from a is pending)" no_pending a
+eventually "A reconnects by itself, without a restart" 30 lh_up a
+eventually "A is on epoch 5" 15 status_has a '^mesh secret: epoch 5$'
+eventually "A pings C again" 30 has_ping a "$C_IP"
+ok "A reaches the LAN through C again" has_ping a "$LAN_HOST"
+foreign=$("$MESHD" lighthouse init --dir "$WORK/lh-other" --network 10.99.0.0/24 --endpoint "$LH_IP:51820" 2>&1 | grep -o 'meshd://[^ ]*' | head -1)
+"$MESHD" rekey "$foreign" --dir "$WORK/nodes/a" >"$LOG/rekey-foreign.log" 2>&1
+ok "rekey refuses a join string of another mesh" test $? -ne 0
+ok "... saying so" grep -q 'another mesh' "$LOG/rekey-foreign.log"
 
 # ---------------------------------------------------------------------------
 # phase 8: shutdown leaves nothing behind
