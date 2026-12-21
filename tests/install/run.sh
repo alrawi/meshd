@@ -1008,6 +1008,34 @@ a_out "sudo meshd approve slow --code AAAA-BBBB-CCCC-DDDD" "shown once pending"
 a_grep "The lighthouse has your request. On the LIGHTHOUSE" "$T/out" "and says so"
 fi
 
+if want S12; then
+new_test "S12: a state directory closed to other users is still a lighthouse"
+if [ "$(command id -u)" = 0 ]; then
+  pass "(needs a non-root test run; skipped as root)"
+else
+  lh_ready; chmod 000 "$T/lh"
+  # fake sudo cannot gain rights: open the directory for the commands it runs
+  cat > "$T/bin/sudo" <<EOS
+#!/bin/sh
+echo "sudo \$*" >> "$FAKE_LOG"
+while [ \$# -gt 0 ]; do case "\$1" in -v) exit 0 ;; -*) shift ;; *) break ;; esac; done
+chmod 700 "$T/lh"; "\$@"; rc=\$?; chmod 000 "$T/lh"; exit \$rc
+EOS
+  chmod 755 "$T/bin/sudo"; echo 0 > "$T/ans"
+  FAKE_UID=1000; export FAKE_UID
+  RC=0; env PATH="$T/bin:$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+  a_out "this machine is already a lighthouse" "recognised"
+  a_noout "What is this machine?" "no offer of a new setup"
+  chmod 700 "$T/lh"
+fi
+new_test "S12: an unreadable mesh.toml stops, instead of assuming port 51820"
+lh_ready; : > "$T/lh/mesh.toml"
+run_installer --role lighthouse --yes
+a_rc 1 "exit 1"
+a_out "cannot read the lighthouse's address" "says why"
+a_nofile "$T/units/meshd-lighthouse.service" "no unit written"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

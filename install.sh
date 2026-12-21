@@ -895,11 +895,14 @@ check_tun() {
 }
 
 # --- step: lighthouse ----------------------------------------------------------------------
-lh_exists() { [ -f "$STATE_DIR/ca.pub" ] || [ -f "$STATE_DIR/ca.key" ]; }
-node_exists() { [ -f "$NODE_DIR/node.cert" ] || { [ "$MY_UID" != 0 ] && [ "$ROOT_OK" = 1 ] && priv test -f "$NODE_DIR/node.cert"; }; }
+# (the state directory may be closed to everyone but root: ask as root then)
+state_file() { [ -f "$1" ] || { [ "$MY_UID" != 0 ] && [ "$ROOT_OK" = 1 ] && priv test -f "$1"; }; }
+lh_exists() { state_file "$STATE_DIR/ca.pub" || state_file "$STATE_DIR/ca.key"; }
+node_exists() { state_file "$NODE_DIR/node.cert"; }
 
 mesh_toml_value() { # KEY
-  sed -n "s/^$1 *= *\"\\(.*\\)\"\$/\\1/p" "$STATE_DIR/mesh.toml" 2>/dev/null | head -n 1
+  (cat "$STATE_DIR/mesh.toml" 2>/dev/null || priv cat "$STATE_DIR/mesh.toml" 2>/dev/null || true) |
+    sed -n "s/^$1 *= *\"\\(.*\\)\"\$/\\1/p" | head -n 1
 }
 
 default_route_addr() {
@@ -1167,8 +1170,10 @@ do_lighthouse() {
     ok "this machine is already a lighthouse (state in $STATE_DIR); keeping its keys"
     PORT_ST=$(mesh_toml_value endpoint); PORT_ST="${PORT_ST##*:}"
     EP_SHOW=$(mesh_toml_value endpoint)
-    if [ -n "$PORT_ST" ] && valid_port "$PORT_ST"; then PORT="$PORT_ST"; fi
-    [ -n "$PORT" ] || PORT=51820
+    # never guess: a wrong port would be written into the service file
+    valid_port "$PORT_ST" || die "cannot read the lighthouse's address from $STATE_DIR/mesh.toml" \
+      "check that file (sudo cat $STATE_DIR/mesh.toml), then run:  $SETUP_CMD"
+    PORT="$PORT_ST"
   else
     if [ "$INTERACTIVE" = 1 ]; then
       say "Answer a few questions. Enter accepts the answer in [brackets]."
