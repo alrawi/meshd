@@ -752,3 +752,49 @@ fn rekey_against_a_lighthouse_of_another_ca_installs_nothing() {
     assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);
     assert_eq!(other.lh().stats().secrets_sent, 0);
 }
+
+#[test]
+fn a_secret_from_the_lighthouse_never_overwrites_a_newer_file_from_rekey() {
+    // the lighthouse sits on its SECRET messages while the operator runs
+    // `meshd rekey` (offline here) on the node's directory; the SECRET that
+    // is let go afterwards carries a lower epoch than the file now holds
+    let hold = Arc::new(AtomicBool::new(true));
+    let mesh = Mesh::with_secret_hold(hold.clone());
+    // the node does not watch its file (an hour): only what the lighthouse
+    // sends makes it look at the disk again
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(meshd::node::Timing {
+                secrets_file_check: Duration::from_secs(3600),
+                ..fast_timing()
+            }),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("a up", WAIT, || {
+        a.status().lighthouse == LighthouseState::Up
+    });
+    rotate(&mesh, 600);
+    let cur = secrets_of(&mesh.ca_dir);
+    assert_eq!(cur.epoch(), 2);
+    // a join string whose epoch is ahead of the lighthouse's (allowed
+    // offline, within the cap): the file now says epoch 5
+    let js = string_for(&mesh, cur.current(), 5);
+    enroll::rekey_offline(&a.dir, &js).unwrap();
+    assert_eq!(config::load_secrets(&a.dir).unwrap().epoch(), 5);
+    // the lighthouse lets its SECRET go: epoch 2, for a node that has epoch 5
+    // on disk (and, until the daemon looks, epoch 1 in memory)
+    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_until("the node settles on the file's epoch", WAIT, || {
+        epoch_of(&a) == 5
+    });
+    // stay a while: the lighthouse's SECRET may still be on its way
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        config::load_secrets(&a.dir).unwrap().epoch(),
+        5,
+        "the daemon wrote a lower epoch over the file"
+    );
+    assert_eq!(epoch_of(&a), 5);
+}

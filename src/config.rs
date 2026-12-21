@@ -695,4 +695,44 @@ mod tests {
         let kp = generate_static_keypair().unwrap();
         assert_eq!(public_from_private(&kp.private).unwrap(), kp.public);
     }
+
+    #[test]
+    fn the_daemons_save_never_lowers_the_epoch_on_disk() {
+        let d = tmp();
+        write_secrets(&d, &SecretSet::from_parts(5, [5u8; 32], None).unwrap()).unwrap();
+        let lower = SecretSet::from_parts(2, [2u8; 32], None).unwrap();
+        match save_secrets_guarded(&d, &lower).unwrap() {
+            Saved::Newer(disk) => assert_eq!(disk.epoch(), 5),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(load_secrets(&d).unwrap().epoch(), 5);
+        assert_eq!(load_secrets(&d).unwrap().current(), &[5u8; 32]);
+        // the same epoch and a higher one are written
+        let same = SecretSet::from_parts(5, [6u8; 32], None).unwrap();
+        assert_eq!(save_secrets_guarded(&d, &same).unwrap(), Saved::Written);
+        let higher = SecretSet::from_parts(6, [7u8; 32], None).unwrap();
+        assert_eq!(save_secrets_guarded(&d, &higher).unwrap(), Saved::Written);
+        assert_eq!(load_secrets(&d).unwrap().epoch(), 6);
+        // and an empty directory takes the first one
+        let e = tmp();
+        assert_eq!(save_secrets_guarded(&e, &lower).unwrap(), Saved::Written);
+    }
+
+    #[test]
+    fn the_node_lock_serialises_writers() {
+        let d = tmp();
+        write_secrets(&d, &SecretSet::from_parts(1, [1u8; 32], None).unwrap()).unwrap();
+        let held = lock_node(&d).unwrap();
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || {
+            let set = SecretSet::from_parts(2, [2u8; 32], None).unwrap();
+            save_secrets_guarded(&d2, &set).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!t.is_finished(), "the save did not wait for the lock");
+        assert_eq!(load_secrets(&d).unwrap().epoch(), 1);
+        drop(held);
+        assert_eq!(t.join().unwrap(), Saved::Written);
+        assert_eq!(load_secrets(&d).unwrap().epoch(), 2);
+    }
 }
