@@ -1015,7 +1015,7 @@ mod tests {
             assert!(o.open(&junk).is_none());
         }
         let reject = t.elapsed() / rounds;
-        println!("obfs per 1330-byte packet: seal {seal:?}, open {open:?}, reject {reject:?}");
+        crate::errln!("obfs per 1330-byte packet: seal {seal:?}, open {open:?}, reject {reject:?}");
         // Only a sanity bound: debug builds on a loaded machine are slow,
         // and a timing assertion must not make the suite flaky.
         let limit = std::time::Duration::from_millis(20);

@@ -467,15 +467,29 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
     // SIGUSR1 prints the counters (drop counters included) to stdout
     let report = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGUSR1, report.clone())?;
-    while !shutdown.sleep(Duration::from_secs(1)) {
+    let mut failed: Option<String> = None;
+    while !shutdown.sleep(Duration::from_millis(250)) {
         if report.swap(false, Ordering::Relaxed) {
             crate::outln!("{}", handle.stats().report());
+        }
+        // A daemon with a dead worker must not go on looking alive: end
+        // (after the usual cleanup) with a failure, so that systemd or
+        // launchd start a new one.
+        if let Some(e) = handle.worker_failure() {
+            crate::errln!("meshd: lighthouse: fatal: {e}; shutting down");
+            failed = Some(e);
+            break;
         }
     }
     crate::outln!("meshd: lighthouse shutting down");
     handle.shutdown();
     crate::outln!("meshd: lighthouse stopped");
-    Ok(())
+    match failed {
+        None => Ok(()),
+        Some(e) => Err(Error::state(format!(
+            "the lighthouse stopped after a fatal error: {e}"
+        ))),
+    }
 }
 
 #[cfg(test)]

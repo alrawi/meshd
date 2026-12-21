@@ -383,11 +383,11 @@ impl LinuxNet {
         match self.runner.run(cmd) {
             Ok(o) if o.ok => Some(o),
             Ok(o) => {
-                eprintln!("meshd: `{cmd}` failed: {}", failure_text(&o));
+                crate::errln!("meshd: `{cmd}` failed: {}", failure_text(&o));
                 None
             }
             Err(e) => {
-                eprintln!("meshd: cannot run `{}`: {e}", cmd.prog);
+                crate::errln!("meshd: cannot run `{}`: {e}", cmd.prog);
                 None
             }
         }
@@ -401,7 +401,7 @@ impl LinuxNet {
     fn say_once(&self, key: &str, msg: impl FnOnce() -> String) {
         let mut g = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         if g.insert(key.to_owned()) {
-            eprintln!("meshd: {}", msg());
+            crate::errln!("meshd: {}", msg());
         }
     }
 
@@ -458,7 +458,7 @@ impl LinuxNet {
         }) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("meshd: not installing routes: {e}");
+                crate::errln!("meshd: not installing routes: {e}");
                 false
             }
         }
@@ -605,7 +605,7 @@ impl RouteNet for LinuxNet {
         let mut present: BTreeSet<Entry> = cur.into_iter().collect();
         if foreign {
             // the table is ours; other lines in it are leftovers
-            eprintln!(
+            crate::errln!(
                 "meshd: table {} holds routes meshd did not put there; flushing it",
                 self.table
             );
@@ -716,7 +716,7 @@ impl RouteNet for LinuxNet {
             }
         }
         if found {
-            eprintln!(
+            crate::errln!(
                 "meshd: removed stale policy rules and routes (table {}) from an earlier run",
                 self.table
             );
@@ -870,7 +870,7 @@ impl MacNet {
         match self.state.update(|c| c.mac_routes = list) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("meshd: not changing routes: {e}");
+                crate::errln!("meshd: not changing routes: {e}");
                 false
             }
         }
@@ -908,7 +908,7 @@ impl RouteNet for MacNet {
         // what we put in may have been taken out again
         for &(n, p) in mine.clone().iter() {
             if wanted.contains(&(n, p)) && !self.present(n, p, &self.mesh_if) {
-                eprintln!(
+                crate::errln!(
                     "meshd: the route {} is gone; adding it again",
                     cidr_text(n, p)
                 );
@@ -942,19 +942,19 @@ impl RouteNet for MacNet {
                         // `ifconfig` already made it, usually
                     } else if o.combined().contains("File exists") {
                         if foreign.insert((n, p)) {
-                            eprintln!(
+                            crate::errln!(
                                 "meshd: warning: skipping the route {}: one already exists \
                                  and is not meshd's",
                                 cidr_text(n, p)
                             );
                         }
                     } else {
-                        eprintln!("meshd: `{add}` failed: {}", failure_text(&o));
+                        crate::errln!("meshd: `{add}` failed: {}", failure_text(&o));
                     }
                 }
                 Err(e) => {
                     self.record(&mine);
-                    eprintln!("meshd: cannot run `route`: {e}");
+                    crate::errln!("meshd: cannot run `route`: {e}");
                 }
             }
         }
@@ -1004,7 +1004,7 @@ impl RouteNet for MacNet {
             .as_deref()
             .is_some_and(|ip| macos_interface_has_addr(&out.combined(), ip));
         if !ours {
-            eprintln!(
+            crate::errln!(
                 "meshd: not removing the routes an earlier run left: {} is not that run's \
                  interface any more (it does not carry the address the run recorded), so the \
                  routes through it belong to somebody else",
@@ -1026,7 +1026,7 @@ impl RouteNet for MacNet {
             }
         }
         if found {
-            eprintln!("meshd: removed stale routes from an earlier run");
+            crate::errln!("meshd: removed stale routes from an earlier run");
         }
         found
     }
@@ -1189,7 +1189,7 @@ impl OsRoutes {
         }
         g.bound = bound;
         if !bound {
-            eprintln!(
+            crate::errln!(
                 "meshd: the UDP socket is no longer bound to a default interface; removing the \
                  exit route until it is"
             );
@@ -1217,7 +1217,7 @@ impl OsRoutes {
         let clean = g.net.remove_all();
         g.have = Installed::default();
         if !clean {
-            eprintln!("meshd: some routes or rules could not be removed");
+            crate::errln!("meshd: some routes or rules could not be removed");
         }
         clean
     }
@@ -1232,7 +1232,7 @@ impl OsRoutes {
         }
         let clean = self.net.remove_all_forced();
         if !clean {
-            eprintln!("meshd: some routes or rules could not be removed");
+            crate::errln!("meshd: some routes or rules could not be removed");
         }
         clean
     }
@@ -1249,12 +1249,12 @@ impl Inner {
             Ok(gw) => {
                 if gw != self.gateway {
                     if let Some(g) = &gw {
-                        eprintln!("meshd: default gateway is {g}");
+                        crate::errln!("meshd: default gateway is {g}");
                     }
                     self.gateway = gw;
                 }
             }
-            Err(e) => eprintln!("meshd: cannot read the default gateway: {e}"),
+            Err(e) => crate::errln!("meshd: cannot read the default gateway: {e}"),
         }
     }
 
@@ -1289,7 +1289,7 @@ impl Inner {
                             .iter()
                             .find(|r| (r.net, r.prefix) == (n, p))
                             .map_or(String::new(), |r| format!(" (advertised by {})", r.peer));
-                        eprintln!(
+                        crate::errln!(
                             "meshd: warning: not installing the route {}{peer}: {why}",
                             cidr_text(n, p)
                         );
@@ -1317,7 +1317,7 @@ impl Inner {
         let can_exit = self.bound;
         if !can_exit && self.exit_cfg.configured.is_some() && !self.waiting_logged {
             self.waiting_logged = true;
-            eprintln!(
+            crate::errln!(
                 "meshd: exit: waiting for network (the UDP socket is not bound to a default \
                  interface yet); the exit route goes in once it is"
             );
@@ -1351,30 +1351,30 @@ impl Inner {
         self.warnings.clear();
         match now {
             ExitState::Active => {
-                eprintln!("meshd: EXIT NODE ACTIVE: all IPv4 traffic now goes through {name}");
+                crate::errln!("meshd: EXIT NODE ACTIVE: all IPv4 traffic now goes through {name}");
                 if self.net.has_ipv6() {
                     let w = "warning: IPv6 is NOT tunnelled: this host has IPv6 connectivity, \
                              and IPv6 traffic keeps going out directly while the exit node is \
                              in use (see \"IPv6 leak\" in INSTALL.md)";
-                    eprintln!("meshd: WARNING: {w}");
+                    crate::errln!("meshd: WARNING: {w}");
                     self.warnings.push(w.to_owned());
                 }
             }
             ExitState::Inactive => {
                 if let Some(why) = &self.have.refused {
-                    eprintln!(
+                    crate::errln!(
                         "meshd: EXIT NODE NOT ACTIVE (refused: {why}): traffic is going out \
                          DIRECTLY, not through the tunnel"
                     );
                 } else if !self.bound {
                     // already said: waiting for network
                 } else if self.exit_cfg.strict && self.have.blackhole {
-                    eprintln!(
+                    crate::errln!(
                         "meshd: EXIT NODE NOT ACTIVE ({name} is unavailable): exit_strict is \
                          on, so IPv4 traffic that would use it is BLOCKED"
                     );
                 } else {
-                    eprintln!(
+                    crate::errln!(
                         "meshd: EXIT NODE NOT ACTIVE ({name} is unavailable or its route could \
                          not be installed): traffic is going out DIRECTLY, not through the tunnel"
                     );
@@ -1427,9 +1427,10 @@ impl Hooks for OsRoutes {
         let mut set = BTreeSet::new();
         for r in routes {
             if r.prefix == 0 {
-                eprintln!(
+                crate::errln!(
                     "meshd: refusing the default route {}/0 advertised by {}; use an exit node",
-                    r.net, r.peer
+                    r.net,
+                    r.peer
                 );
                 continue;
             }
@@ -1446,8 +1447,8 @@ impl Hooks for OsRoutes {
             return;
         }
         match exit {
-            Some(e) => eprintln!("meshd: exit node is {} ({})", e.name, e.ip),
-            None if g.exit.is_some() => eprintln!("meshd: the exit node is gone"),
+            Some(e) => crate::errln!("meshd: exit node is {} ({})", e.name, e.ip),
+            None if g.exit.is_some() => crate::errln!("meshd: the exit node is gone"),
             None => {}
         }
         g.exit = exit.cloned();

@@ -385,10 +385,10 @@ pub fn restore_saved_forwarding(
             let cur = std::fs::read_to_string(path).unwrap_or_default();
             if cur.trim() == "1" && orig != "1" {
                 if let Err(e) = std::fs::write(path, orig) {
-                    eprintln!("meshd: cannot restore ip_forward to {orig}: {e}");
+                    crate::errln!("meshd: cannot restore ip_forward to {orig}: {e}");
                     return false;
                 }
-                eprintln!(
+                crate::errln!(
                     "meshd: restored ip_forward to {orig} (an earlier meshd that ended \
                      without cleaning up had enabled it)"
                 );
@@ -405,7 +405,7 @@ pub fn restore_saved_forwarding(
                 let arg = format!("net.inet.ip.forwarding={orig}");
                 let ok = run_checked(runner, &Cmd::new("sysctl", &["-w", &arg])).is_ok();
                 if ok {
-                    eprintln!(
+                    crate::errln!(
                         "meshd: restored net.inet.ip.forwarding to {orig} (an earlier meshd \
                          that ended without cleaning up had enabled it)"
                     );
@@ -427,7 +427,7 @@ pub fn release_saved_pf(runner: &dyn Runner, prev: &Changes) -> bool {
     }
     if let Some(tok) = &prev.pf_token {
         let _ = runner.run(&Cmd::new("pfctl", &["-X", tok]));
-        eprintln!("meshd: released the pf reference of an earlier run");
+        crate::errln!("meshd: released the pf reference of an earlier run");
         did = true;
     }
     did
@@ -444,7 +444,7 @@ pub fn remove_stale_firewall(runner: &dyn Runner, os: Os, mesh_if: &str) -> bool
                 .ok()
                 .is_some_and(|o| o.ok)
             {
-                eprintln!(
+                crate::errln!(
                     "meshd: removed a stale nft table `ip {}` from an earlier run",
                     nft_table(mesh_if)
                 );
@@ -487,9 +487,9 @@ pub fn remove_tagged_iptables(runner: &dyn Runner, what: &str, tag: &str) -> boo
         };
         for del in stale_iptables_deletes(&list.stdout, table, tag) {
             if runner.run(&del).ok().is_some_and(|o| o.ok) {
-                eprintln!("meshd: removed {what} iptables rule: {del}");
+                crate::errln!("meshd: removed {what} iptables rule: {del}");
             } else {
-                eprintln!("meshd: could not remove an iptables rule: {del}");
+                crate::errln!("meshd: could not remove an iptables rule: {del}");
                 failed = true;
             }
         }
@@ -588,7 +588,9 @@ impl Forwarding {
             Ok(mut g) => g.stop(),
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().stop(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                eprintln!("meshd: the firewall is busy; leaving it for the next start to remove");
+                crate::errln!(
+                    "meshd: the firewall is busy; leaving it for the next start to remove"
+                );
             }
         }
     }
@@ -648,7 +650,7 @@ impl State {
                 self.nat = Nat::Nft;
                 return Ok(());
             }
-            Err(e) => eprintln!("meshd: nft did not work ({e}); trying iptables"),
+            Err(e) => crate::errln!("meshd: nft did not work ({e}); trying iptables"),
         }
         // a half-applied nft script is not possible (nft -f is atomic), but
         // be sure no table of ours remains before switching backends
@@ -707,7 +709,7 @@ impl State {
                 match self.run(&nft_install_cmd(&script)) {
                     Ok(_) => true,
                     Err(e) => {
-                        eprintln!("meshd: cannot install the forwarding firewall again: {e}");
+                        crate::errln!("meshd: cannot install the forwarding firewall again: {e}");
                         return false;
                     }
                 }
@@ -721,7 +723,7 @@ impl State {
                 match self.install_iptables() {
                     Ok(()) => true,
                     Err(e) => {
-                        eprintln!("meshd: cannot install the forwarding firewall again: {e}");
+                        crate::errln!("meshd: cannot install the forwarding firewall again: {e}");
                         return false;
                     }
                 }
@@ -742,7 +744,7 @@ impl State {
                     },
                 };
                 if self.load_pf(&egress).is_err() {
-                    eprintln!("meshd: cannot load the pf rules again");
+                    crate::errln!("meshd: cannot load the pf rules again");
                     return false;
                 }
                 self.egress = Some(egress);
@@ -752,7 +754,7 @@ impl State {
         };
         if reinstalled {
             self.repairs += 1;
-            eprintln!(
+            crate::errln!(
                 "meshd: WARNING: the forwarding firewall was gone or damaged (something \
                  reloaded or flushed the firewall); installed it again ({} time(s) so far)",
                 self.repairs
@@ -788,7 +790,7 @@ impl State {
                 let t = t.clone();
                 self.saved.update(|c| c.pf_token = Some(t))?;
             }
-            None => eprintln!("meshd: pfctl -E gave no token; pf will be left enabled on exit"),
+            None => crate::errln!("meshd: pfctl -E gave no token; pf will be left enabled on exit"),
         }
         self.nat = Nat::Pf;
         Ok(())
@@ -822,9 +824,9 @@ impl State {
         let warning = (!found.is_empty()).then(|| forward_warning(&found));
         if warning != self.warned {
             match &warning {
-                Some(w) => eprintln!("meshd: WARNING: {w}"),
+                Some(w) => crate::errln!("meshd: WARNING: {w}"),
                 None if self.warned.is_some() => {
-                    eprintln!("meshd: the other firewall no longer drops forwarded packets");
+                    crate::errln!("meshd: the other firewall no longer drops forwarded packets");
                 }
                 None => {}
             }
@@ -858,7 +860,7 @@ impl State {
             return;
         };
         if self.egress.as_deref() != Some(gw.iface.as_str()) {
-            eprintln!("meshd: egress interface is now {}; reloading NAT", gw.iface);
+            crate::errln!("meshd: egress interface is now {}; reloading NAT", gw.iface);
             if self.load_pf(&gw.iface).is_ok() {
                 self.egress = Some(gw.iface);
             }
@@ -900,13 +902,13 @@ impl State {
         if let Some(prev) = self.restore_linux.take() {
             let cur = std::fs::read_to_string(&self.ip_forward_path).unwrap_or_default();
             if cur.trim() != "1" {
-                eprintln!(
+                crate::errln!(
                     "meshd: ip_forward is {} (meshd set it to 1); someone changed it, so it is \
                      left alone",
                     cur.trim()
                 );
             } else if let Err(e) = std::fs::write(&self.ip_forward_path, &prev) {
-                eprintln!("meshd: cannot restore ip_forward to {prev}: {e}");
+                crate::errln!("meshd: cannot restore ip_forward to {prev}: {e}");
                 failed = true;
             }
         }

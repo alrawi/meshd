@@ -33,9 +33,15 @@ impl TokenBucket {
 
     /// Take one token if there is one.
     pub fn allow(&mut self, limit: Limit, now: Instant) -> bool {
+        self.take(limit, now, 1.0)
+    }
+
+    /// Take `n` tokens, all or nothing: with fewer than `n` in the bucket
+    /// nothing is taken and the answer is false.
+    pub fn take(&mut self, limit: Limit, now: Instant, n: f64) -> bool {
         self.refill(limit, now);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= n {
+            self.tokens -= n;
             true
         } else {
             false
@@ -63,6 +69,11 @@ impl IpLimiter {
     }
 
     pub fn allow(&mut self, ip: Ipv4Addr, now: Instant) -> bool {
+        self.take(ip, 1.0, now)
+    }
+
+    /// Take `n` tokens from the bucket of `ip`, all or nothing.
+    pub fn take(&mut self, ip: Ipv4Addr, n: f64, now: Instant) -> bool {
         if !self.buckets.contains_key(&ip) && self.buckets.len() >= self.max_entries {
             self.evict_oldest_eighth();
         }
@@ -70,7 +81,7 @@ impl IpLimiter {
         self.buckets
             .entry(ip)
             .or_insert_with(|| TokenBucket::new(limit, now))
-            .allow(limit, now)
+            .take(limit, now, n)
     }
 
     /// Make room by dropping the least recently used eighth of the table in
@@ -122,6 +133,21 @@ mod tests {
             assert!(b.allow(L, later));
         }
         assert!(!b.allow(L, later));
+    }
+
+    #[test]
+    fn take_is_all_or_nothing() {
+        let t0 = Instant::now();
+        let l = Limit {
+            burst: 100.0,
+            per_sec: 10.0,
+        };
+        let mut b = TokenBucket::new(l, t0);
+        assert!(b.take(l, t0, 60.0));
+        assert!(!b.take(l, t0, 60.0), "only 40 left: nothing is taken");
+        assert!(b.take(l, t0, 40.0), "the refused take left the 40 alone");
+        assert!(!b.take(l, t0, 1.0));
+        assert!(b.take(l, t0 + Duration::from_secs(2), 20.0));
     }
 
     #[test]

@@ -23,7 +23,7 @@ impl Teardown {
         while let Some((what, undo)) = self.steps.pop() {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(undo));
             if r.is_err() {
-                eprintln!("meshd: cleanup step `{what}` panicked; continuing");
+                crate::errln!("meshd: cleanup step `{what}` panicked; continuing");
             }
         }
     }

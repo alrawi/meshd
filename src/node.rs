@@ -286,9 +286,9 @@ impl LogLimit {
         g.0 = Some(now);
         drop(g);
         if held > 0 {
-            eprintln!("{} (and {held} more since the last message)", msg());
+            crate::errln!("{} (and {held} more since the last message)", msg());
         } else {
-            eprintln!("{}", msg());
+            crate::errln!("{}", msg());
         }
     }
 }
@@ -1663,7 +1663,7 @@ impl Engine {
             let first_up = self.lh.sess.is_none();
             self.lh.sess = Some(idx);
             if first_up {
-                eprintln!("meshd: connected to lighthouse");
+                crate::errln!("meshd: connected to lighthouse");
             }
             // register right away
             self.lh.next_register = None;
@@ -1944,7 +1944,7 @@ impl Engine {
         // write cannot undo a newer one.
         out.persist_crl = Some((crl.version, bytes.to_vec()));
         if crl.contains(self.own_serial) {
-            eprintln!("meshd: this node's certificate has been revoked");
+            crate::errln!("meshd: this node's certificate has been revoked");
         }
         let revoked: Vec<Ipv4Addr> = self
             .peers
@@ -2176,11 +2176,11 @@ impl Engine {
 
     fn tick_lighthouse(&mut self, now: Instant, out: &mut Out) {
         if let Some(h) = self.no_reply_hint(now) {
-            eprintln!("meshd: {h}");
+            crate::errln!("meshd: {h}");
         }
         if let Some(last) = self.lh.last_rx {
             if now.saturating_duration_since(last) >= self.timing.lighthouse_dead_after {
-                eprintln!("meshd: lighthouse silent; reconnecting");
+                crate::errln!("meshd: lighthouse silent; reconnecting");
                 let dead: Vec<u32> = self
                     .sessions
                     .iter()
@@ -2363,7 +2363,7 @@ impl Engine {
         };
         for s in &table.skipped {
             if self.warned.insert((s.net, s.prefix, s.peer.clone())) {
-                eprintln!(
+                crate::errln!(
                     "meshd: warning: not installing route {} from {}: {}",
                     format_cidr(s.net, s.prefix),
                     s.peer,
@@ -2544,7 +2544,7 @@ impl Shared {
             };
             let Some(datagram) = self.obfs.seal(kind, &pkt, pad.policy(kind, link)) else {
                 if let Some(line) = self.drops.oversize(pkt.len()) {
-                    eprintln!("{line}");
+                    crate::errln!("{line}");
                 }
                 continue;
             };
@@ -2578,7 +2578,7 @@ impl Shared {
         let path = config::crl_path(&self.dir);
         match atomic_write(&path, bytes, MODE_PUBLIC) {
             Ok(()) => *saved = version,
-            Err(e) => eprintln!("meshd: cannot save {}: {e}", path.display()),
+            Err(e) => crate::errln!("meshd: cannot save {}: {e}", path.display()),
         }
     }
 
@@ -2599,7 +2599,7 @@ fn udp_loop(sh: Arc<Shared>) {
                     Ok(o) => sh.with(|e, now, out| e.on_udp(now, src, &o.packet, out)),
                     Err(r) => {
                         if let Some(line) = sh.drops.reject(r, *src.ip(), "node") {
-                            eprintln!("{line}");
+                            crate::errln!("{line}");
                         }
                     }
                 }
@@ -2631,7 +2631,7 @@ fn device_loop(sh: Arc<Shared>) {
                 | io::ErrorKind::Interrupted => {}
                 io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => {
                     if !sh.stopping() {
-                        eprintln!("meshd: device closed: {e}");
+                        crate::errln!("meshd: device closed: {e}");
                         *sh.fatal.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(format!("the packet device failed: {e}"));
                     }
@@ -2683,18 +2683,18 @@ pub fn initial_lighthouse(dir: &Path, host: &str, wait: Duration) -> Option<Sock
             if c != Some(a) {
                 config::save_last_lighthouse(dir, host, a);
             }
-            eprintln!("meshd: lighthouse {host} is {a}");
+            crate::errln!("meshd: lighthouse {host} is {a}");
             Some(a)
         }
         (None, Some(c)) => {
-            eprintln!(
+            crate::errln!(
                 "meshd: cannot resolve the lighthouse name {host} right now; using the address \
                  it had last time, {c}, and trying again in the background"
             );
             Some(c)
         }
         (None, None) => {
-            eprintln!(
+            crate::errln!(
                 "meshd: cannot resolve the lighthouse name {host} yet and no earlier address is \
                  known; trying again in the background"
             );
@@ -2717,7 +2717,7 @@ fn write_status(sh: &Shared, ensured: &mut bool) {
     }
     let path = sh.runtime_dir.join("status");
     if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PUBLIC) {
-        eprintln!("meshd: cannot write {}: {e}", path.display());
+        crate::errln!("meshd: cannot write {}: {e}", path.display());
     }
 }
 
@@ -2939,7 +2939,7 @@ impl Node {
             dir: shared.dir.clone(),
             last: lighthouse_hint,
         };
-        spawn(
+        let resolver_thread = spawn(
             "meshd-resolver",
             Box::new(move || resolver_loop(resolve_rx, weak, host, resolver, remember)),
         )?;
@@ -2953,6 +2953,7 @@ impl Node {
             addr,
             threads,
             hook_thread: Some(hook_thread),
+            resolver_thread: Some(resolver_thread),
         })
     }
 }
@@ -2964,7 +2965,7 @@ fn load_saved_crl(dir: &Path, ca_pub: &[u8; 32]) -> Option<Crl> {
     match Crl::decode(&bytes).and_then(|c| c.verify(ca_pub).map(|()| c)) {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("meshd: ignoring {}: {e}", path.display());
+            crate::errln!("meshd: ignoring {}: {e}", path.display());
             None
         }
     }
@@ -2975,6 +2976,8 @@ pub struct NodeHandle {
     addr: SocketAddr,
     threads: Vec<JoinHandle<()>>,
     hook_thread: Option<JoinHandle<()>>,
+    /// Never joined (see `resolver_loop`); kept to notice that it died.
+    resolver_thread: Option<JoinHandle<()>>,
 }
 
 impl NodeHandle {
@@ -2999,14 +3002,38 @@ impl NodeHandle {
         self.addr
     }
 
-    /// Why the node can no longer work (its packet device failed for good),
-    /// if it cannot. The owner should shut down and exit with an error.
+    /// Why the node can no longer work, if it cannot: its packet device
+    /// failed for good, or one of its worker threads panicked or ended
+    /// (a node with a dead thread would sit there looking alive and do
+    /// nothing). The owner should shut down and exit with an error, so that
+    /// a service manager starts a fresh one.
     pub fn fatal_error(&self) -> Option<String> {
-        self.shared
+        let device = self
+            .shared
             .fatal
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        device.or_else(|| self.worker_failure())
+    }
+
+    /// The first worker thread that has ended although the node was not
+    /// asked to stop.
+    fn worker_failure(&self) -> Option<String> {
+        if self.shared.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.threads
+            .iter()
+            .chain(self.hook_thread.iter())
+            .chain(self.resolver_thread.iter())
+            .find(|t| t.is_finished())
+            .map(|t| {
+                format!(
+                    "the {} thread ended unexpectedly",
+                    t.thread().name().unwrap_or("worker")
+                )
+            })
     }
 
     /// Whether a send failed with "network unreachable" (or similar) since

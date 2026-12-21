@@ -278,7 +278,7 @@ pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::Socket
     let path = last_lighthouse_path(dir);
     let text = format!("{lighthouse}\n{addr}\n");
     if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PUBLIC) {
-        eprintln!(
+        crate::errln!(
             "meshd: cannot save the lighthouse address in {}: {e}",
             path.display()
         );

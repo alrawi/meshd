@@ -6,9 +6,12 @@
 //! their std namesakes but never panic: after the reader of standard output
 //! has gone, what would have been printed is discarded and the command
 //! carries on and finishes its work (its exit status is not changed by the
-//! closed pipe); any other write error on standard output is remembered, and
-//! `main` reports it and fails ([`take_stdout_error`]). Standard error is
-//! best effort: a failed write there is ignored.
+//! closed pipe); any other write error on standard output is remembered (and later writes
+//! are still attempted), and `main` reports it and fails
+//! ([`take_stdout_error`]). Standard error is best effort: a failed write
+//! there, of any kind, is ignored and never panics. Every log line of the
+//! daemons goes through [`errln!`]; CI forbids bare `eprintln!`/`println!`
+//! anywhere else in `src/`.
 
 use std::fmt::Arguments;
 use std::io::{self, Write};
@@ -32,8 +35,12 @@ pub fn stdout_args(args: Arguments<'_>) {
 }
 
 fn note_stdout_error(e: &io::Error) {
-    STDOUT_CLOSED.store(true, Ordering::Relaxed);
-    if e.kind() != io::ErrorKind::BrokenPipe {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        // The reader is gone for good: stop trying.
+        STDOUT_CLOSED.store(true, Ordering::Relaxed);
+    } else {
+        // Anything else (a full disk, an I/O error) may pass: remember the
+        // first one and keep trying on later writes.
         let mut slot = STDOUT_ERROR.lock().unwrap_or_else(PoisonError::into_inner);
         slot.get_or_insert_with(|| e.to_string());
     }
@@ -66,7 +73,7 @@ macro_rules! outln {
     ($($arg:tt)*) => { $crate::out::stdout_args(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
-/// `eprintln!` that never panics.
+/// `eprintln!` that never panics, whatever happens to standard error.
 #[macro_export]
 macro_rules! errln {
     ($($arg:tt)*) => { $crate::out::stderr_args(format_args!("{}\n", format_args!($($arg)*))) };
