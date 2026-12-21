@@ -714,6 +714,24 @@ svc_active() { # linux unit name
   systemctl is-active --quiet "$1" 2>/dev/null
 }
 mac_loaded() { launchctl print "system/$MAC_LABEL" >/dev/null 2>&1; }
+mac_unloaded() { ! mac_loaded; }
+# (Re)load the daemon. `bootout` returns before the daemon is gone (it has up to
+# 20 s to clean up), and a `bootstrap` in that window fails or does nothing.
+mac_load() { # PLIST CHANGED
+  if mac_loaded && [ "$2" = 1 ]; then
+    priv launchctl bootout "system/$MAC_LABEL" >/dev/null 2>&1 || true
+    poll 40 mac_unloaded || die "the running meshd did not stop" "sudo launchctl bootout system/$MAC_LABEL   then run:  $SETUP_CMD"
+  fi
+  # a disabled label cannot be bootstrapped, so enable first
+  priv launchctl enable "system/$MAC_LABEL" || die "launchctl enable failed"
+  if ! mac_loaded; then
+    if ! priv launchctl bootstrap system "$1"; then
+      sleep "$POLL_SLEEP"
+      priv launchctl bootstrap system "$1" || die "launchctl could not load $1" "sudo launchctl bootstrap system $1"
+    fi
+    did "loaded $MAC_LABEL into launchd"
+  fi
+}
 mac_running() { launchctl print "system/$MAC_LABEL" 2>/dev/null | grep -Eq 'state = running|"PID" = [0-9]'; }
 
 # --- does the service stay up, and if not, why ----------------------------------
@@ -1614,12 +1632,7 @@ node_service_step() {
     put_file "$tmp/meshd.plist" "$ns_dest" || die "could not write $ns_dest"
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the launchd file is already up to date"; fi
     [ "$CHANGED" = 0 ] || FRESH=1
-    if mac_loaded && [ "$CHANGED" = 1 ]; then priv launchctl bootout "system/$MAC_LABEL" >/dev/null 2>&1 || true; fi
-    if ! mac_loaded; then
-      priv launchctl bootstrap system "$ns_dest" || die "launchctl could not load $ns_dest"
-      did "loaded $MAC_LABEL into launchd"
-    fi
-    priv launchctl enable "system/$MAC_LABEL" || die "launchctl enable failed"
+    mac_load "$ns_dest" "$CHANGED"
     undo_hint "stop and remove it: $UNINSTALL_CMD"
   else
     make_node_unit "$tmp/meshd.service"

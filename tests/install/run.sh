@@ -1059,6 +1059,22 @@ if grep -qF "$JS" "$T/fake/environ"; then fail "join string in a child's environ
 stop_bg "$LH_PID"
 fi
 
+if want S15; then
+new_test "S15: launchd: wait for bootout, enable before bootstrap, retry once"
+FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+a_rc 0 "installed"
+echo '<!-- edited -->' >> "$T/units/com.meshd.plist"
+echo 5 > "$T/fake/slow-bootout"; touch "$T/fake/bootstrap-fails-once"; : > "$FAKE_LOG"
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+a_rc 0 "exit 0"
+a_file "$T/fake/loaded" "the daemon ends up loaded"
+if [ "$(grep -c 'launchctl bootstrap' "$FAKE_LOG")" = 2 ]; then pass "bootstrap retried once"; else fail "bootstrap calls" "$(cat "$FAKE_LOG")"; fi
+if [ "$(grep -n 'launchctl enable' "$FAKE_LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'launchctl bootstrap' "$FAKE_LOG" | head -n 1 | cut -d: -f1)" ]; then pass "enable before bootstrap"; else fail "order" "$(cat "$FAKE_LOG")"; fi
+stop_bg "$LH_PID"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
