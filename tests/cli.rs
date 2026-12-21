@@ -127,7 +127,7 @@ fn the_join_string_carries_the_secret_and_can_be_printed_again() {
     assert!(text(&out).contains("mesh secret"), "{}", text(&out));
 
     // a secret file that group or others can read is refused
-    let path = d.join("mesh.secrets");
+    let path = d.join("secrets/mesh.secrets");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let out = meshd(&["lighthouse", "join-string"], &d);
     assert!(!out.status.success());
@@ -856,20 +856,41 @@ fn rotate_secret_and_rekey_commands() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    let out = meshd(&["rekey", "--join-string-file", f.to_str().unwrap()], &n);
+    let out = meshd(
+        &[
+            "rekey",
+            "--offline",
+            "--join-string-file",
+            f.to_str().unwrap(),
+        ],
+        &n,
+    );
     assert!(!out.status.success());
     assert!(text(&out).contains("chmod 600"), "{}", text(&out));
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let out = meshd(&["rekey", "--join-string-file", f.to_str().unwrap()], &n);
+    let out = meshd(
+        &[
+            "rekey",
+            "--offline",
+            "--join-string-file",
+            f.to_str().unwrap(),
+        ],
+        &n,
+    );
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(config::load_secrets(&n).unwrap().epoch(), 3);
+    assert!(
+        text(&out).contains("--offline") && text(&out).contains("could check"),
+        "an offline rekey says that nothing verified the string: {}",
+        text(&out)
+    );
     assert!(!text(&out).contains(&js3), "the join string was echoed");
     // the same again: already current
     let mut c = Command::new(env!("CARGO_BIN_EXE_meshd"));
-    c.args(["rekey", "-", "--dir"])
+    c.args(["rekey", "--offline", "-", "--dir"])
         .arg(&n)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -888,12 +909,12 @@ fn rotate_secret_and_rekey_commands() {
     // a join string of another mesh is refused
     let d2 = t.join("lh2");
     let (other, _) = init_lighthouse(&d2);
-    let out = meshd(&["rekey", &other], &n);
+    let out = meshd(&["rekey", "--offline", &other], &n);
     assert!(!out.status.success());
     assert!(text(&out).contains("another mesh"), "{}", text(&out));
     assert_eq!(config::load_secrets(&n).unwrap().epoch(), 3);
     // a directory that is not enrolled
-    let out = meshd(&["rekey", &js3], &t.join("nothing"));
+    let out = meshd(&["rekey", "--offline", &js3], &t.join("nothing"));
     assert!(!out.status.success());
     assert!(text(&out).contains("not enrolled"), "{}", text(&out));
 

@@ -270,6 +270,18 @@ fn grace_zero_cuts_the_old_secret_off_at_once() {
         mesh.lh().stats().secret_epoch == 2
     });
     assert!(mesh.lh().stats().secret_previous_until.is_none());
+    // While the copies of the SECRET go out (a few seconds at most) the
+    // lighthouse still answers the old key, so that a node that has not
+    // switched is told under the key it knows. Then it does not.
+    wait_until("the old secret is refused", WAIT, || {
+        !Raw::answers(
+            mesh.lh_addr,
+            &old,
+            &xcert,
+            &xkey,
+            Duration::from_millis(300),
+        )
+    });
     assert!(
         Raw::connect(
             mesh.lh_addr,
@@ -331,6 +343,18 @@ fn a_node_that_missed_the_whole_window_is_silent_until_rekeyed() {
     wait_until("lighthouse on epoch 3", WAIT, || {
         mesh.lh().stats().secret_epoch == 3
     });
+    // (the lighthouse answers the key it just replaced for a few seconds:
+    // wait until it does not)
+    let (probe_cert, probe_key) = issue(&mesh.ca_dir, "probe", &[], false);
+    wait_until("epoch 1 is refused", WAIT, || {
+        !Raw::answers(
+            mesh.lh_addr,
+            old_set.current(),
+            &probe_cert,
+            &probe_key,
+            Duration::from_millis(300),
+        )
+    });
 
     // back online with only the epoch 1 secret: unheard
     let before = mesh.lh().stats();
@@ -353,7 +377,7 @@ fn a_node_that_missed_the_whole_window_is_silent_until_rekeyed() {
 
     // the way back: a fresh join string; key and certificate untouched
     let js = ca::join_string(&mesh.ca_dir).unwrap();
-    let (outcome, _note) = enroll::rekey(&a2.dir, &js).unwrap();
+    let (outcome, _note) = enroll::rekey_offline(&a2.dir, &js).unwrap();
     assert_eq!(
         outcome,
         enroll::RekeyOutcome::Installed {
@@ -383,13 +407,15 @@ fn rekey_refuses_a_join_string_of_another_mesh_and_stale_ones() {
     init_ca(&other_dir);
     rotate_dir_twice(&other_dir);
     let foreign = ca::join_string(&other_dir).unwrap();
-    let e = enroll::rekey(&a.dir, &foreign).unwrap_err().to_string();
+    let e = enroll::rekey_offline(&a.dir, &foreign)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("another mesh"), "{e}");
     assert_eq!(fs::read_to_string(secrets::path(&a.dir)).unwrap(), before);
 
     // this mesh's own join string at the same epoch: nothing to do
     let js = ca::join_string(&mesh.ca_dir).unwrap();
-    let (outcome, _) = enroll::rekey(&a.dir, &js).unwrap();
+    let (outcome, _) = enroll::rekey_offline(&a.dir, &js).unwrap();
     assert_eq!(outcome, enroll::RekeyOutcome::AlreadyCurrent { epoch: 1 });
 
     // a machine that is not running: a newer one installs; going back to the
@@ -400,16 +426,16 @@ fn rekey_refuses_a_join_string_of_another_mesh_and_stale_ones() {
     config::write_secrets(&d.0, &SecretSet::initial(mesh.secret)).unwrap();
     rotate(&mesh, 600);
     let js2 = ca::join_string(&mesh.ca_dir).unwrap();
-    enroll::rekey(&d.0, &js2).unwrap();
+    enroll::rekey_offline(&d.0, &js2).unwrap();
     assert_eq!(config::load_secrets(&d.0).unwrap().epoch(), 2);
-    let e = enroll::rekey(&d.0, &js).unwrap_err().to_string();
+    let e = enroll::rekey_offline(&d.0, &js).unwrap_err().to_string();
     assert!(
         e.contains("older") || e.contains("nothing to install"),
         "{e}"
     );
     // a machine without config.toml is not enrolled
     let empty = TempDir::new();
-    assert!(enroll::rekey(&empty.0, &js2).is_err());
+    assert!(enroll::rekey_offline(&empty.0, &js2).is_err());
 }
 
 fn rotate_dir_twice(dir: &std::path::Path) {

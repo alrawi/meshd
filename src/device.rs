@@ -25,6 +25,36 @@ pub trait Device: Send + Sync {
     fn close(&self) {}
 }
 
+/// A device that carries nothing: the engine of `meshd rekey` has no
+/// interface. `recv` waits a little and times out; `send` drops.
+#[derive(Default)]
+pub struct NullDevice {
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl Device for NullDevice {
+    fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+        std::thread::sleep(Duration::from_millis(50));
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+        }
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    }
+
+    fn send(&self, _packet: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        "null".to_owned()
+    }
+
+    fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 const QUEUE_CAP: usize = 8192;
 
 struct QState {

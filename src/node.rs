@@ -196,6 +196,21 @@ impl Hooks for NoHooks {}
 /// called on its own thread.
 pub type Resolver = Arc<dyn Fn(&str) -> Option<SocketAddrV4> + Send + Sync>;
 
+/// What the engine is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NodeMode {
+    /// A member of the mesh (`meshd up`).
+    #[default]
+    Normal,
+    /// `meshd rekey`: contact the lighthouse under the mesh secret of a join
+    /// string, with the node's own key and certificate, REGISTER with epoch
+    /// 0 and take the SECRET the lighthouse answers with (see
+    /// [`NodeHandle::rekeyed`]). Nothing is written to the node directory
+    /// (the caller installs the result under the node lock), no endpoint is
+    /// reported, nothing is learned about peers and nothing is forwarded.
+    Rekey,
+}
+
 pub struct NodeOpts {
     /// Node directory; the engine persists the CRL here.
     pub dir: PathBuf,
@@ -232,6 +247,7 @@ pub struct NodeOpts {
     /// once and do not wait for the resolver, which may be unable to answer
     /// (its server can be reachable only through the tunnel).
     pub lighthouse_hint: Option<SocketAddrV4>,
+    pub mode: NodeMode,
 }
 
 /// Socket options that keep meshd's own packets out of the tunnel.
@@ -337,6 +353,7 @@ impl NodeOpts {
             socket: SocketOpts::default(),
             bound_socket: None,
             lighthouse_hint: None,
+            mode: NodeMode::Normal,
         }
     }
 }
@@ -840,6 +857,9 @@ struct Engine {
     /// The mesh secrets this node holds (the key ring of the socket layer
     /// is kept in step by [`Shared::locked`] through `Out::secrets`).
     secrets: SecretSet,
+    mode: NodeMode,
+    /// [`NodeMode::Rekey`]: what the lighthouse's SECRET made of the secrets.
+    rekeyed: Option<SecretSet>,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -857,6 +877,7 @@ struct EngineParams<'a> {
     events: Option<Sender<HookEvent>>,
     drops: Arc<Drops>,
     secrets: SecretSet,
+    mode: NodeMode,
     now: Instant,
 }
 
@@ -887,6 +908,7 @@ impl Engine {
             events,
             drops,
             secrets,
+            mode,
             now,
         } = p;
         let local_endpoints: Vec<SocketAddrV4> = local_ips
@@ -947,6 +969,8 @@ impl Engine {
                 advertised: None,
             },
             secrets,
+            mode,
+            rekeyed: None,
             timing,
         })
     }
@@ -1725,6 +1749,24 @@ impl Engine {
             // register right away
             self.lh.next_register = None;
         }
+        if self.mode == NodeMode::Rekey {
+            // only what `meshd rekey` is for: the secret, and a revocation
+            // that says why nothing will ever work
+            match msg {
+                Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
+                Message::Crl(bytes) => self.on_crl(&bytes, out),
+                Message::Secret {
+                    epoch,
+                    current,
+                    previous_not_after,
+                } => self.on_secret(epoch, current.0, previous_not_after, out),
+                _ => {}
+            }
+            if confirms && self.lh.sess == Some(idx) {
+                self.send_register(now, out);
+            }
+            return;
+        }
         match msg {
             Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
             Message::Pong(_) => {}
@@ -1786,6 +1828,23 @@ impl Engine {
     /// the epoch is strictly above ours (see [`SecretSet::adopt`]); the key
     /// ring and the file follow through `out`.
     fn on_secret(&mut self, epoch: u32, current: [u8; 32], previous_not_after: u64, out: &mut Out) {
+        if self.mode == NodeMode::Rekey {
+            // The lighthouse is the authority: this session proved its
+            // certificate against the CA, and it answered a REGISTER that
+            // said epoch 0. What it says replaces what the join string
+            // claimed, epoch included, whatever that was. The first answer
+            // counts.
+            if self.rekeyed.is_none() {
+                self.rekeyed = SecretSet::from_lighthouse(
+                    epoch,
+                    current,
+                    previous_not_after,
+                    self.secrets.current(),
+                    now_unix(),
+                );
+            }
+            return;
+        }
         let Some(next) = self
             .secrets
             .adopt(epoch, current, previous_not_after, now_unix())
@@ -1827,7 +1886,15 @@ impl Engine {
     fn send_register(&mut self, now: Instant, out: &mut Out) {
         let mut endpoints = self.local_endpoints.clone();
         endpoints.truncate(MAX_ENDPOINTS);
-        let epoch = self.secrets.epoch();
+        // `meshd rekey` says "I have nothing" (epoch 0, which gets a SECRET
+        // whatever the lighthouse is at) and reports no endpoint: its port is
+        // not one that peers should be told to use
+        let epoch = if self.mode == NodeMode::Rekey {
+            endpoints.clear();
+            0
+        } else {
+            self.secrets.epoch()
+        };
         if self.send_lighthouse(
             &Message::Register { epoch, endpoints },
             PacketKind::Control,
@@ -2199,7 +2266,7 @@ impl Engine {
         // The previous mesh secret stops being accepted at its time on this
         // machine's clock (the key ring checks that itself on every
         // datagram); this is what wipes it from memory and from the file.
-        if self.secrets.expire(now_unix()) {
+        if self.mode == NodeMode::Normal && self.secrets.expire(now_unix()) {
             crate::errln!("meshd: the previous mesh secret has expired and is no longer accepted");
             out.secrets = Some((self.secrets.clone(), true));
         }
@@ -2634,6 +2701,9 @@ struct Shared {
     dev_write_log: LogLimit,
     runtime_dir: PathBuf,
     timing: Timing,
+    /// [`NodeMode::Rekey`]: write nothing to the node directory or the
+    /// runtime directory.
+    ephemeral: bool,
 }
 
 fn lock(m: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
@@ -2701,26 +2771,47 @@ impl Shared {
             }
         }
         if let Some((version, bytes)) = out.persist_crl.take() {
-            self.save_crl(version, &bytes);
+            if !self.ephemeral {
+                self.save_crl(version, &bytes);
+            }
         }
         (r, out.jobs)
     }
 
     /// Write `mesh.secrets` (after a SECRET arrived, or a previous secret
     /// expired), and remember the file so that the watcher does not take it
-    /// for someone else's change.
+    /// for someone else's change. Under the node lock, and never over a
+    /// higher epoch: if `meshd rekey` got there first, its file stays and the
+    /// engine takes it.
     fn save_secrets(&self, set: &SecretSet) {
-        let mut key = self
-            .secrets_key
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match config::write_secrets(&self.dir, set) {
-            Ok(()) => *key = file_key(&secrets::path(&self.dir)),
-            Err(e) => crate::errln!(
-                "meshd: cannot save the mesh secrets in {}: {e}; the new secret is in use but a \
-                 restart would start from the old file (the lighthouse sends it again)",
-                self.dir.display()
-            ),
+        let newer = {
+            let mut key = self
+                .secrets_key
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match config::save_secrets_guarded(&self.dir, set) {
+                Ok(config::Saved::Written) => {
+                    *key = file_key(&secrets::path(&self.dir));
+                    None
+                }
+                Ok(config::Saved::Newer(disk)) => {
+                    *key = file_key(&secrets::path(&self.dir));
+                    Some(disk)
+                }
+                Err(e) => {
+                    crate::errln!(
+                        "meshd: cannot save the mesh secrets in {}: {e}; the new secret is in \
+                         use but a restart would start from the old file (the lighthouse \
+                         sends it again)",
+                        self.dir.display()
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(disk) = newer {
+            let disk = disk.expired(now_unix());
+            self.with(|e, _, out| e.on_secrets_file(disk, out));
         }
     }
 
@@ -2918,11 +3009,11 @@ fn timer_loop(sh: Arc<Shared>) {
             let _ = sh.resolve_tx.send(());
         }
         sh.with(|e, now, out| e.tick(now, out));
-        if now >= next_secrets_file {
+        if now >= next_secrets_file && !sh.ephemeral {
             next_secrets_file = now + sh.timing.secrets_file_check;
             sh.check_secrets_file();
         }
-        if now >= next_status {
+        if now >= next_status && !sh.ephemeral {
             next_status = now + sh.timing.status_interval;
             write_status(&sh, &mut dir_ready);
         }
@@ -2934,11 +3025,12 @@ fn timer_loop(sh: Arc<Shared>) {
 struct Remember {
     dir: PathBuf,
     last: Option<SocketAddrV4>,
+    enabled: bool,
 }
 
 impl Remember {
     fn update(&mut self, host: &str, addr: SocketAddrV4) {
-        if self.last != Some(addr) {
+        if self.enabled && self.last != Some(addr) {
             config::save_last_lighthouse(&self.dir, host, addr);
             self.last = Some(addr);
         }
@@ -3040,6 +3132,7 @@ impl Node {
             socket: socket_opts,
             bound_socket,
             lighthouse_hint,
+            mode,
         } = opts;
         let engine_dir = dir;
         config.validate()?;
@@ -3074,11 +3167,13 @@ impl Node {
         // out of the file now (best effort: the node can run from a
         // read-only directory).
         let mut secrets = secrets;
-        if secrets.expire(now_unix()) {
-            if let Err(e) = config::write_secrets(&engine_dir, &secrets) {
-                crate::errln!(
+        if secrets.expire(now_unix()) && mode == NodeMode::Normal {
+            match config::save_secrets_guarded(&engine_dir, &secrets) {
+                Ok(config::Saved::Written) => {}
+                Ok(config::Saved::Newer(disk)) => secrets = disk.expired(now_unix()),
+                Err(e) => crate::errln!(
                     "meshd: cannot remove the expired previous mesh secret from the file: {e}"
-                );
+                ),
             }
         }
         let engine = Engine::new(EngineParams {
@@ -3095,6 +3190,7 @@ impl Node {
             events: Some(tx),
             drops: drops.clone(),
             secrets: secrets.clone(),
+            mode,
             now: Instant::now(),
         })?;
         let mut engine = engine;
@@ -3122,6 +3218,7 @@ impl Node {
             dev_write_log: LogLimit::new(Duration::from_secs(5)),
             runtime_dir: config.runtime_dir.clone(),
             timing,
+            ephemeral: mode == NodeMode::Rekey,
         });
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             thread::Builder::new().name(name.into()).spawn(f)
@@ -3141,6 +3238,7 @@ impl Node {
         let remember = Remember {
             dir: shared.dir.clone(),
             last: lighthouse_hint,
+            enabled: mode == NodeMode::Normal,
         };
         let resolver_thread = spawn(
             "meshd-resolver",
@@ -3198,6 +3296,18 @@ impl NodeHandle {
     pub fn set_local(&self, local_ips: &[Ipv4Addr], local_subnets: &[(Ipv4Addr, u8)]) {
         self.shared
             .with(|e, now, out| e.set_local(now, local_ips, local_subnets.to_vec(), out));
+    }
+
+    /// [`NodeMode::Rekey`]: the secrets the lighthouse answered with, once it
+    /// has (its epoch, its secret, and the join string's secret as the
+    /// previous one if the lighthouse still accepts that). `None` until then.
+    pub fn rekeyed(&self) -> Option<SecretSet> {
+        lock(&self.shared.state).rekeyed.clone()
+    }
+
+    /// Is a session to the lighthouse up (it has been heard)?
+    pub fn lighthouse_connected(&self) -> bool {
+        lock(&self.shared.state).lh.sess.is_some()
     }
 
     /// The UDP address the node listens on (port is the bound one).
@@ -3476,6 +3586,7 @@ mod tests {
             events: Some(tx),
             drops: Arc::default(),
             secrets: SecretSet::initial([7u8; 32]),
+            mode: NodeMode::Normal,
             now: w.t0,
         })
         .unwrap();

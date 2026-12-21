@@ -251,7 +251,7 @@ pub fn key_path(dir: &Path) -> PathBuf {
     dir.join("node.key")
 }
 
-/// The file of the mesh secrets (`mesh.secrets`).
+/// The file of the mesh secrets (`secrets/mesh.secrets`).
 pub fn secret_path(dir: &Path) -> PathBuf {
     secrets::path(dir)
 }
@@ -309,17 +309,68 @@ pub fn create_node_key(dir: &Path, private: &[u8; 32]) -> io::Result<()> {
     crate::fsutil::write_new(&key_path(dir), &key_text(private), MODE_PRIVATE)
 }
 
-/// Load the mesh secrets (`mesh.secrets`, or a bare legacy `mesh.secret` as
-/// epoch 1), refusing a file that group or others can access. A previous
-/// secret whose grace has passed is not returned.
+/// Load the mesh secrets from `secrets/mesh.secrets` (refusing a file that
+/// group or others can access). A previous secret whose grace has passed is
+/// not returned. Reads no legacy place: see [`migrate_secrets`].
 pub fn load_secrets(dir: &Path) -> Result<SecretSet> {
     Ok(secrets::load(dir)?.expired(crate::cert::now_unix()))
 }
 
+/// [`load_secrets`] that also finds the legacy files (`mesh.secret` of meshd
+/// 0.2, the top-level `mesh.secrets` of an earlier build), for the
+/// command-line tools.
+pub fn load_secrets_any(dir: &Path) -> Result<SecretSet> {
+    Ok(secrets::load_any(dir)?.expired(crate::cert::now_unix()))
+}
+
+/// The lock that serialises every writer of a node's secrets file: `rekey`,
+/// `join` and the running daemon (when a SECRET arrives or the previous
+/// secret expires). `<dir>/node.lock`, held until the guard is dropped. The
+/// directory must exist.
+pub fn lock_node(dir: &Path) -> Result<crate::fsutil::FileLock> {
+    let path = dir.join("node.lock");
+    crate::fsutil::lock_exclusive(&path).map_err(|e| io_ctx(&path, e))
+}
+
+/// Move a legacy secrets file into `secrets/mesh.secrets` (under the node
+/// lock). Returns whether anything moved.
+pub fn migrate_secrets(dir: &Path) -> Result<bool> {
+    if !secrets::exists(dir) {
+        return Ok(false);
+    }
+    let _lock = lock_node(dir)?;
+    secrets::migrate(dir)
+}
+
 /// Write the mesh secrets (mode 0600 from the first byte, atomically),
-/// replacing an older file and removing a legacy `mesh.secret`.
+/// replacing the file whatever it holds. The caller holds [`lock_node`] and
+/// has decided that replacing is right (`join` of a new mesh, a fresh
+/// install, the online `rekey`); the daemon uses [`save_secrets_guarded`].
 pub fn write_secrets(dir: &Path, set: &SecretSet) -> Result<()> {
     secrets::save(dir, set)
+}
+
+/// What [`save_secrets_guarded`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Saved {
+    /// The file now holds the set.
+    Written,
+    /// The file already holds a higher epoch (a `meshd rekey` got there
+    /// first): nothing was written, and this is what the file holds.
+    Newer(SecretSet),
+}
+
+/// Write `set` unless the file already holds a higher epoch, under the node
+/// lock: the daemon saves what it learned from the lighthouse, and a
+/// concurrent `meshd rekey` must not be undone by it.
+pub fn save_secrets_guarded(dir: &Path, set: &SecretSet) -> Result<Saved> {
+    let _lock = lock_node(dir)?;
+    // an unreadable file (or none) is replaced: we hold a valid set
+    if let Some(disk) = secrets::load(dir).ok().filter(|d| d.epoch() > set.epoch()) {
+        return Ok(Saved::Newer(disk));
+    }
+    secrets::save(dir, set)?;
+    Ok(Saved::Written)
 }
 
 pub fn load_node_cert(dir: &Path) -> Result<Cert> {
@@ -342,11 +393,23 @@ pub struct NodeFiles {
 }
 
 pub fn load_node(dir: &Path) -> Result<NodeFiles> {
+    let config = Config::load(&config_path(dir))?;
+    let cert = load_node_cert(dir)?;
+    let key = load_node_key(dir)?;
+    // a secret in a legacy place moves to its new one now (a node directory
+    // that cannot be written still starts, from the legacy file)
+    let secrets = match migrate_secrets(dir) {
+        Ok(_) => load_secrets(dir)?,
+        Err(e) => {
+            crate::errln!("meshd: cannot move the mesh secret to its new place: {e}");
+            load_secrets_any(dir)?
+        }
+    };
     Ok(NodeFiles {
-        config: Config::load(&config_path(dir))?,
-        cert: load_node_cert(dir)?,
-        key: load_node_key(dir)?,
-        secrets: load_secrets(dir)?,
+        config,
+        cert,
+        key,
+        secrets,
     })
 }
 

@@ -670,6 +670,25 @@ impl Obfs {
         drop(old); // wipes
     }
 
+    /// Switch to the keys of `set`, and also keep accepting (and, for a peer
+    /// that last spoke under it, sealing with) the key of the secret that
+    /// `set` replaces, labelled `old_epoch`, until the Unix time `until`.
+    /// This is the lighthouse's short bridge while it sends the copies of a
+    /// `--grace 0` rotation: nodes that have already switched are heard, and
+    /// nodes that have not are still answered under the key they know. The
+    /// bridge is not part of `set` and is never written anywhere.
+    pub fn install_bridge(&self, set: &SecretSet, old_epoch: u32, old: &[u8; 32], until: u64) {
+        let new = Ring {
+            current: KeySet::new(set.epoch(), set.current(), true),
+            previous: Some((KeySet::new(old_epoch, old, false), until)),
+        };
+        let replaced = {
+            let mut g = self.ring.write().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *g, new)
+        };
+        drop(replaced); // wipes
+    }
+
     /// Wipe the previous key if its time has come at `now`. True if one was
     /// wiped. (A previous key past its time is never accepted anyway, see
     /// [`Obfs::open_at`]; this is what takes it out of memory.)

@@ -99,6 +99,12 @@ pub fn fast_lh_timing() -> lighthouse::Timing {
     lighthouse::Timing {
         crl_check: Duration::from_millis(100),
         secrets_check: Duration::from_millis(50),
+        rotation_stagger: Duration::from_millis(100),
+        secret_copies: [
+            Duration::ZERO,
+            Duration::from_millis(60),
+            Duration::from_millis(180),
+        ],
         tick: Duration::from_millis(20),
         ..lighthouse::Timing::default()
     }
@@ -596,6 +602,32 @@ pub struct Raw {
 }
 
 impl Raw {
+    /// Does `peer` answer a first handshake message sealed under `secret`
+    /// (any answer, within `wait`)? Goes no further: it leaves no session.
+    pub fn answers(
+        peer: SocketAddr,
+        secret: &[u8; 32],
+        cert: &Cert,
+        key: &[u8; 32],
+        wait: Duration,
+    ) -> bool {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(wait)).unwrap();
+        let obfs = Obfs::new(secret);
+        let mut init = Initiator::new(key, cert.encode().unwrap()).unwrap();
+        let hs1 = Packet::Hs1 {
+            init_idx: rand::random::<u32>() | 1,
+            msg: init.write_msg1().unwrap(),
+        }
+        .encode()
+        .unwrap();
+        sock.send_to(&seal_as(&obfs, PacketKind::Handshake, &hs1).unwrap(), peer)
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        sock.recv_from(&mut buf)
+            .is_ok_and(|(n, _)| obfs.open(&buf[..n]).is_some())
+    }
+
     /// Full initiator handshake; `None` if the other side never answers HS1
     /// or its certificate does not verify.
     pub fn connect(

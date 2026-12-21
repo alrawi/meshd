@@ -63,6 +63,14 @@ pub struct Timing {
     /// How often `mesh.secrets` is checked for a rotation, and the previous
     /// secret for expiry.
     pub secrets_check: Duration,
+    /// A rotation's SECRET goes to each online node after a random delay of
+    /// up to this long, so that the burst of one datagram per node is
+    /// spread out. (A rotation is still visible as a burst to anyone
+    /// watching the lighthouse's port; see DESIGN.md.)
+    pub rotation_stagger: Duration,
+    /// When the copies of a `--grace 0` rotation's SECRET go out, counted from
+    /// the first one: a loss burst takes out one copy, not all three.
+    pub secret_copies: [Duration; 3],
     /// Sessions with no traffic for this long are dropped.
     pub session_idle: Duration,
     /// Socket read timeout; bounds shutdown latency and housekeeping delay.
@@ -99,6 +107,12 @@ impl Default for Timing {
             half_open_expiry: HALF_OPEN_EXPIRY,
             crl_check: Duration::from_secs(3),
             secrets_check: Duration::from_secs(1),
+            rotation_stagger: Duration::from_secs(1),
+            secret_copies: [
+                Duration::ZERO,
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+            ],
             session_idle: Duration::from_secs(120),
             tick: Duration::from_millis(50),
             enroll_per_ip: Limit {
@@ -463,6 +477,12 @@ struct LhSess {
     not_after: u64,
 }
 
+/// One SECRET message of a rotation that is waiting for its time.
+struct SecretPush {
+    due: Instant,
+    ip: Ipv4Addr,
+}
+
 struct NodeRec {
     cert: Cert,
     cert_bytes: Vec<u8>,
@@ -524,6 +544,15 @@ struct Core {
     scrub_pending: bool,
     /// Do not send SECRET before this (test-only).
     hold_secret_until: Option<Instant>,
+    /// SECRET messages of the last rotation that are still to go out, and
+    /// when the short bridge of a `--grace 0` rotation ends.
+    secret_pushes: Vec<SecretPush>,
+    bridge_ends: Option<Instant>,
+    /// When a node was last reported to be ahead of this lighthouse's epoch
+    /// (rate limits that line, per node).
+    ahead_logged: HashMap<Ipv4Addr, Instant>,
+    /// The last forced CRL reload (before a rotation is taken up) failed.
+    crl_failed: bool,
     /// The epoch of the key the datagram being handled came under, and the
     /// epoch to seal the next datagram under (see [`LhSess::rx_epoch`]).
     cur_epoch: Option<u32>,
@@ -553,6 +582,9 @@ struct Core {
     /// The effective `pad_data`: how this lighthouse pads what it sends, and
     /// the mesh-wide default it tells nodes.
     pad: PadData,
+    /// Held while this daemon runs: how `rotate-secret` tells that there is
+    /// one (see [`ca::lighthouse_running`]).
+    _run_lock: Option<crate::fsutil::FileLock>,
 }
 
 /// The lighthouse's own underlay addresses: its listening address if it has
@@ -597,6 +629,24 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         ));
     }
     let secrets = ca::load_secrets(&dir)?;
+    let run_lock = match crate::fsutil::try_lock_exclusive(&ca::daemon_lock_path(&dir)) {
+        Ok(Some(l)) => Some(l),
+        Ok(None) => {
+            crate::errln!(
+                "meshd: lighthouse: warning: another lighthouse seems to be running on {}",
+                dir.display()
+            );
+            None
+        }
+        Err(e) => {
+            crate::errln!(
+                "meshd: lighthouse: warning: cannot take {} ({e}); `rotate-secret` will not \
+                 be able to tell that this lighthouse is running",
+                ca::daemon_lock_path(&dir).display()
+            );
+            None
+        }
+    };
     let pad = opts
         .pad_data
         .or(ca::load_mesh(&dir)?.pad_data)
@@ -626,6 +676,10 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         // now (or as soon as the CA lock is free)
         scrub_pending: true,
         hold_secret_until: opts.hold_secret_for_test.map(|d| now + d),
+        secret_pushes: Vec::new(),
+        bridge_ends: None,
+        ahead_logged: HashMap::new(),
+        crl_failed: false,
         cur_epoch: None,
         send_epoch: None,
         secrets,
@@ -655,6 +709,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         own_ips: own_addresses(&dir, &opts.listen, opts.allow_loopback_endpoints),
         allow_loopback: opts.allow_loopback_endpoints,
         pad,
+        _run_lock: run_lock,
         timing: opts.timing.clone(),
         ctr: ctr.clone(),
         dir: dir.clone(),
@@ -1202,6 +1257,10 @@ impl Core {
         };
         rec.reported = reported;
         rec.epoch = Some(node_epoch);
+        let name = rec.cert.name.clone();
+        if node_epoch > self.secrets.epoch() {
+            self.log_node_ahead(now, ip, &name, node_epoch);
+        }
         // Other nodes hear about a change by a push (below, or from
         // housekeeping), at most once per `peer_push_gap` per node.
         let changed = self
@@ -1244,6 +1303,34 @@ impl Core {
 
     // ---------- mesh secret rotation ----------
 
+    /// A node authenticated (so it knows a secret this lighthouse accepts)
+    /// and says its mesh secret is at an epoch above this lighthouse's. The
+    /// lighthouse sends such a node nothing, and the node cannot tell; this
+    /// line is how the operator finds out. At most once per node per ten
+    /// minutes.
+    fn log_node_ahead(&mut self, now: Instant, ip: Ipv4Addr, name: &str, epoch: u32) {
+        const GAP: Duration = Duration::from_secs(600);
+        if self.ahead_logged.len() > 1024 {
+            self.ahead_logged.clear();
+        }
+        if self
+            .ahead_logged
+            .get(&ip)
+            .is_some_and(|t| now.saturating_duration_since(*t) < GAP)
+        {
+            return;
+        }
+        self.ahead_logged.insert(ip, now);
+        crate::errln!(
+            "meshd: lighthouse: node {name} ({ip}) reports mesh secret epoch {epoch}, above this \
+             lighthouse's epoch {} and it will be sent nothing: its mesh.secrets is wrong, or this \
+             lighthouse was restored from an older backup. Run `meshd rekey` on that node (it \
+             replaces the file with the lighthouse's secret); if the lighthouse is the one that \
+             is behind, restore its secrets/mesh.secrets from a newer backup instead",
+            self.secrets.epoch()
+        );
+    }
+
     /// The SECRET message for the node behind session `idx`, if it may have
     /// it: its certificate must be valid now (not expired, not revoked) and
     /// the session must be the one of the node `ip`. Never for anyone else:
@@ -1281,40 +1368,62 @@ impl Core {
         })
     }
 
-    /// Switch to a rotated set of secrets: first tell every online node
-    /// that is behind (under the key it is using, which is still held),
-    /// then start using the new keys. With a grace period the old key stays
-    /// for whoever misses the push; with none (`--grace 0`) the push is all
-    /// they get, so it goes out three times (each its own datagram).
+    /// Switch to a rotated set of secrets and tell the online nodes that are
+    /// behind. Each node gets its SECRET after its own small random delay
+    /// (`rotation_stagger`), so the pushes are not one burst. With a grace
+    /// period one copy goes to each node and the old key stays for whoever
+    /// misses it. With none (`--grace 0`) the push is all they get, so three
+    /// copies go out, spaced (`secret_copies`: a loss burst takes out one,
+    /// not all), and for that time this lighthouse keeps the old key as well
+    /// as the new one (a bridge, never written anywhere): it still answers
+    /// the nodes that have not switched under the key they know, and hears
+    /// the ones that have. When the last copy has gone only the new key is
+    /// left ([`Core::flush_secret_pushes`]).
     fn apply_rotation(&mut self, now: Instant, new: SecretSet) {
-        let copies = if new.live_previous(now_unix()).is_some() {
-            1
+        let unix = now_unix();
+        let no_grace = new.live_previous(unix).is_none();
+        let offsets: Vec<Duration> = if no_grace {
+            self.timing.secret_copies.to_vec()
         } else {
-            3
+            vec![Duration::ZERO]
         };
-        let outer = std::mem::replace(&mut self.bound, Bound::Free);
-        let targets: Vec<(Ipv4Addr, u32, SocketAddrV4)> = self
-            .nodes
-            .iter()
-            .filter(|(_, rec)| self.is_fresh(rec, now))
-            .map(|(ip, rec)| (*ip, rec.current, rec.observed))
-            .collect();
-        // the message is built from the new set: swap it in for the
-        // duration of the sends, but keep sealing with the old keys
-        let old = std::mem::replace(&mut self.secrets, new);
-        for (ip, idx, to) in targets {
-            let Some(msg) = self.secret_message_for(ip, idx) else {
+        let stagger = self.timing.rotation_stagger;
+        let mut pushes = Vec::new();
+        let mut last = now;
+        for (ip, rec) in &self.nodes {
+            if !self.is_fresh(rec, now) {
                 continue;
+            }
+            let delay = if stagger.is_zero() {
+                Duration::ZERO
+            } else {
+                stagger.mul_f64(rand::random::<f64>())
             };
-            for _ in 0..copies {
-                if self.send_on(idx, to, &msg) {
-                    bump(&self.ctr.secrets_sent);
-                }
+            for off in &offsets {
+                let due = now + delay + *off;
+                last = last.max(due);
+                pushes.push(SecretPush { due, ip: *ip });
             }
         }
+        pushes.sort_by_key(|p| p.due);
+        let old = std::mem::replace(&mut self.secrets, new);
+        if no_grace {
+            // until the last copy has gone, and a little longer for the
+            // answers to it; the receiver's clock decides on the key ring
+            let hold = last.saturating_duration_since(now) + Duration::from_secs(2);
+            self.obfs.install_bridge(
+                &self.secrets,
+                old.epoch(),
+                old.current(),
+                unix.saturating_add(hold.as_secs() + 1),
+            );
+            self.bridge_ends = Some(last + Duration::from_secs(1));
+        } else {
+            self.obfs.install(&self.secrets);
+            self.bridge_ends = None;
+        }
         drop(old);
-        self.bound = outer;
-        self.obfs.install(&self.secrets);
+        self.secret_pushes = pushes;
         self.publish_secret_gauges(now);
         bump(&self.ctr.rotations);
         crate::errln!(
@@ -1328,6 +1437,42 @@ impl Core {
                 None => "; the previous secret is not accepted any more".to_owned(),
             }
         );
+    }
+
+    /// Send the SECRET messages that are due, and end the bridge of a
+    /// `--grace 0` rotation when the last one has gone. Each message is built
+    /// when it is sent, so a node that was revoked or whose certificate
+    /// expired since gets nothing, and one that already reported the new epoch
+    /// is not sent another copy.
+    fn flush_secret_pushes(&mut self, now: Instant) {
+        if !self.secret_pushes.is_empty() {
+            let (due, later): (Vec<SecretPush>, Vec<SecretPush>) =
+                std::mem::take(&mut self.secret_pushes)
+                    .into_iter()
+                    .partition(|p| p.due <= now);
+            self.secret_pushes = later;
+            let outer = std::mem::replace(&mut self.bound, Bound::Free);
+            for p in due {
+                let Some(rec) = self.nodes.get(&p.ip) else {
+                    continue;
+                };
+                if rec.epoch.is_some_and(|e| e >= self.secrets.epoch()) {
+                    continue;
+                }
+                let (idx, to) = (rec.current, rec.observed);
+                let Some(msg) = self.secret_message_for(p.ip, idx) else {
+                    continue;
+                };
+                if self.send_on(idx, to, &msg) {
+                    bump(&self.ctr.secrets_sent);
+                }
+            }
+            self.bound = outer;
+        }
+        if self.secret_pushes.is_empty() && self.bridge_ends.is_some_and(|t| now >= t) {
+            self.bridge_ends = None;
+            self.obfs.install(&self.secrets);
+        }
     }
 
     fn publish_secret_gauges(&self, now: Instant) {
@@ -1356,27 +1501,20 @@ impl Core {
             // so that a node revoked in the same command is dropped before
             // anything is sent about the new secret
             self.next_crl_check = now;
-            self.check_crl(now);
-            match ca::load_secrets(&self.dir) {
-                Ok(new) if new.epoch() > self.secrets.epoch() => {
-                    self.secrets_key = key;
-                    self.apply_rotation(now, new);
+            if self.check_crl(now) {
+                self.crl_failed = false;
+                self.take_up_secrets(now, key);
+            } else {
+                // The list that says who must not get the secret cannot be
+                // read: nobody gets it (and this lighthouse keeps the one it
+                // has) until a load succeeds. Tried again at the next check.
+                if !self.crl_failed {
+                    crate::errln!(
+                        "meshd: lighthouse: mesh.secrets changed, but the revocation list \
+                         cannot be read: the new secret is not distributed until it can be"
+                    );
                 }
-                Ok(new) => {
-                    self.secrets_key = key;
-                    if new.epoch() < self.secrets.epoch() {
-                        crate::errln!(
-                            "meshd: lighthouse: ignoring mesh.secrets: it is at epoch {}, this \
-                             lighthouse is already at epoch {} (a restored backup?)",
-                            new.epoch(),
-                            self.secrets.epoch()
-                        );
-                    }
-                }
-                Err(e) => {
-                    self.secrets_err_key = key;
-                    crate::errln!("meshd: lighthouse: cannot read mesh.secrets, keeping the secrets in use: {e}");
-                }
+                self.crl_failed = true;
             }
         }
         let unix = now_unix();
@@ -1390,6 +1528,34 @@ impl Core {
         }
         if self.scrub_pending {
             self.scrub_secrets_file(unix);
+        }
+    }
+
+    /// Read `mesh.secrets` (it changed, and the CRL is known to be current)
+    /// and switch to what it holds if that is a newer epoch.
+    fn take_up_secrets(&mut self, now: Instant, key: Option<FileKey>) {
+        match ca::load_secrets(&self.dir) {
+            Ok(new) if new.epoch() > self.secrets.epoch() => {
+                self.secrets_key = key;
+                self.apply_rotation(now, new);
+            }
+            Ok(new) => {
+                self.secrets_key = key;
+                if new.epoch() < self.secrets.epoch() {
+                    crate::errln!(
+                        "meshd: lighthouse: ignoring mesh.secrets: it is at epoch {}, this \
+                         lighthouse is already at epoch {} (a restored backup?)",
+                        new.epoch(),
+                        self.secrets.epoch()
+                    );
+                }
+            }
+            Err(e) => {
+                self.secrets_err_key = key;
+                crate::errln!(
+                    "meshd: lighthouse: cannot read mesh.secrets, keeping the secrets in use: {e}"
+                );
+            }
         }
     }
 
@@ -1584,6 +1750,7 @@ impl Core {
         }
         self.check_crl(now);
         self.check_secrets(now);
+        self.flush_secret_pushes(now);
         self.flush_pushes(now);
         self.update_online(now);
         self.ctr.half_open.store(self.half.len(), Ordering::Relaxed);
@@ -1596,14 +1763,18 @@ impl Core {
         );
     }
 
-    fn check_crl(&mut self, now: Instant) {
+    /// Look at the `crl` file if it is time (or the caller made it so) and
+    /// load a changed one. False only when a changed file could not be
+    /// loaded: the old list is kept, and the caller that needs a current one
+    /// must not go on.
+    fn check_crl(&mut self, now: Instant) -> bool {
         if now < self.next_crl_check {
-            return;
+            return true;
         }
         self.next_crl_check = now + self.timing.crl_check;
         let key = file_key(&self.dir.join("crl"));
         if key == self.crl_key {
-            return;
+            return true;
         }
         match ca::load_crl(&self.dir) {
             Ok(Some(crl)) => {
@@ -1614,10 +1785,10 @@ impl Core {
                     .as_ref()
                     .is_some_and(|old| crl.version <= old.version)
                 {
-                    return;
+                    return true;
                 }
                 let Ok(bytes) = crl.encode() else {
-                    return;
+                    return false;
                 };
                 bump(&self.ctr.crl_reloads);
                 self.crl = Some(crl);
@@ -1627,10 +1798,17 @@ impl Core {
                 for ip in all {
                     self.send_msg(ip, &Message::Crl(bytes.clone()));
                 }
+                true
             }
-            Ok(None) => self.crl_key = key,
+            Ok(None) => {
+                self.crl_key = key;
+                true
+            }
             // keep the old list and try again at the next check
-            Err(e) => crate::errln!("meshd: lighthouse: cannot load crl: {e}"),
+            Err(e) => {
+                crate::errln!("meshd: lighthouse: cannot load crl: {e}");
+                false
+            }
         }
     }
 

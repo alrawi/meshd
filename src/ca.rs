@@ -3,7 +3,8 @@
 //! Layout of the state directory:
 //!
 //! ```text
-//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.secrets  mesh.toml  crl  crl.version  ca.lock
+//! ca.key  ca.pub  lighthouse.key  lighthouse.cert  mesh.toml  crl  crl.version  ca.lock
+//! secrets/mesh.secrets
 //! pending/<name>.req   issued/<name>.cert
 //! revoked/<name>.<serial>.cert   expired/<name>.<serial>.cert
 //! ```
@@ -263,11 +264,14 @@ fn lock_ca(dir: &Path) -> Result<FileLock> {
 // ---------- key files ----------
 
 fn parse_key32(text: &str) -> Result<[u8; 32]> {
-    let raw = STANDARD
+    use zeroize::Zeroize;
+    let mut raw = STANDARD
         .decode(text.trim())
         .map_err(|_| Error::state("not valid base64"))?;
-    raw.try_into()
-        .map_err(|_| Error::state("has the wrong length"))
+    let out =
+        <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| Error::state("has the wrong length"));
+    raw.zeroize();
+    out
 }
 
 fn read_key32(path: &Path) -> Result<[u8; 32]> {
@@ -279,8 +283,11 @@ fn read_key32(path: &Path) -> Result<[u8; 32]> {
 /// The mode is taken from the opened file, so it cannot change between the
 /// check and the read.
 pub(crate) fn read_private_key32(path: &Path) -> Result<[u8; 32]> {
-    let s = crate::secrets::read_private_text(path)?;
-    parse_key32(&s).map_err(|e| file_ctx(path, e))
+    use zeroize::Zeroize;
+    let mut s = crate::secrets::read_private_text(path)?;
+    let res = parse_key32(&s).map_err(|e| file_ctx(path, e));
+    s.zeroize();
+    res
 }
 
 pub(crate) fn key_text(key: &[u8; 32]) -> Vec<u8> {
@@ -301,13 +308,45 @@ pub fn load_lighthouse_key(dir: &Path) -> Result<[u8; 32]> {
     read_private_key32(&p(dir, "lighthouse.key"))
 }
 
-/// The mesh secrets of the lighthouse directory: `mesh.secrets`, or the
-/// bare `mesh.secret` of meshd 0.2 as epoch 1. A previous secret whose
-/// grace has passed is left out (and not removed from the file: only the
-/// daemon and `rotate-secret` write it). The lighthouse daemon needs this;
-/// it is not the CA key. Refuses a file that group or others can access.
+/// The mesh secrets of the lighthouse directory, from
+/// `secrets/mesh.secrets` and nowhere else (the daemon reads no legacy
+/// location: see [`migrate_secrets`]). A previous secret whose grace has
+/// passed is left out (and not removed from the file: only the daemon and
+/// `rotate-secret` write it). The lighthouse daemon needs this; it is not
+/// the CA key. Refuses a file that group or others can access.
 pub fn load_secrets(dir: &Path) -> Result<SecretSet> {
     Ok(secrets::load(dir)?.expired(now_unix()))
+}
+
+/// Move the mesh secret from a legacy place (the bare `mesh.secret` of
+/// meshd 0.2, or the top-level `mesh.secrets` of an earlier build) into
+/// `secrets/mesh.secrets`, under the CA lock. For the command-line tools,
+/// which run unconfined: the lighthouse daemon never does this. Returns
+/// whether anything was moved.
+pub fn migrate_secrets(dir: &Path) -> Result<bool> {
+    let _lock = lock_ca(dir)?;
+    secrets::migrate(dir)
+}
+
+/// The CA public key, **derived from `ca.key`** (which the command-line
+/// tools hold) and checked against `ca.pub`, which the daemon was able to
+/// rewrite in earlier builds and which backups and restores can mix up. A
+/// join string carries this key, and every machine that joins with it trusts
+/// it, so it must not come from a file someone else could have replaced.
+pub fn verified_ca_pub(dir: &Path) -> Result<[u8; 32]> {
+    let derived = load_ca_key(dir)?.verifying_key().to_bytes();
+    let on_disk = load_ca_pub(dir)?;
+    if derived != on_disk {
+        return Err(Error::state(format!(
+            "{} does not match {}: the public key on file is not the one of the CA key. The \
+             state directory has been changed or restored from a mix of backups. Nothing was \
+             printed: a join string with the wrong CA key would make new machines trust \
+             another CA. Restore ca.pub from a backup of this directory",
+            p(dir, "ca.pub").display(),
+            p(dir, "ca.key").display()
+        )));
+    }
+    Ok(derived)
 }
 
 /// The current mesh secret (see [`load_secrets`]).
@@ -316,13 +355,18 @@ pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
 }
 
 /// The join string of an initialised lighthouse directory, for the current
-/// secret (reads `mesh.toml`, `ca.pub` and the secrets, never `ca.key`).
+/// secret. The CA key in it is derived from `ca.key`, not read from
+/// `ca.pub` ([`verified_ca_pub`]); a secret in a legacy place is moved first
+/// ([`migrate_secrets`]).
 pub fn join_string(dir: &Path) -> Result<String> {
+    let _lock = lock_ca(dir)?;
+    secrets::migrate(dir)?;
+    let ca_pub = verified_ca_pub(dir)?;
     let mesh = load_mesh(dir)?;
     let set = load_secrets(dir)?;
     Ok(make_join_string_at(
         &mesh.endpoint,
-        &load_ca_pub(dir)?,
+        &ca_pub,
         set.current(),
         set.epoch(),
     ))
@@ -376,8 +420,9 @@ pub fn init_with(
     let res = init_staged(dir, &stage, &mut moved, net, prefix, endpoint, pad_data);
     if res.is_err() {
         for path in moved.iter().rev() {
+            // every directory in `moved` was created by this very init
             let _ = if path.is_dir() {
-                fs::remove_dir(path)
+                fs::remove_dir_all(path)
             } else {
                 fs::remove_file(path)
             };
@@ -450,7 +495,7 @@ fn init_staged(
         "ca.pub",
         "lighthouse.key",
         "lighthouse.cert",
-        secrets::FILE,
+        secrets::DIR,
         "mesh.toml",
         "pending",
         "issued",
@@ -948,31 +993,85 @@ const CRL_PRUNE_MARGIN_SECS: u64 = 86_400;
 /// and this certificate, so a lost or rolled-back `crl` cannot un-revoke
 /// anything. Its version is above the current CRL's, the floor in
 /// `crl.version`, and the number of revocations on record.
+///
+/// It refuses to build on a CRL that is not there or that is older than the
+/// floor ([`check_crl_history`]): that is what a state directory that was
+/// tampered with, or restored from an old backup, looks like, and signing a
+/// list from what is left would un-revoke certificates. Use
+/// [`revoke_with`] to accept that knowingly.
 pub fn revoke(dir: &Path, name: &str) -> Result<Crl> {
+    revoke_with(dir, name, false)
+}
+
+/// [`revoke`], optionally accepting a missing or rolled-back CRL
+/// (`--accept-missing-crl`): the new list is then built from `revoked/`
+/// alone and its version is taken from the floor.
+pub fn revoke_with(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl> {
     validate_name(name)?;
     let _lock = lock_ca(dir)?;
-    revoke_locked(dir, name)
+    revoke_locked(dir, name, accept_missing_crl)
+}
+
+/// Refuse to go on when the history of the revocation list looks damaged:
+/// `crl` is missing although something was published before (the version
+/// floor in `crl.version` is above zero, or `revoked/` holds certificates),
+/// or its version is below that floor (an older copy was put back). Either
+/// way a CRL built from what is on disk could leave out serials the last
+/// signed one had. The error tells the admin what to restore.
+fn check_crl_history(
+    dir: &Path,
+    existing: Option<&Crl>,
+    floor: u64,
+    revoked: &[Cert],
+) -> Result<()> {
+    let hint = "Restore `crl` (and `crl.version`, `revoked/`) from a backup of the lighthouse \
+                directory made after the last revocation, and run this again. If there is no \
+                such backup and you know that nothing else was ever revoked, or the revoked \
+                certificates have expired, pass --accept-missing-crl to build the list from \
+                revoked/ alone";
+    match existing {
+        None if floor > 0 || !revoked.is_empty() => Err(Error::state(format!(
+            "{} is missing, but a revocation list was published before (crl.version is {floor}, \
+             revoked/ holds {} certificate(s)). Signing a new list now could un-revoke \
+             certificates. {hint}",
+            p(dir, "crl").display(),
+            revoked.len()
+        ))),
+        Some(c) if c.version < floor => Err(Error::state(format!(
+            "{} is at version {}, below the highest version ever published ({floor}, \
+             crl.version): an older copy was put back (or an earlier `meshd revoke` was \
+             interrupted between its two writes). Signing a new list from it could \
+             un-revoke certificates. {hint}",
+            p(dir, "crl").display(),
+            c.version
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// [`revoke`] with `ca.lock` already held by the caller.
-fn revoke_locked(dir: &Path, name: &str) -> Result<Crl> {
+fn revoke_locked(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl> {
     let cert = lookup_issued(dir, name)?
         .ok_or_else(|| Error::state(format!("no issued certificate for {name:?}")))?;
     let key = load_ca_key(dir)?;
     let existing = load_crl(dir)?;
     let floor = read_crl_floor(dir)?;
+    let revoked = list_revoked(dir)?;
+    if !accept_missing_crl {
+        check_crl_history(dir, existing.as_ref(), floor, &revoked)?;
+    }
 
     let mut serials = existing
         .as_ref()
         .map(|c| c.serials.clone())
         .unwrap_or_default();
-    let revoked = list_revoked(dir)?;
     serials.extend(revoked.iter().map(|c| c.serial));
     serials.push(cert.serial);
     // A certificate that has expired is refused anyway, so its serial need
     // not stay on the list (the list must fit one datagram). Only serials
     // whose not_after is known (from `revoked/`) are pruned, and only a day
-    // after expiry, to allow for clocks that run slow.
+    // after expiry, to allow for clocks that run slow. Everything else the
+    // previous signed list had stays.
     let now = now_unix();
     let expired: HashSet<u64> = revoked
         .iter()
@@ -1026,6 +1125,39 @@ fn revoke_locked(dir: &Path, name: &str) -> Result<Crl> {
     Ok(crl)
 }
 
+// ---------- is a lighthouse daemon running? ----------
+
+/// The file the lighthouse daemon holds an exclusive lock on for as long as
+/// it runs (the kernel drops the lock when the process ends, however it
+/// ends). In `pending/`, which the confined daemon may write.
+pub fn daemon_lock_path(dir: &Path) -> PathBuf {
+    dir.join("pending").join(".lighthouse.lock")
+}
+
+/// Whether a lighthouse daemon is running on a state directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Running {
+    Yes,
+    No,
+    /// It cannot be told: no daemon of this version has ever run here (an
+    /// older meshd leaves no lock), or the lock cannot be examined.
+    Unknown,
+}
+
+/// Does a lighthouse daemon of this version hold the lock of `dir` right now?
+pub fn lighthouse_running(dir: &Path) -> Running {
+    let path = daemon_lock_path(dir);
+    let file = match fs::OpenOptions::new().read(true).open(&path) {
+        Ok(f) => f,
+        Err(_) => return Running::Unknown,
+    };
+    match file.try_lock() {
+        Ok(()) => Running::No,
+        Err(fs::TryLockError::WouldBlock) => Running::Yes,
+        Err(fs::TryLockError::Error(_)) => Running::Unknown,
+    }
+}
+
 // ---------- mesh secret rotation ----------
 
 /// What a rotation produced.
@@ -1038,10 +1170,10 @@ pub struct Rotation {
     pub join_string: String,
 }
 
-fn rotation_result(dir: &Path, set: SecretSet) -> Result<Rotation> {
+fn rotation_result(dir: &Path, set: SecretSet, ca_pub: &[u8; 32]) -> Result<Rotation> {
     let join_string = make_join_string_at(
         &load_mesh(dir)?.endpoint,
-        &load_ca_pub(dir)?,
+        ca_pub,
         set.current(),
         set.epoch(),
     );
@@ -1055,15 +1187,21 @@ fn rotation_result(dir: &Path, set: SecretSet) -> Result<Rotation> {
 /// the old one is kept as the previous secret for `grace_secs` (none for 0:
 /// an immediate cut-over). Refuses while a previous secret is still in
 /// grace unless `force`, which drops it. Holds the CA lock, writes
-/// `mesh.secrets` atomically; the running lighthouse notices the file and
-/// switches without a restart. Does not need `ca.key`.
+/// `secrets/mesh.secrets` atomically; the running lighthouse notices the file
+/// and switches without a restart. The CA key in the join string it returns
+/// is derived from `ca.key` ([`verified_ca_pub`]), so this needs `ca.key`
+/// (like `approve` and `revoke`, it is run by the administrator).
 pub fn rotate_secret(dir: &Path, grace_secs: u64, force: bool) -> Result<Rotation> {
     let _lock = lock_ca(dir)?;
+    secrets::migrate(dir)?;
+    // everything that can be refused is checked before anything changes
+    let ca_pub = verified_ca_pub(dir)?;
+    load_mesh(dir)?;
     let now = now_unix();
     let cur = secrets::load(dir)?.expired(now);
     let next = cur.rotate(secrets::generate(), grace_secs, now, force)?;
     secrets::save(dir, &next)?;
-    rotation_result(dir, next)
+    rotation_result(dir, next, &ca_pub)
 }
 
 /// `revoke` and `rotate-secret` in one step, under one hold of the CA lock.
@@ -1078,12 +1216,26 @@ pub fn revoke_and_rotate(
     grace_secs: u64,
     force: bool,
 ) -> Result<(Crl, Rotation)> {
+    revoke_and_rotate_with(dir, name, grace_secs, force, false)
+}
+
+/// [`revoke_and_rotate`] with the choice of [`revoke_with`].
+pub fn revoke_and_rotate_with(
+    dir: &Path,
+    name: &str,
+    grace_secs: u64,
+    force: bool,
+    accept_missing_crl: bool,
+) -> Result<(Crl, Rotation)> {
     validate_name(name)?;
     let _lock = lock_ca(dir)?;
+    secrets::migrate(dir)?;
+    let ca_pub = verified_ca_pub(dir)?;
+    load_mesh(dir)?;
     let now = now_unix();
     let cur = secrets::load(dir)?.expired(now);
     let next = cur.rotate(secrets::generate(), grace_secs, now, force)?;
-    let crl = revoke_locked(dir, name)?;
+    let crl = revoke_locked(dir, name, accept_missing_crl)?;
     if let Err(e) = secrets::save(dir, &next) {
         return Err(Error::state(format!(
             "{name} is revoked (revocation list version {}), but the mesh secret could not be \
@@ -1091,7 +1243,7 @@ pub fn revoke_and_rotate(
             crl.version
         )));
     }
-    Ok((crl, rotation_result(dir, next)?))
+    Ok((crl, rotation_result(dir, next, &ca_pub)?))
 }
 
 #[cfg(test)]
@@ -1137,18 +1289,23 @@ mod tests {
             "ca.pub",
             "lighthouse.key",
             "lighthouse.cert",
-            "mesh.secrets",
+            "secrets/mesh.secrets",
             "mesh.toml",
             "ca.lock",
         ] {
             assert!(d.join(f).is_file(), "{f}");
         }
+        assert!(
+            !d.join("mesh.secrets").exists(),
+            "no secrets at the top level"
+        );
+        assert_eq!(mode(&d.join("secrets")), 0o700);
         for sub in ["pending", "issued", "revoked", "expired"] {
             assert!(d.join(sub).is_dir());
         }
         assert_eq!(mode(&d.join("ca.key")), 0o600);
         assert_eq!(mode(&d.join("lighthouse.key")), 0o600);
-        assert_eq!(mode(&d.join("mesh.secrets")), 0o600);
+        assert_eq!(mode(&d.join("secrets/mesh.secrets")), 0o600);
         assert!(
             !d.join("mesh.secret").exists(),
             "init writes the new form only"
@@ -1738,18 +1895,21 @@ mod tests {
             let err = load_lighthouse_key(&d).unwrap_err().to_string();
             assert!(err.contains("lighthouse.key"), "{err}");
             set("lighthouse.key", 0o600);
-            set("mesh.secrets", bad);
+            set("secrets/mesh.secrets", bad);
             let err = load_mesh_secret(&d).unwrap_err().to_string();
             assert!(
                 err.contains("mesh.secrets") && err.contains("chmod 600"),
                 "{err}"
             );
             assert!(join_string(&d).is_err());
-            set("mesh.secrets", 0o600);
+            set("secrets/mesh.secrets", 0o600);
         }
-        assert!(load_mesh_secret(&d).is_ok() && join_string(&d).is_ok());
+        // the join string is derived from ca.key, which must be readable too
+        assert!(load_mesh_secret(&d).is_ok());
+        assert!(join_string(&d).unwrap_err().to_string().contains("ca.key"));
         assert_eq!(list_pending(&d).unwrap().len(), 1, "nothing was signed");
         set("ca.key", 0o600);
+        assert!(join_string(&d).is_ok());
         approve(&d, "x", ApproveOpts::default()).unwrap();
     }
 
@@ -1844,8 +2004,8 @@ mod tests {
 
     // ----- S6: the CRL cannot shrink or go backwards -----
 
-    #[test]
-    fn crl_survives_deletion_and_rollback() {
+    /// Four enrolled nodes a, b, c, e and the lighthouse directory they are in.
+    fn four_nodes() -> (PathBuf, [u8; 32], Vec<u64>) {
         let (d, js) = setup();
         let ca_pub = parse_join_string(&js).unwrap().ca_pub;
         let mut serials = Vec::new();
@@ -1853,39 +2013,186 @@ mod tests {
             enroll(&d, n, i as u8 + 1);
             serials.push(approve(&d, n, ApproveOpts::default()).unwrap().serial);
         }
+        (d, ca_pub, serials)
+    }
+
+    /// Everything a refused `revoke` must leave alone.
+    fn nothing_changed(d: &Path, name: &str, crl_file: Option<&[u8]>) {
+        assert!(lookup_issued(d, name).unwrap().is_some(), "{name} moved");
+        assert_eq!(fs::read(d.join("crl")).ok().as_deref(), crl_file);
+    }
+
+    #[test]
+    fn a_missing_crl_is_not_signed_over_without_the_flag() {
+        // The reviewer's reproduction: with the state directory writable by
+        // the daemon, `crl` and one `revoked/` certificate were deleted; the
+        // next `revoke` signed a list without the earlier revocation.
+        let (d, ca_pub, serials) = four_nodes();
         let v1 = revoke(&d, "a").unwrap();
         assert_eq!(v1.version, 1);
-        let crl_v1 = fs::read(d.join("crl")).unwrap();
-
-        // crl deleted
         fs::remove_file(d.join("crl")).unwrap();
-        let v2 = revoke(&d, "b").unwrap();
-        assert!(v2.contains(serials[0]), "earlier revocation was lost");
-        assert!(v2.contains(serials[1]));
-        assert!(v2.version > v1.version);
+        for f in fs::read_dir(d.join("revoked")).unwrap() {
+            fs::remove_file(f.unwrap().path()).unwrap();
+        }
+        let err = revoke(&d, "b").unwrap_err().to_string();
+        assert!(
+            err.contains("crl is missing") && err.contains("--accept-missing-crl"),
+            "{err}"
+        );
+        assert!(err.contains("Restore"), "{err}");
+        nothing_changed(&d, "b", None);
+        assert_eq!(
+            fs::read_to_string(d.join("crl.version")).unwrap().trim(),
+            "1"
+        );
+        // knowingly: the list is built from what is there, and says so by
+        // its version, which is above the floor
+        let v2 = revoke_with(&d, "b", true).unwrap();
+        assert!(v2.contains(serials[1]) && v2.version > 1);
         v2.verify(&ca_pub).unwrap();
+        // restoring the list is the way that keeps the earlier revocation
+        let (d, _, serials) = four_nodes();
+        revoke(&d, "a").unwrap();
+        let saved = fs::read(d.join("crl")).unwrap();
+        fs::remove_file(d.join("crl")).unwrap();
+        assert!(revoke(&d, "b").is_err());
+        fs::write(d.join("crl"), &saved).unwrap();
+        let v = revoke(&d, "b").unwrap();
+        assert!(v.contains(serials[0]) && v.contains(serials[1]));
+    }
 
-        // crl rolled back to an older (validly signed) copy
+    #[test]
+    fn a_rolled_back_crl_is_not_signed_over_without_the_flag() {
+        let (d, _ca_pub, serials) = four_nodes();
+        revoke(&d, "a").unwrap();
+        let crl_v1 = fs::read(d.join("crl")).unwrap();
+        let v2 = revoke(&d, "b").unwrap();
+        assert_eq!(v2.version, 2);
+        // an older, validly signed copy is put back
         fs::write(d.join("crl"), &crl_v1).unwrap();
-        let v3 = revoke(&d, "c").unwrap();
+        let err = revoke(&d, "c").unwrap_err().to_string();
+        assert!(
+            err.contains("version 1") && err.contains("--accept-missing-crl"),
+            "{err}"
+        );
+        nothing_changed(&d, "c", Some(&crl_v1));
+        // knowingly: every serial on record stays, and the version is not reused
+        let v3 = revoke_with(&d, "c", true).unwrap();
         for s in &serials[..3] {
             assert!(v3.contains(*s));
         }
         assert!(v3.version > v2.version, "version was reused after rollback");
+    }
 
-        // crl and crl.version both gone: the revocation count still bounds it
+    #[test]
+    fn a_new_list_keeps_every_serial_the_last_one_had_unless_it_expired() {
+        let (d, _ca_pub, serials) = four_nodes();
+        // a serial on the list whose certificate file is gone is kept: only a
+        // certificate known to have expired is pruned
+        revoke(&d, "a").unwrap();
+        for f in fs::read_dir(d.join("revoked")).unwrap() {
+            fs::remove_file(f.unwrap().path()).unwrap();
+        }
+        let v = revoke(&d, "b").unwrap();
+        assert!(
+            v.contains(serials[0]),
+            "a serial of the last list was dropped"
+        );
+        assert!(v.contains(serials[1]));
+        // crl.version above zero, `crl` and `revoked/` empty: still refused
+        let (d, _, _) = four_nodes();
+        revoke(&d, "a").unwrap();
+        fs::remove_file(d.join("crl")).unwrap();
+        fs::remove_dir_all(d.join("revoked")).unwrap();
+        fs::create_dir(d.join("revoked")).unwrap();
+        assert!(revoke(&d, "b").is_err());
+        // crl and crl.version both gone, revoked/ still there
+        let (d, _, serials) = four_nodes();
+        revoke(&d, "a").unwrap();
         fs::remove_file(d.join("crl")).unwrap();
         fs::remove_file(d.join("crl.version")).unwrap();
-        let v4 = revoke(&d, "e").unwrap();
-        for s in &serials {
-            assert!(v4.contains(*s));
-        }
-        assert!(v4.version > v3.version);
+        assert!(revoke(&d, "b")
+            .unwrap_err()
+            .to_string()
+            .contains("revoked/"));
+        let v4 = revoke_with(&d, "b", true).unwrap();
+        assert!(v4.contains(serials[0]) && v4.contains(serials[1]));
         assert_eq!(load_crl(&d).unwrap().unwrap(), v4);
         assert_eq!(
             fs::read_to_string(d.join("crl.version")).unwrap().trim(),
             v4.version.to_string()
         );
+    }
+
+    #[test]
+    fn the_first_revocation_needs_no_flag() {
+        let (d, _ca_pub, _) = four_nodes();
+        assert!(!d.join("crl").exists() && !d.join("crl.version").exists());
+        assert_eq!(revoke(&d, "a").unwrap().version, 1);
+    }
+
+    #[test]
+    fn the_join_string_carries_the_ca_key_derived_from_ca_key_not_ca_pub() {
+        // The reviewer's second reproduction: `ca.pub` and `mesh.toml`
+        // rewritten by something that could write the state directory.
+        let (d, js) = setup();
+        let real = parse_join_string(&js).unwrap();
+        let (other_ca, _) = setup();
+        let other_pub = fs::read(other_ca.join("ca.pub")).unwrap();
+        fs::write(d.join("ca.pub"), &other_pub).unwrap();
+        fs::write(
+            d.join("mesh.toml"),
+            "network = \"10.77.0.0/24\"\nendpoint = \"203.0.113.66:4242\"\n",
+        )
+        .unwrap();
+        let err = join_string(&d).unwrap_err().to_string();
+        assert!(
+            err.contains("ca.pub") && err.contains("does not match") && err.contains("ca.key"),
+            "{err}"
+        );
+        assert!(!err.contains("meshd://"), "{err}");
+        // rotation refuses before anything is rotated
+        let before = fs::read(secrets::path(&d)).unwrap();
+        let err = rotate_secret(&d, 0, false).unwrap_err().to_string();
+        assert!(err.contains("does not match"), "{err}");
+        assert_eq!(
+            fs::read(secrets::path(&d)).unwrap(),
+            before,
+            "rotated anyway"
+        );
+        assert!(revoke_and_rotate(&d, "nobody", 0, false).is_err());
+        // with ca.pub restored the string is the real CA's again, and it is
+        // derived: an unreadable or missing ca.pub is an error too
+        fs::write(d.join("ca.pub"), key_text(&real.ca_pub)).unwrap();
+        assert_eq!(
+            parse_join_string(&join_string(&d).unwrap()).unwrap().ca_pub,
+            real.ca_pub
+        );
+        fs::remove_file(d.join("ca.pub")).unwrap();
+        assert!(join_string(&d).is_err());
+    }
+
+    #[test]
+    fn legacy_secret_files_are_moved_by_the_tools_not_read_by_the_daemon_path() {
+        let (d, _) = setup();
+        let set = secrets::load(&d).unwrap();
+        // the unreleased build's top-level file, and a bare 0.2 secret
+        fs::rename(secrets::path(&d), d.join("mesh.secrets")).unwrap();
+        fs::remove_dir(secrets::dir_path(&d)).unwrap();
+        assert!(load_secrets(&d)
+            .unwrap_err()
+            .to_string()
+            .contains("migrate"));
+        assert!(migrate_secrets(&d).unwrap());
+        assert_eq!(load_secrets(&d).unwrap(), set);
+        assert!(!d.join("mesh.secrets").exists());
+        fs::write(d.join("mesh.secret"), key_text(set.current())).unwrap();
+        fs::set_permissions(d.join("mesh.secret"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_dir_all(secrets::dir_path(&d)).unwrap();
+        // join-string migrates under the CA lock
+        let js = join_string(&d).unwrap();
+        assert_eq!(parse_join_string(&js).unwrap().secret, *set.current());
+        assert!(!d.join("mesh.secret").exists() && secrets::path(&d).exists());
     }
 
     #[test]
@@ -1997,7 +2304,8 @@ mod tests {
         plant_revoked(&d, "old", 9_001, 1_000); // long expired
         plant_revoked(&d, "recent", 9_002, now_unix() - 3_600); // within the margin
         plant_revoked(&d, "live", 9_003, far);
-        let crl = revoke(&d, "keep").unwrap();
+        // (no `crl` ever existed in this planted directory)
+        let crl = revoke_with(&d, "keep", true).unwrap();
         assert_eq!(
             crl.serials,
             vec![keep.serial, 9_002, 9_003]
@@ -2020,14 +2328,14 @@ mod tests {
             plant_revoked(&d, &format!("r{i}"), 5_000 + i, far);
         }
         // exactly the limit is one too many once `next` is added
-        let err = revoke(&d, "next").unwrap_err().to_string();
+        let err = revoke_with(&d, "next", true).unwrap_err().to_string();
         assert!(err.contains(&format!("at most {MAX_CRL_SERIALS}")), "{err}");
         assert!(err.contains("Nothing was changed"), "{err}");
         assert!(load_crl(&d).unwrap().is_none(), "no list was published");
         assert!(lookup_issued(&d, "next").unwrap().is_some(), "still issued");
         // one fewer on record: it fits, and is the limit exactly
         fs::remove_file(d.join("revoked").join("r0.5000.cert")).unwrap();
-        let crl = revoke(&d, "next").unwrap();
+        let crl = revoke_with(&d, "next", true).unwrap();
         assert_eq!(crl.serials.len(), MAX_CRL_SERIALS);
     }
 }

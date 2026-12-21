@@ -15,9 +15,23 @@
 //! decides). The functions at the end read and write it:
 //!
 //! ```text
-//! <dir>/mesh.secrets   TOML, mode 0600: epoch, current, previous, previous_not_after
-//! <dir>/mesh.secret    legacy: one base64 line = epoch 1; read when mesh.secrets is absent
+//! <dir>/secrets/mesh.secrets   TOML, mode 0600 (the directory 0700): epoch,
+//!                              current, previous, previous_not_after
+//! <dir>/mesh.secrets           legacy (an unreleased build): same format, top level
+//! <dir>/mesh.secret            legacy (meshd 0.2): one base64 line = epoch 1
 //! ```
+//!
+//! The file lives in its own directory so that the lighthouse's service unit
+//! can make exactly that directory writable for the daemon (it rewrites the
+//! file when a previous secret expires) without making the whole state
+//! directory writable: the daemon must not be able to touch the revocation
+//! list, the certificates or `ca.pub`. Replacing a file by rename needs the
+//! directory, and a file-level bind mount cannot be renamed over.
+//!
+//! [`load`] reads only the new location, which is all the confined daemon
+//! may do. The command-line tools, which run unconfined, use [`load_any`]
+//! and [`migrate`]: the legacy files are read, moved to the new location and
+//! removed there, never by the daemon.
 //!
 //! Keys are wiped when a set is dropped (best effort: copies that were made
 //! on the way, in the obfuscation layer's key schedule or the stack, are
@@ -25,7 +39,7 @@
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD;
@@ -40,6 +54,8 @@ use crate::fsutil::{atomic_write, MODE_PRIVATE};
 
 /// The file that holds the epochs.
 pub const FILE: &str = "mesh.secrets";
+/// The directory of that file, below the state directory.
+pub const DIR: &str = "secrets";
 /// The file of meshd 0.2: one base64 secret, epoch 1.
 pub const LEGACY_FILE: &str = "mesh.secret";
 /// `rotate-secret` keeps the old secret this long unless told otherwise.
@@ -48,6 +64,10 @@ pub const DEFAULT_GRACE_SECS: u64 = 7 * 86_400;
 /// let a lighthouse push `previous_not_after` into the future: a secret
 /// that is meant to be retired must not be kept for ever.
 pub const MAX_GRACE_SECS: u64 = 90 * 86_400;
+/// The most epochs an offline `meshd rekey` will move a node up. Rotations
+/// are rare events; a bigger jump is a typo or an attack on a string that
+/// nothing can authenticate offline.
+pub const MAX_OFFLINE_EPOCH_JUMP: u32 = 16;
 
 /// The previous secret and the Unix time it stops being accepted.
 struct Previous {
@@ -309,9 +329,34 @@ impl SecretSet {
         })
     }
 
-    /// The set after installing the secret of a join string (`meshd
-    /// rekey`): the joined epoch must be above ours, there is no previous
-    /// secret (a node that needs this was offline for the whole grace).
+    /// The set `meshd rekey` installs from what the lighthouse itself
+    /// answered (a SECRET on a session whose certificate was verified
+    /// against the CA): its epoch and secret replace ours **whatever our
+    /// epoch is** (the lighthouse is the authority, also when we claimed a
+    /// higher one). `held` is the secret the session was set up under, the
+    /// join string's: if it is not the lighthouse's current one and the
+    /// lighthouse says its previous secret is still accepted
+    /// (`previous_not_after` in the future, capped at [`MAX_GRACE_SECS`]),
+    /// it is kept as the previous secret, so that peers that have not
+    /// switched yet can still be heard. `None` for something unusable.
+    pub fn from_lighthouse(
+        epoch: u32,
+        current: [u8; 32],
+        previous_not_after: u64,
+        held: &[u8; 32],
+        now: u64,
+    ) -> Option<SecretSet> {
+        let until = previous_not_after.min(now.saturating_add(MAX_GRACE_SECS));
+        let previous = (epoch >= 2 && until > now && *held != current).then_some((*held, until));
+        SecretSet::from_parts(epoch, current, previous).ok()
+    }
+
+    /// The set after installing the secret of a join string **without
+    /// asking the lighthouse** (`meshd rekey --offline`): the joined epoch
+    /// must be above ours, by at most [`MAX_OFFLINE_EPOCH_JUMP`] (a string
+    /// is not authenticated: a wild epoch could only lock this machine out),
+    /// and there is no previous secret (a node that needs this was offline
+    /// for the whole grace).
     pub fn rekeyed(&self, epoch: u32, secret: [u8; 32]) -> Result<SecretSet> {
         if epoch <= self.epoch {
             return Err(Error::state(format!(
@@ -320,12 +365,24 @@ impl SecretSet {
                 self.epoch
             )));
         }
+        if epoch - self.epoch > MAX_OFFLINE_EPOCH_JUMP {
+            return Err(Error::state(format!(
+                "the join string is for mesh secret epoch {epoch}, {} epochs above this \
+                 machine's {}: more than an offline `rekey` accepts ({MAX_OFFLINE_EPOCH_JUMP}). \
+                 Nothing can verify a join string without the lighthouse, and a wrong epoch \
+                 would lock this machine out. Run `meshd rekey` without --offline once the \
+                 lighthouse can be reached",
+                epoch - self.epoch,
+                self.epoch
+            )));
+        }
         SecretSet::from_parts(epoch, secret, None)
     }
 
     // ----- file form -----
 
-    /// The TOML text of the file. Contains the secrets.
+    /// The TOML text of the file. Contains the secrets: the caller wipes it
+    /// (the intermediate copies made here are wiped before it returns).
     pub fn to_toml(&self) -> String {
         let form = FileForm {
             epoch: self.epoch,
@@ -334,22 +391,25 @@ impl SecretSet {
             previous_not_after: self.previous.as_ref().map(|p| p.not_after),
         };
         // a flat struct of integers and strings cannot fail to serialise
-        let body = toml::to_string(&form).unwrap_or_default();
-        format!(
+        let mut body = toml::to_string(&form).unwrap_or_default();
+        let text = format!(
             "# meshd mesh secrets. SECRET: whoever reads this can fingerprint the mesh's \
              traffic.\n# Written by meshd; edit with `meshd lighthouse rotate-secret` / \
              `meshd rekey`.\n{body}"
-        )
+        );
+        body.zeroize();
+        text // `form` wipes its strings when it goes
     }
 
-    /// Parse the TOML form. The error never repeats the file's text.
+    /// Parse the TOML form. The error never repeats the file's text. The
+    /// caller wipes `text`; the copies made here are wiped.
     pub fn from_toml(text: &str) -> Result<SecretSet> {
         let form: FileForm = toml::from_str(text)
             .map_err(|e| Error::state(format!("not a valid mesh secrets file: {}", e.message())))?;
         let current = decode32(&form.current, "current")?;
-        let previous = match (form.previous, form.previous_not_after) {
+        let previous = match (form.previous.as_deref(), form.previous_not_after) {
             (None, None) => None,
-            (Some(p), Some(until)) => Some((decode32(&p, "previous")?, until)),
+            (Some(p), Some(until)) => Some((decode32(p, "previous")?, until)),
             _ => {
                 return Err(Error::state(
                     "previous and previous_not_after must be given together",
@@ -370,6 +430,15 @@ struct FileForm {
     previous: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_not_after: Option<u64>,
+}
+
+impl Drop for FileForm {
+    fn drop(&mut self) {
+        self.current.zeroize();
+        if let Some(p) = &mut self.previous {
+            p.zeroize();
+        }
+    }
 }
 
 fn decode32(text: &str, what: &str) -> Result<[u8; 32]> {
@@ -449,10 +518,22 @@ pub fn parse_grace(s: &str) -> std::result::Result<u64, String> {
 
 // ---------- files ----------
 
+/// The directory that holds the secrets file.
+pub fn dir_path(dir: &Path) -> PathBuf {
+    dir.join(DIR)
+}
+
+/// The secrets file: `<dir>/secrets/mesh.secrets`.
 pub fn path(dir: &Path) -> PathBuf {
+    dir_path(dir).join(FILE)
+}
+
+/// The top-level `<dir>/mesh.secrets` of an earlier, unreleased build.
+pub fn legacy_toml_path(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
+/// The bare `<dir>/mesh.secret` of meshd 0.2.
 pub fn legacy_path(dir: &Path) -> PathBuf {
     dir.join(LEGACY_FILE)
 }
@@ -466,7 +547,8 @@ fn io_ctx(path: &Path, e: std::io::Error) -> Error {
 
 /// Read a file that holds secrets, refusing it if group or others have any
 /// access. The mode is taken from the opened file, so it cannot change
-/// between the check and the read.
+/// between the check and the read. The returned text holds a secret: the
+/// caller wipes it.
 pub(crate) fn read_private_text(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path).map_err(|e| io_ctx(path, e))?;
     let meta = f.metadata().map_err(|e| io_ctx(path, e))?;
@@ -486,54 +568,139 @@ pub(crate) fn read_private_text(path: &Path) -> Result<String> {
         )));
     }
     let mut s = String::new();
-    f.read_to_string(&mut s).map_err(|e| io_ctx(path, e))?;
+    if let Err(e) = f.read_to_string(&mut s) {
+        s.zeroize();
+        return Err(io_ctx(path, e));
+    }
     Ok(s)
 }
 
-/// Is there a mesh secret in `dir` (either file)?
-pub fn exists(dir: &Path) -> bool {
-    fs::symlink_metadata(path(dir)).is_ok() || fs::symlink_metadata(legacy_path(dir)).is_ok()
+fn is_present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
-/// Read the secrets of `dir`: `mesh.secrets` if it is there, else the bare
-/// `mesh.secret` of meshd 0.2 as epoch 1. A previous secret whose time has
-/// passed is returned as it is stored; the caller applies [`SecretSet::expire`]
-/// with its own clock.
+/// Is there a mesh secret in `dir` (any of the three places)?
+pub fn exists(dir: &Path) -> bool {
+    is_present(&path(dir)) || is_present(&legacy_toml_path(dir)) || is_present(&legacy_path(dir))
+}
+
+fn parse_file(p: &Path) -> Result<SecretSet> {
+    let mut text = read_private_text(p)?;
+    let res = SecretSet::from_toml(&text);
+    text.zeroize();
+    res.map_err(|e| match e {
+        Error::State(m) => Error::State(format!("{}: {m}", p.display())),
+        other => other,
+    })
+}
+
+/// Read the secrets from `secrets/mesh.secrets` and nowhere else: the only
+/// read the lighthouse daemon does (confined, it cannot move anything, and
+/// it is not to trust what it can no longer write). A previous secret whose
+/// time has passed is returned as it is stored; the caller applies
+/// [`SecretSet::expire`] with its own clock. A mesh that still has its
+/// secret in a legacy place gets an error that says how to move it.
 pub fn load(dir: &Path) -> Result<SecretSet> {
     let p = path(dir);
-    match read_private_text(&p) {
-        Ok(text) => SecretSet::from_toml(&text).map_err(|e| match e {
-            Error::State(m) => Error::State(format!("{}: {m}", p.display())),
-            other => other,
-        }),
+    match parse_file(&p) {
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            let secret = crate::ca::read_private_key32(&legacy_path(dir))?;
-            SecretSet::from_parts(1, secret, None)
+            if is_present(&legacy_toml_path(dir)) || is_present(&legacy_path(dir)) {
+                Err(Error::state(format!(
+                    "the mesh secret is still in its old place in {} and has not been moved to \
+                     {}: run `meshd lighthouse migrate --dir {}` (as root; any `rotate-secret`, \
+                     `join-string` or `revoke` does it too, and so does `meshd up` on a node)",
+                    dir.display(),
+                    p.display(),
+                    dir.display()
+                )))
+            } else {
+                Err(Error::Io(e))
+            }
         }
-        Err(e) => Err(e),
+        other => other,
     }
 }
 
-/// Write the secrets to `mesh.secrets` atomically, mode 0600 from the first
-/// byte, and then remove a legacy `mesh.secret` (which `mesh.secrets` now
-/// supersedes: leaving it would leave a retired secret on disk).
+/// [`load`] for the command-line tools: when `secrets/mesh.secrets` is
+/// absent, the legacy top-level `mesh.secrets` and then the bare
+/// `mesh.secret` are read (as epoch 1). When several exist the highest epoch
+/// wins and the new place wins a tie. Writes nothing: see [`migrate`].
+pub fn load_any(dir: &Path) -> Result<SecretSet> {
+    let mut best: Option<SecretSet> = None;
+    let mut first_err: Option<Error> = None;
+    let mut consider = |r: Result<SecretSet>| match r {
+        Ok(set) => {
+            if best.as_ref().is_none_or(|b| set.epoch() > b.epoch()) {
+                best = Some(set);
+            }
+        }
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            first_err.get_or_insert(e);
+        }
+    };
+    consider(parse_file(&path(dir)));
+    consider(parse_file(&legacy_toml_path(dir)));
+    consider(
+        crate::ca::read_private_key32(&legacy_path(dir))
+            .and_then(|secret| SecretSet::from_parts(1, secret, None)),
+    );
+    // a file that cannot be read is an error even if another could be: the
+    // one we skip may be the newer
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    best.ok_or_else(|| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{}: no mesh secret found", path(dir).display()),
+        ))
+    })
+}
+
+/// Write the secrets to `secrets/mesh.secrets` atomically, mode 0600 from
+/// the first byte (the directory is made, mode 0700, if it is not there).
+/// Touches no other file: the legacy ones are [`migrate`]'s business, and
+/// the confined daemon cannot remove them.
 pub fn save(dir: &Path, set: &SecretSet) -> Result<()> {
+    let d = dir_path(dir);
+    match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io_ctx(&d, e)),
+    }
     let p = path(dir);
     let mut text = set.to_toml();
     let res = atomic_write(&p, text.as_bytes(), MODE_PRIVATE);
     text.zeroize();
-    res.map_err(|e| io_ctx(&p, e))?;
-    let legacy = legacy_path(dir);
-    match crate::fsutil::remove_durable(&legacy) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_ctx(&legacy, e)),
+    res.map_err(|e| io_ctx(&p, e))
+}
+
+/// Move a legacy secrets file to `secrets/mesh.secrets` and delete it (a
+/// retired secret must not stay on disk). Does nothing when there is no
+/// legacy file. The caller holds the lock that protects the directory.
+/// Returns whether anything was migrated.
+pub fn migrate(dir: &Path) -> Result<bool> {
+    let legacy = [legacy_toml_path(dir), legacy_path(dir)];
+    if !legacy.iter().any(|p| is_present(p)) {
+        return Ok(false);
     }
+    let set = load_any(dir)?;
+    save(dir, &set)?;
+    for l in &legacy {
+        match crate::fsutil::remove_durable(l) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_ctx(l, e)),
+        }
+    }
+    Ok(true)
 }
 
 /// Rewrite the file without an expired previous secret, if it has one
 /// (the "erase from disk" half of expiry). Returns the set as it now is.
-/// The caller holds whatever lock protects the file.
+/// The caller holds whatever lock protects the file. Reads and writes only
+/// `secrets/mesh.secrets`.
 pub fn scrub_expired(dir: &Path, now: u64) -> Result<SecretSet> {
     let mut set = load(dir)?;
     if set.expire(now) {
@@ -777,36 +944,93 @@ mod tests {
             .rotate(s(2), 3600, NOW, false)
             .unwrap();
         save(&d, &set).unwrap();
+        assert_eq!(path(&d), d.join("secrets").join("mesh.secrets"));
         assert_eq!(mode(&path(&d)), 0o600);
+        assert_eq!(mode(&dir_path(&d)), 0o700);
         assert_eq!(load(&d).unwrap(), set);
-        // no temp files are left behind
-        let names: Vec<_> = fs::read_dir(&d)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec![FILE.to_owned()]);
+        // nothing at the top level, and no temp files in the directory
+        let names = |p: &Path| -> Vec<String> {
+            fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(&d), vec![DIR.to_owned()]);
+        assert_eq!(names(&dir_path(&d)), vec![FILE.to_owned()]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn put_legacy_secret(d: &Path, n: u8) {
+        crate::fsutil::atomic_write(&legacy_path(d), &crate::ca::key_text(&s(n)), MODE_PRIVATE)
+            .unwrap();
+    }
+
+    fn put_legacy_toml(d: &Path, set: &SecretSet) {
+        crate::fsutil::atomic_write(&legacy_toml_path(d), set.to_toml().as_bytes(), MODE_PRIVATE)
+            .unwrap();
+    }
+
+    #[test]
+    fn the_daemon_read_ignores_legacy_files_and_says_how_to_move_them() {
+        let d = tmp();
+        put_legacy_secret(&d, 5);
+        put_legacy_toml(&d, &SecretSet::initial(s(6)));
+        let e = load(&d).unwrap_err().to_string();
+        assert!(e.contains("migrate") && e.contains("secrets"), "{e}");
+        assert!(!path(&d).exists(), "load never writes");
+        assert!(legacy_path(&d).exists() && legacy_toml_path(&d).exists());
+        // no legacy file either: a plain not-found
+        let e = load(&tmp()).unwrap_err().to_string();
+        assert!(!e.contains("migrate") && e.contains("mesh.secrets"), "{e}");
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
-    fn a_bare_legacy_mesh_secret_is_epoch_one_and_is_superseded_on_save() {
+    fn a_bare_legacy_mesh_secret_is_epoch_one_and_migrate_moves_it() {
         let d = tmp();
-        crate::fsutil::atomic_write(&legacy_path(&d), &crate::ca::key_text(&s(5)), MODE_PRIVATE)
-            .unwrap();
-        let set = load(&d).unwrap();
+        put_legacy_secret(&d, 5);
+        let set = load_any(&d).unwrap();
         assert_eq!((set.epoch(), *set.current()), (1, s(5)));
         assert!(set.previous().is_none());
         assert!(exists(&d));
-        // saving the rotated set removes the legacy file: the retired secret
-        // is not left on disk
+        assert!(migrate(&d).unwrap());
+        assert!(!legacy_path(&d).exists(), "the retired file is removed");
+        assert_eq!(load(&d).unwrap(), set);
+        assert_eq!(mode(&path(&d)), 0o600);
+        assert!(!migrate(&d).unwrap(), "nothing left to migrate");
+        // a rotated set is saved in the new place only
         let next = set.rotate(s(6), 60, NOW, false).unwrap();
         save(&d, &next).unwrap();
-        assert!(!legacy_path(&d).exists());
         assert_eq!(load(&d).unwrap(), next);
-        // when both exist, mesh.secrets wins
-        crate::fsutil::atomic_write(&legacy_path(&d), &crate::ca::key_text(&s(5)), MODE_PRIVATE)
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_top_level_file_of_the_earlier_build_is_migrated_and_the_highest_epoch_wins() {
+        let d = tmp();
+        let two = SecretSet::initial(s(1))
+            .rotate(s(2), 600, NOW, false)
             .unwrap();
-        assert_eq!(load(&d).unwrap().epoch(), 2);
+        put_legacy_toml(&d, &two);
+        assert_eq!(load_any(&d).unwrap(), two);
+        assert!(migrate(&d).unwrap());
+        assert!(!legacy_toml_path(&d).exists());
+        assert_eq!(load(&d).unwrap(), two);
+        // all three at once: the highest epoch is kept, a tie goes to the
+        // new place, and every legacy file is gone afterwards
+        let three = two.rotate(s(3), 0, NOW, true).unwrap();
+        put_legacy_toml(&d, &three);
+        put_legacy_secret(&d, 9);
+        assert_eq!(load_any(&d).unwrap(), three);
+        assert!(migrate(&d).unwrap());
+        assert_eq!(load(&d).unwrap(), three);
+        assert!(!legacy_toml_path(&d).exists() && !legacy_path(&d).exists());
+        put_legacy_secret(&d, 9);
+        assert_eq!(
+            load_any(&d).unwrap(),
+            three,
+            "epoch 1 does not beat epoch 3"
+        );
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -818,16 +1042,21 @@ mod tests {
             fs::set_permissions(path(&d), fs::Permissions::from_mode(bad)).unwrap();
             let e = load(&d).unwrap_err().to_string();
             assert!(e.contains(FILE) && e.contains("chmod 600"), "{bad:o}: {e}");
+            assert!(load_any(&d).is_err());
         }
         fs::set_permissions(path(&d), fs::Permissions::from_mode(0o400)).unwrap();
         assert!(load(&d).is_ok(), "read-only for the owner is fine");
-        // the legacy file is held to the same rule
+        // the legacy files are held to the same rule, and one that cannot be
+        // read is never skipped in favour of another
         fs::remove_file(path(&d)).unwrap();
         crate::fsutil::atomic_write(&legacy_path(&d), &crate::ca::key_text(&s(1)), 0o644).unwrap();
-        assert!(load(&d).unwrap_err().to_string().contains("chmod 600"));
+        assert!(load_any(&d).unwrap_err().to_string().contains("chmod 600"));
+        assert!(migrate(&d).is_err());
+        put_legacy_toml(&d, &SecretSet::initial(s(2)));
+        assert!(load_any(&d).is_err(), "the unreadable file is not skipped");
         // a missing file is an I/O error naming the file
         let e = load(&tmp()).unwrap_err().to_string();
-        assert!(e.contains(LEGACY_FILE), "{e}");
+        assert!(e.contains(FILE), "{e}");
         fs::remove_dir_all(&d).unwrap();
     }
 

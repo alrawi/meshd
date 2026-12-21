@@ -107,6 +107,12 @@ enum Command {
         /// (see `meshd lighthouse rotate-secret`)
         #[arg(long)]
         rotate_secret: bool,
+        /// Sign the new revocation list even though `crl` is missing or older
+        /// than the highest version ever published (a restored or damaged
+        /// state directory). It is then built from `revoked/` alone and can
+        /// leave out earlier revocations: restore `crl` from a backup first
+        #[arg(long)]
+        accept_missing_crl: bool,
         #[command(flatten)]
         rotation: RotationArgs,
         #[command(flatten)]
@@ -135,16 +141,33 @@ enum Command {
         #[command(flatten)]
         dir: NodeDir,
     },
-    /// Install the mesh secret of a fresh join string on a machine that is
+    /// Get the current mesh secret from the lighthouse on a machine that is
     /// already enrolled (after a rotation it missed), keeping its key and
-    /// certificate
+    /// certificate. Contacts the lighthouse under the secret of the join
+    /// string, which must still be accepted
     Rekey {
         /// meshd://host:port/<CA key>/<mesh secret>/<epoch> from `meshd
-        /// lighthouse join-string`, or `-` to read it from standard input
+        /// lighthouse join-string`, or `-` to read it from standard input. A
+        /// secret: on the command line it lands in shell history and `ps`;
+        /// prefer `-` or --join-string-file.
         join_string: Option<String>,
         /// Read the join string from this file (not readable by group/others)
         #[arg(long, value_name = "PATH", conflicts_with = "join_string")]
         join_string_file: Option<PathBuf>,
+        /// Do not contact the lighthouse: install the secret and epoch of the
+        /// string as they are (for when the lighthouse cannot be reached).
+        /// Nothing verifies the string then, and a jump of more than 16
+        /// epochs is refused
+        #[arg(long)]
+        offline: bool,
+        /// Give up waiting for the lighthouse after this many seconds
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 30,
+            conflicts_with = "offline"
+        )]
+        timeout: u64,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -196,6 +219,13 @@ enum LighthouseCommand {
         #[command(flatten)]
         dir: LhDir,
     },
+    /// Move the mesh secret from an old place (`mesh.secret`, or a top-level
+    /// `mesh.secrets`) to `secrets/mesh.secrets`. The lighthouse service runs
+    /// this before it starts; the daemon itself reads only the new place
+    Migrate {
+        #[command(flatten)]
+        dir: LhDir,
+    },
     /// Run the lighthouse daemon
     Run {
         /// UDP address to listen on
@@ -238,7 +268,7 @@ fn read_join_arg(arg: Option<String>, file: Option<PathBuf>) -> Result<String> {
     }
 }
 
-fn print_rotation(r: &ca::Rotation, grace_secs: u64) {
+fn print_rotation(r: &ca::Rotation, grace_secs: u64, running: ca::Running) {
     let set = &r.secrets;
     outln!("Rotated the mesh secret: now epoch {}.", set.epoch());
     match set.previous_not_after() {
@@ -246,16 +276,43 @@ fn print_rotation(r: &ca::Rotation, grace_secs: u64) {
             "The previous secret (epoch {}) is accepted until {} ({} from now). Nodes that are \
              online get the new one from the lighthouse within seconds, without re-enrolling; \
              a node that stays offline longer than that must run `meshd rekey` with the join \
-             string below.",
+             string below. {}",
             set.epoch() - 1,
             meshd::cert::format_time(until),
-            meshd::secrets::describe_secs(grace_secs)
+            meshd::secrets::describe_secs(grace_secs),
+            match running {
+                ca::Running::No =>
+                    "No lighthouse daemon seems to be running on this directory: \
+                                    nodes hear of the new secret when it is started.",
+                _ => "",
+            }
         ),
-        None => outln!(
-            "The previous secret is not accepted any more (--grace 0). Nodes that are online \
-             right now get the new one from the lighthouse; every node that is offline, or \
-             misses it, is cut off until `meshd rekey` is run on it with the join string below."
-        ),
+        None => {
+            outln!(
+                "WARNING: --grace 0: the previous secret is not accepted any more, at this \
+                 moment."
+            );
+            match running {
+                ca::Running::Yes => outln!(
+                    "The lighthouse daemon is running: it sends the new secret to every node \
+                     that is online right now (three copies over a few seconds). Every node \
+                     that is offline, or misses it, is cut off until `meshd rekey` is run on \
+                     it with the join string below."
+                ),
+                ca::Running::No => outln!(
+                    "NO lighthouse daemon seems to be running on this directory, so NO node \
+                     will be told: EVERY node is cut off until `meshd rekey` is run on it with \
+                     the join string below."
+                ),
+                ca::Running::Unknown => outln!(
+                    "This could not tell whether a lighthouse daemon is running on this \
+                     directory (one started by an older meshd cannot be told). If none is, NO \
+                     node will be told and EVERY node needs `meshd rekey` with the join string \
+                     below; if one is, every node that is offline or misses the new secret \
+                     does."
+                ),
+            }
+        }
     }
     outln!(
         "The running lighthouse picks the change up within a second or two; a lighthouse that is \
@@ -313,8 +370,18 @@ fn run(cli: Cli) -> Result<()> {
             }
             LighthouseCommand::RotateSecret { rotation, dir } => {
                 let grace = rotation.grace();
+                let running = ca::lighthouse_running(&dir.dir);
                 let r = ca::rotate_secret(&dir.dir, grace, rotation.force)?;
-                print_rotation(&r, grace);
+                print_rotation(&r, grace, running);
+                Ok(())
+            }
+            LighthouseCommand::Migrate { dir } => {
+                if ca::migrate_secrets(&dir.dir)? {
+                    outln!(
+                        "Moved the mesh secret to {}.",
+                        meshd::secrets::path(&dir.dir).display()
+                    );
+                }
                 Ok(())
             }
             LighthouseCommand::Run {
@@ -379,6 +446,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Revoke {
             name,
             rotate_secret,
+            accept_missing_crl,
             rotation,
             dir,
         } => {
@@ -389,15 +457,22 @@ fn run(cli: Cli) -> Result<()> {
             }
             if rotate_secret {
                 let grace = rotation.grace();
-                let (crl, r) = ca::revoke_and_rotate(&dir.dir, &name, grace, rotation.force)?;
+                let running = ca::lighthouse_running(&dir.dir);
+                let (crl, r) = ca::revoke_and_rotate_with(
+                    &dir.dir,
+                    &name,
+                    grace,
+                    rotation.force,
+                    accept_missing_crl,
+                )?;
                 outln!(
                     "Revoked {name}; revocation list is now version {}.",
                     crl.version
                 );
-                print_rotation(&r, grace);
+                print_rotation(&r, grace, running);
                 return Ok(());
             }
-            let crl = ca::revoke(&dir.dir, &name)?;
+            let crl = ca::revoke_with(&dir.dir, &name, accept_missing_crl)?;
             outln!(
                 "Revoked {name}; revocation list is now version {}.",
                 crl.version
@@ -449,18 +524,30 @@ fn run(cli: Cli) -> Result<()> {
         Command::Rekey {
             join_string,
             join_string_file,
+            offline,
+            timeout,
             dir,
         } => {
             let join_string = read_join_arg(join_string, join_string_file)?;
-            let (outcome, note) = enroll::rekey(&dir.dir, &join_string)?;
+            let (outcome, note) = if offline {
+                enroll::rekey_offline(&dir.dir, &join_string)?
+            } else {
+                outln!("Asking the lighthouse for the current mesh secret...");
+                enroll::rekey_online(&dir.dir, &join_string, Duration::from_secs(timeout.max(1)))?
+            };
             match outcome {
                 enroll::RekeyOutcome::Installed {
                     from_epoch,
                     to_epoch,
                 } => {
                     outln!(
-                        "Installed mesh secret epoch {to_epoch} (was {from_epoch}); the key, \
-                         certificate and settings are unchanged."
+                        "Installed mesh secret epoch {to_epoch} (was {}); the key, \
+                         certificate and settings are unchanged.",
+                        if from_epoch == 0 {
+                            "none".to_owned()
+                        } else {
+                            format!("epoch {from_epoch}")
+                        }
                     );
                     outln!(
                         "A running `meshd up` picks it up within a few seconds; otherwise it \
