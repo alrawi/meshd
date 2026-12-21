@@ -29,6 +29,7 @@ def main():
         # a runner started in the background has SIGINT ignored, and a shell
         # cannot trap a signal that was ignored when it started
         signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
         os.execvp(cmd[0], cmd)
     buf = b""
     pos = 0

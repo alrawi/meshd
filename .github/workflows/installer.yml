@@ -123,7 +123,8 @@ jobs:
           cat install.sh | MESHD_RAW_BASE="http://127.0.0.1:$(cat "$srv.port")/raw" \
             sh -s -- --binary "$REL/meshd" --packaging "$REL/packaging" --role binary --yes | tee piped.out
           cmp install.sh /usr/local/bin/meshd-setup
-          [ "$(stat -c '%a %U' /usr/local/bin/meshd-setup)" = "755 root" ]
+          # (this runner's /usr/local/bin is user-writable, so no sudo and no root owner)
+          [ "$(stat -c %a /usr/local/bin/meshd-setup)" = 755 ]
           grep -q 'sudo meshd-setup' piped.out
           sudo meshd-setup --uninstall
           [ ! -e /usr/local/bin/meshd-setup ]

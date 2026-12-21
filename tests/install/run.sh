@@ -1078,7 +1078,7 @@ echo 5 > "$T/fake/slow-bootout"; touch "$T/fake/bootstrap-fails-once"; : > "$FAK
 run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
 a_rc 0 "exit 0"
 a_file "$T/fake/loaded" "the daemon ends up loaded"
-if [ "$(grep -c 'launchctl bootstrap' "$FAKE_LOG")" = 2 ]; then pass "bootstrap retried once"; else fail "bootstrap calls" "$(cat "$FAKE_LOG")"; fi
+if [ "$(grep -c "^launchctl bootstrap" "$FAKE_LOG")" = 2 ]; then pass "bootstrap retried once"; else fail "bootstrap calls" "$(cat "$FAKE_LOG")"; fi
 echo 5 > "$T/fake/slow-bootout"
 run_installer --uninstall
 a_rc 0 "uninstall"
