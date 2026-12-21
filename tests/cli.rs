@@ -127,7 +127,7 @@ fn the_join_string_carries_the_secret_and_can_be_printed_again() {
     assert!(text(&out).contains("mesh secret"), "{}", text(&out));
 
     // a secret file that group or others can read is refused
-    let path = d.join("mesh.secret");
+    let path = d.join("mesh.secrets");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let out = meshd(&["lighthouse", "join-string"], &d);
     assert!(!out.status.success());
@@ -244,7 +244,7 @@ mod daemon_cli {
         let files = config::load_node(&node_dir).unwrap();
         assert_eq!(files.cert.name, "studio");
         assert_eq!(files.config.lighthouse, addr);
-        assert_eq!(files.secret, ca::load_mesh_secret(&lh_dir).unwrap());
+        assert_eq!(files.secrets.current(), &ca::load_mesh_secret(&lh_dir).unwrap());
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(config::secret_path(&node_dir))

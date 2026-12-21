@@ -251,6 +251,11 @@ pub fn key_path(dir: &Path) -> PathBuf {
     dir.join("node.key")
 }
 
+/// The file of the mesh secrets (`mesh.secrets`).
+pub fn secret_path(dir: &Path) -> PathBuf {
+    secrets::path(dir)
+}
+
 pub fn cert_path(dir: &Path) -> PathBuf {
     dir.join("node.cert")
 }

@@ -135,7 +135,8 @@ fn join_then_approve_writes_key_cert_and_config() {
     assert!(files.config.accept_routes && !files.config.relay_only);
     // the mesh secret from the join string is stored beside the key, 0600,
     // and not in config.toml
-    assert_eq!(files.secret, e.secret);
+    assert_eq!(files.secrets.current(), &e.secret);
+    assert_eq!(files.secrets.epoch(), 1);
     let secret_mode = fs::metadata(config::secret_path(&dir))
         .unwrap()
         .permissions()
