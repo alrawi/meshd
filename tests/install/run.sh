@@ -117,6 +117,11 @@ touch "$T/fake/firewalld"
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
 a_log "firewall-cmd --permanent --add-port=$P/udp" "adds the port"
 a_log "firewall-cmd --reload" "reloads"
+
+new_test "firewall: a stopped firewalld is left alone"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+a_nolog "firewall-cmd --permanent" "not touched"
+a_noout "firewalld" "not mentioned"
 fi
 
 # ---------------------------------------------------------------- node
@@ -354,7 +359,7 @@ run_answers "$T/ans"
 a_out "$JS" "prints it when asked"
 new_test "lighthouse wizard: join string offered, shown only on yes"
 FAKE_RUN=""; export FAKE_RUN
-printf '\n127.0.0.1\n\n\n\ny\ny\nn\n' > "$T/ans"
+printf '\n127.0.0.1\n\n\n\ny\nn\n' > "$T/ans"
 run_answers "$T/ans" --role lighthouse
 a_noout "meshd://" "answering n keeps it hidden"
 a_out "sudo $T/bin/meshd lighthouse join-string" "prints the command to show it later"
@@ -571,6 +576,27 @@ a_out "waiting for approval" "visible waiting"
 leak_check "pty node (typed text is not echoed)"
 a_file "$T/node/node.cert" "joined"
 cp "$T/out" "$WORK/transcript-node.txt"
+
+new_test "pty: curl | sh (the script on stdin) is still interactive"
+FAKE_SRC=198.51.100.20; export FAKE_SRC
+cat > "$T/script" <<'EOS'
+What is this machine?	
+Public address of this server	
+UDP port:	
+Mesh network	
+Continue?	
+Run the lighthouse as a service	
+Show the join string now?	n
+Next:	%WAIT%
+EOS
+RC=0
+# shellcheck disable=SC2016
+env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY=/dev/tty python3 -I "$HERE/pty_run.py" "$T/out" "$T/script" -- \
+  sh -c 'cat "$1" | sh -s -- --binary "$2" --packaging "$3" --dir "$4"' sh "$ROOT/install.sh" "$SHIM" "$PKG" "$T/bin" || RC=$?
+a_rc 0 "exit 0"
+a_file "$T/lh/ca.pub" "answers typed at the terminal reached the piped script"
+a_file "$T/units/meshd-lighthouse.service" "service installed"
+a_out "The lighthouse is ready" "ran to the end"
 
 new_test "pty: Ctrl-C at the hidden prompt restores the terminal"
 node_setup

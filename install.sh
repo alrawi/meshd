@@ -690,7 +690,8 @@ lh_questions() {
 firewall_kind() {
   FW=""
   if have ufw && priv ufw status 2>/dev/null | grep -q '^Status: active'; then FW=ufw
-  elif have firewall-cmd && priv firewall-cmd --state 2>/dev/null | grep -q running; then FW=firewalld
+  # (by exit status: the output "not running" also contains "running")
+  elif have firewall-cmd && priv firewall-cmd --state >/dev/null 2>&1; then FW=firewalld
   fi
 }
 
@@ -702,18 +703,18 @@ firewall_step() {
       if priv ufw status 2>/dev/null | grep -Eq "(^|[^0-9])$fs_port/udp.*ALLOW"; then
         ok "the firewall (ufw) already allows UDP $fs_port"; return 0
       fi
-      fs_cmd="ufw allow $fs_port/udp" ;;
+      fs_cmd="sudo ufw allow $fs_port/udp" ;;
     firewalld)
       if priv firewall-cmd --query-port="$fs_port/udp" 2>/dev/null | grep -q '^yes'; then
         ok "the firewall (firewalld) already allows UDP $fs_port"; return 0
       fi
-      fs_cmd="firewall-cmd --permanent --add-port=$fs_port/udp && firewall-cmd --reload" ;;
+      fs_cmd="sudo firewall-cmd --permanent --add-port=$fs_port/udp && sudo firewall-cmd --reload" ;;
     *) return 0 ;;
   esac
   case "$OPEN_FW" in
     yes) fs_go=1 ;;
     no) fs_go=0 ;;
-    *) if [ "$INTERACTIVE" = 1 ] && ask_yn "The firewall on this server ($FW) is on. Open UDP $fs_port with: sudo $fs_cmd ?" y; then fs_go=1; else fs_go=0; fi ;;
+    *) if [ "$INTERACTIVE" = 1 ] && ask_yn "The firewall on this server ($FW) is on. Open UDP $fs_port with: $fs_cmd ?" y; then fs_go=1; else fs_go=0; fi ;;
   esac
   if [ "$fs_go" = 1 ]; then
     if [ "$FW" = ufw ]; then
@@ -729,7 +730,7 @@ firewall_step() {
       *) undo_hint "close the port: sudo firewall-cmd --permanent --remove-port=$fs_port/udp && sudo firewall-cmd --reload" ;;
     esac
   else
-    say "  not opened. When you are ready:  sudo $fs_cmd"
+    say "  not opened. When you are ready:  $fs_cmd"
   fi
 }
 
