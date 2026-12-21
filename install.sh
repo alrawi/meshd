@@ -962,6 +962,7 @@ lh_questions() {
     else PORT=51820; fi
   fi
   valid_port "$PORT" || die "not a valid port: $PORT (1 to 65535)"
+  need_free_port
   if [ -z "$NETWORK" ]; then
     if [ "$INTERACTIVE" = 1 ]; then
       while :; do
@@ -1063,15 +1064,25 @@ lh_verify() { # port
   LH_NEXT="sudo journalctl -u $LH_UNIT -e"
   head1 "Checking that it works"
   say "  watching the service for a few seconds$WAITM"
+  lv_up=1
   if stays_up "$LH_UNIT"; then ok "the service is running and stays up ($LH_UNIT)"
   else
+    lv_up=0
     bad "the service is not running, or does not stay running"
     explain_failure "$LH_UNIT"
     LH_NEXT="${CAUSE_NEXT:-$LH_NEXT}"
     check_hint "see why: sudo journalctl -u $LH_UNIT -e"; lv_fail=1
   fi
-  if poll 8 port_bound "$lv_port"; then ok "UDP port $lv_port is open on this server"
-  else bad "nothing is listening on UDP $lv_port"; say "      fix: see what holds the port:  sudo ss -ulnp | grep $lv_port"; lv_fail=1; fi
+  lv_who=$(port_owner "$lv_port")
+  lv_ps=0; poll 8 port_bound "$lv_port" || { lv_ps=0; port_state "$lv_port" || lv_ps=$?; }
+  if [ "$lv_ps" = 2 ]; then say "  ? could not check what listens on UDP $lv_port (no ss, no $PROC_DIR/net/udp)"
+  elif [ "$lv_ps" = 1 ]; then
+    bad "nothing is listening on UDP $lv_port"; say "      fix: see what holds the port:  sudo ss -ulnp | grep $lv_port"; lv_fail=1
+  elif [ "$lv_up" = 0 ] || { [ -n "$lv_who" ] && [ "${lv_who#meshd }" = "$lv_who" ]; }; then
+    bad "UDP port $lv_port is in use by another program${lv_who:+: $lv_who}"
+    say "      meshd cannot listen there. Stop that program, then run:  $SETUP_CMD"
+    LH_NEXT="stop the program on UDP $lv_port, then run:  $SETUP_CMD"; lv_fail=1
+  else ok "UDP port $lv_port is open on this server"; fi
   if lv_log=$(unit_log "$LH_UNIT"); then
     lv_err=$(printf '%s\n' "$lv_log" | error_lines)
     if [ -z "$lv_err" ]; then ok "no errors in the log"
@@ -1095,7 +1106,41 @@ lh_verify() { # port
   [ "$lv_fail" = 0 ]
 }
 
-port_bound() { ss -uln 2>/dev/null | grep -Eq "[:.]$1[[:space:]]"; }
+# 0: something listens on the UDP port; 1: nothing does; 2: cannot tell
+port_state() {
+  if pb_out=$(ss -uln 2>/dev/null); then
+    printf '%s\n' "$pb_out" | grep -Eq "[:.]$1[[:space:]]"; return
+  fi
+  pb_hex=$(printf ':%04X' "$1")
+  pb_rc=2
+  for pb_f in "$PROC_DIR/net/udp" "$PROC_DIR/net/udp6"; do
+    [ -r "$pb_f" ] || continue
+    pb_rc=1
+    if awk -v p="$pb_hex" 'NR > 1 && substr($2, length($2) - 4) == p { f = 1 } END { exit !f }' "$pb_f"; then return 0; fi
+  done
+  return "$pb_rc"
+}
+port_bound() { port_state "$1"; }
+# "name (pid N)" of the program on the port, if it can be found
+port_owner() {
+  priv ss -ulnp 2>/dev/null | grep -E "[:.]$1[[:space:]]" |
+    sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/p' | head -n 1
+}
+# The port is fixed by `lighthouse init`, so it has to be free before that.
+need_free_port() {
+  while port_state "$PORT"; do
+    nf_who=$(port_owner "$PORT")
+    say "  UDP port $PORT is already in use${nf_who:+ by $nf_who}. (WireGuard uses 51820 too.)"
+    [ "$INTERACTIVE" = 1 ] || die "UDP port $PORT is already in use${nf_who:+ by $nf_who}; nothing was created" \
+      "stop that program, or choose a free port:  $SETUP_CMD --role lighthouse --endpoint $EP_HOST --port NUMBER"
+    while :; do
+      ask_line "Another UDP port:" "$((PORT + 1))"
+      valid_port "$REPLY" && break
+      say "  a port is a number from 1 to 65535"
+    done
+    PORT="$REPLY"
+  done
+}
 
 cloud_firewall_box() { # port
   box "${C_B}One thing only you can check:${C_0}" \
@@ -1233,8 +1278,11 @@ lh_status() {
   if [ "$HAVE_SYSTEMD" = 1 ]; then
     if svc_active "$LH_UNIT"; then ok "the service is running"
     else bad "the service is not running"; say "      fix: choose 'check / repair the service' in this menu, or: sudo systemctl start $LH_UNIT"; ls_bad=1; fi
-    if port_bound "$ls_port"; then ok "UDP port $ls_port is open on this server"
-    else bad "nothing listens on UDP $ls_port"; ls_bad=1; fi
+    ls_ps=0; port_state "$ls_port" || ls_ps=$?
+    if [ "$ls_ps" = 2 ]; then say "  ? could not check what listens on UDP $ls_port"
+    elif [ "$ls_ps" = 1 ]; then bad "nothing listens on UDP $ls_port"; ls_bad=1
+    elif svc_active "$LH_UNIT"; then ok "UDP port $ls_port is open on this server"
+    else ls_who=$(port_owner "$ls_port"); bad "UDP port $ls_port is in use by another program${ls_who:+: $ls_who}"; ls_bad=1; fi
     if svc_active "$LH_UNIT"; then
       priv systemctl kill -s USR1 "$LH_UNIT" >/dev/null 2>&1 || true
       sleep "$POLL_SLEEP"

@@ -937,6 +937,51 @@ a_out "no errors in the log" "only this run is read"
 a_log "_SYSTEMD_INVOCATION_ID=0123abcd" "filtered by the current invocation"
 fi
 
+if want S8; then
+foreign_port() { echo "UNCONN 0 0 0.0.0.0:$P 0.0.0.0:* users:((\"wireguard\",pid=42,fd=3))" > "$T/fake/bound"; }
+new_test "S8: a taken port is reported before init, with its owner; nothing is created"
+foreign_port
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"
+a_out "UDP port $P is already in use by wireguard (pid 42)" "says by what"
+a_nofile "$T/lh/ca.pub" "no CA created"
+new_test "S8: interactively another port is asked for"
+foreign_port
+printf 'n\n203.0.113.5\n%s\n%s\n\n\nn\nn\n' "$P" "$((P + 1))" > "$T/ans"
+FAKE_SRC=10.0.0.5; export FAKE_SRC
+run_answers "$T/ans" --role lighthouse --service no
+a_out "Another UDP port:" "asks"
+a_grep "endpoint = \"203.0.113.5:$((P + 1))\"" "$T/lh/mesh.toml" "the free port is used"
+new_test "S8: repair of a lighthouse whose port another program holds is not 'open'"
+lh_ready; rm -f "$T/fake/active.meshd-lighthouse"; touch "$T/fake/fail-start"; foreign_port
+run_installer --role lighthouse --yes
+a_rc 1 "exit 1"
+a_out "UDP port $P is in use by another program: wireguard" "named"
+a_noout "is open on this server" "not reported as open"
+fi
+if want S9; then
+new_test "S9: without ss, /proc/net/udp is read"
+touch "$T/fake/no-ss"; mkdir -p "$T/proc/net"
+printf '  sl  local_address rem_address\n   0: 00000000:%04X 00000000:0000 07\n' "$P" > "$T/udp.full"
+printf '  sl  local_address rem_address\n' > "$T/proc/net/udp"
+# the port appears once the fake service is started
+cp "$T/udp.full" "$T/proc/net/udp"; lh_ready
+run_installer --role lighthouse --yes
+a_rc 0 "exit 0"
+a_out "UDP port $P is open on this server" "found in /proc"
+new_test "S9: neither ss nor /proc: 'could not check', not 'nothing is listening'"
+touch "$T/fake/no-ss"; lh_ready
+run_installer --role lighthouse --yes
+a_rc 0 "exit 0"
+a_out "could not check what listens on UDP $P" "says so"
+a_noout "nothing is listening" "no false claim"
+new_test "S9: an unreadable journal is not 'no errors'"
+touch "$T/fake/journal-unreadable"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_out "could not read the log" "says so"
+a_noout "no errors in the log" "no false claim"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
