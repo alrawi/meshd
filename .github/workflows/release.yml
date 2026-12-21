@@ -183,5 +183,13 @@ jobs:
 
           Service files are in \`packaging/\` inside the archive. See \`docs/INSTALL.md\`.
           NOTES
-          gh release create "$TAG" --repo "$REPO" --title "meshd $TAG" --notes-file ../notes.md \
-            SHA256SUMS meshd-*.tar.gz meshd-*.tar.gz.sha256
+          # A release made by hand on the Releases page (which is what creates the
+          # tag) already exists: add the files to it instead of creating it.
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" --clobber \
+              SHA256SUMS meshd-*.tar.gz meshd-*.tar.gz.sha256
+            gh release edit "$TAG" --repo "$REPO" --notes-file ../notes.md
+          else
+            gh release create "$TAG" --repo "$REPO" --title "meshd $TAG" --notes-file ../notes.md \
+              SHA256SUMS meshd-*.tar.gz meshd-*.tar.gz.sha256
+          fi

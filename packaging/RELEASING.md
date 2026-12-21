@@ -25,3 +25,10 @@ artifacts without publishing.
 To redo a failed release, delete the release and the tag
 (`gh release delete vX.Y.Z --cleanup-tag --repo alrawi/meshd`), fix the problem
 and tag again.
+
+## Without a local clone
+
+On GitHub: Releases, "Draft a new release", type the new tag `vX.Y.Z` (target
+`main`), publish. Creating the tag starts the release workflow, which builds
+every target and attaches the archives and `SHA256SUMS` to that release a few
+minutes later.
