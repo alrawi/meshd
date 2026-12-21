@@ -171,12 +171,14 @@ jobs:
 
           \`SHA256SUMS\` lists the checksum of every archive.
 
-          Install (the repository is private, so authenticate with \`gh\`):
+          Install (pick your target from the table):
 
           \`\`\`sh
-          gh release download $TAG --repo $REPO --pattern '*x86_64-unknown-linux-musl*'   # pick your target
-          sha256sum -c meshd-*.tar.gz.sha256        # macOS: shasum -a 256 -c meshd-*.tar.gz.sha256
-          tar xzf meshd-*.tar.gz && cd meshd-$TAG-*/
+          TARGET=x86_64-unknown-linux-musl
+          BASE=https://github.com/$REPO/releases/download/$TAG
+          curl -fLO "\$BASE/meshd-$TAG-\$TARGET.tar.gz" -fLO "\$BASE/meshd-$TAG-\$TARGET.tar.gz.sha256"
+          sha256sum -c "meshd-$TAG-\$TARGET.tar.gz.sha256"     # macOS: shasum -a 256 -c
+          tar xzf "meshd-$TAG-\$TARGET.tar.gz" && cd "meshd-$TAG-\$TARGET"
           sudo install -m 0755 meshd /usr/local/bin/meshd
           meshd --version
           \`\`\`

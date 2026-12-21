@@ -37,24 +37,33 @@ machine does not need a Rust toolchain. Pick the archive for the machine:
 The Linux builds are statically linked (musl), so they run on any distribution.
 `uname -m` tells you the architecture (`x86_64`, `aarch64`/`arm64`).
 
-The repository is private, so download with the GitHub CLI (`gh auth login`
-once), or from the repository's **Releases** page in a browser while signed in:
+The repository is public, so the archives download with plain `curl`; no
+GitHub account, sign-in or `gh` tool is needed. Set the release tag (the latest
+one on <https://github.com/alrawi/meshd/releases>) and the target from the
+table, then download the archive and its checksum:
 
 ```sh
-gh release download vX.Y.Z --repo alrawi/meshd --pattern '*x86_64-unknown-linux-musl*'
+TAG=vX.Y.Z
+TARGET=x86_64-unknown-linux-musl
+BASE=https://github.com/alrawi/meshd/releases/download/$TAG
+curl -fLO "$BASE/meshd-$TAG-$TARGET.tar.gz" -fLO "$BASE/meshd-$TAG-$TARGET.tar.gz.sha256"
 ```
 
-(`vX.Y.Z` stands for a release tag: use the latest one shown on the Releases
-page or by `gh release list --repo alrawi/meshd`.)
+(`wget "$BASE/meshd-$TAG-$TARGET.tar.gz" "$BASE/meshd-$TAG-$TARGET.tar.gz.sha256"`
+does the same. The Releases page in a browser works too, and so does
+`gh release download $TAG --repo alrawi/meshd --pattern "*$TARGET*"` if you
+already use the GitHub CLI.)
 
 Verify the checksum, unpack and install:
 
 ```sh
-sha256sum -c meshd-*.tar.gz.sha256          # macOS: shasum -a 256 -c meshd-*.tar.gz.sha256
-tar xzf meshd-*.tar.gz && cd meshd-vX.Y.Z-*/
+sha256sum -c "meshd-$TAG-$TARGET.tar.gz.sha256"     # macOS: shasum -a 256 -c "meshd-$TAG-$TARGET.tar.gz.sha256"
+tar xzf "meshd-$TAG-$TARGET.tar.gz" && cd "meshd-$TAG-$TARGET"
 sudo install -m 0755 meshd /usr/local/bin/meshd
 meshd --version
 ```
+
+Every machine of one mesh must run the same release.
 
 The release also has a `SHA256SUMS` file covering every archive. The archive
 holds `meshd`, `README.md`, `docs/INSTALL.md` and `packaging/` (the systemd units
