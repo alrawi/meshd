@@ -1115,18 +1115,6 @@ stop_bg "$LH_PID"
 fi
 
 if want S2; then
-# releases v0.3.0 and v0.3.1 (the same program, another version number)
-make_release() { # tag
-  target=x86_64-unknown-linux-musl; n="meshd-$1-$target"; d="$T/build/$n"
-  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/com.meshd.plist "$d/packaging/"
-  printf '#!/bin/sh\n[ "$1" = --version ] && { echo "meshd %s"; exit 0; }\nexec "%s" "$@"\n' "${1#v}" "$SHIM" > "$d/meshd"
-  chmod 755 "$d/meshd"
-  (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
-  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
-}
-run_dl() { # args: the installer as a user runs it, downloading
-  RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" "$@" >"$T/out" 2>&1 </dev/null || RC=$?
-}
 setup_old() { # a lighthouse set up with v0.3.0, then v0.3.1 is published
   start_release_server; make_release v0.3.0; make_release v0.3.1; serve_raw main "$SCRIPT"
   echo v0.3.0 > "$T/srv/latest"
@@ -1168,6 +1156,32 @@ printf '0\n' > "$T/ans"
 RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
 a_rc 0 "exit 0"
 a_out "What would you like to do?" "menu shown"
+fi
+
+if want S17; then
+new_test "S17: download: latest redirect, checksum, extraction"
+start_release_server; make_release v0.3.1; echo v0.3.1 > "$T/srv/latest"
+run_dl --role binary --yes
+a_rc 0 "exit 0"
+a_out "checksum ok" "verified"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "the latest release is installed"
+a_grep '^HEAD /releases/latest' "$T/srv/requests.log" "found through the redirect"
+new_test "S17: download: no release, missing asset, bad checksum, truncated archive: nothing installed"
+start_release_server
+run_dl --role binary --yes
+a_rc 1 "no release: fails"; a_out "no published release" "says so"
+echo v0.3.2 > "$T/srv/latest"; run_dl --role binary --yes
+a_rc 1 "missing asset: fails"; a_out "could not download" "says so"
+make_release v0.3.1; echo v0.3.1 > "$T/srv/latest"
+a="$T/srv/dl/v0.3.1/meshd-v0.3.1-x86_64-unknown-linux-musl.tar.gz"
+cp "$a" "$T/good.tgz"; echo extra >> "$a"
+run_dl --role binary --yes
+a_rc 1 "bad checksum: fails"; a_out "checksum mismatch" "says so"
+head -c 100 "$T/good.tgz" > "$a"
+(cd "$T/srv/dl/v0.3.1" && sha256sum "${a##*/}" 2>/dev/null || shasum -a 256 "${a##*/}") > "$a.sha256"
+run_dl --role binary --yes
+a_rc 1 "truncated archive: fails"; a_out "could not unpack" "says so"
+a_nofile "$T/bin/meshd" "nothing was installed in any of these"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

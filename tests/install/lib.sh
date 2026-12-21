@@ -138,3 +138,16 @@ run_piped() {
   (cd "$T/cwd" && env PATH="$FAKE_BIN:$BASEPATH" sh -c 'cat "$1" | { shift; sh -s -- "$@"; }' sh "$SCRIPT" --dir "$T/bin" "$@") \
     >"$T/out" 2>&1 </dev/null || RC=$?
 }
+
+# releases v0.3.0 and v0.3.1 (the same program, another version number)
+make_release() { # tag
+  target=x86_64-unknown-linux-musl; n="meshd-$1-$target"; d="$T/build/$n"
+  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/com.meshd.plist "$d/packaging/"
+  printf '#!/bin/sh\n[ "$1" = --version ] && { echo "meshd %s"; exit 0; }\nexec "%s" "$@"\n' "${1#v}" "$SHIM" > "$d/meshd"
+  chmod 755 "$d/meshd"
+  (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
+  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
+}
+run_dl() { # args: the installer as a user runs it, downloading
+  RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" "$@" >"$T/out" 2>&1 </dev/null || RC=$?
+}

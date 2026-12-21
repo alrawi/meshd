@@ -533,7 +533,7 @@ If release $VERSION was published in the last few minutes, its binaries are stil
   [ -n "$fa_want" ] || die "empty checksum file"
   [ "$fa_want" = "$fa_got" ] || die "checksum mismatch for $fa_name.tar.gz (expected $fa_want, got $fa_got); not installing"
   say "checksum ok"
-  tar -xzf "$tmp/$fa_name.tar.gz" -C "$tmp"
+  tar -xzf "$tmp/$fa_name.tar.gz" -C "$tmp" || die "could not unpack $fa_name.tar.gz (a damaged download?); nothing was installed"
   ARCHIVE_BIN="$tmp/$fa_name/meshd"
   [ -f "$ARCHIVE_BIN" ] || die "archive does not contain $fa_name/meshd"
   chmod 0755 "$ARCHIVE_BIN"
