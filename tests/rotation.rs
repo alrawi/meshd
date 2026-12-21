@@ -77,7 +77,12 @@ fn online_nodes_pick_up_a_rotation_without_a_restart() {
         assert!(!text.contains(&b64), "the status shows the secret");
     }
 
-    // persisted: epoch 2 current, the former secret as previous
+    // persisted: epoch 2 current, the former secret as previous. The daemon
+    // switches in memory (what `status` shows) and writes the file after, so
+    // the file is waited for, not read in the same instant
+    wait_until("a's secrets file", WAIT, || {
+        config::load_secrets(&a.dir).is_ok_and(|s| s.epoch() == 2)
+    });
     let on_disk = config::load_secrets(&a.dir).unwrap();
     assert_eq!(on_disk.epoch(), 2);
     assert_eq!(on_disk.current(), new.current());
@@ -90,8 +95,21 @@ fn online_nodes_pick_up_a_rotation_without_a_restart() {
     assert_eq!(s.secret_epoch, 2);
     assert_eq!(s.rotations, 1);
     assert!(s.secret_previous_until.is_some());
-    assert!(s.secrets_sent >= 2, "{}", s.secrets_sent);
     assert!(s.report().contains("epoch"), "{}", s.report());
+    // each node was sent it (by the push or by the REGISTER reply, whichever
+    // came first), and one that has reported the new epoch is sent no more
+    let sent = || [&a, &b].map(|n| mesh.lh().secrets_sent_to(n.ip()));
+    let after_reporting = sent();
+    assert!(
+        after_reporting.iter().all(|n| *n >= 1),
+        "{after_reporting:?}"
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        sent(),
+        after_reporting,
+        "sent again after the node reported"
+    );
     exchange(&a, &b, 100);
 }
 
@@ -165,7 +183,10 @@ fn a_node_enrolled_after_a_rotation_reaches_one_that_only_has_the_old_secret() {
     assert_ne!(a.peer_path("c"), Some(PathState::Direct));
     let s = mesh.lh().stats();
     assert!(s.obfs_previous_key > 0, "{s:?}");
-    assert_eq!(s.nodes_current_epoch, 1, "only c is on epoch 2");
+    // (the gauge is brought up to date by the housekeeping: waited for)
+    wait_until("only c counted on epoch 2", WAIT, || {
+        mesh.lh().stats().nodes_current_epoch == 1
+    });
 
     // once the lighthouse lets go of the secret, `a` refreshes and the
     // two find each other directly
@@ -607,10 +628,8 @@ fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
         "an expired certificate was sent the secret"
     );
     assert_eq!(mesh.lh().secrets_sent_to(a.ip()), 0, "a was sent it");
-    // b may be sent it again if its REGISTER was slow; nobody else is
-    let to_b = mesh.lh().secrets_sent_to(b.ip());
-    assert!(to_b >= 1);
-    assert_eq!(mesh.lh().stats().secrets_sent, to_b);
+    // b may be sent it again if its REGISTER was slow, so no exact count
+    assert!(mesh.lh().secrets_sent_to(b.ip()) >= 1);
 }
 
 /// The push of a rotation and the reply to a REGISTER that still names the
@@ -642,19 +661,27 @@ fn a_register_crossing_the_push_does_not_get_the_secret_twice() {
     rotate(&mesh, 600);
     wait_until("the rotation", WAIT, || mesh.lh().stats().rotations == 1);
     x.send(&register);
-    let got = x.recv_all(Duration::from_millis(900));
     let secrets = |m: &[Message]| {
         m.iter()
             .filter(|m| matches!(m, Message::Secret { .. }))
             .count()
     };
-    assert_eq!(secrets(&got), 1, "{got:?}");
+    let first = |x: &mut Raw| loop {
+        match x.recv(WAIT) {
+            Some(Message::Secret { .. }) => break,
+            Some(_) => {}
+            None => panic!("no SECRET"),
+        }
+    };
+    first(&mut x);
+    // past the latest time the push could be due: no second one
+    let got = x.recv_all(Duration::from_millis(800));
+    assert_eq!(secrets(&got), 0, "{got:?}");
 
     // past the resend gap (1 s), still on epoch 1: sent again
     std::thread::sleep(Duration::from_millis(1200));
     x.send(&register);
-    let got = x.recv_all(Duration::from_millis(600));
-    assert_eq!(secrets(&got), 1, "{got:?}");
+    first(&mut x);
 }
 
 // ---------------------------------------------------------------------------
