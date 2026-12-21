@@ -244,7 +244,10 @@ mod daemon_cli {
         let files = config::load_node(&node_dir).unwrap();
         assert_eq!(files.cert.name, "studio");
         assert_eq!(files.config.lighthouse, addr);
-        assert_eq!(files.secrets.current(), &ca::load_mesh_secret(&lh_dir).unwrap());
+        assert_eq!(
+            files.secrets.current(),
+            &ca::load_mesh_secret(&lh_dir).unwrap()
+        );
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(config::secret_path(&node_dir))

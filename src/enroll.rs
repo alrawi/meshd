@@ -316,13 +316,18 @@ fn plan_secrets(dir: &std::path::Path, info: &crate::ca::JoinInfo) -> Result<Sec
     let have = config::load_secrets(dir)?;
     match info.epoch.cmp(&have.epoch()) {
         std::cmp::Ordering::Greater => Err(Error::state(format!(
-            "{} is already enrolled in this mesh (its key and certificate are fine), and this              join string carries a newer mesh secret (epoch {}; this machine has epoch {}): the              mesh secret was rotated. Install it with `meshd rekey` (give it the same join              string), which keeps the key and certificate and needs no approval. Use `join`              only to get a new certificate, after that",
+            "{} is already enrolled in this mesh (its key and certificate are fine), and this \
+             join string carries a newer mesh secret (epoch {}; this machine has epoch {}): the \
+             mesh secret was rotated. Install it with `meshd rekey` (give it the same join \
+             string), which keeps the key and certificate and needs no approval. Use `join` \
+             only to get a new certificate, after that",
             dir.display(),
             info.epoch,
             have.epoch()
         ))),
         std::cmp::Ordering::Less => Err(Error::state(format!(
-            "this join string is for mesh secret epoch {}, older than the epoch {} this machine              already has: it is out of date. Get the current one with `meshd lighthouse \
+            "this join string is for mesh secret epoch {}, older than the epoch {} this machine \
+             already has: it is out of date. Get the current one with `meshd lighthouse \
              join-string` on the lighthouse",
             info.epoch,
             have.epoch()
@@ -392,14 +397,16 @@ pub fn rekey(dir: &std::path::Path, join_string: &str) -> Result<(RekeyOutcome, 
     let cfg_path = config::config_path(dir);
     let cfg = Config::load(&cfg_path).map_err(|e| match e {
         Error::Io(ref io) if io.kind() == io::ErrorKind::NotFound => Error::state(format!(
-            "{} is not enrolled (no config.toml): `meshd rekey` replaces the mesh secret of a              machine that has joined; use `meshd join` for a new machine",
+            "{} is not enrolled (no config.toml): `meshd rekey` replaces the mesh secret of a \
+             machine that has joined; use `meshd join` for a new machine",
             dir.display()
         )),
         other => other,
     })?;
     if cfg.ca_pub()? != info.ca_pub {
         return Err(Error::state(
-            "this join string is for another mesh: its CA key is not the one this machine is              enrolled with. Nothing was changed. `meshd rekey` only installs a new secret for \
+            "this join string is for another mesh: its CA key is not the one this machine is \
+             enrolled with. Nothing was changed. `meshd rekey` only installs a new secret for \
              the mesh this machine is already in; to join a different mesh use `meshd join`",
         ));
     }

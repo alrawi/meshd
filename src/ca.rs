@@ -1086,7 +1086,8 @@ pub fn revoke_and_rotate(
     let crl = revoke_locked(dir, name)?;
     if let Err(e) = secrets::save(dir, &next) {
         return Err(Error::state(format!(
-            "{name} is revoked (revocation list version {}), but the mesh secret could not be              rotated: {e}. Run `meshd lighthouse rotate-secret` once that is fixed",
+            "{name} is revoked (revocation list version {}), but the mesh secret could not be \
+             rotated: {e}. Run `meshd lighthouse rotate-secret` once that is fixed",
             crl.version
         )));
     }
