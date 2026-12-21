@@ -291,7 +291,7 @@ impl TransportCtl {
         self.jf = jf;
         match (self.mode, t) {
             (TransportMode::Auto, Transport::Udp) => {
-                if self.fell_back && self.tcp_up {
+                if self.tcp_up && self.active == Some(Transport::Tcp) {
                     // UDP answers, but a TCP connection that works is what
                     // would be given up: it counts as a proof, not as a move
                     self.udp_reply(now);
@@ -710,6 +710,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The hysteresis protects a TCP path that works. With the session lost
+    /// there is none, even while the old connection has not been torn down
+    /// yet: the first UDP reply wins.
+    #[test]
+    fn after_a_lost_session_udp_wins_at_once_though_the_tcp_connection_is_still_up() {
+        let t0 = Instant::now();
+        let mut c = on_tcp(t0);
+        c.session_lost(at(t0, 50));
+        c.heard(Transport::Udp, at(t0, 50), 1.0);
+        assert_eq!(c.active(), Some(Transport::Udp));
+        assert!(!c.tcp_wanted());
     }
 
     #[test]

@@ -1275,7 +1275,11 @@ for ns in e a inet; do   # packet sizes and times, for a failure below
   EXTRA_PIDS+=($!); UDPBACK[$ns]=$!
 done
 nsx nat3 nft delete table ip udpblock
+UNBLOCKED=$SECONDS
 eventually "E's status shows the lighthouse over udp again (UDP probe within the re-probe window)" 90 status_has e '^lighthouse: .* up (udp)'
+echo "  E was back on UDP $((SECONDS - UNBLOCKED)) s after the block was lifted"
+# a lost session would mean the rekey runs above pushed the daemon's own out
+ok "E never lost its session with the lighthouse (not through the rekey runs either)" bash -c "! grep -q 'lighthouse silent' '$LOG/e.log'"
 eventually "E still pings A" 30 has_ping e "$A_IP"
 if ! status_has e '^lighthouse: .* up (udp)' || ! has_ping e "$A_IP"; then   # diagnostics for a failure
   for ns in e a inet; do

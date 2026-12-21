@@ -1195,3 +1195,46 @@ fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
     });
     assert!(relayed(&mut old));
 }
+
+/// Short-lived processes with the node's identity (`meshd rekey` next to the
+/// daemon, run a few times in a row) each add a session. They must not push
+/// the daemon's own session out while it is still in use: the daemon would be
+/// deaf until it noticed the silence, 35 s later.
+#[test]
+fn a_burst_of_handshakes_with_one_identity_does_not_evict_the_session_in_use() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "x", &[], false);
+    let connect = || {
+        let mut raw = Raw::connect(
+            s.lh.local_addr(),
+            &s.secret,
+            &cert,
+            &key,
+            &s.ca_pub,
+            Kind::Lighthouse,
+        )
+        .expect("handshake with the lighthouse");
+        assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
+        raw
+    };
+    let mut daemon = connect();
+    for n in 10..15 {
+        daemon.send(&Message::Ping(n));
+    }
+    let _ = daemon.recv_all(SHORT);
+    // each of the others says something too, as a rekey process does
+    let _others: Vec<Raw> = (0..8)
+        .map(|_| {
+            let mut r = connect();
+            r.send(&Message::Ping(1));
+            let _ = r.recv(WAIT);
+            r
+        })
+        .collect();
+    let _ = daemon.recv_all(SHORT);
+    daemon.send(&Message::Ping(2));
+    assert!(
+        daemon.recv_all(SHORT).contains(&Message::Pong(2)),
+        "the daemon's session was dropped"
+    );
+}
