@@ -1045,6 +1045,20 @@ a_out "chmod 600 $T/join.txt" "the fix"
 a_nolog "meshd join" "not used"
 fi
 
+if want S14; then
+new_test "S14: exported JOIN_STRING/REPLY in the caller do not leak the secret to children"
+node_setup
+FAKE_DUMP_ENV=1; export FAKE_DUMP_ENV
+JOIN_STRING=foo REPLY=foo sj_js=foo lv_js=foo; export JOIN_STRING REPLY sj_js lv_js
+printf '2\n%s\nnodea\n\n\n' "$JS" > "$T/ans"
+run_answers "$T/ans"
+unset JOIN_STRING REPLY sj_js lv_js
+a_file "$T/node/node.cert" "joined"
+a_file "$T/fake/environ" "(control) child environments were recorded"
+if grep -qF "$JS" "$T/fake/environ"; then fail "join string in a child's environment"; else pass "no child environment holds the join string"; fi
+stop_bg "$LH_PID"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

@@ -18,6 +18,10 @@
 # shellcheck disable=SC2317,SC2329
 # (functions called through trap and poll look unreachable to shellcheck)
 set -eu
+# Variables that will hold the join string. A name the caller exported would
+# stay exported when assigned here, and hand the secret to every child.
+set +a
+unset JOIN_STRING REPLY sj_js lv_js
 
 REPO="alrawi/meshd"
 BASE_URL="${MESHD_BASE_URL:-https://github.com/$REPO}"

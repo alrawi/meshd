@@ -2,6 +2,7 @@
 # Test double for the installed binary: everything goes to the real meshd
 # ($REAL_MESHD) except `status` (canned) and, with FAKE_JOIN set, `join`.
 echo "meshd $(printf '%s' "$*" | cut -c1-200)" >> "${FAKE_LOG:-/dev/null}"
+[ -z "${FAKE_DUMP_ENV:-}" ] || env >> "$FAKE_STATE/environ"
 case "${1:-}" in
   status)
     if [ -f "$FAKE_STATE/status.txt" ]; then cat "$FAKE_STATE/status.txt"; exit 0; fi
