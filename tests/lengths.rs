@@ -328,6 +328,8 @@ struct Capture {
     up: Vec<usize>,
     /// The lighthouse to the nodes.
     down: Vec<usize>,
+    /// The lighthouse's counters at the end.
+    stats: meshd::lighthouse::Stats,
 }
 
 fn lens(d: &[Vec<u8>]) -> Vec<usize> {
@@ -401,6 +403,7 @@ fn relayed_mesh(
     Capture {
         up: lens(&up[up0..]),
         down: lens(&down[down0..]),
+        stats: mesh.lh().stats(),
     }
 }
 
@@ -494,6 +497,53 @@ fn constant_size_mode_gives_each_leg_one_length() {
     );
 }
 
+/// A relay-only node that does not pad itself (an explicit `0`) still gets
+/// the lighthouse's padding for normal traffic: the budget for the
+/// lighthouse's own padding is far above what ordinary use needs, so every
+/// relayed packet comes out at the constant size on the second leg (and,
+/// with buckets, a whole bucket) and nothing is left unpadded for want of
+/// budget. The nodes' own control traffic is unpadded and so are the
+/// lighthouse's answers to it (a small request gets a small reply).
+#[test]
+fn nodes_that_do_not_pad_still_get_the_lighthouses_padding_on_relayed_traffic() {
+    let sizes = [24usize, 44, 100, 576, 1000, 1228, 1299, 1300];
+    let cap = relayed_mesh(
+        Some(PadData::Mtu),
+        [Some(PadData::Off), Some(PadData::Off)],
+        None,
+        |a, b| {
+            exchange(a, b, &sizes);
+            std::thread::sleep(Duration::from_millis(600));
+        },
+    );
+    let want = relayed_max();
+    let full = cap.down.iter().filter(|l| **l == want).count();
+    println!(
+        "down {:?}, up {:?}",
+        count_by_length(&cap.down),
+        count_by_length(&cap.up)
+    );
+    assert!(
+        full >= 2 * sizes.len(),
+        "{full} constant-size datagrams towards the nodes for {} relayed packets",
+        2 * sizes.len()
+    );
+    assert_eq!(cap.stats.pad_budget_exhausted, 0, "{:?}", cap.stats);
+    // the same with buckets: every relayed packet is a whole bucket
+    let cap = relayed_mesh(
+        Some(PadData::Bucket(256)),
+        [Some(PadData::Off), Some(PadData::Off)],
+        None,
+        |a, b| {
+            exchange(a, b, &sizes);
+            std::thread::sleep(Duration::from_millis(600));
+        },
+    );
+    let whole = cap.down.iter().filter(|l| **l % 256 == 0).count();
+    assert!(whole >= 2 * sizes.len(), "{:?}", count_by_length(&cap.down));
+    assert_eq!(cap.stats.pad_budget_exhausted, 0, "{:?}", cap.stats);
+}
+
 /// A sender's setting and the lighthouse's combine on the relayed leg, and
 /// payloads arrive byte for byte whichever they are.
 #[test]
@@ -517,7 +567,11 @@ fn relayed_payloads_arrive_unchanged_in_every_mode_and_mix() {
             cap.up.iter().chain(&cap.down).max().unwrap()
         );
         assert!(cap.up.iter().chain(&cap.down).all(|l| *l <= MAX_DATAGRAM));
-        if let Some(Bucket(n)) = lh {
+        // The lighthouse answers a request no larger than it was, so what it
+        // sends to a node that does not pad is not padded either (the
+        // relayed packets are, from the budget: see the next test).
+        let unpadded_node = a == Some(Off) || b == Some(Off);
+        if let (Some(Bucket(n)), false) = (lh, unpadded_node) {
             // everything the lighthouse sends is at least a bucket
             let n = usize::from(n);
             assert!(
@@ -526,7 +580,7 @@ fn relayed_payloads_arrive_unchanged_in_every_mode_and_mix() {
                 count_by_length(&cap.down)
             );
         }
-        if lh == Some(Mtu) {
+        if lh == Some(Mtu) && !unpadded_node {
             assert!(
                 cap.down.iter().all(|l| *l >= relayed_max()),
                 "{:?}",
@@ -647,11 +701,13 @@ fn solo(lh: Option<PadData>, pad: Option<PadData>) -> Capture {
     Capture {
         up: lens(&up[up0..]),
         down: lens(&down[down0..]),
+        stats: mesh.lh().stats(),
     }
 }
 
 /// A local `pad_data = 0` overrides the mesh-wide default for what the node
-/// sends; the lighthouse pads what it sends whatever the node does.
+/// sends; the lighthouse pads what it sends as the mesh-wide default says, but
+/// never a reply past the request that caused it.
 #[test]
 fn a_local_zero_overrides_the_mesh_default_on_the_wire() {
     let inherited = solo(Some(PadData::Bucket(256)), None);
@@ -678,8 +734,10 @@ fn a_local_zero_overrides_the_mesh_default_on_the_wire() {
         "{:?}",
         count_by_length(&zero.up)
     );
+    // and the lighthouse answers a small request with a small reply: it
+    // never pads one past the datagram that asked
     assert!(
-        multiples_of(256, &zero.down),
+        zero.down.iter().all(|l| *l < 256),
         "{:?}",
         count_by_length(&zero.down)
     );
