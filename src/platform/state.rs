@@ -215,13 +215,13 @@ impl StateFile {
     /// Returns whether the file was removed (or never existed).
     pub fn finish(&self) -> bool {
         if self.dirty.load(Ordering::SeqCst) {
-            eprintln!("meshd: leaving the state file for the next start to finish the cleanup");
+            crate::errln!("meshd: leaving the state file for the next start to finish the cleanup");
             return false;
         }
         if let Some(path) = &self.path {
             if let Err(e) = std::fs::remove_file(path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("meshd: cannot remove {}: {e}", path.display());
+                    crate::errln!("meshd: cannot remove {}: {e}", path.display());
                     return false;
                 }
             }

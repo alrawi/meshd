@@ -41,7 +41,8 @@ use crate::hs::{
 };
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, PadPolicy};
+use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind};
+use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS};
@@ -285,9 +286,9 @@ impl LogLimit {
         g.0 = Some(now);
         drop(g);
         if held > 0 {
-            eprintln!("{} (and {held} more since the last message)", msg());
+            crate::errln!("{} (and {held} more since the last message)", msg());
         } else {
-            eprintln!("{}", msg());
+            crate::errln!("{}", msg());
         }
     }
 }
@@ -436,6 +437,9 @@ pub struct Status {
     pub routes: Vec<RouteEntry>,
     pub exit: Option<ExitInfo>,
     pub counters: Counters,
+    /// The `pad_data` in effect and where it comes from.
+    pub pad_data: PadData,
+    pub pad_source: PadSource,
     /// Unix time of the snapshot.
     pub updated: u64,
     /// The daemon's process id and start time: a status file that does not
@@ -499,6 +503,11 @@ impl Status {
                 p.name, p.ip, p.path, endpoint, seen
             );
         }
+        let pad = match self.pad_data {
+            PadData::Off => "off".to_owned(),
+            p => p.to_string(),
+        };
+        let _ = writeln!(s, "pad_data: {pad} (source: {})", self.pad_source);
         let c = &self.counters;
         let _ = writeln!(
             s,
@@ -792,6 +801,8 @@ struct Engine {
     jitter: Jitter,
     /// Drops of the obfuscation layer, counted by the socket thread.
     drops: Arc<Drops>,
+    /// `pad_data`: this node's own setting and the lighthouse's default.
+    pad: PadChoice,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -892,6 +903,10 @@ impl Engine {
             allow_loopback,
             jitter: Jitter::new(timing.jitter, timing.jitter_seed),
             drops,
+            pad: PadChoice {
+                local: config.pad_data,
+                advertised: None,
+            },
             timing,
         })
     }
@@ -989,8 +1004,14 @@ impl Engine {
     }
 
     /// Wrap a wire packet for `dst` in a RELAY through the lighthouse. `kind`
-    /// is the class of the packet inside; the datagram to the lighthouse is
-    /// padded like one of that class.
+    /// is the class of the packet inside, and the datagram to the lighthouse
+    /// is padded like one of that class.
+    ///
+    /// A handshake packet is padded by the obfuscation layer (the lighthouse
+    /// can tell it is one and pads its leg the same way). Anything else is a
+    /// DATA packet the lighthouse cannot look into, so the padding for its
+    /// class is put in the RELAY message itself, which the lighthouse
+    /// repeats on its leg; the obfuscation layer adds nothing more.
     fn relay_wire(
         &mut self,
         dst: Ipv4Addr,
@@ -1001,7 +1022,21 @@ impl Engine {
         if inner.len() > MAX_RELAY_INNER {
             return false;
         }
-        self.send_lighthouse(&Message::Relay { ip: dst, inner }, kind, out)
+        let (pad, kind) = if kind == PacketKind::Handshake {
+            (0, kind)
+        } else {
+            let pad = self.pad.effective().0.relay_pad(kind, inner.len());
+            (pad, PacketKind::Sized)
+        };
+        self.send_lighthouse(
+            &Message::Relay {
+                ip: dst,
+                inner,
+                pad,
+            },
+            kind,
+            out,
+        )
     }
 
     /// Deliver a wire packet of class `kind` along `path`.
@@ -1628,7 +1663,7 @@ impl Engine {
             let first_up = self.lh.sess.is_none();
             self.lh.sess = Some(idx);
             if first_up {
-                eprintln!("meshd: connected to lighthouse");
+                crate::errln!("meshd: connected to lighthouse");
             }
             // register right away
             self.lh.next_register = None;
@@ -1638,7 +1673,8 @@ impl Engine {
             Message::Pong(_) => {}
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
             Message::Crl(bytes) => self.on_crl(&bytes, out),
-            Message::Relay { ip, inner } => {
+            Message::PadData(p) => self.pad.advertised = Some(p),
+            Message::Relay { ip, inner, .. } => {
                 // Only the lighthouse relays, and only once: anything it
                 // relays is processed like a UDP packet from that peer.
                 self.on_wire(now, NetPath::Relay(ip), &inner, out);
@@ -1908,7 +1944,7 @@ impl Engine {
         // write cannot undo a newer one.
         out.persist_crl = Some((crl.version, bytes.to_vec()));
         if crl.contains(self.own_serial) {
-            eprintln!("meshd: this node's certificate has been revoked");
+            crate::errln!("meshd: this node's certificate has been revoked");
         }
         let revoked: Vec<Ipv4Addr> = self
             .peers
@@ -2140,11 +2176,11 @@ impl Engine {
 
     fn tick_lighthouse(&mut self, now: Instant, out: &mut Out) {
         if let Some(h) = self.no_reply_hint(now) {
-            eprintln!("meshd: {h}");
+            crate::errln!("meshd: {h}");
         }
         if let Some(last) = self.lh.last_rx {
             if now.saturating_duration_since(last) >= self.timing.lighthouse_dead_after {
-                eprintln!("meshd: lighthouse silent; reconnecting");
+                crate::errln!("meshd: lighthouse silent; reconnecting");
                 let dead: Vec<u32> = self
                     .sessions
                     .iter()
@@ -2327,7 +2363,7 @@ impl Engine {
         };
         for s in &table.skipped {
             if self.warned.insert((s.net, s.prefix, s.peer.clone())) {
-                eprintln!(
+                crate::errln!(
                     "meshd: warning: not installing route {} from {}: {}",
                     format_cidr(s.net, s.prefix),
                     s.peer,
@@ -2430,6 +2466,8 @@ impl Engine {
                 c.limiter_entries = (self.hs1_ip.len() + self.hs1_relayed.len()) as u64;
                 c
             },
+            pad_data: self.pad.effective().0,
+            pad_source: self.pad.effective().1,
             updated: now_unix(),
             pid: std::process::id(),
             started: self.started,
@@ -2455,7 +2493,6 @@ struct Shared {
     /// The obfuscation layer around every datagram, and `pad_data` from the
     /// configuration.
     obfs: Obfs,
-    pad_data: u16,
     drops: Arc<Drops>,
     device: Arc<dyn Device>,
     hooks: Arc<dyn Hooks>,
@@ -2493,19 +2530,21 @@ impl Shared {
     fn locked<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> (R, Vec<Hs1Job>) {
         let mut out = Out::default();
         let now = Instant::now();
-        let r = {
+        let (r, pad, lighthouse) = {
             let mut e = lock(&self.state);
             let r = f(&mut e, now, &mut out);
             e.finish(now);
-            r
+            (r, e.pad.effective().0, e.lh.addr)
         };
         for (to, pkt, kind) in out.udp {
-            let pad = PadPolicy::Auto {
-                pad_data: self.pad_data,
+            let link = if Some(to) == lighthouse {
+                Link::Lighthouse
+            } else {
+                Link::Peer
             };
-            let Some(datagram) = self.obfs.seal(kind, &pkt, pad) else {
+            let Some(datagram) = self.obfs.seal(kind, &pkt, pad.policy(kind, link)) else {
                 if let Some(line) = self.drops.oversize(pkt.len()) {
-                    eprintln!("{line}");
+                    crate::errln!("{line}");
                 }
                 continue;
             };
@@ -2539,7 +2578,7 @@ impl Shared {
         let path = config::crl_path(&self.dir);
         match atomic_write(&path, bytes, MODE_PUBLIC) {
             Ok(()) => *saved = version,
-            Err(e) => eprintln!("meshd: cannot save {}: {e}", path.display()),
+            Err(e) => crate::errln!("meshd: cannot save {}: {e}", path.display()),
         }
     }
 
@@ -2560,7 +2599,7 @@ fn udp_loop(sh: Arc<Shared>) {
                     Ok(o) => sh.with(|e, now, out| e.on_udp(now, src, &o.packet, out)),
                     Err(r) => {
                         if let Some(line) = sh.drops.reject(r, *src.ip(), "node") {
-                            eprintln!("{line}");
+                            crate::errln!("{line}");
                         }
                     }
                 }
@@ -2592,7 +2631,7 @@ fn device_loop(sh: Arc<Shared>) {
                 | io::ErrorKind::Interrupted => {}
                 io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => {
                     if !sh.stopping() {
-                        eprintln!("meshd: device closed: {e}");
+                        crate::errln!("meshd: device closed: {e}");
                         *sh.fatal.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(format!("the packet device failed: {e}"));
                     }
@@ -2644,18 +2683,18 @@ pub fn initial_lighthouse(dir: &Path, host: &str, wait: Duration) -> Option<Sock
             if c != Some(a) {
                 config::save_last_lighthouse(dir, host, a);
             }
-            eprintln!("meshd: lighthouse {host} is {a}");
+            crate::errln!("meshd: lighthouse {host} is {a}");
             Some(a)
         }
         (None, Some(c)) => {
-            eprintln!(
+            crate::errln!(
                 "meshd: cannot resolve the lighthouse name {host} right now; using the address \
                  it had last time, {c}, and trying again in the background"
             );
             Some(c)
         }
         (None, None) => {
-            eprintln!(
+            crate::errln!(
                 "meshd: cannot resolve the lighthouse name {host} yet and no earlier address is \
                  known; trying again in the background"
             );
@@ -2678,7 +2717,7 @@ fn write_status(sh: &Shared, ensured: &mut bool) {
     }
     let path = sh.runtime_dir.join("status");
     if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PUBLIC) {
-        eprintln!("meshd: cannot write {}: {e}", path.display());
+        crate::errln!("meshd: cannot write {}: {e}", path.display());
     }
 }
 
@@ -2870,7 +2909,6 @@ impl Node {
             state: Mutex::new(engine),
             sock,
             obfs: Obfs::new(&secret),
-            pad_data: u16::try_from(config.pad_data).unwrap_or(0),
             drops,
             device,
             hooks: hooks.clone(),
@@ -2901,7 +2939,7 @@ impl Node {
             dir: shared.dir.clone(),
             last: lighthouse_hint,
         };
-        spawn(
+        let resolver_thread = spawn(
             "meshd-resolver",
             Box::new(move || resolver_loop(resolve_rx, weak, host, resolver, remember)),
         )?;
@@ -2915,6 +2953,7 @@ impl Node {
             addr,
             threads,
             hook_thread: Some(hook_thread),
+            resolver_thread: Some(resolver_thread),
         })
     }
 }
@@ -2926,7 +2965,7 @@ fn load_saved_crl(dir: &Path, ca_pub: &[u8; 32]) -> Option<Crl> {
     match Crl::decode(&bytes).and_then(|c| c.verify(ca_pub).map(|()| c)) {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("meshd: ignoring {}: {e}", path.display());
+            crate::errln!("meshd: ignoring {}: {e}", path.display());
             None
         }
     }
@@ -2937,6 +2976,8 @@ pub struct NodeHandle {
     addr: SocketAddr,
     threads: Vec<JoinHandle<()>>,
     hook_thread: Option<JoinHandle<()>>,
+    /// Never joined (see `resolver_loop`); kept to notice that it died.
+    resolver_thread: Option<JoinHandle<()>>,
 }
 
 impl NodeHandle {
@@ -2961,14 +3002,38 @@ impl NodeHandle {
         self.addr
     }
 
-    /// Why the node can no longer work (its packet device failed for good),
-    /// if it cannot. The owner should shut down and exit with an error.
+    /// Why the node can no longer work, if it cannot: its packet device
+    /// failed for good, or one of its worker threads panicked or ended
+    /// (a node with a dead thread would sit there looking alive and do
+    /// nothing). The owner should shut down and exit with an error, so that
+    /// a service manager starts a fresh one.
     pub fn fatal_error(&self) -> Option<String> {
-        self.shared
+        let device = self
+            .shared
             .fatal
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        device.or_else(|| self.worker_failure())
+    }
+
+    /// The first worker thread that has ended although the node was not
+    /// asked to stop.
+    fn worker_failure(&self) -> Option<String> {
+        if self.shared.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.threads
+            .iter()
+            .chain(self.hook_thread.iter())
+            .chain(self.resolver_thread.iter())
+            .find(|t| t.is_finished())
+            .map(|t| {
+                format!(
+                    "the {} thread ended unexpectedly",
+                    t.thread().name().unwrap_or("worker")
+                )
+            })
     }
 
     /// Whether a send failed with "network unreachable" (or similar) since
@@ -3315,7 +3380,11 @@ mod tests {
         /// `inner` delivered to the engine as if `from` had sent it through
         /// the lighthouse.
         fn relay_to_engine(&mut self, from: Ipv4Addr, inner: Vec<u8>) -> Vec<u8> {
-            self.seal(&Message::Relay { ip: from, inner })
+            self.seal(&Message::Relay {
+                ip: from,
+                inner,
+                pad: 0,
+            })
         }
 
         /// What the engine addressed to the lighthouse.
@@ -3359,7 +3428,7 @@ mod tests {
                         ..Out::default()
                     };
                     for m in lh.read(&one) {
-                        if let Message::Relay { ip, inner } = m {
+                        if let Message::Relay { ip, inner, .. } = m {
                             v.push(Sent::Relayed(ip, Packet::decode(&inner).unwrap()));
                         }
                     }

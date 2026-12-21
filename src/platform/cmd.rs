@@ -133,12 +133,12 @@ pub fn run_checked(runner: &dyn Runner, cmd: &Cmd) -> Result<Output> {
         Ok(o) => {
             let why = failure_text(&o);
             let msg = format!("`{cmd}` failed: {why}");
-            eprintln!("meshd: {msg}");
+            crate::errln!("meshd: {msg}");
             Err(Error::state(msg))
         }
         Err(e) => {
             let msg = format!("cannot run `{}`: {e}", cmd.prog);
-            eprintln!("meshd: {msg}");
+            crate::errln!("meshd: {msg}");
             Err(Error::state(msg))
         }
     }

@@ -8,6 +8,13 @@ Wants=network-online.target
 Type=simple
 # Create the state first, as root, with:  meshd lighthouse init ...
 ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:51820
+# Hide packet lengths for the whole mesh: the lighthouse pads every datagram it
+# sends, relayed ones included, and nodes with no pad_data of their own follow.
+# N (2 to 1472) rounds datagrams up to a multiple of N bytes; "mtu" makes them
+# one constant size (costly for small packets). 0 is off. The same value can be
+# set once in /var/lib/meshd/mesh.toml (pad_data = 256) or at `lighthouse init
+# --pad-data`; this flag wins. See docs/INSTALL.md.
+#ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:51820 --pad-data 256
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM

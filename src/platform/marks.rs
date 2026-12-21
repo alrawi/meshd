@@ -245,7 +245,7 @@ impl Marks {
             if self.intact(b, port) {
                 return Ok(());
             }
-            eprintln!(
+            crate::errln!(
                 "meshd: WARNING: meshd's connmark rules were gone or damaged (something reloaded \
                  or flushed the firewall); installing them again"
             );
@@ -262,7 +262,9 @@ impl Marks {
                 return Ok(());
             }
             Err(e) => {
-                eprintln!("meshd: nft did not work for the connmark rules ({e}); trying iptables")
+                crate::errln!(
+                    "meshd: nft did not work for the connmark rules ({e}); trying iptables"
+                )
             }
         }
         let _ = self.runner.run(&nft_mark_delete_cmd(&self.mesh_if));
@@ -317,11 +319,11 @@ impl Marks {
             let cur = read_sysctl(&path).unwrap_or_default();
             if cur == "1" && orig != "1" {
                 if let Err(e) = std::fs::write(&path, &orig) {
-                    eprintln!("meshd: cannot restore src_valid_mark to {orig}: {e}");
+                    crate::errln!("meshd: cannot restore src_valid_mark to {orig}: {e}");
                     clean = false;
                 }
             } else if cur != "1" {
-                eprintln!(
+                crate::errln!(
                     "meshd: src_valid_mark is {cur} (meshd set it to 1); someone changed it, so \
                      it is left alone"
                 );
@@ -343,11 +345,11 @@ pub fn recover(runner: &dyn Runner, proc_root: &Path, prev: &Changes, mesh_if: &
         let cur = read_sysctl(&path).unwrap_or_default();
         if cur == "1" && orig != "1" {
             match std::fs::write(&path, orig) {
-                Ok(()) => eprintln!(
+                Ok(()) => crate::errln!(
                     "meshd: restored src_valid_mark to {orig} (an earlier meshd that ended \
                      without cleaning up had set it)"
                 ),
-                Err(e) => eprintln!("meshd: cannot restore src_valid_mark to {orig}: {e}"),
+                Err(e) => crate::errln!("meshd: cannot restore src_valid_mark to {orig}: {e}"),
             }
         }
     }
@@ -361,7 +363,7 @@ pub fn remove_stale_marks(runner: &dyn Runner, mesh_if: &str) {
         .ok()
         .is_some_and(|o| o.ok)
     {
-        eprintln!(
+        crate::errln!(
             "meshd: removed a stale nft table `ip {}` from an earlier run",
             nft_mark_table(mesh_if)
         );

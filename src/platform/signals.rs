@@ -50,7 +50,9 @@ impl Shutdown {
                     if !f.swap(true, Ordering::SeqCst) {
                         continue;
                     }
-                    eprintln!("meshd: second signal: cleaning up as far as possible and exiting");
+                    crate::errln!(
+                        "meshd: second signal: cleaning up as far as possible and exiting"
+                    );
                     let hook = fh.lock().unwrap_or_else(PoisonError::into_inner).clone();
                     if let Some(hook) = hook {
                         let (tx, rx) = channel();

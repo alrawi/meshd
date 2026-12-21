@@ -24,7 +24,7 @@ pub const NO_REPLY_HINT_AFTER: Duration = Duration::from_secs(15);
 /// ...and repeats it this often while there is still none.
 pub const NO_REPLY_HINT_EVERY: Duration = Duration::from_secs(120);
 /// The hint text, shared by `join` and `up`.
-pub const NO_REPLY_HINT: &str = "no reply from the lighthouse: check the address/port and firewall, that this machine's clock is within two minutes of the lighthouse's, and that the join string is current";
+pub const NO_REPLY_HINT: &str = "no reply from the lighthouse: check the address/port and firewall, that this machine's clock is within two minutes of the lighthouse's, that the join string is current, and that the lighthouse runs the same meshd release as this machine";
 /// How long `join` waits for approval before giving up.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3600);
 

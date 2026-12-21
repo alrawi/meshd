@@ -13,6 +13,7 @@ use meshd::session::{generate_static_keypair, Initiator};
 use meshd::wire::Packet;
 
 mod common;
+use common::seal_as_previous_version;
 
 fn tmp() -> PathBuf {
     std::env::temp_dir().join(format!("meshd-cli-{:016x}", rand::random::<u64>()))
@@ -479,5 +480,298 @@ fn lighthouse_run_logs_clock_skew_and_prints_counters_on_sigusr1() {
     );
     assert!(so.contains("3 stale"), "stdout: {so}");
     assert!(so.contains("1 without a valid tag"), "stdout: {so}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A pipe whose reading end is already closed: whatever is written to it
+/// fails with EPIPE (`cmd | head -1` after `head` has gone).
+fn closed_pipe() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer
+}
+
+fn meshd_closed_stdout(args: &[&str], dir: &PathBuf) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(args)
+        .arg("--dir")
+        .arg(dir)
+        .stdout(closed_pipe())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+/// Output piped into something that closes early (`meshd approve x | head
+/// -1`) is not a panic: the command does its work, exits 0, and says nothing
+/// about the pipe. A failure is still a failure, reported on stderr.
+#[test]
+fn a_closed_stdout_is_not_a_panic() {
+    let d = tmp();
+    let out = meshd_closed_stdout(
+        &[
+            "lighthouse",
+            "init",
+            "--network",
+            "10.77.0.0/24",
+            "--endpoint",
+            "h.example:4242",
+        ],
+        &d,
+    );
+    let quiet = |out: &Output| {
+        let e = String::from_utf8_lossy(&out.stderr);
+        assert!(!e.contains("panicked") && !e.contains("Broken pipe"), "{e}");
+        assert_eq!(out.status.code(), Some(0), "{e}");
+        assert!(e.is_empty(), "{e}");
+    };
+    quiet(&out);
+    // the work was done: the CA exists and the join string can be read back
+    assert!(ca::join_string(&d).is_ok());
+
+    let src: SocketAddr = "203.0.113.5:1000".parse().unwrap();
+    ca::write_pending(&d, "laptop", &[4u8; 32], src).unwrap();
+    quiet(&meshd_closed_stdout(&["pending"], &d));
+    quiet(&meshd_closed_stdout(&["approve", "laptop"], &d));
+    assert_eq!(
+        ca::list_issued(&d).unwrap().len(),
+        1,
+        "approve did its work"
+    );
+    quiet(&meshd_closed_stdout(&["list"], &d));
+    quiet(&meshd_closed_stdout(&["lighthouse", "join-string"], &d));
+    ca::write_pending(&d, "phone", &[6u8; 32], src).unwrap();
+    quiet(&meshd_closed_stdout(&["deny", "phone"], &d));
+    assert!(ca::list_pending(&d).unwrap().is_empty());
+    quiet(&meshd_closed_stdout(&["revoke", "laptop"], &d));
+
+    // an error is reported (on stderr) and fails, closed stdout or not
+    let out = meshd_closed_stdout(&["approve", "nobody"], &d);
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{e}");
+    assert!(
+        e.contains("meshd: error:") && !e.contains("panicked"),
+        "{e}"
+    );
+    // and with both streams closed: no panic, the same status
+    let out = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(["approve", "nobody", "--dir"])
+        .arg(&d)
+        .stdout(closed_pipe())
+        .stderr(closed_pipe())
+        .status()
+        .unwrap();
+    assert_eq!(out.code(), Some(1));
+    let out = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(["list", "--dir"])
+        .arg(&d)
+        .stdout(closed_pipe())
+        .stderr(closed_pipe())
+        .status()
+        .unwrap();
+    assert_eq!(out.code(), Some(0));
+}
+
+/// `--pad-data` takes 0, a number from 2 to 1472, or `mtu`, on `init` (and
+/// is then in `mesh.toml`) and on `run`; nothing else.
+#[test]
+fn pad_data_flags_are_validated_and_init_records_the_default() {
+    use meshd::pad::PadData;
+    let init = |pad: &str, dir: &PathBuf| {
+        meshd(
+            &[
+                "lighthouse",
+                "init",
+                "--network",
+                "10.77.0.0/24",
+                "--endpoint",
+                "h.example:4242",
+                &format!("--pad-data={pad}"),
+            ],
+            dir,
+        )
+    };
+    for bad in ["1", "1473", "-3", "off", "abc", "", "256k", "99999"] {
+        let d = tmp();
+        let out = init(bad, &d);
+        assert!(!out.status.success(), "--pad-data {bad:?} was accepted");
+        assert!(!d.join("ca.key").exists(), "{bad:?} created a CA");
+        let t = text(&out);
+        assert!(t.contains("pad_data") || t.contains("pad-data"), "{t}");
+        assert!(!t.contains("panicked"), "{t}");
+    }
+    for (arg, want) in [
+        ("0", PadData::Off),
+        ("256", PadData::Bucket(256)),
+        ("1472", PadData::Bucket(1472)),
+        ("mtu", PadData::Mtu),
+    ] {
+        let d = tmp();
+        let out = init(arg, &d);
+        assert!(out.status.success(), "{arg}: {}", text(&out));
+        assert_eq!(ca::load_mesh(&d).unwrap().pad_data, Some(want), "{arg}");
+    }
+    // not given: nothing in mesh.toml
+    let d = tmp();
+    assert!(meshd(
+        &[
+            "lighthouse",
+            "init",
+            "--network",
+            "10.77.0.0/24",
+            "--endpoint",
+            "h.example:1"
+        ],
+        &d
+    )
+    .status
+    .success());
+    assert_eq!(ca::load_mesh(&d).unwrap().pad_data, None);
+    assert!(!std::fs::read_to_string(d.join("mesh.toml"))
+        .unwrap()
+        .contains("pad_data"));
+    // `run` validates before it does anything
+    let out = meshd(&["lighthouse", "run", "--pad-data", "1"], &d);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("pad_data"), "{}", text(&out));
+}
+
+/// A daemon whose log goes nowhere (journald restarted, a terminal closed)
+/// must not die from it, or worse, stay up with a dead thread. Standard
+/// error is closed (a pipe nobody reads), a datagram that makes the
+/// lighthouse log a line arrives, and the lighthouse still answers a
+/// handshake afterwards. (`eprintln!` panics on EPIPE: the socket thread
+/// died on that line and the process went on, mute.)
+#[test]
+fn lighthouse_run_survives_a_closed_stderr_and_keeps_answering() {
+    let d = tmp();
+    let (_, secret) = init_lighthouse(&d);
+    let port = {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args([
+            "lighthouse",
+            "run",
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--dir",
+        ])
+        .arg(&d)
+        .stdout(closed_pipe())
+        .stderr(closed_pipe())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let kp = generate_static_keypair().unwrap();
+    let mut i = Initiator::new(&kp.private, vec![1]).unwrap();
+    let hs1 = Packet::Hs1 {
+        init_idx: 1,
+        msg: i.write_msg1().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    // valid tag, clock far off: the lighthouse logs a line about it
+    let ts = (meshd::cert::now_unix() as u32).wrapping_sub(431);
+    let stale = Obfs::new(&secret)
+        .seal_at(
+            PacketKind::Handshake,
+            &hs1,
+            PadPolicy::Auto { pad_data: 0 },
+            ts,
+        )
+        .unwrap();
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.send_to(&stale, ("127.0.0.1", port)).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the lighthouse is still running"
+    );
+    // and it still answers: a fresh HS1 gets an HS2
+    let fresh = Obfs::new(&secret)
+        .seal(PacketKind::Handshake, &hs1, PadPolicy::Auto { pad_data: 0 })
+        .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.send_to(&fresh, ("127.0.0.1", port)).unwrap();
+    let mut buf = [0u8; 2048];
+    let got = s.recv_from(&mut buf);
+    kill("TERM", child.id());
+    let status = child.wait().unwrap();
+    let n = got
+        .expect("the lighthouse answered the handshake after the log line")
+        .0;
+    let reply = Obfs::new(&secret)
+        .open(&buf[..n])
+        .expect("a valid datagram");
+    assert!(
+        matches!(Packet::decode(&reply.packet), Ok(Packet::Hs2 { .. })),
+        "an HS2"
+    );
+    assert!(status.success(), "{status:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A machine still running the previous release reaches an upgraded
+/// lighthouse: the lighthouse says so in its log, and in its counters, rather
+/// than staying silent about it.
+#[test]
+fn lighthouse_run_names_a_peer_of_another_wire_version() {
+    let d = tmp();
+    let (_, secret) = init_lighthouse(&d);
+    let port = {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args([
+            "lighthouse",
+            "run",
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--dir",
+        ])
+        .arg(&d)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let kp = generate_static_keypair().unwrap();
+    let mut i = Initiator::new(&kp.private, vec![1]).unwrap();
+    let hs1 = Packet::Hs1 {
+        init_idx: 1,
+        msg: i.write_msg1().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    let old = seal_as_previous_version(&secret, &hs1, meshd::cert::now_unix() as u32);
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..3 {
+        s.send_to(&old, ("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    kill("USR1", child.id());
+    std::thread::sleep(Duration::from_millis(1500));
+    kill("TERM", child.id());
+    let out = child.wait_with_output().unwrap();
+    let (so, se) = (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    );
+    assert!(
+        se.contains("127.0.0.1 speaks a different meshd wire version"),
+        "stderr: {se}"
+    );
+    assert_eq!(
+        se.matches("speaks a different meshd wire version").count(),
+        1,
+        "rate-limited: {se}"
+    );
+    assert!(
+        so.contains("from another meshd wire version"),
+        "stdout: {so}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

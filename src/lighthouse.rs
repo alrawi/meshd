@@ -32,15 +32,16 @@ use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF_OPEN_PER_SOURCE};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, PadPolicy};
+use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, PadPolicy, OVERHEAD};
+use crate::pad::{Link, PadData};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS, PKT_DATA};
 
 /// Largest inner packet the lighthouse will relay: a DATA packet carrying an
 /// IP packet of [`crate::routing::MAX_IP_PACKET`] bytes (13 header + 16 tag +
-/// 1 message type + 1370). Wrapped in RELAY and sealed again by the obfuscation
-/// layer it is exactly one maximum-size datagram.
-pub const MAX_RELAY_INNER: usize = 1400;
+/// 1 message type + 1368). Wrapped in RELAY (7 bytes of header) and sealed again
+/// by the obfuscation layer it is exactly one maximum-size datagram.
+pub const MAX_RELAY_INNER: usize = 1398;
 /// Sessions kept per node (a node re-handshaking leaves older ones behind
 /// until they idle out).
 const MAX_SESSIONS_PER_NODE: usize = 4;
@@ -76,6 +77,13 @@ pub struct Timing {
     /// Least time between PEER pushes about one node. Changes that arrive
     /// sooner are coalesced into the next push.
     pub peer_push_gap: Duration,
+    /// Padding the lighthouse adds of its own to relayed packets (beyond
+    /// the padding their sender asked for), in bytes, per sending node:
+    /// the burst, and the refill per second. When a node's budget cannot
+    /// cover the padding a packet would get, that packet is relayed with
+    /// its sender's padding only (never dropped) and `pad_budget_exhausted`
+    /// is counted. See DESIGN.md, "Padding and overhead".
+    pub relay_pad_budget: Limit,
 }
 
 impl Default for Timing {
@@ -107,6 +115,10 @@ impl Default for Timing {
                 per_sec: 1.0,
             },
             peer_push_gap: Duration::from_secs(1),
+            relay_pad_budget: Limit {
+                burst: 256.0 * 1024.0,
+                per_sec: 64.0 * 1024.0,
+            },
         }
     }
 }
@@ -122,6 +134,14 @@ pub struct LighthouseOpts {
     /// in-process tests run everything on 127.0.0.1. Defaults to false and is
     /// deliberately not read from any file or command-line flag.
     pub allow_loopback_endpoints: bool,
+    /// `pad_data` for this run (`--pad-data`); it wins over `mesh.toml`. It
+    /// pads every DATA datagram the lighthouse sends, relayed ones
+    /// included, and is the default advertised to nodes.
+    pub pad_data: Option<PadData>,
+    /// Test-only (like `allow_loopback_endpoints`, not read from any file or
+    /// flag): panic the socket thread as soon as it starts, to exercise the
+    /// daemon's reaction to a dead worker.
+    pub panic_worker_for_test: bool,
 }
 
 impl LighthouseOpts {
@@ -131,6 +151,8 @@ impl LighthouseOpts {
             listen,
             timing: Timing::default(),
             allow_loopback_endpoints: false,
+            pad_data: None,
+            panic_worker_for_test: false,
         }
     }
 }
@@ -152,6 +174,7 @@ struct Counters {
     relayed_handshake: AtomicU64,
     relay_dropped: AtomicU64,
     relay_limited: AtomicU64,
+    pad_budget_exhausted: AtomicU64,
     crl_reloads: AtomicU64,
     nodes_online: AtomicUsize,
     /// Gauges, refreshed every housekeeping tick.
@@ -171,8 +194,8 @@ impl Stats {
              \x20 nodes online {}, half-open {}, limiter entries {}\n\
              \x20 handshakes ok {} rejected {} limited {}\n\
              \x20 enrollment accepted {} limited {} queue full {} errors {}\n\
-             \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}\n\
-             \x20 obfuscation drops: {} without a valid tag, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
+             \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}, relayed without the lighthouse's own padding (budget used up) {}\n\
+             \x20 obfuscation drops: {} without a valid tag, {} from another meshd wire version, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
              \x20 packets too large for one datagram, not sent: {}",
             self.nodes_online,
             self.half_open,
@@ -189,7 +212,9 @@ impl Stats {
             self.relayed_handshake,
             self.relay_dropped,
             self.relay_limited,
+            self.pad_budget_exhausted,
             self.obfs_invalid,
+            self.obfs_other_version,
             self.obfs_stale,
             self.obfs_replayed,
             self.obfs_replay_full,
@@ -225,6 +250,10 @@ pub struct Stats {
     pub relay_dropped: u64,
     /// Relayed handshake packets dropped by the per-node limit.
     pub relay_limited: u64,
+    /// Relayed packets that went out with their sender's padding only,
+    /// because the sending node's budget for the lighthouse's own padding
+    /// was empty.
+    pub pad_budget_exhausted: u64,
     pub crl_reloads: u64,
     /// Nodes with a live session.
     pub nodes_online: usize,
@@ -234,6 +263,10 @@ pub struct Stats {
     /// Authentic HS1 / enrollment requests dropped for a `ts` outside the
     /// window (old recordings, or a clock that is off).
     pub obfs_stale: u64,
+    /// Datagrams from a peer that holds the secret but speaks another wire
+    /// version (an older release): refused, counted, and logged (rate-
+    /// limited) with the sender's address.
+    pub obfs_other_version: u64,
     /// Authentic HS1 / enrollment requests inside the window whose nonce was
     /// accepted before: replays, dropped without a reply.
     pub obfs_replayed: u64,
@@ -250,6 +283,7 @@ pub struct Stats {
 
 pub struct LighthouseHandle {
     addr: SocketAddr,
+    pad: PadData,
     counters: Arc<Counters>,
     drops: Arc<Drops>,
     stop: Arc<AtomicBool>,
@@ -259,6 +293,11 @@ pub struct LighthouseHandle {
 impl LighthouseHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The `pad_data` in effect (flag, else `mesh.toml`, else off).
+    pub fn pad_data(&self) -> PadData {
+        self.pad
     }
 
     pub fn stats(&self) -> Stats {
@@ -280,10 +319,12 @@ impl LighthouseHandle {
             relayed_handshake: get(&c.relayed_handshake),
             relay_dropped: get(&c.relay_dropped),
             relay_limited: get(&c.relay_limited),
+            pad_budget_exhausted: get(&c.pad_budget_exhausted),
             crl_reloads: get(&c.crl_reloads),
             nodes_online: c.nodes_online.load(Ordering::Relaxed),
             obfs_invalid: self.drops.invalid(),
             obfs_stale: self.drops.stale(),
+            obfs_other_version: self.drops.other_version(),
             obfs_replayed: self.drops.replayed(),
             obfs_replay_full: self.drops.replay_full(),
             oversize: self.drops.oversize_count(),
@@ -303,6 +344,21 @@ impl LighthouseHandle {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+    }
+
+    /// Which worker thread has ended (it panicked, or returned) although
+    /// nobody asked the daemon to stop: a lighthouse with a dead thread must
+    /// not go on running as if it were whole. `None` while all are alive.
+    pub fn worker_failure(&self) -> Option<String> {
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.threads.iter().find(|t| t.is_finished()).map(|t| {
+            format!(
+                "the {} thread ended unexpectedly",
+                t.thread().name().unwrap_or("worker")
+            )
+        })
     }
 
     fn stop_and_join(&mut self) {
@@ -354,6 +410,24 @@ struct NodeRec {
     push_pending: bool,
     pushed_at: Option<Instant>,
     last_seen: Instant,
+    /// Length of the REGISTER that made the pending push necessary: the
+    /// push is padded no further than that (see [`Bound::Reply`]).
+    push_trigger: usize,
+}
+
+/// What limits the padding the lighthouse adds to the datagram it sends.
+#[derive(Clone, Copy, Debug)]
+enum Bound {
+    /// Nothing but `pad_data` (messages the lighthouse starts by itself).
+    Free,
+    /// The datagram answers one of `n` bytes: `pad_data` padding (buckets,
+    /// constant size) never takes the reply past the larger of its natural
+    /// length and `n`, so a small request cannot get a large answer.
+    Reply(usize),
+    /// A relayed packet from this node: whatever padding the lighthouse
+    /// adds of its own comes out of the node's budget, and is left off when
+    /// the budget is empty.
+    Budget(Ipv4Addr),
 }
 
 type FileKey = (SystemTime, u64, u64);
@@ -377,12 +451,18 @@ struct Core {
     crl_key: Option<FileKey>,
     next_crl_check: Instant,
     timing: Timing,
+    /// Test-only, see [`LighthouseOpts::panic_worker_for_test`].
+    panic_worker: bool,
     ctr: Arc<Counters>,
     half: HalfOpenTable<SocketAddrV4>,
     sessions: HashMap<u32, LhSess>,
     nodes: HashMap<Ipv4Addr, NodeRec>,
     hs_limiter: IpLimiter,
     relay_hs_limiter: IpLimiter,
+    /// Per sending node: bytes of the lighthouse's own padding on relays.
+    pad_budget: IpLimiter,
+    /// What bounds the padding of the datagrams sent right now.
+    bound: Bound,
     enroll_ip: IpLimiter,
     enroll_global: TokenBucket,
     enroll_tx: SyncSender<EnrollJob>,
@@ -392,6 +472,9 @@ struct Core {
     /// endpoint.
     own_ips: Vec<Ipv4Addr>,
     allow_loopback: bool,
+    /// The effective `pad_data`: how this lighthouse pads what it sends, and
+    /// the mesh-wide default it tells nodes.
+    pad: PadData,
 }
 
 /// The lighthouse's own underlay addresses: its listening address if it has
@@ -436,6 +519,10 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         ));
     }
     let secret = ca::load_mesh_secret(&dir)?;
+    let pad = opts
+        .pad_data
+        .or(ca::load_mesh(&dir)?.pad_data)
+        .unwrap_or_default();
     let obfs = Arc::new(Obfs::new(&secret));
     let drops = Arc::new(Drops::default());
     let crl = ca::load_crl(&dir)?;
@@ -467,12 +554,16 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         nodes: HashMap::new(),
         hs_limiter: IpLimiter::new(t.handshake_per_ip, MAX_TRACKED_IPS),
         relay_hs_limiter: IpLimiter::new(t.relay_handshake_per_node, MAX_TRACKED_IPS),
+        pad_budget: IpLimiter::new(t.relay_pad_budget, MAX_TRACKED_IPS),
+        bound: Bound::Free,
+        panic_worker: opts.panic_worker_for_test,
         enroll_ip: IpLimiter::new(t.enroll_per_ip, MAX_TRACKED_IPS),
         enroll_global: TokenBucket::new(t.enroll_global, now),
         enroll_tx: tx,
         mesh: (cert_ip, cert_prefix),
         own_ips: own_addresses(&dir, &opts.listen, opts.allow_loopback_endpoints),
         allow_loopback: opts.allow_loopback_endpoints,
+        pad,
         timing: opts.timing.clone(),
         ctr: ctr.clone(),
         dir: dir.clone(),
@@ -490,6 +581,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         .spawn(move || run(core, sock, drops2, stop2))?;
     Ok(LighthouseHandle {
         addr,
+        pad,
         counters: ctr,
         drops,
         stop,
@@ -498,6 +590,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
 }
 
 fn run(mut core: Core, sock: Arc<UdpSocket>, drops: Arc<Drops>, stop: Arc<AtomicBool>) {
+    assert!(!core.panic_worker, "test-only worker panic");
     let mut buf = vec![0u8; 4096];
     let mut next_housekeeping = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -507,10 +600,10 @@ fn run(mut core: Core, sock: Arc<UdpSocket>, drops: Arc<Drops>, stop: Arc<Atomic
                 // datagram: a stranger's packet reaches no limiter, no table
                 // and no parser, and is not answered.
                 match core.obfs.open_at(&buf[..n], now_unix()) {
-                    Ok(o) => core.handle(Instant::now(), src, &o.packet),
+                    Ok(o) => core.handle(Instant::now(), src, &o.packet, n),
                     Err(r) => {
                         if let Some(line) = drops.reject(r, *src.ip(), "lighthouse") {
-                            eprintln!("{line}");
+                            crate::errln!("{line}");
                         }
                     }
                 }
@@ -556,7 +649,7 @@ fn enroll_worker(
                 bump(&ctr.enroll_errors);
                 if last_log.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
                     last_log = Some(Instant::now());
-                    eprintln!("meshd: lighthouse: enrollment from {}: {e}", job.src);
+                    crate::errln!("meshd: lighthouse: enrollment from {}: {e}", job.src);
                 }
                 continue;
             }
@@ -592,13 +685,33 @@ impl Core {
         v
     }
 
-    /// Wrap a packet of class `kind` in the obfuscation layer and send it.
-    fn send(&self, to: SocketAddrV4, packet: &[u8], kind: PacketKind) {
-        let pad = PadPolicy::Auto { pad_data: 0 };
+    /// Wrap a packet of class `kind` in the obfuscation layer and send it,
+    /// padded as `pad_data` says and as far as the current [`Bound`] allows.
+    fn send(&mut self, to: SocketAddrV4, packet: &[u8], kind: PacketKind) {
+        let policy = self.pad.policy(kind, Link::Lighthouse);
+        let base = OVERHEAD + packet.len();
+        let pad = match (self.bound, policy) {
+            // Random control padding is at most 63 bytes whatever the
+            // request was, and the handshake range is not `pad_data`: only
+            // the padding that `pad_data` asks for is held to the request.
+            (Bound::Reply(n), PadPolicy::Bucket(_) | PadPolicy::To(_)) => {
+                let extra = policy.amount(kind, base).min(n.saturating_sub(base));
+                PadPolicy::To(u16::try_from(base + extra).unwrap_or(u16::MAX))
+            }
+            (Bound::Budget(node), p) => {
+                let mut extra = p.amount(kind, base);
+                if extra > 0 && !self.pad_budget.take(node, extra as f64, Instant::now()) {
+                    bump(&self.ctr.pad_budget_exhausted);
+                    extra = 0;
+                }
+                PadPolicy::To(u16::try_from(base + extra).unwrap_or(u16::MAX))
+            }
+            (_, p) => p,
+        };
         if let Some(datagram) = self.obfs.seal(kind, packet, pad) {
             let _ = self.sock.send_to(&datagram, to);
         } else if let Some(line) = self.drops.oversize(packet.len()) {
-            eprintln!("{line}");
+            crate::errln!("{line}");
         }
     }
 
@@ -611,10 +724,19 @@ impl Core {
         }
     }
 
-    fn handle(&mut self, now: Instant, src: SocketAddrV4, buf: &[u8]) {
+    /// `datagram_len` is the length of the datagram `buf` came in: whatever
+    /// this packet makes the lighthouse send in answer is padded no further
+    /// than that (see [`Bound::Reply`]).
+    fn handle(&mut self, now: Instant, src: SocketAddrV4, buf: &[u8], datagram_len: usize) {
         let Ok(pkt) = Packet::decode(buf) else {
             return;
         };
+        self.bound = Bound::Reply(datagram_len);
+        self.dispatch(now, src, pkt, datagram_len);
+        self.bound = Bound::Free;
+    }
+
+    fn dispatch(&mut self, now: Instant, src: SocketAddrV4, pkt: Packet, datagram_len: usize) {
         match pkt {
             Packet::EnrollRequest { pubkey, name } => self.on_enroll(now, src, pubkey, name),
             Packet::Hs1 { init_idx, msg } => self.on_hs1(now, src, init_idx, &msg),
@@ -623,7 +745,7 @@ impl Core {
                 receiver_idx,
                 counter,
                 ciphertext,
-            } => self.on_data(now, src, receiver_idx, counter, &ciphertext),
+            } => self.on_data(now, src, receiver_idx, counter, &ciphertext, datagram_len),
             _ => {}
         }
     }
@@ -804,6 +926,7 @@ impl Core {
                         push_pending: false,
                         pushed_at: None,
                         last_seen: now,
+                        push_trigger: 0,
                     },
                 );
             }
@@ -870,7 +993,15 @@ impl Core {
         now.saturating_duration_since(rec.last_seen) <= self.timing.peer_fresh
     }
 
-    fn on_data(&mut self, now: Instant, src: SocketAddrV4, idx: u32, counter: u64, ct: &[u8]) {
+    fn on_data(
+        &mut self,
+        now: Instant,
+        src: SocketAddrV4,
+        idx: u32,
+        counter: u64,
+        ct: &[u8],
+        datagram_len: usize,
+    ) {
         let Some(s) = self.sessions.get_mut(&idx) else {
             return;
         };
@@ -893,8 +1024,14 @@ impl Core {
             Message::Ping(nonce) => {
                 self.send_on(idx, src, &Message::Pong(nonce));
             }
-            Message::Register { endpoints } => self.on_register(now, ip, idx, src, endpoints),
-            Message::Relay { ip: dst, inner } => self.on_relay(now, ip, dst, inner),
+            Message::Register { endpoints } => {
+                self.on_register(now, ip, idx, src, endpoints, datagram_len);
+            }
+            Message::Relay {
+                ip: dst,
+                inner,
+                pad,
+            } => self.on_relay(now, ip, dst, inner, pad),
             // PONG just proves liveness; nodes may not send anything else.
             _ => {}
         }
@@ -916,6 +1053,7 @@ impl Core {
         idx: u32,
         src: SocketAddrV4,
         endpoints: Vec<SocketAddrV4>,
+        datagram_len: usize,
     ) {
         let limit = self.timing.register_per_session;
         let allowed = self
@@ -946,6 +1084,9 @@ impl Core {
             .is_some_and(|rec| Some(self.endpoints_of(rec)) != rec.advertised);
         if let Some(rec) = self.nodes.get_mut(&ip) {
             rec.push_pending = changed;
+            if changed {
+                rec.push_trigger = datagram_len;
+            }
         }
         // Reply: one PEER per other node seen recently, the CRL if there is
         // one, and a PONG so a node with no peers and no CRL still hears us.
@@ -958,6 +1099,7 @@ impl Core {
         if let Some(crl) = &self.crl_msg {
             replies.push(Message::Crl(crl.clone()));
         }
+        replies.push(Message::PadData(self.pad));
         replies.push(Message::Pong(0));
         for m in &replies {
             self.send_on(idx, src, m);
@@ -987,6 +1129,7 @@ impl Core {
             let eps = self.endpoints_of(rec);
             let unchanged = rec.advertised.as_ref() == Some(&eps);
             let msg = self.peer_message(rec);
+            let trigger = rec.push_trigger;
             if let Some(rec) = self.nodes.get_mut(&ip) {
                 rec.push_pending = false;
                 if unchanged {
@@ -1001,11 +1144,15 @@ impl Core {
                 .filter(|(o, rec)| **o != ip && self.is_fresh(rec, now))
                 .map(|(o, _)| *o)
                 .collect();
+            // A push is answered to nobody in particular: it is held to the
+            // size of the REGISTER that caused it.
+            let outer = std::mem::replace(&mut self.bound, Bound::Reply(trigger));
             for o in others {
                 if self.send_msg(o, &msg) {
                     bump(&self.ctr.peer_pushes);
                 }
             }
+            self.bound = outer;
         }
     }
 
@@ -1013,7 +1160,15 @@ impl Core {
 
     /// `from` is the authenticated session's mesh IP; it is the only source
     /// the destination ever sees.
-    fn on_relay(&mut self, now: Instant, from: Ipv4Addr, dst: Ipv4Addr, inner: Vec<u8>) {
+    ///
+    /// The lighthouse cannot look inside a DATA packet, so it cannot tell a
+    /// relayed keepalive from relayed traffic. The sender can, and has put
+    /// the padding for the packet's class in `pad` (authenticated by its
+    /// session with us); the leg to the destination carries the same
+    /// amount, and then this lighthouse's own `pad_data` applies on top.
+    /// A relayed handshake packet is told apart by its type and is padded
+    /// into the common handshake range instead.
+    fn on_relay(&mut self, now: Instant, from: Ipv4Addr, dst: Ipv4Addr, inner: Vec<u8>, pad: u16) {
         let online = self
             .nodes
             .get(&dst)
@@ -1038,7 +1193,24 @@ impl Core {
         } else {
             &self.ctr.relayed_handshake
         });
-        if !self.send_msg(dst, &Message::Relay { ip: from, inner }) {
+        let pad = if inner.first() == Some(&PKT_DATA) {
+            pad
+        } else {
+            0
+        };
+        // The sender's own padding is mirrored as it is; the lighthouse's
+        // `pad_data` on top of it is paid for from the sender's budget.
+        let outer = std::mem::replace(&mut self.bound, Bound::Budget(from));
+        let sent = self.send_msg(
+            dst,
+            &Message::Relay {
+                ip: from,
+                inner,
+                pad,
+            },
+        );
+        self.bound = outer;
+        if !sent {
             bump(&self.ctr.relay_dropped);
         }
     }
@@ -1098,7 +1270,10 @@ impl Core {
         self.update_online(now);
         self.ctr.half_open.store(self.half.len(), Ordering::Relaxed);
         self.ctr.limiter_entries.store(
-            self.hs_limiter.len() + self.relay_hs_limiter.len() + self.enroll_ip.len(),
+            self.hs_limiter.len()
+                + self.relay_hs_limiter.len()
+                + self.pad_budget.len()
+                + self.enroll_ip.len(),
             Ordering::Relaxed,
         );
     }
@@ -1137,7 +1312,7 @@ impl Core {
             }
             Ok(None) => self.crl_key = key,
             // keep the old list and try again at the next check
-            Err(e) => eprintln!("meshd: lighthouse: cannot load crl: {e}"),
+            Err(e) => crate::errln!("meshd: lighthouse: cannot load crl: {e}"),
         }
     }
 

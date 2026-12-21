@@ -40,6 +40,19 @@ jobs:
           bad=$(echo "$found" | grep -vE '^\./src/platform/(tun|ifaddrs|sys)\.rs$' || true)
           if [ -n "$bad" ]; then echo "unsafe outside the allowed modules:"; echo "$bad"; exit 1; fi
           [ -n "$found" ] || { echo "the check found nothing at all: the pattern is broken"; exit 1; }
+      # Daemon threads must never die on a closed stderr or stdout: every
+      # line goes through the helpers in src/out.rs (`errln!`, `outln!`,
+      # `out!`), which ignore write errors; the std macros panic on EPIPE.
+      - name: no bare println!/eprintln!/print!/eprint!/dbg! in src/ outside src/out.rs
+        run: |
+          pattern='(^|[^A-Za-z0-9_])(eprintln|println|eprint|print|dbg)!'
+          found=$(grep -rnE "$pattern" --include='*.rs' src | grep -v '^src/out\.rs:' || true)
+          if [ -n "$found" ]; then
+            echo "use errln!/outln!/out! from crate::out instead:"; echo "$found"; exit 1
+          fi
+          # the check must be able to find something
+          probe=$(printf 'fn f() { eprintln!("x"); }\n' | grep -cE "$pattern")
+          [ "$probe" = 1 ] || { echo "the check is broken: its pattern does not match"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

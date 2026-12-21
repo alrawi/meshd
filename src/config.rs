@@ -22,6 +22,7 @@ use crate::ca::{key_text, read_private_key32};
 use crate::cert::{validate_name, Cert};
 use crate::error::{Error, Result};
 use crate::fsutil::{atomic_write, MODE_PRIVATE, MODE_PUBLIC};
+use crate::pad::PadData;
 
 pub const DEFAULT_NODE_DIR: &str = "/etc/meshd";
 pub const DEFAULT_RUNTIME_DIR: &str = "/var/run/meshd";
@@ -161,11 +162,14 @@ pub struct Config {
     /// that would use it instead of letting it go out directly (Linux only).
     #[serde(default)]
     pub exit_strict: bool,
-    /// Round the size of every DATA datagram this node sends up to a multiple
-    /// of this many bytes (never beyond 1472), so packet sizes say less about
-    /// the traffic. 0 (the default) adds no padding.
-    #[serde(default)]
-    pub pad_data: u32,
+    /// Padding of the datagrams that carry DATA: a number `N` rounds each
+    /// up to a multiple of `N` bytes (2 to 1472, never beyond 1472), `"mtu"`
+    /// pads each to one constant size, `0` turns it off. Not set (the
+    /// default): the lighthouse's mesh-wide default applies, and with none,
+    /// no padding. Whatever is set here, `0` included, wins over the
+    /// lighthouse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_data: Option<PadData>,
 }
 
 impl Config {
@@ -186,7 +190,7 @@ impl Config {
             rule_priority: DEFAULT_RULE_PRIORITY,
             refresh_secs: DEFAULT_REFRESH_SECS,
             exit_strict: false,
-            pad_data: 0,
+            pad_data: None,
         }
     }
 
@@ -215,12 +219,6 @@ impl Config {
         }
         if !(1..=3600).contains(&self.refresh_secs) {
             return Err(Error::state("config: refresh_secs must be 1 to 3600"));
-        }
-        if self.pad_data > crate::obfs::MAX_PAD_DATA {
-            return Err(Error::state(format!(
-                "config: pad_data must be 0 (off) to {}",
-                crate::obfs::MAX_PAD_DATA
-            )));
         }
         if let Some(n) = &self.exit_node {
             validate_name(n).map_err(|e| Error::state(format!("config: exit_node: {e}")))?;
@@ -280,7 +278,7 @@ pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::Socket
     let path = last_lighthouse_path(dir);
     let text = format!("{lighthouse}\n{addr}\n");
     if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PUBLIC) {
-        eprintln!(
+        crate::errln!(
             "meshd: cannot save the lighthouse address in {}: {e}",
             path.display()
         );
@@ -416,6 +414,50 @@ mod tests {
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap(), c);
         assert_eq!(c.ca_pub().unwrap(), ca);
+    }
+
+    #[test]
+    fn pad_data_is_a_number_the_word_mtu_or_unset() {
+        let d = tmp();
+        let ca = [7u8; 32];
+        let p = config_path(&d);
+        let base = Config::new("vps.example.com:51820", &ca);
+        assert_eq!(base.pad_data, None);
+        // not set: not written either, so that the lighthouse's default
+        // keeps applying after a save
+        base.save(&p).unwrap();
+        assert!(!fs::read_to_string(&p).unwrap().contains("pad_data"));
+        for (text, want) in [
+            ("pad_data = 0", PadData::Off),
+            ("pad_data = 256", PadData::Bucket(256)),
+            ("pad_data = 1472", PadData::Bucket(1472)),
+            ("pad_data = \"mtu\"", PadData::Mtu),
+        ] {
+            let body = fs::read_to_string(&p)
+                .unwrap()
+                .replace("pad_data = 0\n", "");
+            fs::write(&p, format!("{body}{text}\n")).unwrap();
+            let c = Config::load(&p).unwrap();
+            assert_eq!(c.pad_data, Some(want), "{text}");
+            c.save(&p).unwrap();
+            assert_eq!(Config::load(&p).unwrap(), c);
+            base.save(&p).unwrap();
+        }
+        for bad in [
+            "pad_data = 1",
+            "pad_data = 1473",
+            "pad_data = -1",
+            "pad_data = \"auto\"",
+            "pad_data = \"\"",
+            "pad_data = 256.5",
+            "pad_data = true",
+        ] {
+            base.save(&p).unwrap();
+            let body = fs::read_to_string(&p).unwrap();
+            fs::write(&p, format!("{body}{bad}\n")).unwrap();
+            let e = Config::load(&p).unwrap_err().to_string();
+            assert!(e.contains("pad_data"), "{bad}: {e}");
+        }
     }
 
     #[test]

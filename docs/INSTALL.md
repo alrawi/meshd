@@ -9,6 +9,7 @@ in [DESIGN.md](DESIGN.md); this page is the practical part.
 The commands below that need root say `sudo`. Examples use the mesh network
 `10.77.0.0/24` and a lighthouse at `vps.example.com`; change them to yours.
 
+- [Install from a prebuilt binary](#install-from-a-prebuilt-binary)
 - [Build](#build)
 - [Set up the lighthouse (the VPS)](#set-up-the-lighthouse-the-vps)
 - [Enroll a machine on Ubuntu](#enroll-a-machine-on-ubuntu)
@@ -18,6 +19,7 @@ The commands below that need root say `sudo`. Examples use the mesh network
 - [An exit node](#an-exit-node)
 - [Revoking a machine](#revoking-a-machine)
 - [Renewing an expired certificate](#renewing-an-expired-certificate)
+- [Upgrading](#upgrading)
 - [Troubleshooting](#troubleshooting)
 
 ## Install from a prebuilt binary
@@ -132,6 +134,36 @@ Everything below runs as root on the VPS.
    A lighthouse directory created before the obfuscation layer has no
    `mesh.secret` and cannot be upgraded in place: make a new mesh with `init`
    and re-join every machine.
+
+   **Padding (optional).** By default the lengths of data packets are not
+   hidden. `--pad-data` on `init` (or `pad_data` in `/var/lib/meshd/mesh.toml`,
+   or the same flag on `lighthouse run`, which wins) makes the lighthouse pad
+   every datagram it sends, the ones it relays included, and tells every node
+   that has no `pad_data` of its own to do the same:
+
+   ```sh
+   sudo meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820 --pad-data 256
+   ```
+
+   `--pad-data N` (2 to 1472) rounds each datagram up to a multiple of `N`
+   bytes, about `N/2` bytes extra per datagram on average; `--pad-data mtu`
+   makes every datagram one constant size (1404 bytes on the link between a
+   node and the lighthouse, 1368 between nodes), which costs nothing for bulk
+   transfers but 8 to 15 times the traffic for small packets and about 47 MB a
+   day for every idle pair of peers; `0` is off. Use a bucket size of 128 to
+   512 to blur the sizes of ordinary traffic cheaply, and `mtu` when sizes
+   must tell nothing and the bandwidth is there. A node's own `pad_data` in
+   `config.toml` (even `0`) always wins over the mesh-wide default, and
+   `meshd status` shows which one is in effect. The lighthouse never pads a
+   reply past the request that caused it, and pads relayed packets of its own
+   accord (beyond what their sender asked) only up to 256 KiB at once and
+   64 KiB/s per node, so a node that pads nothing gets small replies, and
+   nobody can use a padding lighthouse to multiply traffic. See
+   [DESIGN.md](DESIGN.md), "Padding and overhead". A change in `mesh.toml` or
+   the flag takes effect when the lighthouse is restarted, and reaches nodes
+   after about 35 to 45 seconds: a node notices that the lighthouse restarted
+   only after 35 s of silence, reconnects, and learns the new default from
+   the first reply.
 
 2. Run the daemon as a service. The unit hides `ca.key` from the daemon (the
    key is only read by `meshd approve` and `meshd revoke`, which you run by
@@ -384,12 +416,21 @@ meshd's is left alone with a warning), recording each in its state file.
 The settings, all in `config.toml`: `route_table`, `fwmark` and `rule_priority`
 (defaults 51900, 51900 and 31900; change them if something else on the machine
 uses that table, mark or priority), `refresh_secs` (30), `exit_strict`
-(false, below) and `pad_data` (0). With `pad_data = 256` the node rounds every
-datagram that carries tunnel data up to a multiple of 256 bytes, which hides
-packet sizes better at the price of bandwidth (0 adds no padding; the
-largest value is 1472). Handshake and enrollment packets are always padded
-into one common length range, and keepalives and other control messages get
-0 to 63 random bytes. Two meshes on one host need distinct `runtime_dir`, `interface`,
+(false, below) and `pad_data` (not set). Padding of the lengths of
+datagrams that carry tunnel data: `pad_data = 256` rounds every datagram up to
+a multiple of 256 bytes (any value from 2 to 1472), `pad_data = "mtu"` pads
+every datagram to one constant size (1368 bytes to a peer, 1404 to the
+lighthouse), `pad_data = 0` turns it off. Not set, the node follows the
+lighthouse's mesh-wide default (`--pad-data` on the lighthouse), and with none
+there is no padding; whatever is set in `config.toml`, `0` included, wins.
+`meshd status` shows the value in use and where it comes from (`config`,
+`lighthouse` or `off`). The price is bandwidth: a bucket adds about half its
+size to each datagram, the constant size costs nothing for bulk transfers of
+full-size packets but 8 to 15 times the traffic for small ones and about 47 MB
+a day per idle peer in each direction. Handshake and enrollment packets are
+always padded into one common length range, and when `pad_data` is off
+keepalives and other control messages get 0 to 63 random bytes. Padding never
+takes a datagram past 1472 bytes. See DESIGN.md, "Padding and overhead". Two meshes on one host need distinct `runtime_dir`, `interface`,
 `route_table`, `fwmark` and `rule_priority`. A second mesh can have subnet
 routes or be a router, but not use an exit node as well: each one's table rule
 would catch the other's tunnel packets.
@@ -497,6 +538,41 @@ approve it on the VPS exactly as the first time (no `revoke` is needed, and
 the old address is free again). Then `sudo systemctl restart meshd` (or
 restart the launchd job). To renew early, `revoke` first, as an unexpired
 certificate is returned to the machine unchanged by `join`.
+
+## Upgrading
+
+**The lighthouse and every node must run the same release.** The wire format
+changes between releases (0.2.0 added a field to the relay message), and a
+release that changes it also changes the names the packets are keyed with, so
+machines on different releases do not talk to each other at all, not even
+directly. They are refused, not misread: nothing half-works.
+
+To upgrade, replace the binary on every machine and restart the service,
+**the lighthouse first**, then each node:
+
+```sh
+# on each machine, with the new archive unpacked (see "Install from a prebuilt
+# binary", or `cargo build --release`)
+sudo install -m 0755 meshd /usr/local/bin/meshd
+sudo systemctl restart meshd-lighthouse    # on the lighthouse
+sudo systemctl restart meshd               # on each Ubuntu node (macOS: launchctl kickstart -k system/com.meshd)
+```
+
+Nothing else changes: keys, certificates, the mesh secret, the join string and
+`config.toml` are the same, so **nobody re-enrolls**. Nodes reconnect on their
+own once both ends run the new release. Until then, a machine that is behind
+cannot reach the lighthouse (so it finds no new peers and has no relay) and
+cannot talk to the upgraded nodes; machines still on the old release keep
+working with each other. Upgrade them all in one sitting.
+
+A mixed pair shows itself. An upgraded (0.2) lighthouse or node logs, at most
+once a minute per machine, `<ip> speaks a different meshd wire version (an
+older release) ...`, and its counters (`SIGUSR1` on the lighthouse) count
+"from another meshd wire version"; it never answers such a machine. An old
+(0.1) lighthouse or node knows nothing of the new version: it drops the new
+machine's datagrams like any it cannot verify, so the new side hears nothing
+and, after 15 s, prints "no reply from the lighthouse: ... and that the
+lighthouse runs the same meshd release as this machine".
 
 ## Troubleshooting
 
@@ -685,7 +761,10 @@ restart meshd): that is the point of the option.
 - `config: ... unknown field`: `config.toml` rejects keys it does not know, so a
   typo cannot silently leave a setting at its default.
 - `join` or `up` never connects, though the lighthouse is up: the mesh secret
-  or a clock is wrong, a firewall is in the way, or the join string is old.
+  or a clock is wrong, a firewall is in the way, the join string is old, or the
+  machine runs another meshd release than the lighthouse (see
+  [Upgrading](#upgrading); the lighthouse logs `speaks a different meshd wire
+  version` for a machine of the previous release).
   meshd never answers a datagram it cannot verify, so the machine itself gets
   no error; after 15 s `join` and `up` print "no reply from the lighthouse:
   check ...". Look at the *lighthouse*: its log (`journalctl -u

@@ -444,7 +444,7 @@ fn pad_data_rounds_what_a_node_sends_up_to_a_multiple() {
     let a = mesh.node(
         "a",
         NodeCfg {
-            pad_data: 256,
+            pad_data: Some(meshd::pad::PadData::Bucket(256)),
             ..NodeCfg::default()
         },
     );
@@ -513,4 +513,52 @@ fn sockets_without_the_secret_cannot_even_probe_the_port() {
         s.send_to(payload, addr).unwrap();
     }
     assert!(!hears_anything(&s));
+}
+
+/// A peer of the previous release (wire version 2: RELAY without `pad`) is
+/// not misread, it is refused at the first datagram: no handshake, no
+/// answer, nothing half-working. The lighthouse counts it apart from noise
+/// and says so in its log (`speaks a different meshd wire version`), and a
+/// current node handshakes with it as before.
+#[test]
+fn a_peer_of_the_previous_wire_version_is_refused_and_counted_apart() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    let addr = lh.local_addr();
+    let s = client_socket();
+    let kp = generate_static_keypair().unwrap();
+    let mut i = Initiator::new(&kp.private, vec![1]).unwrap();
+    let hs1 = Packet::Hs1 {
+        init_idx: 9,
+        msg: i.write_msg1().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    // junk is "invalid"; an old release's HS1 is "another version"
+    for _ in 0..5 {
+        s.send_to(&[7u8; 200], addr).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    for _ in 0..5 {
+        let old = seal_as_previous_version(&secret, &hs1, meshd::cert::now_unix() as u32);
+        s.send_to(&old, addr).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        !hears_anything(&s),
+        "a peer of another version is not answered"
+    );
+    let st = lh.stats();
+    assert!(st.obfs_other_version >= 1, "{st:?}");
+    assert!(st.obfs_invalid >= 5, "junk is counted as junk: {st:?}");
+    assert_eq!(st.handshakes_ok + st.handshakes_rejected, 0);
+    // a current client is served as ever
+    let (cert, key) = issue(&ca_dir, "x", &[], false);
+    assert!(
+        Raw::connect(addr, &secret, &cert, &key, &ca_pub, Kind::Lighthouse).is_some(),
+        "a peer of this version still handshakes"
+    );
 }
