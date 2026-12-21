@@ -831,6 +831,14 @@ fn rotate_secret_and_rekey_commands() {
         "{}",
         text(&out)
     );
+    // nothing ever ran on this directory: the command cannot tell whether a
+    // daemon does, and says what that means in both cases
+    assert!(text(&out).contains("WARNING: --grace 0"), "{}", text(&out));
+    assert!(
+        text(&out).contains("could not tell") && text(&out).contains("meshd rekey"),
+        "{}",
+        text(&out)
+    );
 
     // a machine that is enrolled at epoch 1
     let n = t.join("node");
@@ -929,4 +937,99 @@ fn rotate_secret_and_rekey_commands() {
     assert_eq!(secrets::load(&d).unwrap().epoch(), 4);
     assert!(ca::load_crl(&d).unwrap().is_some());
     assert!(text(&out).contains("Revoked lost"), "{}", text(&out));
+}
+
+/// `--grace 0` cuts every node that is not online right now off; what the
+/// operator is told depends on whether a lighthouse daemon holds the
+/// directory (review S5).
+#[test]
+fn grace_zero_says_what_it_costs_with_and_without_a_daemon() {
+    let t = common::TempDir::new();
+    let d = t.join("lh");
+    init_lighthouse(&d);
+    std::fs::create_dir_all(d.join("pending")).unwrap();
+    let lock = ca::daemon_lock_path(&d);
+
+    // a lock file nobody holds: no daemon
+    std::fs::write(&lock, b"").unwrap();
+    let out = meshd(&["lighthouse", "rotate-secret", "--grace", "0"], &d);
+    assert!(out.status.success(), "no --yes needed: {}", text(&out));
+    let shown = text(&out);
+    assert!(shown.contains("WARNING: --grace 0"), "{shown}");
+    assert!(
+        shown.contains("NO lighthouse daemon") && shown.contains("EVERY node is cut off"),
+        "{shown}"
+    );
+
+    // a daemon holding it
+    let held = std::fs::File::open(&lock).unwrap();
+    held.lock().unwrap();
+    let out = meshd(&["lighthouse", "rotate-secret", "--grace", "0"], &d);
+    assert!(out.status.success(), "{}", text(&out));
+    let shown = text(&out);
+    assert!(shown.contains("WARNING: --grace 0"), "{shown}");
+    assert!(shown.contains("daemon is running"), "{shown}");
+    assert!(shown.contains("offline"), "{shown}");
+    assert!(!shown.contains("NO lighthouse daemon"), "{shown}");
+    drop(held);
+
+    // a grace period is not a warning
+    let out = meshd(&["lighthouse", "rotate-secret", "--grace", "1h"], &d);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains("WARNING"), "{}", text(&out));
+}
+
+/// The join string on a command line is visible to every user of the machine
+/// (`ps`): the help of `rekey` says so and names the safe ways (review N3).
+#[test]
+fn rekey_help_warns_about_the_join_string_on_the_command_line() {
+    let out = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(["rekey", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let h = text(&out);
+    assert!(h.contains("ps"), "{h}");
+    assert!(
+        h.contains("--join-string-file") && h.contains("standard input"),
+        "{h}"
+    );
+    assert!(h.contains("--offline") && h.contains("--timeout"), "{h}");
+}
+
+/// `revoke` does not sign over a revocation list that has gone missing
+/// (review B1): the admin restores it, or says so with a flag.
+#[test]
+fn revoke_refuses_a_missing_revocation_list_unless_told() {
+    let t = common::TempDir::new();
+    let d = t.join("lh");
+    init_lighthouse(&d);
+    let src: SocketAddr = "203.0.113.5:1000".parse().unwrap();
+    for (name, k) in [("a", 1u8), ("b", 2), ("c", 3)] {
+        ca::write_pending(&d, name, &[k; 32], src).unwrap();
+        assert!(meshd(&["approve", name], &d).status.success());
+    }
+    assert!(meshd(&["revoke", "a"], &d).status.success());
+    let crl = std::fs::read(d.join("crl")).unwrap();
+    std::fs::remove_file(d.join("crl")).unwrap();
+
+    let out = meshd(&["revoke", "b"], &d);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("missing") && text(&out).contains("--accept-missing-crl"),
+        "{}",
+        text(&out)
+    );
+    assert!(!d.join("crl").exists(), "a refused revoke wrote a list");
+
+    // the restored list is accepted and keeps `a`
+    std::fs::write(d.join("crl"), &crl).unwrap();
+    assert!(meshd(&["revoke", "b"], &d).status.success());
+    let l = ca::load_crl(&d).unwrap().unwrap();
+    assert!(l.serials.len() >= 2, "{:?}", l.serials);
+
+    // and the flag is the way to go on without it
+    std::fs::remove_file(d.join("crl")).unwrap();
+    let out = meshd(&["revoke", "c", "--accept-missing-crl"], &d);
+    assert!(out.status.success(), "{}", text(&out));
 }
