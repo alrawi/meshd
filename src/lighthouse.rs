@@ -195,7 +195,7 @@ impl Stats {
              \x20 handshakes ok {} rejected {} limited {}\n\
              \x20 enrollment accepted {} limited {} queue full {} errors {}\n\
              \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}, relayed without the lighthouse's own padding (budget used up) {}\n\
-             \x20 obfuscation drops: {} without a valid tag, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
+             \x20 obfuscation drops: {} without a valid tag, {} from another meshd wire version, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
              \x20 packets too large for one datagram, not sent: {}",
             self.nodes_online,
             self.half_open,
@@ -214,6 +214,7 @@ impl Stats {
             self.relay_limited,
             self.pad_budget_exhausted,
             self.obfs_invalid,
+            self.obfs_other_version,
             self.obfs_stale,
             self.obfs_replayed,
             self.obfs_replay_full,
@@ -262,6 +263,10 @@ pub struct Stats {
     /// Authentic HS1 / enrollment requests dropped for a `ts` outside the
     /// window (old recordings, or a clock that is off).
     pub obfs_stale: u64,
+    /// Datagrams from a peer that holds the secret but speaks another wire
+    /// version (an older release): refused, counted, and logged (rate-
+    /// limited) with the sender's address.
+    pub obfs_other_version: u64,
     /// Authentic HS1 / enrollment requests inside the window whose nonce was
     /// accepted before: replays, dropped without a reply.
     pub obfs_replayed: u64,
@@ -319,6 +324,7 @@ impl LighthouseHandle {
             nodes_online: c.nodes_online.load(Ordering::Relaxed),
             obfs_invalid: self.drops.invalid(),
             obfs_stale: self.drops.stale(),
+            obfs_other_version: self.drops.other_version(),
             obfs_replayed: self.drops.replayed(),
             obfs_replay_full: self.drops.replay_full(),
             oversize: self.drops.oversize_count(),

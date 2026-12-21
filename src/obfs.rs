@@ -11,8 +11,8 @@
 //! datagram = nonce [24, random] | masked | tag [8]
 //! masked   = XChaCha20(k_mask, nonce) XOR ( ts u32 BE | len u16 BE | packet | padding )
 //! tag      = BLAKE2s-MAC(k_tag, nonce | masked)[..8]
-//! k_mask   = BLAKE2s-MAC(secret, "meshd-obfs-v2 k_mask")
-//! k_tag    = BLAKE2s-MAC(secret, "meshd-obfs-v2 k_tag")
+//! k_mask   = BLAKE2s-MAC(secret, "meshd-obfs-v3 k_mask")
+//! k_tag    = BLAKE2s-MAC(secret, "meshd-obfs-v3 k_tag")
 //! ```
 //!
 //! [`Obfs::open`] verifies the tag, in constant time, before it looks at
@@ -78,8 +78,20 @@ pub const REPLAY_CAPACITY: usize = 65_536;
 /// this from the receiver's clock.
 pub const TS_WINDOW_SECS: u32 = 120;
 
-const DOMAIN_MASK: &[u8] = b"meshd-obfs-v2 k_mask";
-const DOMAIN_TAG: &[u8] = b"meshd-obfs-v2 k_tag";
+/// The wire format version is in these labels (and in the Noise prologue):
+/// a release that changes the wire format bumps it, so that a peer of
+/// another release is not misread but refused at the first datagram (and
+/// recognised, see [`Reject::OtherVersion`]). v3: the RELAY message carries
+/// a `pad` field.
+const DOMAIN_MASK: &[u8] = b"meshd-obfs-v3 k_mask";
+const DOMAIN_TAG: &[u8] = b"meshd-obfs-v3 k_tag";
+/// The tag label of the previous wire version, used only to recognise a
+/// peer that speaks it (never to accept its datagrams).
+const DOMAIN_TAG_PREVIOUS: &[u8] = b"meshd-obfs-v2 k_tag";
+/// Datagrams without a valid tag are checked against the previous version
+/// at most this often (a second MAC per junk datagram would be a cost to
+/// the junk's sender no more).
+const PREVIOUS_CHECK_GAP: Duration = Duration::from_millis(20);
 
 /// What kind of datagram is being sent. The caller says (the layer cannot
 /// tell from what it is given: the contents of DATA are encrypted), and it
@@ -211,6 +223,9 @@ pub enum Reject {
     /// Too short or long, a failed tag, or an inconsistent length field: not
     /// made by a holder of the secret (or damaged on the way).
     Invalid,
+    /// Not valid, but its tag is valid under the previous wire version:
+    /// sent by a holder of the secret that runs another meshd release.
+    OtherVersion,
     /// Authentic, but an HS1 or enrollment request whose `ts` is outside the
     /// window: an old recording, or a clock that is off. `skew_secs` is the
     /// sender's clock minus ours (positive: the sender is ahead).
@@ -250,6 +265,9 @@ pub struct Drops {
     stale: AtomicU64,
     replayed: AtomicU64,
     replay_full: AtomicU64,
+    /// Datagrams from a peer that speaks the previous wire version.
+    other_version: AtomicU64,
+    version_log: Mutex<std::collections::HashMap<std::net::Ipv4Addr, Instant>>,
     /// Packets this side could not send because they do not fit a datagram.
     oversize: AtomicU64,
     oversize_logged: Mutex<Option<Instant>>,
@@ -269,6 +287,7 @@ impl Drops {
             Reject::Stale { .. } => &self.stale,
             Reject::Replayed => &self.replayed,
             Reject::ReplayFull => &self.replay_full,
+            Reject::OtherVersion => &self.other_version,
         };
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -279,10 +298,35 @@ impl Drops {
     /// [`SKEW_LOG_EVERY`]; nothing is ever logged for an invalid tag.
     pub fn reject(&self, r: Reject, src: std::net::Ipv4Addr, who: &str) -> Option<String> {
         self.count(r);
-        let Reject::Stale { skew_secs } = r else {
-            return None;
-        };
-        self.skew_line(src, skew_secs, who, Instant::now())
+        match r {
+            Reject::Stale { skew_secs } => self.skew_line(src, skew_secs, who, Instant::now()),
+            Reject::OtherVersion => self.version_line(src, who, Instant::now()),
+            _ => None,
+        }
+    }
+
+    /// The rate-limited line about a peer of another release (the clock is
+    /// a parameter for tests): at most one per source per
+    /// [`SKEW_LOG_EVERY`].
+    pub fn version_line(&self, src: std::net::Ipv4Addr, who: &str, now: Instant) -> Option<String> {
+        let mut log = self
+            .version_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if log.len() >= SKEW_LOG_MAX {
+            log.retain(|_, t| now.saturating_duration_since(*t) < SKEW_LOG_EVERY);
+        }
+        match log.get(&src) {
+            Some(t) if now.saturating_duration_since(*t) < SKEW_LOG_EVERY => return None,
+            None if log.len() >= SKEW_LOG_MAX => return None,
+            _ => {}
+        }
+        log.insert(src, now);
+        Some(format!(
+            "meshd: {who}: {src} speaks a different meshd wire version (an older release); \
+             the lighthouse and every node must run the same release, so upgrade {src} (or \
+             this machine) to match, lighthouse first. Its datagrams are not understood."
+        ))
     }
 
     /// Count a packet that could not be sent for its size (`seal` returned
@@ -357,6 +401,12 @@ impl Drops {
     /// cache was full.
     pub fn replay_full(&self) -> u64 {
         self.replay_full.load(Ordering::Relaxed)
+    }
+
+    /// Datagrams (counted among no others) from a peer that holds the secret
+    /// but speaks the previous wire version.
+    pub fn other_version(&self) -> u64 {
+        self.other_version.load(Ordering::Relaxed)
     }
 }
 
@@ -433,6 +483,11 @@ pub struct Obfs {
     k_mask: [u8; 32],
     /// The tag MAC keyed with `k_tag`, cloned for every datagram.
     tag_mac: Blake2sMac256,
+    /// The same for the previous wire version: only to recognise its peers.
+    previous_tag_mac: Blake2sMac256,
+    /// When the previous version was last checked (milliseconds since
+    /// [`epoch`]); shared by clones.
+    previous_checked: Arc<AtomicU64>,
     /// Nonces of accepted HS1s and enrollment requests. Shared by every
     /// clone, so one cache serves one socket however many threads read it.
     replay: Arc<Mutex<ReplayCache>>,
@@ -458,11 +513,16 @@ impl Obfs {
     /// [`Obfs::new`] with another replay cache size and lifetime (tests).
     pub fn with_replay_cache(secret: &[u8; 32], capacity: usize, ttl: Duration) -> Obfs {
         let k_tag = derive(secret, DOMAIN_TAG);
+        let k_previous = derive(secret, DOMAIN_TAG_PREVIOUS);
         Obfs {
             k_mask: derive(secret, DOMAIN_MASK),
             tag_mac: <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(
                 k_tag,
             )),
+            previous_tag_mac: <Blake2sMac256 as Mac>::new(
+                &blake2::digest::Key::<Blake2sMac256>::from(k_previous),
+            ),
+            previous_checked: Arc::new(AtomicU64::new(u64::MAX)),
             replay: Arc::new(Mutex::new(ReplayCache::new(capacity, ttl))),
         }
     }
@@ -474,6 +534,27 @@ impl Obfs {
         let mut t = [0u8; TAG_LEN];
         t.copy_from_slice(&full[..TAG_LEN]);
         t
+    }
+
+    /// Is this datagram's tag valid under the previous wire version? Asked
+    /// only about datagrams that failed the current one, and at most once
+    /// per [`PREVIOUS_CHECK_GAP`] (shared by clones).
+    fn is_previous_version(&self, datagram: &[u8]) -> bool {
+        if !(OVERHEAD..=MAX_DATAGRAM).contains(&datagram.len()) {
+            return false;
+        }
+        let now = u64::try_from(epoch().elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        let last = self.previous_checked.load(Ordering::Relaxed);
+        let gap = PREVIOUS_CHECK_GAP.as_millis() as u64;
+        if last != u64::MAX && now.saturating_sub(last) < gap {
+            return false;
+        }
+        self.previous_checked.store(now, Ordering::Relaxed);
+        let (body, tag) = datagram.split_at(datagram.len() - TAG_LEN);
+        let mut mac = self.previous_tag_mac.clone();
+        mac.update(body);
+        let full = mac.finalize().into_bytes();
+        bool::from(full[..TAG_LEN].ct_eq(tag))
     }
 
     fn mask(&self, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
@@ -558,7 +639,13 @@ impl Obfs {
     /// [`Obfs::open_at`] with the monotonic clock of the replay cache given
     /// (tests).
     pub fn open_at_mono(&self, datagram: &[u8], now: u64, mono: Instant) -> Result<Opened, Reject> {
-        let o = self.open(datagram).ok_or(Reject::Invalid)?;
+        let Some(o) = self.open(datagram) else {
+            return Err(if self.is_previous_version(datagram) {
+                Reject::OtherVersion
+            } else {
+                Reject::Invalid
+            });
+        };
         if !is_ts_checked(&o.packet) {
             return Ok(o);
         }
@@ -582,6 +669,12 @@ impl Obfs {
             Replay::Full => Err(Reject::ReplayFull),
         }
     }
+}
+
+/// The instant the layer's own millisecond clock counts from.
+fn epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
 }
 
 /// This machine's clock as the 32-bit `ts` field.
@@ -675,7 +768,7 @@ mod tests {
         assert_eq!(OVERHEAD, 38);
         // undo the mask by hand, from the keys as documented
         let secret = [7u8; 32];
-        let k_mask = derive(&secret, b"meshd-obfs-v2 k_mask");
+        let k_mask = derive(&secret, b"meshd-obfs-v3 k_mask");
         let mut inner = d[NONCE_LEN..d.len() - TAG_LEN].to_vec();
         let nonce: [u8; NONCE_LEN] = d[..NONCE_LEN].try_into().unwrap();
         XChaCha20::new(&Key::from(k_mask), &XNonce::from(nonce)).apply_keystream(&mut inner);
@@ -683,7 +776,7 @@ mod tests {
         assert_eq!(&inner[4..6], &[0, 50]);
         assert_eq!(&inner[6..], &pkt[..]);
         // and the tag, with the documented key
-        let k_tag = derive(&secret, b"meshd-obfs-v2 k_tag");
+        let k_tag = derive(&secret, b"meshd-obfs-v3 k_tag");
         let mut mac =
             <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(k_tag));
         mac.update(&d[..d.len() - TAG_LEN]);
@@ -691,6 +784,58 @@ mod tests {
             &mac.finalize().into_bytes()[..TAG_LEN],
             &d[d.len() - TAG_LEN..]
         );
+    }
+
+    /// A datagram of the previous wire version (`meshd-obfs-v2` labels).
+    fn previous_version_datagram(secret: &[u8; 32], packet: &[u8]) -> Vec<u8> {
+        let nonce = [9u8; NONCE_LEN];
+        let mut inner = 5u32.to_be_bytes().to_vec();
+        inner.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+        inner.extend_from_slice(packet);
+        let k_mask = derive(secret, b"meshd-obfs-v2 k_mask");
+        XChaCha20::new(&Key::from(k_mask), &XNonce::from(nonce)).apply_keystream(&mut inner);
+        let mut d = nonce.to_vec();
+        d.extend_from_slice(&inner);
+        let k_tag = derive(secret, DOMAIN_TAG_PREVIOUS);
+        let mut mac =
+            <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(k_tag));
+        mac.update(&d);
+        d.extend_from_slice(&mac.finalize().into_bytes()[..TAG_LEN]);
+        d
+    }
+
+    /// A peer of the previous wire version is recognised (by its tag, which
+    /// only a holder of the secret can make) and refused, never accepted;
+    /// junk stays junk; and the check is rate-limited.
+    #[test]
+    fn the_previous_wire_version_is_recognised_and_refused() {
+        let o = obfs();
+        let old = previous_version_datagram(&[7u8; 32], &[0x04; 40]);
+        assert!(o.open(&old).is_none(), "never accepted");
+        assert_eq!(o.open_at(&old, 5), Err(Reject::OtherVersion));
+        // right after, a second one is not looked at (rate limit)
+        assert_eq!(o.open_at(&old, 5), Err(Reject::Invalid));
+        std::thread::sleep(PREVIOUS_CHECK_GAP * 2);
+        assert_eq!(o.open_at(&old, 5), Err(Reject::OtherVersion));
+        // another mesh's previous-version datagram, and plain junk
+        std::thread::sleep(PREVIOUS_CHECK_GAP * 2);
+        let other = previous_version_datagram(&[8u8; 32], &[0x04; 40]);
+        assert_eq!(o.open_at(&other, 5), Err(Reject::Invalid));
+        std::thread::sleep(PREVIOUS_CHECK_GAP * 2);
+        assert_eq!(o.open_at(&[3u8; 100], 5), Err(Reject::Invalid));
+        // the log line names the source once per minute
+        let d = Drops::default();
+        let src = std::net::Ipv4Addr::new(192, 0, 2, 9);
+        let t0 = Instant::now();
+        let line = d.version_line(src, "lighthouse", t0).unwrap();
+        assert!(
+            line.contains("192.0.2.9 speaks a different meshd wire version"),
+            "{line}"
+        );
+        assert!(d.version_line(src, "lighthouse", t0).is_none());
+        assert!(d
+            .version_line(src, "lighthouse", t0 + SKEW_LOG_EVERY)
+            .is_some());
     }
 
     #[test]
@@ -764,7 +909,7 @@ mod tests {
         // holder of the secret can make one, and it must still not panic.
         let o = obfs();
         let secret = [7u8; 32];
-        let k_mask = derive(&secret, b"meshd-obfs-v2 k_mask");
+        let k_mask = derive(&secret, b"meshd-obfs-v3 k_mask");
         for (len, body) in [(100u16, 10usize), (0, 10), (u16::MAX, 40)] {
             let mut d = vec![9u8; NONCE_LEN];
             let mut inner = vec![0u8; INNER_HEADER_LEN + body];

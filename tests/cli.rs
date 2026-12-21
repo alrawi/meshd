@@ -13,6 +13,7 @@ use meshd::session::{generate_static_keypair, Initiator};
 use meshd::wire::Packet;
 
 mod common;
+use common::seal_as_previous_version;
 
 fn tmp() -> PathBuf {
     std::env::temp_dir().join(format!("meshd-cli-{:016x}", rand::random::<u64>()))
@@ -709,5 +710,68 @@ fn lighthouse_run_survives_a_closed_stderr_and_keeps_answering() {
         "an HS2"
     );
     assert!(status.success(), "{status:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A machine still running the previous release reaches an upgraded
+/// lighthouse: the lighthouse says so in its log, and in its counters, rather
+/// than staying silent about it.
+#[test]
+fn lighthouse_run_names_a_peer_of_another_wire_version() {
+    let d = tmp();
+    let (_, secret) = init_lighthouse(&d);
+    let port = {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args([
+            "lighthouse",
+            "run",
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--dir",
+        ])
+        .arg(&d)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let kp = generate_static_keypair().unwrap();
+    let mut i = Initiator::new(&kp.private, vec![1]).unwrap();
+    let hs1 = Packet::Hs1 {
+        init_idx: 1,
+        msg: i.write_msg1().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    let old = seal_as_previous_version(&secret, &hs1, meshd::cert::now_unix() as u32);
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..3 {
+        s.send_to(&old, ("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    kill("USR1", child.id());
+    std::thread::sleep(Duration::from_millis(1500));
+    kill("TERM", child.id());
+    let out = child.wait_with_output().unwrap();
+    let (so, se) = (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    );
+    assert!(
+        se.contains("127.0.0.1 speaks a different meshd wire version"),
+        "stderr: {se}"
+    );
+    assert_eq!(
+        se.matches("speaks a different meshd wire version").count(),
+        1,
+        "rate-limited: {se}"
+    );
+    assert!(
+        so.contains("from another meshd wire version"),
+        "stdout: {so}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

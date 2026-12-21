@@ -838,3 +838,35 @@ impl Drop for Tap {
         }
     }
 }
+
+/// A datagram as the previous wire version (meshd 0.1) built it: the same
+/// layout and the same keys derived from the secret, with the labels
+/// `meshd-obfs-v2`. What a node or lighthouse of the old release sends.
+pub fn seal_as_previous_version(secret: &[u8; 32], packet: &[u8], ts: u32) -> Vec<u8> {
+    use blake2::digest::Mac;
+    use blake2::Blake2sMac256;
+    use chacha20::cipher::{KeyIvInit, StreamCipher};
+    let derive = |domain: &[u8]| -> [u8; 32] {
+        let mut m =
+            <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(*secret));
+        m.update(domain);
+        m.finalize().into_bytes().into()
+    };
+    let nonce: [u8; 24] = rand::random();
+    let mut inner = ts.to_be_bytes().to_vec();
+    inner.extend_from_slice(&u16::try_from(packet.len()).unwrap().to_be_bytes());
+    inner.extend_from_slice(packet);
+    chacha20::XChaCha20::new(
+        &chacha20::Key::from(derive(b"meshd-obfs-v2 k_mask")),
+        &chacha20::XNonce::from(nonce),
+    )
+    .apply_keystream(&mut inner);
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&inner);
+    let mut m = <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(derive(
+        b"meshd-obfs-v2 k_tag",
+    )));
+    m.update(&out);
+    out.extend_from_slice(&m.finalize().into_bytes()[..8]);
+    out
+}
