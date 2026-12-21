@@ -1389,12 +1389,15 @@ ok "A still reaches the LAN through C" has_ping a "$LAN_HOST"
 for n in a c; do
   ok "$n is still on epoch 2 (nothing rotated)" status_has "$n" '^mesh secret: epoch 2$'
 done
+# B is stopped here: D, below, runs in its namespace and the two would share the
+# mesh network's connected route (B's mesh0 and D's mesh1 both own 10.77.0.0/24)
+stop_node b
 
 # ---------------------------------------------------------------------------
 # phase 7b: revoke and rotate together, with a grace period: the revoked node
 # is cut off by the revocation DURING the grace and gets nothing after it
 # ---------------------------------------------------------------------------
-info "phase 7b: D, a second machine behind NAT2 (in B's namespace), enrolled to be revoked with --rotate-secret"
+info "phase 7b: D, a machine behind NAT2 (it takes B's place in B's namespace), enrolled to be revoked with --rotate-secret"
 JOIN_NOW=$("$MESHD" lighthouse join-string --dir "$WORK/lh")
 ip netns exec "$P-b" "$MESHD" join "$JOIN_NOW" --name d --dir "$WORK/nodes/d" --poll-ms 500 >"$LOG/join-d.log" 2>&1 &
 JOIN_D=$!
@@ -1422,11 +1425,10 @@ for n in a c; do
 done
 ok "A and C still talk" has_ping a "$C_IP"
 ok "D, revoked, was not given the new secret: still epoch 2" status_has d '^mesh secret: epoch 2$'
-ok "... and neither was B" status_has b '^mesh secret: epoch 2$'
 ok "D's secrets file still holds epoch 2" bash -c "grep -q '^epoch = 2' '$WORK/nodes/d/secrets/mesh.secrets'"
 eventually "the grace ends (A drops its previous secret)" 60 no_previous a
 
-info "phase 7b: after the grace the lighthouse sends nothing back to the revoked B and D"
+info "phase 7b: after the grace the lighthouse sends nothing back to the revoked D"
 ROT_PCAP=$WORK/rotation.pcap
 ip netns exec "$P-inet" tcpdump -i any -nn -U -s 0 -w "$ROT_PCAP" udp port 51820 >"$LOG/tcpdump-rotation.log" 2>&1 &
 ROT_TCPDUMP=$!
@@ -1436,14 +1438,14 @@ sleep 20
 kill -TERM "$ROT_TCPDUMP" 2>/dev/null; wait "$ROT_TCPDUMP" 2>/dev/null
 FROM_B=$(tcpdump -nn -r "$ROT_PCAP" 'udp and src host 198.51.100.6 and dst host 203.0.113.1' 2>/dev/null | wc -l)
 TO_B=$(tcpdump -nn -r "$ROT_PCAP" 'udp and src host 203.0.113.1 and dst host 198.51.100.6' 2>/dev/null | wc -l)
-echo "capture after the grace: $FROM_B datagrams from B and D (behind NAT2) to the lighthouse, $TO_B back"
-ok "B and D kept sending to the lighthouse during the capture ($FROM_B datagrams; the check is not vacuous)" test "$FROM_B" -gt 0
-ok "the lighthouse sent nothing at all back to them ($TO_B datagrams)" test "$TO_B" -eq 0
+echo "capture after the grace: $FROM_B datagrams from D (behind NAT2) to the lighthouse, $TO_B back"
+ok "D kept sending to the lighthouse during the capture ($FROM_B datagrams; the check is not vacuous)" test "$FROM_B" -gt 0
+ok "the lighthouse sent nothing at all back to it ($TO_B datagrams)" test "$TO_B" -eq 0
 ok "D is still on epoch 2 (it was never given the new secret)" status_has d '^mesh secret: epoch 2$'
-ok "B is still on epoch 2" status_has b '^mesh secret: epoch 2$'
 kill -TERM "${PID[d]}"
 exits_with d 0 30; ok "d exits cleanly on SIGTERM" test "${EXIT_RC:-1}" -eq 0
-ok "stopping d removed its interface and rule, and left B's alone" bash -c "! ip -n $P-b link show mesh1 >/dev/null 2>&1 && ! ip netns exec $P-b ip -4 rule show | grep -q '^201:' && ip -n $P-b link show mesh0 >/dev/null 2>&1"
+ok "stopping d removed its interface and rule: B's namespace is as before" bash -c "! ip -n $P-b link show mesh1 >/dev/null 2>&1 && ! ip netns exec $P-b ip -4 rule show | grep -q '^201:'"
+ok "... routes and rules of B's namespace are as before the test" bash -c "[ \"\$(ip -n $P-b route show)\" = \"\$(cat '$WORK/routes.b.before')\" ]"
 ok "A and C still talk" has_ping a "$C_IP"
 ok "A still reaches the LAN through C" has_ping a "$LAN_HOST"
 
@@ -1456,7 +1458,11 @@ ok "rotate-secret --grace 1h (epoch 4)" grep -Eq 'meshd://[^ ]*/4$' "$LOG/rotate
 ok "rotating again inside the 1 h grace is refused" test $? -ne 0
 "$MESHD" lighthouse rotate-secret --grace 0 --force --dir "$WORK/lh" >"$LOG/rotate3.log" 2>&1
 ok "... and goes through with --force (epoch 5, no grace)" grep -Eq 'meshd://[^ ]*/5$' "$LOG/rotate3.log"
-sleep 2
+# the lighthouse keeps answering the previous key for a few seconds after a
+# --grace 0 rotation (the bridge that lets the copies of the new secret reach
+# nodes that have not switched): a node that came back inside it would be
+# heard, and told. Wait for it to end.
+sleep 10
 start_node a
 sleep 12
 ok "A (epoch 3 only) gets no answer: it is not connected to the lighthouse" bash -c "! grep -q '^lighthouse: .* up' '$WORK/run/a/status'"
@@ -1497,8 +1503,7 @@ ok "the lighthouse directory keeps them there too" bash -c "[ ! -e '$WORK/lh/mes
 # ---------------------------------------------------------------------------
 info "phase 8: shutdown"
 stop_node a
-stop_node b
-stop_node c
+stop_node c    # (B was stopped in phase 7)
 ok "no nft table 'ip meshd-mesh0' on C" bash -c "! ip netns exec $P-c nft list table ip meshd-mesh0"
 # (not "as before": listing iptables rules with iptables-nft creates its empty
 # base tables, which is not ours to undo)
