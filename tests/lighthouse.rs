@@ -91,8 +91,9 @@ fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
         ]),
     });
     let replies = x.recv_all(SHORT);
-    // one PEER per other node, then the PONG; no CRL yet
-    assert_eq!(replies.len(), 2, "{replies:?}");
+    // one PEER per other node, the mesh-wide pad_data (off here), then the
+    // PONG; no CRL yet
+    assert_eq!(replies.len(), 3, "{replies:?}");
     match &replies[0] {
         Message::Peer { cert, endpoints } => {
             assert_eq!(Cert::decode(cert).unwrap(), cy);
@@ -101,8 +102,9 @@ fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
         }
         m => panic!("expected PEER, got {m:?}"),
     }
+    assert_eq!(replies[1], Message::PadData(meshd::pad::PadData::Off));
     // the PONG that ends a REGISTER reply answers no PING: nonce 0
-    assert_eq!(replies[1], Message::Pong(0));
+    assert_eq!(replies[2], Message::Pong(0));
 
     // Y hears about X right away when X registers, and again in its own reply
     let pushed = y.recv_all(SHORT);
