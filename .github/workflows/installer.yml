@@ -26,6 +26,12 @@ permissions:
 env:
   MESHD_TEST_RELEASE: v0.3.0
 
+# `bash -eo pipefail`: the installer's exit status must survive `| tee`.
+# (And `! cmd` never fails a step: write `if cmd; then exit 1; fi`.)
+defaults:
+  run:
+    shell: bash
+
 jobs:
   fake-tools:
     name: shellcheck and fake-tool tests (${{ matrix.os }})
@@ -51,6 +57,9 @@ jobs:
         run: brew install shellcheck
       - name: shellcheck
         run: shellcheck -s sh install.sh tests/install/run.sh tests/install/lib.sh tests/install/fakes/*
+      - name: A failing check does fail a step here (controls)
+        run: |
+          if (set -eo pipefail; false | tee /dev/null); then echo "pipefail is off"; exit 1; fi
       - name: Download the released binary the tests drive
         run: |
           case "$(uname -s)-$(uname -m)" in
@@ -86,6 +95,39 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/rel/$name.tar.gz" "https://github.com/${{ github.repository }}/releases/download/$MESHD_TEST_RELEASE/$name.tar.gz"
           tar -xzf "$RUNNER_TEMP/rel/$name.tar.gz" -C "$RUNNER_TEMP/rel"
           echo "REL=$RUNNER_TEMP/rel/$name" >> "$GITHUB_ENV"
+      - name: A sudo user with NOPASSWD and no password (like a cloud image's)
+        run: |
+          set -eu
+          sudo useradd -m -s /bin/bash -G sudo cloud   # no password set: locked
+          echo 'cloud ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/90-cloud > /dev/null
+          sudo chmod 440 /etc/sudoers.d/90-cloud
+          dir=$(mktemp -d /tmp/cloud.XXXXXX)
+          cp -R install.sh "$REL/meshd" "$REL/packaging" "$dir/"
+          chmod -R a+rX "$dir"
+          # controls: what broke the old wizard, and what it uses now
+          if sudo -u cloud sudo -n -v 2>/dev/null; then echo "this user would not show the bug"; exit 1; fi
+          sudo -u cloud sudo -n true
+          sudo -u cloud -H sh -c "cd /tmp && sh $dir/install.sh --binary $dir/meshd --packaging $dir/packaging \
+            --role lighthouse --endpoint 127.0.0.1:51820 --yes" | tee cloud.out
+          grep -q 'RUNNING' cloud.out
+          systemctl is-active meshd-lighthouse
+          sh install.sh --uninstall
+          sudo rm -rf /var/lib/meshd /etc/sudoers.d/90-cloud
+          sudo userdel -r cloud
+      - name: The one-liner (piped) installs meshd-setup, and it works
+        run: |
+          set -eu
+          srv=$(mktemp -d); mkdir -p "$srv/raw/main"; cp install.sh "$srv/raw/main/"
+          python3 -I tests/install/fake_release.py "$srv" "$srv.port" > /dev/null 2>&1 &
+          for i in $(seq 1 50); do [ -f "$srv.port" ] && break; sleep 0.1; done
+          cat install.sh | MESHD_RAW_BASE="http://127.0.0.1:$(cat "$srv.port")/raw" \
+            sh -s -- --binary "$REL/meshd" --packaging "$REL/packaging" --role binary --yes | tee piped.out
+          cmp install.sh /usr/local/bin/meshd-setup
+          [ "$(stat -c '%a %U' /usr/local/bin/meshd-setup)" = "755 root" ]
+          grep -q 'sudo meshd-setup' piped.out
+          sudo meshd-setup --uninstall
+          [ ! -e /usr/local/bin/meshd-setup ]
+          [ ! -e /usr/local/bin/meshd ]
       - name: Lighthouse, as root-through-sudo, non-interactive
         run: |
           set -eu
@@ -101,6 +143,19 @@ jobs:
           [ "$(stat -c '%a %U' /etc/systemd/system/meshd-lighthouse.service)" = "644 root" ]
           sudo test -f /var/lib/meshd/ca.key
           grep -q 'was answered by the lighthouse' lighthouse.out
+          sudo meshd pending | grep -q 'No pending'
+      - name: No TUN device (stand-in path through the test hook; tun is left alone)
+        run: |
+          set -eu
+          sudo meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join0.txt"
+          chmod 600 "$RUNNER_TEMP/join0.txt"
+          rc=0
+          MESHD_TUN_DEV=/nonexistent/net/tun sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" \
+            --role node --join-string-file "$RUNNER_TEMP/join0.txt" --name ci-notun --yes > notun.out 2>&1 || rc=$?
+          cat notun.out
+          [ "$rc" = 1 ]
+          grep -q 'FAILED' notun.out
+          [ ! -e /etc/systemd/system/meshd.service ]
           sudo meshd pending | grep -q 'No pending'
       - name: Show status on the live lighthouse (menu driven on a pseudo-terminal)
         run: |
@@ -130,7 +185,8 @@ jobs:
           grep -q 'is on the network interface' node.out
           ip -4 addr show mesh0
           sudo meshd status --dir /etc/meshd
-          ! grep -F "$(cat "$RUNNER_TEMP/join.txt")" node.out
+          grep -q 'RUNNING' node.out
+          if grep -F "$(cat "$RUNNER_TEMP/join.txt")" node.out; then echo "join string printed"; exit 1; fi
       - name: Re-running changes nothing
         run: |
           set -eu
@@ -141,18 +197,60 @@ jobs:
           after=$(sudo sh -c 'find /var/lib/meshd /etc/meshd /etc/systemd/system/meshd.service /etc/systemd/system/meshd-lighthouse.service -type f | sort | xargs sha256sum')
           [ "$before" = "$after" ]
           systemctl is-active meshd meshd-lighthouse
+      - name: A service that cannot open TUN, or has a broken config, is not "running"
+        run: |
+          set -eu
+          run_node() {
+            rc=0
+            sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" --role node --yes > "$1" 2>&1 || rc=$?
+            cat "$1"
+          }
+          # PrivateDevices hides /dev/net/tun from the service only
+          sudo mkdir -p /etc/systemd/system/meshd.service.d
+          printf '[Service]\nPrivateDevices=yes\n' | sudo tee /etc/systemd/system/meshd.service.d/no-tun.conf > /dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl restart meshd || true
+          run_node notun-unit.out
+          [ "$rc" = 1 ]
+          grep -q 'does not stay running' notun-unit.out
+          grep -q 'cause: meshd cannot create its network interface' notun-unit.out
+          if grep -q 'is on the mesh' notun-unit.out; then exit 1; fi
+          sudo rm -r /etc/systemd/system/meshd.service.d
+          # a unit that exits at once: broken config
+          sudo cp /etc/meshd/config.toml "$RUNNER_TEMP/config.bak"
+          echo 'no_such_setting = 1' | sudo tee -a /etc/meshd/config.toml > /dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl restart meshd || true
+          run_node badconfig.out
+          [ "$rc" = 1 ]
+          grep -q 'does not stay running' badconfig.out
+          grep -q 'configuration file is broken' badconfig.out
+          sudo cp "$RUNNER_TEMP/config.bak" /etc/meshd/config.toml
+          sudo systemctl restart meshd
+          run_node fixed.out
+          [ "$rc" = 0 ]
+          grep -q 'is on the mesh' fixed.out
+      - name: A rotated secret is taken with rekey
+        run: |
+          set -eu
+          sudo meshd lighthouse rotate-secret > /dev/null
+          sudo meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join.txt"
+          sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" --role node \
+            --join-string-file "$RUNNER_TEMP/join.txt" --yes | tee rekey.out
+          grep -q 'Installed mesh secret epoch' rekey.out
+          grep -q 'is on the mesh' rekey.out
       - name: Uninstall keeps the state
         run: |
           set -eu
           sh install.sh --uninstall --dir /usr/local/bin
-          ! systemctl is-active meshd
-          ! systemctl is-active meshd-lighthouse
+          if systemctl is-active meshd; then exit 1; fi
+          if systemctl is-active meshd-lighthouse; then exit 1; fi
           [ ! -e /etc/systemd/system/meshd.service ]
           [ ! -e /etc/systemd/system/meshd-lighthouse.service ]
           [ ! -e /usr/local/bin/meshd ]
           sudo test -f /var/lib/meshd/ca.key
           sudo test -f /etc/meshd/node.cert
-          ! ip link show mesh0
+          if ip link show mesh0; then exit 1; fi
       - name: Logs on failure
         if: failure()
         run: |
@@ -207,8 +305,14 @@ jobs:
           set -eu
           sh install.sh --binary "$MESHD_REAL" --packaging "$REL/packaging" --dir /usr/local/bin \
             --role node --join-string-file "$RUNNER_TEMP/join.txt" --name ci-mac --yes
+          # a changed launchd file while the daemon is loaded: bootout, wait, bootstrap
+          echo '<!-- changed -->' | sudo tee -a /Library/LaunchDaemons/com.meshd.plist > /dev/null
+          sh install.sh --binary "$MESHD_REAL" --packaging "$REL/packaging" --dir /usr/local/bin \
+            --role node --yes | tee reload.out
+          grep -q 'your old file is saved as' reload.out
+          grep -q 'RUNNING' reload.out
           sh install.sh --uninstall --dir /usr/local/bin
-          ! sudo launchctl print system/com.meshd
+          if sudo launchctl print system/com.meshd > /dev/null; then exit 1; fi
           [ ! -e /Library/LaunchDaemons/com.meshd.plist ]
           sudo test -f /etc/meshd/node.cert
       - name: Daemon log on failure

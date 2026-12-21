@@ -143,6 +143,7 @@ run_piped() {
 make_release() { # tag
   target=x86_64-unknown-linux-musl; n="meshd-$1-$target"; d="$T/build/$n"
   mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/com.meshd.plist "$d/packaging/"
+  # shellcheck disable=SC2016
   printf '#!/bin/sh\n[ "$1" = --version ] && { echo "meshd %s"; exit 0; }\nexec "%s" "$@"\n' "${1#v}" "$SHIM" > "$d/meshd"
   chmod 755 "$d/meshd"
   (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")

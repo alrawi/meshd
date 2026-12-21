@@ -857,10 +857,6 @@ up_mark() {
 stays_up() { # unit
   poll 12 is_up "$1" || return 1
   su_first=$(up_mark "$1")
-  # we have just (re)started it: any automatic restart already counted is a crash
-  if [ "$OS" != Darwin ] && [ "$FRESH" = 1 ]; then
-    case "$su_first" in ''|0) ;; *) return 1 ;; esac
-  fi
   su_n=$SETTLE
   while [ "$su_n" -gt 0 ]; do
     sleep "$POLL_SLEEP"
@@ -1382,7 +1378,6 @@ lh_service_step() { # port
   else
     ok "the service file is already up to date"
   fi
-  [ "$was_active" = 1 ] && [ "$CHANGED" = 0 ] || FRESH=1
   priv systemctl daemon-reload || die "systemctl daemon-reload failed"
   priv systemctl enable --now "$LH_UNIT" || die "could not start the service" "sudo journalctl -u $LH_UNIT -e"
   if [ "$CHANGED" = 1 ] && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || die "could not restart the service" "sudo journalctl -u $LH_UNIT -e"; fi
@@ -1760,7 +1755,6 @@ node_service_step() {
     merge_exec "$tmp/meshd.service" "$ns_dest" up
     put_unit "$tmp/meshd.service" "$ns_dest" || die "could not write $ns_dest"
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the service file is already up to date"; fi
-    [ "$ns_was" = 1 ] && [ "$CHANGED" = 0 ] || FRESH=1
     priv systemctl daemon-reload || die "systemctl daemon-reload failed"
     priv systemctl enable --now "$NODE_UNIT" || die "could not start the service" "sudo journalctl -u $NODE_UNIT -e"
     if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then priv systemctl restart "$NODE_UNIT" || die "could not restart the service" "sudo journalctl -u $NODE_UNIT -e"; fi
@@ -2053,7 +2047,7 @@ restart_after_upgrade() {
       fi
       put_unit "$tmp/ra.service" "$ra_dest" || die "could not write $ra_dest"
       priv systemctl daemon-reload || die "systemctl daemon-reload failed"
-      mark_start; FRESH=1
+      mark_start
       priv systemctl restart "$ra_u" || warn "could not restart $ra_u"
       check_restarted "$ra_u"
     done

@@ -65,6 +65,9 @@ def main():
         time.sleep(0.15)
         if act == "%HUP%":
             os.kill(pid, signal.SIGHUP)
+            # sh runs the trap once its `read` returns
+            time.sleep(0.3)
+            os.write(fd, b"\n")
         elif act == "%CTRL-C%":
             os.write(fd, b"\x03")
         elif act == "%WAIT%":
