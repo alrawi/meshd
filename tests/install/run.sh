@@ -774,6 +774,12 @@ a_rc 0 "meshd-setup --uninstall works (and finds its own directory)"
 a_nofile "$T/bin/meshd-setup" "it removes itself"
 a_nofile "$T/bin/meshd" "and the program"
 
+new_test "B4: piped with only the raw files on a plain-http test server"
+start_release_server; serve_raw main "$SCRIPT"; unset MESHD_BASE_URL
+# shellcheck disable=SC2046
+run_piped $(lh_args)
+a_file "$T/bin/meshd-setup" "downloaded"
+
 new_test "B4: piped: the installed release's tag is preferred when it has the wizard"
 start_release_server
 { head -n 1 "$SCRIPT"; echo "# tagged copy"; tail -n +2 "$SCRIPT"; } > "$T/tag.sh"
@@ -1073,6 +1079,10 @@ run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
 a_rc 0 "exit 0"
 a_file "$T/fake/loaded" "the daemon ends up loaded"
 if [ "$(grep -c 'launchctl bootstrap' "$FAKE_LOG")" = 2 ]; then pass "bootstrap retried once"; else fail "bootstrap calls" "$(cat "$FAKE_LOG")"; fi
+echo 5 > "$T/fake/slow-bootout"
+run_installer --uninstall
+a_rc 0 "uninstall"
+a_nofile "$T/fake/loaded" "uninstall returns only once the daemon is gone"
 if [ "$(grep -n 'launchctl enable' "$FAKE_LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'launchctl bootstrap' "$FAKE_LOG" | head -n 1 | cut -d: -f1)" ]; then pass "enable before bootstrap"; else fail "order" "$(cat "$FAKE_LOG")"; fi
 stop_bg "$LH_PID"
 fi

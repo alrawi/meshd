@@ -454,9 +454,9 @@ setup_fetch() {
   else
     die "need curl or wget"
   fi
-  # MESHD_BASE_URL may point at a plain-http test server.
-  case "$BASE_URL" in
-    http://*)
+  # MESHD_BASE_URL / MESHD_RAW_BASE may point at a plain-http test server.
+  case "$BASE_URL $RAW_BASE" in
+    *http://*)
       if have curl; then
         fetch() { curl -fsSL -o "$2" "$1"; }
         final_url() { curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "$1"; }
@@ -1866,6 +1866,8 @@ do_uninstall() {
     un_p="$UNIT_DIR/$MAC_LABEL.plist"
     if [ -f "$un_p" ] || mac_loaded; then
       priv launchctl bootout "system/$MAC_LABEL" >/dev/null 2>&1 || true
+      # bootout returns before the daemon has cleaned up and gone
+      poll 40 mac_unloaded || warn "meshd is still stopping; check with: sudo launchctl print system/$MAC_LABEL"
       priv rm -f "$un_p"
       ok "stopped and removed the launchd service"; un_any=1
     fi
