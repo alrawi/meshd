@@ -634,3 +634,80 @@ fn pad_data_flags_are_validated_and_init_records_the_default() {
     assert!(!out.status.success());
     assert!(text(&out).contains("pad_data"), "{}", text(&out));
 }
+
+/// A daemon whose log goes nowhere (journald restarted, a terminal closed)
+/// must not die from it, or worse, stay up with a dead thread. Standard
+/// error is closed (a pipe nobody reads), a datagram that makes the
+/// lighthouse log a line arrives, and the lighthouse still answers a
+/// handshake afterwards. (`eprintln!` panics on EPIPE: the socket thread
+/// died on that line and the process went on, mute.)
+#[test]
+fn lighthouse_run_survives_a_closed_stderr_and_keeps_answering() {
+    let d = tmp();
+    let (_, secret) = init_lighthouse(&d);
+    let port = {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args([
+            "lighthouse",
+            "run",
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--dir",
+        ])
+        .arg(&d)
+        .stdout(closed_pipe())
+        .stderr(closed_pipe())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let kp = generate_static_keypair().unwrap();
+    let mut i = Initiator::new(&kp.private, vec![1]).unwrap();
+    let hs1 = Packet::Hs1 {
+        init_idx: 1,
+        msg: i.write_msg1().unwrap(),
+    }
+    .encode()
+    .unwrap();
+    // valid tag, clock far off: the lighthouse logs a line about it
+    let ts = (meshd::cert::now_unix() as u32).wrapping_sub(431);
+    let stale = Obfs::new(&secret)
+        .seal_at(
+            PacketKind::Handshake,
+            &hs1,
+            PadPolicy::Auto { pad_data: 0 },
+            ts,
+        )
+        .unwrap();
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.send_to(&stale, ("127.0.0.1", port)).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the lighthouse is still running"
+    );
+    // and it still answers: a fresh HS1 gets an HS2
+    let fresh = Obfs::new(&secret)
+        .seal(PacketKind::Handshake, &hs1, PadPolicy::Auto { pad_data: 0 })
+        .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.send_to(&fresh, ("127.0.0.1", port)).unwrap();
+    let mut buf = [0u8; 2048];
+    let got = s.recv_from(&mut buf);
+    kill("TERM", child.id());
+    let status = child.wait().unwrap();
+    let n = got
+        .expect("the lighthouse answered the handshake after the log line")
+        .0;
+    let reply = Obfs::new(&secret)
+        .open(&buf[..n])
+        .expect("a valid datagram");
+    assert!(
+        matches!(Packet::decode(&reply.packet), Ok(Packet::Hs2 { .. })),
+        "an HS2"
+    );
+    assert!(status.success(), "{status:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}

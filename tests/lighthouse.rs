@@ -977,7 +977,10 @@ fn a_flood_of_tiny_relays_gets_padding_only_from_the_budget() {
          {full} datagrams over 1000 bytes, {} without it",
         st.pad_budget_exhausted
     );
-    assert_eq!(st.relayed_data as usize, N, "none dropped by the lighthouse");
+    assert_eq!(
+        st.relayed_data as usize, N,
+        "none dropped by the lighthouse"
+    );
     assert_eq!(received, N, "all of them were delivered");
     assert!(
         added as f64 <= burst + rate * elapsed + 1500.0,
@@ -1012,7 +1015,10 @@ fn the_padding_budget_is_per_sending_node() {
         }
         y.recv_lengths(Duration::from_millis(100));
     }
-    assert!(s.lh.stats().pad_budget_exhausted > 0, "x used its budget up");
+    assert!(
+        s.lh.stats().pad_budget_exhausted > 0,
+        "x used its budget up"
+    );
     // z, never heard from, still gets its packet padded in full
     z.send_unpadded(&Message::Relay {
         ip: cy.ip,
