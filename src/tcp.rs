@@ -1,0 +1,1081 @@
+//! The lighthouse side of the TCP fallback: a listener that treats every
+//! connection as a pipe for sealed datagrams. See DESIGN.md, "TCP fallback".
+//!
+//! Threading: one accept thread per listening address, and one reader thread
+//! per connection (plus a writer thread once it has authenticated). A reader
+//! thread parks in a blocking read with a short timeout, so memory and
+//! threads are bounded by the connection caps ([`TcpLimits`]) rather than by
+//! a readiness multiplexer; an unauthenticated connection costs one thread
+//! with a few KiB. The lighthouse's own packet thread never touches a
+//! socket: readers hand datagrams over through the `deliver` callback (a
+//! channel), and replies go into a bounded per-connection queue ([`SendQueue`]) that
+//! the connection's writer drains, so a stalled peer fills (and loses from)
+//! its own queue and nothing else.
+//!
+//! Probe resistance: the server sends nothing to a peer until that peer has
+//! sent a first frame whose datagram is a validly tagged, fresh (`ts` window
+//! and replay cache) HS1 or enrollment request. Anything else, before or after
+//! authentication, is a violation: nothing is ever sent, the connection is
+//! read and discarded until a randomized deadline, and only then closed.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rand::Rng;
+
+use crate::cert::now_unix;
+use crate::obfs::{is_ts_checked, Drops, Obfs, Reject, StreamKey, NONCE_LEN};
+use crate::stream::{
+    first_frame_candidates, Dir, FrameError, FrameReader, FrameWriter, LenMask, LEN_BYTES,
+};
+
+/// Everything the server limits. The defaults are DESIGN.md's; tests shorten
+/// the times and lower the caps.
+#[derive(Clone, Debug)]
+pub struct TcpLimits {
+    /// Connections that have not authenticated yet, in all and per source IP.
+    pub max_unauth: usize,
+    pub unauth_per_ip: usize,
+    /// Authenticated connections, in all and per source IP (a campus or
+    /// hotel NAT puts many nodes behind one address).
+    pub max_auth: usize,
+    pub auth_per_ip: usize,
+    /// Connections one node (one certificate) may hold at a time; a newer one
+    /// replaces the oldest.
+    pub per_node: usize,
+    /// A connection that has not sent a valid first frame by a random time
+    /// in this range after it was accepted is closed (silently). A
+    /// violation before that time does not close it any sooner.
+    pub handshake_deadline: (Duration, Duration),
+    /// After a violation on an authenticated connection: read and discard
+    /// for a random time in this range, then close.
+    pub violation_linger: (Duration, Duration),
+    /// An authenticated connection that sends nothing for this long is
+    /// closed (nodes send something every 5 to 10 seconds).
+    pub idle_timeout: Duration,
+    /// A write that makes no progress for this long ends the connection.
+    pub write_stall: Duration,
+    /// Bytes of datagrams queued for one connection.
+    pub queue_bytes: usize,
+}
+
+impl Default for TcpLimits {
+    fn default() -> Self {
+        TcpLimits {
+            max_unauth: 256,
+            unauth_per_ip: 8,
+            max_auth: 1024,
+            auth_per_ip: 32,
+            per_node: 2,
+            handshake_deadline: (Duration::from_secs(5), Duration::from_secs(15)),
+            violation_linger: (Duration::from_secs(5), Duration::from_secs(15)),
+            idle_timeout: Duration::from_secs(90),
+            write_stall: Duration::from_secs(15),
+            queue_bytes: DEFAULT_QUEUE_BYTES,
+        }
+    }
+}
+
+/// Default bound of a connection's send queue: about 45 full datagrams. Small
+/// on purpose: a tunnelled TCP flow should see loss, not a growing delay.
+pub const DEFAULT_QUEUE_BYTES: usize = 64 * 1024;
+
+fn rand_between(range: (Duration, Duration)) -> Duration {
+    let (lo, hi) = (range.0.as_millis() as u64, range.1.as_millis() as u64);
+    Duration::from_millis(if hi > lo {
+        rand::thread_rng().gen_range(lo..=hi)
+    } else {
+        lo
+    })
+}
+
+// ---------------------------------------------------------------------------
+// the send queue
+// ---------------------------------------------------------------------------
+
+struct Item {
+    datagram: Vec<u8>,
+    data: bool,
+}
+
+#[derive(Default)]
+struct QueueState {
+    items: VecDeque<Item>,
+    bytes: usize,
+    closed: bool,
+}
+
+/// What a push did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pushed {
+    /// The new datagram was queued.
+    pub queued: bool,
+    /// DATA datagrams (the new one included) and control datagrams dropped
+    /// to make it fit.
+    pub dropped_data: u32,
+    pub dropped_control: u32,
+}
+
+/// A bounded queue of datagrams for one connection. When it is full the
+/// oldest DATA goes first (the tunnelled flows see loss, which is what they
+/// need to slow down, instead of seconds of delay); control datagrams
+/// (handshakes, keepalives, REGISTER) are only dropped when there is no DATA
+/// left to drop. Pushing never blocks.
+pub struct SendQueue {
+    cap: usize,
+    st: Mutex<QueueState>,
+    cv: Condvar,
+}
+
+impl SendQueue {
+    pub fn new(cap_bytes: usize) -> SendQueue {
+        SendQueue {
+            cap: cap_bytes,
+            st: Mutex::new(QueueState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn push(&self, datagram: Vec<u8>, data: bool) -> Pushed {
+        let mut p = Pushed::default();
+        let mut st = self.lock();
+        if st.closed {
+            return p;
+        }
+        let len = datagram.len();
+        if len > self.cap {
+            if data {
+                p.dropped_data += 1;
+            } else {
+                p.dropped_control += 1;
+            }
+            return p;
+        }
+        while st.bytes + len > self.cap {
+            // the oldest DATA first
+            if let Some(i) = st.items.iter().position(|it| it.data) {
+                let gone = st.items.remove(i).expect("position is in range");
+                st.bytes -= gone.datagram.len();
+                p.dropped_data += 1;
+                continue;
+            }
+            if data {
+                // nothing but control queued: the new DATA is the one to lose
+                p.dropped_data += 1;
+                return p;
+            }
+            match st.items.pop_front() {
+                Some(gone) => {
+                    st.bytes -= gone.datagram.len();
+                    p.dropped_control += 1;
+                }
+                None => break,
+            }
+        }
+        st.bytes += len;
+        st.items.push_back(Item { datagram, data });
+        p.queued = true;
+        drop(st);
+        self.cv.notify_one();
+        p
+    }
+
+    /// Wait up to `timeout` for something to send and take everything that
+    /// is queued. `None`: the queue was closed. An empty batch: timed out.
+    pub fn take_batch(&self, timeout: Duration) -> Option<Vec<Vec<u8>>> {
+        let mut st = self.lock();
+        if st.items.is_empty() && !st.closed {
+            st = self
+                .cv
+                .wait_timeout(st, timeout)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if st.closed {
+            return None;
+        }
+        st.bytes = 0;
+        Some(st.items.drain(..).map(|i| i.datagram).collect())
+    }
+
+    pub fn close(&self) {
+        let mut st = self.lock();
+        st.closed = true;
+        st.items.clear();
+        st.bytes = 0;
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.lock().bytes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// connection accounting
+// ---------------------------------------------------------------------------
+
+/// Which cap refused a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapKind {
+    UnauthTotal,
+    UnauthPerIp,
+    AuthTotal,
+    AuthPerIp,
+}
+
+/// The connection caps: unauthenticated and authenticated connections are
+/// counted separately, in all and per source IP.
+#[derive(Debug)]
+pub struct Caps {
+    limits: TcpLimits,
+    unauth: HashMap<Ipv4Addr, usize>,
+    auth: HashMap<Ipv4Addr, usize>,
+    unauth_total: usize,
+    auth_total: usize,
+}
+
+impl Caps {
+    pub fn new(limits: TcpLimits) -> Caps {
+        Caps {
+            limits,
+            unauth: HashMap::new(),
+            auth: HashMap::new(),
+            unauth_total: 0,
+            auth_total: 0,
+        }
+    }
+
+    pub fn admit(&mut self, ip: Ipv4Addr) -> Result<(), CapKind> {
+        if self.unauth_total >= self.limits.max_unauth {
+            return Err(CapKind::UnauthTotal);
+        }
+        if self.unauth.get(&ip).copied().unwrap_or(0) >= self.limits.unauth_per_ip {
+            return Err(CapKind::UnauthPerIp);
+        }
+        *self.unauth.entry(ip).or_insert(0) += 1;
+        self.unauth_total += 1;
+        Ok(())
+    }
+
+    /// An unauthenticated connection authenticated.
+    pub fn promote(&mut self, ip: Ipv4Addr) -> Result<(), CapKind> {
+        if self.auth_total >= self.limits.max_auth {
+            return Err(CapKind::AuthTotal);
+        }
+        if self.auth.get(&ip).copied().unwrap_or(0) >= self.limits.auth_per_ip {
+            return Err(CapKind::AuthPerIp);
+        }
+        self.release_unauth(ip);
+        *self.auth.entry(ip).or_insert(0) += 1;
+        self.auth_total += 1;
+        Ok(())
+    }
+
+    pub fn release_unauth(&mut self, ip: Ipv4Addr) {
+        if let Some(n) = self.unauth.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                self.unauth.remove(&ip);
+            }
+            self.unauth_total -= 1;
+        }
+    }
+
+    pub fn release_auth(&mut self, ip: Ipv4Addr) {
+        if let Some(n) = self.auth.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                self.auth.remove(&ip);
+            }
+            self.auth_total -= 1;
+        }
+    }
+
+    pub fn unauth_total(&self) -> usize {
+        self.unauth_total
+    }
+
+    pub fn auth_total(&self) -> usize {
+        self.auth_total
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the hub: what the lighthouse's packet thread sees
+// ---------------------------------------------------------------------------
+
+/// Counters of the TCP side.
+#[derive(Default)]
+pub struct TcpStats {
+    pub accepted: AtomicU64,
+    pub rejected_cap: AtomicU64,
+    pub authenticated: AtomicU64,
+    /// Connections that ended without a valid first frame (timeout or
+    /// violation): probes, scans, other protocols.
+    pub unauthenticated_closed: AtomicU64,
+    pub violations: AtomicU64,
+    pub queue_dropped_data: AtomicU64,
+    pub queue_dropped_control: AtomicU64,
+    pub write_stalls: AtomicU64,
+    pub idle_closed: AtomicU64,
+    /// Datagrams delivered to the lighthouse (all frames, not only first).
+    pub frames_in: AtomicU64,
+    pub frames_out: AtomicU64,
+}
+
+/// One authenticated connection, as the lighthouse's packet thread sees it.
+pub struct Conn {
+    pub id: u64,
+    pub peer: SocketAddrV4,
+    q: SendQueue,
+    closed: AtomicBool,
+    stream: TcpStream,
+}
+
+impl Conn {
+    fn shut(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.q.close();
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// What a connection's reader hands to the lighthouse.
+pub enum TcpEvent {
+    /// A datagram that opened and passed the replay rules, from the
+    /// connection `conn` of `peer`.
+    Datagram {
+        conn: u64,
+        peer: SocketAddrV4,
+        packet: Vec<u8>,
+        datagram_len: usize,
+        epoch: u32,
+        previous: bool,
+    },
+    /// The connection is gone: nothing can be sent on it any more.
+    Closed { conn: u64 },
+}
+
+type Deliver = Arc<dyn Fn(TcpEvent) + Send + Sync>;
+
+struct Inner {
+    obfs: Arc<Obfs>,
+    drops: Arc<Drops>,
+    limits: TcpLimits,
+    caps: Mutex<Caps>,
+    conns: Mutex<HashMap<u64, Arc<Conn>>>,
+    next_id: AtomicU64,
+    stop: AtomicBool,
+    stats: TcpStats,
+    deliver: Deliver,
+}
+
+/// The listeners and the table of connections.
+pub struct TcpServer {
+    inner: Arc<Inner>,
+    addrs: Vec<SocketAddr>,
+    accept_threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// The pieces a lighthouse keeps: how to send, close and count.
+#[derive(Clone)]
+pub struct TcpHub {
+    inner: Arc<Inner>,
+}
+
+impl TcpServer {
+    /// Bind `listen` and start accepting. Datagrams (and closings) go to
+    /// `deliver`, which must not block for long.
+    pub fn start(
+        listen: &[SocketAddrV4],
+        obfs: Arc<Obfs>,
+        drops: Arc<Drops>,
+        limits: TcpLimits,
+        deliver: impl Fn(TcpEvent) + Send + Sync + 'static,
+    ) -> io::Result<TcpServer> {
+        let mut listeners = Vec::new();
+        for a in listen {
+            let l = TcpListener::bind(a).map_err(|e| {
+                io::Error::new(e.kind(), format!("cannot listen on TCP {a}: {e}"))
+            })?;
+            listeners.push(l);
+        }
+        let addrs: Vec<SocketAddr> = listeners
+            .iter()
+            .map(TcpListener::local_addr)
+            .collect::<io::Result<_>>()?;
+        let inner = Arc::new(Inner {
+            obfs,
+            drops,
+            caps: Mutex::new(Caps::new(limits.clone())),
+            limits,
+            conns: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            stop: AtomicBool::new(false),
+            stats: TcpStats::default(),
+            deliver: Arc::new(deliver),
+        });
+        let mut threads = Vec::new();
+        for l in listeners {
+            let inner = inner.clone();
+            threads.push(
+                thread::Builder::new()
+                    .name("meshd-tcp-accept".into())
+                    .spawn(move || accept_loop(&inner, &l))?,
+            );
+        }
+        Ok(TcpServer {
+            inner,
+            addrs,
+            accept_threads: Mutex::new(threads),
+        })
+    }
+
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+
+    pub fn hub(&self) -> TcpHub {
+        TcpHub {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// Stop accepting, close every connection and join the accept threads.
+    pub fn shutdown(&self) {
+        self.inner.stop.store(true, Ordering::Relaxed);
+        // wake each accept(2) with a connection of our own
+        for a in &self.addrs {
+            let ip = match a.ip() {
+                std::net::IpAddr::V4(v4) if v4.is_unspecified() => Ipv4Addr::LOCALHOST,
+                std::net::IpAddr::V4(v4) => v4,
+                _ => continue,
+            };
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::from((ip, a.port())),
+                Duration::from_millis(500),
+            );
+        }
+        let conns: Vec<Arc<Conn>> = lock(&self.inner.conns).values().cloned().collect();
+        for c in conns {
+            c.shut();
+        }
+        let threads: Vec<_> = lock(&self.accept_threads).drain(..).collect();
+        for t in threads {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for TcpServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl TcpHub {
+    /// Queue `datagram` for connection `conn`. Never blocks. False if the
+    /// connection is gone.
+    pub fn send(&self, conn: u64, datagram: Vec<u8>, data: bool) -> bool {
+        let Some(c) = lock(&self.inner.conns).get(&conn).cloned() else {
+            return false;
+        };
+        let p = c.q.push(datagram, data);
+        let st = &self.inner.stats;
+        if p.dropped_data > 0 {
+            st.queue_dropped_data
+                .fetch_add(u64::from(p.dropped_data), Ordering::Relaxed);
+        }
+        if p.dropped_control > 0 {
+            st.queue_dropped_control
+                .fetch_add(u64::from(p.dropped_control), Ordering::Relaxed);
+        }
+        p.queued
+    }
+
+    /// Close connection `conn` (it ends its threads and says so through
+    /// [`TcpEvent::Closed`]).
+    pub fn close(&self, conn: u64) {
+        let c = lock(&self.inner.conns).get(&conn).cloned();
+        if let Some(c) = c {
+            c.shut();
+        }
+    }
+
+    pub fn stats(&self) -> &TcpStats {
+        &self.inner.stats
+    }
+
+    /// Authenticated connections now.
+    pub fn connections(&self) -> usize {
+        lock(&self.inner.conns).len()
+    }
+
+    /// Connections that have not authenticated yet.
+    pub fn unauthenticated(&self) -> usize {
+        lock(&self.inner.caps).unauth_total()
+    }
+
+    /// The datagrams queued for `conn` (tests).
+    pub fn queued(&self, conn: u64) -> Option<(usize, usize)> {
+        lock(&self.inner.conns)
+            .get(&conn)
+            .map(|c| (c.q.len(), c.q.bytes()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// accepting and serving
+// ---------------------------------------------------------------------------
+
+fn accept_loop(inner: &Arc<Inner>, l: &TcpListener) {
+    while !inner.stop.load(Ordering::Relaxed) {
+        let (stream, peer) = match l.accept() {
+            Ok(x) => x,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                continue;
+            }
+        };
+        if inner.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let SocketAddr::V4(peer) = peer else {
+            continue;
+        };
+        if lock(&inner.caps).admit(*peer.ip()).is_err() {
+            // over a cap: not even a thread; the connection just goes away
+            inner.stats.rejected_cap.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        inner.stats.accepted.fetch_add(1, Ordering::Relaxed);
+        let inner2 = inner.clone();
+        let spawned = thread::Builder::new()
+            .name("meshd-tcp-conn".into())
+            .stack_size(256 * 1024)
+            .spawn(move || serve(&inner2, stream, peer));
+        if spawned.is_err() {
+            lock(&inner.caps).release_unauth(*peer.ip());
+        }
+    }
+}
+
+/// Why reading a connection stopped.
+enum Stop {
+    /// The peer closed, or an I/O error.
+    Gone,
+    /// The deadline passed.
+    Deadline,
+    /// The daemon is stopping, or the connection was closed from here.
+    Shutdown,
+}
+
+/// Read until `buf` holds `need` bytes.
+fn read_to(
+    inner: &Inner,
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    need: usize,
+    deadline: Instant,
+    closed: Option<&AtomicBool>,
+) -> Result<(), Stop> {
+    let mut chunk = [0u8; 2048];
+    while buf.len() < need {
+        if inner.stop.load(Ordering::Relaxed) || closed.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(Stop::Shutdown);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Stop::Deadline);
+        }
+        let _ = stream.set_read_timeout(Some(left.min(Duration::from_millis(250))));
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(Stop::Gone),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted => {}
+                _ => return Err(Stop::Gone),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// A violation (or a connection that never authenticated): send nothing,
+/// keep reading and throwing away until `deadline` or until the peer closes.
+fn linger(inner: &Inner, stream: &mut TcpStream, deadline: Instant, closed: Option<&AtomicBool>) {
+    let mut sink = [0u8; 2048];
+    loop {
+        if inner.stop.load(Ordering::Relaxed) || closed.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(left.min(Duration::from_millis(250))));
+        match stream.read(&mut sink) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted => {}
+                _ => return,
+            },
+        }
+    }
+}
+
+fn tune(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+}
+
+struct Authed {
+    key: StreamKey,
+    mask: LenMask,
+    rest: Vec<u8>,
+    packet: Vec<u8>,
+    datagram_len: usize,
+    epoch: u32,
+    previous: bool,
+}
+
+/// Read the client's nonce and first frame. `Ok` only for a first frame
+/// whose datagram is a fresh HS1 or enrollment request.
+fn first_frame(
+    inner: &Inner,
+    stream: &mut TcpStream,
+    peer: SocketAddrV4,
+    deadline: Instant,
+) -> Result<Authed, FirstFailure> {
+    let mut buf: Vec<u8> = Vec::with_capacity(NONCE_LEN + LEN_BYTES + 1472);
+    read_to(inner, stream, &mut buf, NONCE_LEN + LEN_BYTES, deadline, None)
+        .map_err(|_: Stop| FirstFailure::Stopped)?;
+    let nonce: [u8; NONCE_LEN] = buf[..NONCE_LEN].try_into().expect("length checked");
+    let raw = [buf[NONCE_LEN], buf[NONCE_LEN + 1]];
+    let keys = inner.obfs.stream_keys(now_unix());
+    let cands = first_frame_candidates(&keys, &nonce, raw);
+    if cands.is_empty() {
+        return Err(FirstFailure::Violation);
+    }
+    let mut last: Option<Reject> = None;
+    let head = NONCE_LEN + LEN_BYTES;
+    for c in cands {
+        read_to(inner, stream, &mut buf, head + c.len, deadline, None)
+            .map_err(|_: Stop| FirstFailure::Stopped)?;
+        let frame = &buf[head..head + c.len];
+        match inner.obfs.open_at(frame, now_unix()) {
+            Ok(o) if is_ts_checked(&o.packet) => {
+                if o.previous {
+                    inner.drops.count_previous_key();
+                }
+                return Ok(Authed {
+                    key: c.key,
+                    mask: c.mask,
+                    rest: buf[head + c.len..].to_vec(),
+                    datagram_len: c.len,
+                    epoch: o.epoch,
+                    previous: o.previous,
+                    packet: o.packet,
+                });
+            }
+            // valid, but not something a fresh connection may open with
+            // (a recorded DATA datagram): no other key makes it better
+            Ok(_) => return Err(FirstFailure::Violation),
+            Err(r) => last = Some(r),
+        }
+    }
+    if let Some(r) = last {
+        if let Some(line) = inner.drops.reject(r, *peer.ip(), "lighthouse (tcp)") {
+            crate::errln!("{line}");
+        }
+    }
+    Err(FirstFailure::Violation)
+}
+
+enum FirstFailure {
+    /// The peer left, the deadline passed or the daemon is stopping.
+    Stopped,
+    Violation,
+}
+
+fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
+    let ip = *peer.ip();
+    tune(&stream);
+    let deadline = Instant::now() + rand_between(inner.limits.handshake_deadline);
+    let authed = match first_frame(inner, &mut stream, peer, deadline) {
+        Ok(a) => a,
+        Err(failure) => {
+            inner
+                .stats
+                .unauthenticated_closed
+                .fetch_add(1, Ordering::Relaxed);
+            // whatever went wrong, the connection is held (and read) until
+            // its deadline: no early close tells a prober anything
+            // (a peer that left, or a daemon that is stopping, has nothing
+            // to hold)
+            if matches!(failure, FirstFailure::Violation) {
+                inner.stats.violations.fetch_add(1, Ordering::Relaxed);
+                linger(inner, &mut stream, deadline, None);
+            }
+            lock(&inner.caps).release_unauth(ip);
+            return;
+        }
+    };
+    if lock(&inner.caps).promote(ip).is_err() {
+        // authenticated, but over an authenticated cap: treated like a
+        // violation (nothing is sent)
+        inner.stats.rejected_cap.fetch_add(1, Ordering::Relaxed);
+        linger(inner, &mut stream, deadline, None);
+        lock(&inner.caps).release_unauth(ip);
+        return;
+    }
+    inner.stats.authenticated.fetch_add(1, Ordering::Relaxed);
+    let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+    let Ok(wstream) = stream.try_clone() else {
+        lock(&inner.caps).release_auth(ip);
+        return;
+    };
+    let conn = Arc::new(Conn {
+        id,
+        peer,
+        q: SendQueue::new(inner.limits.queue_bytes),
+        closed: AtomicBool::new(false),
+        stream: wstream,
+    });
+    lock(&inner.conns).insert(id, conn.clone());
+    // the writer starts the server's half of the stream: its nonce, then
+    // whatever the lighthouse queues. Nothing was sent before this point.
+    let writer = {
+        let (inner, conn) = (inner.clone(), conn.clone());
+        let key = authed.key.clone();
+        thread::Builder::new()
+            .name("meshd-tcp-write".into())
+            .stack_size(256 * 1024)
+            .spawn(move || write_loop(&inner, &conn, &key))
+    };
+    if writer.is_err() {
+        conn.shut();
+    }
+    (inner.deliver)(TcpEvent::Datagram {
+        conn: id,
+        peer,
+        packet: authed.packet,
+        datagram_len: authed.datagram_len,
+        epoch: authed.epoch,
+        previous: authed.previous,
+    });
+    inner.stats.frames_in.fetch_add(1, Ordering::Relaxed);
+    let reader = FrameReader::resume(authed.mask, &authed.rest);
+    read_loop(inner, &conn, &mut stream, reader);
+    // gone: no more sends, tell the lighthouse
+    conn.shut();
+    lock(&inner.conns).remove(&id);
+    lock(&inner.caps).release_auth(ip);
+    (inner.deliver)(TcpEvent::Closed { conn: id });
+}
+
+fn read_loop(inner: &Arc<Inner>, conn: &Arc<Conn>, stream: &mut TcpStream, mut reader: FrameReader) {
+    let mut chunk = [0u8; 4096];
+    let mut last_rx = Instant::now();
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        // frames first: `resume` may hold some already
+        loop {
+            match reader.next_frame() {
+                Ok(Some(frame)) => {
+                    let n = frame.len();
+                    match inner.obfs.open_at(&frame, now_unix()) {
+                        Ok(o) => {
+                            if o.previous {
+                                inner.drops.count_previous_key();
+                            }
+                            last_rx = Instant::now();
+                            inner.stats.frames_in.fetch_add(1, Ordering::Relaxed);
+                            (inner.deliver)(TcpEvent::Datagram {
+                                conn: conn.id,
+                                peer: conn.peer,
+                                packet: o.packet,
+                                datagram_len: n,
+                                epoch: o.epoch,
+                                previous: o.previous,
+                            });
+                        }
+                        Err(r) => {
+                            if let Some(line) =
+                                inner.drops.reject(r, *conn.peer.ip(), "lighthouse (tcp)")
+                            {
+                                crate::errln!("{line}");
+                            }
+                            violation(inner, conn, stream);
+                            return;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(FrameError::CounterExhausted) => return,
+                Err(_) => {
+                    violation(inner, conn, stream);
+                    return;
+                }
+            }
+        }
+        if inner.stop.load(Ordering::Relaxed) || conn.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        if last_rx.elapsed() >= inner.limits.idle_timeout {
+            inner.stats.idle_closed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                pending.clear();
+                pending.extend_from_slice(&chunk[..n]);
+                reader.push(&pending);
+            }
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted => {}
+                _ => return,
+            },
+        }
+    }
+}
+
+/// A violation on an authenticated connection: stop sending and processing,
+/// read and discard for a random time, then close.
+fn violation(inner: &Arc<Inner>, conn: &Arc<Conn>, stream: &mut TcpStream) {
+    inner.stats.violations.fetch_add(1, Ordering::Relaxed);
+    // take it out of the table first: the lighthouse can send it no more
+    lock(&inner.conns).remove(&conn.id);
+    conn.q.close();
+    conn.closed.store(true, Ordering::Relaxed);
+    (inner.deliver)(TcpEvent::Closed { conn: conn.id });
+    let deadline = Instant::now() + rand_between(inner.limits.violation_linger);
+    // `closed` is set, which would end `linger` at once; the linger of a
+    // violation ignores it and runs to its deadline
+    linger(inner, stream, deadline, None);
+}
+
+fn write_loop(inner: &Arc<Inner>, conn: &Arc<Conn>, key: &StreamKey) {
+    let mut w = conn.stream.try_clone().ok();
+    let Some(stream) = w.as_mut() else {
+        conn.shut();
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(inner.limits.write_stall));
+    let mut nonce = [0u8; NONCE_LEN];
+    rand::thread_rng().fill(&mut nonce[..]);
+    let mut frames = FrameWriter::new(LenMask::new(key, Dir::ServerToClient, &nonce));
+    let mut out: Vec<u8> = nonce.to_vec();
+    loop {
+        if !out.is_empty() {
+            if let Err(e) = stream.write_all(&out) {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
+                    inner.stats.write_stalls.fetch_add(1, Ordering::Relaxed);
+                }
+                conn.shut();
+                return;
+            }
+            out.clear();
+        }
+        let Some(batch) = conn.q.take_batch(Duration::from_millis(250)) else {
+            return;
+        };
+        if inner.stop.load(Ordering::Relaxed) || conn.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        for d in batch {
+            if frames.encode(&d, &mut out).is_err() {
+                conn.shut();
+                return;
+            }
+            inner.stats.frames_out.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(n: usize, fill: u8) -> Vec<u8> {
+        vec![fill; n]
+    }
+
+    #[test]
+    fn a_full_queue_drops_the_oldest_data_first() {
+        let q = SendQueue::new(1000);
+        for i in 0..4u8 {
+            assert!(q.push(d(250, i), true).queued);
+        }
+        assert_eq!(q.bytes(), 1000);
+        let p = q.push(d(250, 9), true);
+        assert_eq!(
+            p,
+            Pushed {
+                queued: true,
+                dropped_data: 1,
+                dropped_control: 0
+            }
+        );
+        let batch = q.take_batch(Duration::from_millis(1)).unwrap();
+        let first: Vec<u8> = batch.iter().map(|b| b[0]).collect();
+        assert_eq!(first, [1, 2, 3, 9], "the oldest (0) went");
+    }
+
+    #[test]
+    fn control_datagrams_outlive_data_and_are_dropped_last() {
+        let q = SendQueue::new(1000);
+        assert!(q.push(d(100, 100), false).queued); // control, oldest
+        for i in 0..3u8 {
+            q.push(d(300, i), true);
+        }
+        // a control datagram arrives: DATA makes room, the old control stays
+        let p = q.push(d(300, 101), false);
+        assert!(p.queued);
+        assert_eq!(p.dropped_data, 1);
+        assert_eq!(p.dropped_control, 0);
+        let batch = q.take_batch(Duration::from_millis(1)).unwrap();
+        assert_eq!(batch.first().map(|b| b[0]), Some(100));
+        assert_eq!(batch.last().map(|b| b[0]), Some(101));
+        // a queue of nothing but control: more control pushes the oldest out,
+        // and new DATA is the one dropped
+        let q = SendQueue::new(300);
+        q.push(d(150, 1), false);
+        q.push(d(150, 2), false);
+        let p = q.push(d(100, 3), true);
+        assert!(!p.queued);
+        assert_eq!(p.dropped_data, 1);
+        assert_eq!(q.len(), 2);
+        let p = q.push(d(150, 4), false);
+        assert!(p.queued);
+        assert_eq!(p.dropped_control, 1);
+        let batch = q.take_batch(Duration::from_millis(1)).unwrap();
+        assert_eq!(
+            batch.iter().map(|b| b[0]).collect::<Vec<_>>(),
+            [2, 4],
+            "oldest control first"
+        );
+    }
+
+    #[test]
+    fn the_queue_never_exceeds_its_bound_and_never_blocks() {
+        let q = SendQueue::new(5000);
+        let start = Instant::now();
+        for i in 0..10_000u32 {
+            q.push(d(1000 + (i % 400) as usize, i as u8), i % 7 != 0);
+            assert!(q.bytes() <= 5000);
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // an item larger than the whole queue is refused, not stored
+        let p = q.push(d(6000, 0), true);
+        assert!(!p.queued);
+        assert!(q.bytes() <= 5000);
+    }
+
+    #[test]
+    fn a_closed_queue_takes_nothing_and_wakes_its_reader() {
+        let q = Arc::new(SendQueue::new(1000));
+        let q2 = q.clone();
+        let t = thread::spawn(move || q2.take_batch(Duration::from_secs(30)));
+        thread::sleep(Duration::from_millis(50));
+        q.close();
+        assert!(t.join().unwrap().is_none());
+        assert!(!q.push(d(10, 1), true).queued);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn caps_count_unauthenticated_and_authenticated_separately() {
+        let limits = TcpLimits {
+            max_unauth: 5,
+            unauth_per_ip: 2,
+            max_auth: 3,
+            auth_per_ip: 2,
+            ..TcpLimits::default()
+        };
+        let mut c = Caps::new(limits);
+        let (a, b) = (Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2));
+        assert!(c.admit(a).is_ok());
+        assert!(c.admit(a).is_ok());
+        assert_eq!(c.admit(a), Err(CapKind::UnauthPerIp));
+        assert!(c.admit(b).is_ok());
+        assert!(c.admit(b).is_ok());
+        assert!(c.admit(Ipv4Addr::new(3, 3, 3, 3)).is_ok());
+        assert_eq!(c.unauth_total(), 5);
+        assert_eq!(c.admit(Ipv4Addr::new(4, 4, 4, 4)), Err(CapKind::UnauthTotal));
+        // promoting frees an unauthenticated slot
+        assert!(c.promote(a).is_ok());
+        assert_eq!(c.unauth_total(), 4);
+        assert_eq!(c.auth_total(), 1);
+        assert!(c.admit(Ipv4Addr::new(4, 4, 4, 4)).is_ok());
+        assert!(c.promote(a).is_ok());
+        assert_eq!(c.promote(a), Err(CapKind::AuthPerIp));
+        assert!(c.promote(b).is_ok());
+        assert_eq!(c.promote(Ipv4Addr::new(3, 3, 3, 3)), Err(CapKind::AuthTotal));
+        c.release_auth(a);
+        assert_eq!(c.auth_total(), 2);
+        c.release_unauth(Ipv4Addr::new(3, 3, 3, 3));
+        c.release_unauth(Ipv4Addr::new(4, 4, 4, 4));
+        // releasing something not held changes nothing
+        c.release_unauth(Ipv4Addr::new(9, 9, 9, 9));
+        assert_eq!(c.unauth_total(), 1);
+    }
+
+    #[test]
+    fn randomized_deadlines_stay_in_their_range() {
+        let r = (Duration::from_secs(5), Duration::from_secs(15));
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let d = rand_between(r);
+            assert!(d >= r.0 && d <= r.1);
+            seen.insert(d.as_millis());
+        }
+        assert!(seen.len() > 100);
+        assert_eq!(
+            rand_between((Duration::from_secs(2), Duration::from_secs(2))),
+            Duration::from_secs(2)
+        );
+    }
+}
