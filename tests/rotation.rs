@@ -798,3 +798,85 @@ fn a_secret_from_the_lighthouse_never_overwrites_a_newer_file_from_rekey() {
     );
     assert_eq!(epoch_of(&a), 5);
 }
+
+#[test]
+fn the_copies_of_a_grace_zero_secret_are_spaced_out() {
+    // copies at 0, 400 ms and 1.2 s (the real ones: 0, 1 s, 3 s): a burst
+    // of three back to back would be lost together in one bad moment
+    let gaps = [
+        Duration::ZERO,
+        Duration::from_millis(400),
+        Duration::from_millis(1200),
+    ];
+    let mesh = Mesh::with_lighthouse_timing(lighthouse::Timing {
+        rotation_stagger: Duration::from_millis(20),
+        secret_copies: gaps,
+        ..fast_lh_timing()
+    });
+    let (xcert, xkey) = issue(&mesh.ca_dir, "x", &[], false);
+    let mut x = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &xcert,
+        &xkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
+    // x says it is on epoch 1 (and then stays quiet: a REGISTER would be
+    // answered with a SECRET of its own, which is not what is measured)
+    x.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    rotate(&mesh, 0);
+    let t0 = Instant::now();
+    let mut at = Vec::new();
+    while at.len() < 3 {
+        match x.recv(Duration::from_secs(5)) {
+            Some(Message::Secret { .. }) => at.push(t0.elapsed()),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert_eq!(at.len(), 3, "copies of the SECRET: {at:?}");
+    // lower bounds only: a slow machine makes the gaps longer, never shorter
+    let slack = Duration::from_millis(60);
+    assert!(
+        at[1] - at[0] + slack >= gaps[1],
+        "first two copies {:?} apart",
+        at[1] - at[0]
+    );
+    assert!(
+        at[2] - at[1] + slack >= gaps[2] - gaps[1],
+        "last two copies {:?} apart",
+        at[2] - at[1]
+    );
+}
+
+#[test]
+fn nobody_gets_a_new_secret_while_the_revocation_list_cannot_be_read() {
+    let mesh = Mesh::new();
+    let (a, _b) = online_pair(&mesh);
+    // the list that says who must not get the secret is unreadable
+    fs::write(mesh.ca_dir.join("crl"), b"not a revocation list").unwrap();
+    // (the periodic check is 100 ms: give it a few rounds)
+    std::thread::sleep(Duration::from_millis(300));
+    rotate(&mesh, 600);
+    // a good while for a lighthouse that would distribute anyway
+    std::thread::sleep(Duration::from_millis(1500));
+    let s = mesh.lh().stats();
+    assert_eq!(s.secret_epoch, 1, "the lighthouse took the new secret up");
+    assert_eq!(s.rotations, 0);
+    assert_eq!(s.secrets_sent, 0, "a secret went out");
+    assert_eq!(epoch_of(&a), 1);
+
+    // the list is readable again (here: gone, as before the first
+    // revocation): the rotation goes ahead
+    fs::remove_file(mesh.ca_dir.join("crl")).unwrap();
+    wait_until("rotation taken up", WAIT, || {
+        mesh.lh().stats().secret_epoch == 2
+    });
+    wait_until("a on epoch 2", WAIT, || epoch_of(&a) == 2);
+}
