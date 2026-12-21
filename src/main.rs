@@ -188,6 +188,13 @@ enum Command {
         /// Never use direct paths; send everything through the lighthouse
         #[arg(long)]
         relay_only: bool,
+        /// Seconds without a lighthouse session before TCP is brought up
+        /// (testing)
+        #[arg(long, hide = true, value_name = "SECONDS")]
+        tcp_fallback_secs: Option<u64>,
+        /// Seconds between UDP probes while on TCP (testing)
+        #[arg(long, hide = true, value_name = "SECONDS")]
+        tcp_reprobe_secs: Option<u64>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -600,8 +607,16 @@ fn run(cli: Cli) -> Result<()> {
         Command::Up {
             exit_node,
             relay_only,
+            tcp_fallback_secs,
+            tcp_reprobe_secs,
             dir,
-        } => meshd::platform::run_up(&dir.dir, exit_node, relay_only),
+        } => {
+            meshd::platform::set_tcp_timing(
+                tcp_fallback_secs.map(|s| Duration::from_secs(s.max(1))),
+                tcp_reprobe_secs.map(|s| Duration::from_secs(s.max(1))),
+            );
+            meshd::platform::run_up(&dir.dir, exit_node, relay_only)
+        }
         Command::Status(d) => {
             let cfg = Config::load(&config::config_path(&d.dir))?;
             let path = cfg.runtime_dir.join("status");

@@ -123,6 +123,17 @@ fn recover_unidentified(runner: &dyn Runner, os: Os, ifname: &str) {
     remove_stale_firewall(runner, os, ifname);
 }
 
+/// Timers of the TCP fallback that tests shorten (`meshd up`'s hidden
+/// `--tcp-fallback-secs` and `--tcp-reprobe-secs`).
+static TCP_TIMING: std::sync::OnceLock<(Option<Duration>, Option<Duration>)> =
+    std::sync::OnceLock::new();
+
+/// Set once, before [`run_up`]: how long without a lighthouse session before
+/// TCP is brought up, and how often UDP is tried again while on TCP.
+pub fn set_tcp_timing(fallback_after: Option<Duration>, reprobe_every: Option<Duration>) {
+    let _ = TCP_TIMING.set((fallback_after, reprobe_every));
+}
+
 /// Bring the mesh up and run until SIGINT/SIGTERM. Requires root.
 pub fn run_up(dir: &Path, exit_node: Option<String>, relay_only: bool) -> Result<()> {
     // First of all: a signal during startup is then honoured at the first
@@ -334,6 +345,14 @@ fn run_node(
         secrets,
         device,
     );
+    if let Some((fallback, reprobe)) = TCP_TIMING.get() {
+        if let Some(d) = fallback {
+            opts.timing.tcp_fallback_after = *d;
+        }
+        if let Some(d) = reprobe {
+            opts.timing.tcp_reprobe_every = *d;
+        }
+    }
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
     opts.local_subnets = local.subnets.clone();

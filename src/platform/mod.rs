@@ -32,4 +32,4 @@ pub mod tun;
 pub mod up;
 
 pub use signals::Shutdown;
-pub use up::{run_lighthouse, run_up};
+pub use up::{run_lighthouse, run_up, set_tcp_timing};
