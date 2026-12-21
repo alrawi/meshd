@@ -5,6 +5,7 @@
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use meshd::lighthouse::{self, LighthouseHandle, LighthouseOpts};
 use meshd::node::{ExitInfo, Hooks, Node, NodeHandle, NodeOpts, RouteEntry, Timing};
 use meshd::obfs::{kind_of_message, Obfs, PacketKind, PadPolicy};
 use meshd::pad::PadData;
+use meshd::secrets::SecretSet;
 use meshd::session::{generate_static_keypair, Initiator, Session, TrustAnchor};
 use meshd::wire::{Message, Packet};
 
@@ -89,6 +91,7 @@ pub fn fast_timing() -> Timing {
         status_interval: Duration::from_millis(100),
         tick: Duration::from_millis(20),
         hook_debounce: Duration::from_millis(30),
+        secrets_file_check: Duration::from_millis(50),
         ..Timing::default()
     }
 }
@@ -96,6 +99,13 @@ pub fn fast_timing() -> Timing {
 pub fn fast_lh_timing() -> lighthouse::Timing {
     lighthouse::Timing {
         crl_check: Duration::from_millis(100),
+        secrets_check: Duration::from_millis(50),
+        rotation_stagger: Duration::from_millis(100),
+        secret_copies: [
+            Duration::ZERO,
+            Duration::from_millis(60),
+            Duration::from_millis(180),
+        ],
         tick: Duration::from_millis(20),
         ..lighthouse::Timing::default()
     }
@@ -111,6 +121,11 @@ pub fn init_ca(dir: &Path) -> [u8; 32] {
 /// The mesh secret of the lighthouse directory `ca_dir`.
 pub fn secret_of(ca_dir: &Path) -> [u8; 32] {
     ca::load_mesh_secret(ca_dir).unwrap()
+}
+
+/// The secrets of the lighthouse directory `ca_dir` as they are now.
+pub fn secrets_of(ca_dir: &Path) -> SecretSet {
+    ca::load_secrets(ca_dir).unwrap()
 }
 
 /// The class of a plain wire packet, from its type byte: how a test that
@@ -231,6 +246,7 @@ pub struct Mesh {
     strict: bool,
     lh_timing: lighthouse::Timing,
     lh_pad: Option<PadData>,
+    lh_hold: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Default)]
@@ -258,6 +274,9 @@ pub struct NodeCfg {
     pub secret: Option<[u8; 32]>,
     /// `pad_data` of the node's configuration.
     pub pad_data: Option<PadData>,
+    /// The node's whole secret state (wins over `secret`): a node that
+    /// was enrolled at another epoch.
+    pub secrets: Option<SecretSet>,
 }
 
 impl NodeCfg {
@@ -325,15 +344,58 @@ impl Mesh {
         Mesh::build(false, timing, pad)
     }
 
+    /// A mesh whose lighthouse does not send SECRET messages while `hold`
+    /// is set: a node can be looked at before it has learned of a rotation,
+    /// and the test lets go when it chooses.
+    pub fn with_secret_hold(hold: Arc<AtomicBool>) -> Mesh {
+        Mesh::build_held(false, fast_lh_timing(), None, Some(hold))
+    }
+
     fn with(strict: bool) -> Mesh {
         Mesh::build(strict, fast_lh_timing(), None)
     }
 
     fn build(strict: bool, lh_timing: lighthouse::Timing, lh_pad: Option<PadData>) -> Mesh {
+        Mesh::build_held(strict, lh_timing, lh_pad, None)
+    }
+
+    fn lh_opts(
+        ca_dir: &Path,
+        port: u16,
+        timing: lighthouse::Timing,
+        loopback: bool,
+        pad: Option<PadData>,
+        hold: Option<Arc<AtomicBool>>,
+    ) -> LighthouseOpts {
+        let mut o = LighthouseOpts::new(
+            ca_dir.to_path_buf(),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        );
+        o.timing = timing;
+        o.allow_loopback_endpoints = loopback;
+        o.pad_data = pad;
+        o.hold_secret_for_test = hold;
+        o
+    }
+
+    fn build_held(
+        strict: bool,
+        lh_timing: lighthouse::Timing,
+        lh_pad: Option<PadData>,
+        lh_hold: Option<Arc<AtomicBool>>,
+    ) -> Mesh {
         let tmp = TempDir::new();
         let ca_dir = tmp.join("lh");
         let ca_pub = init_ca(&ca_dir);
-        let lh = start_lighthouse_padded(&ca_dir, 0, lh_timing.clone(), !strict, lh_pad);
+        let lh = lighthouse::start(Mesh::lh_opts(
+            &ca_dir,
+            0,
+            lh_timing.clone(),
+            !strict,
+            lh_pad,
+            lh_hold.clone(),
+        ))
+        .unwrap();
         let lh_addr = lh.local_addr();
         let secret = secret_of(&ca_dir);
         Mesh {
@@ -346,6 +408,7 @@ impl Mesh {
             strict,
             lh_timing,
             lh_pad,
+            lh_hold,
         }
     }
 
@@ -360,13 +423,17 @@ impl Mesh {
     /// Start the lighthouse again on the port it had.
     pub fn start_lighthouse_again(&mut self) {
         assert!(self.lh.is_none());
-        self.lh = Some(start_lighthouse_padded(
-            &self.ca_dir,
-            self.lh_addr.port(),
-            self.lh_timing.clone(),
-            !self.strict,
-            self.lh_pad,
-        ));
+        self.lh = Some(
+            lighthouse::start(Mesh::lh_opts(
+                &self.ca_dir,
+                self.lh_addr.port(),
+                self.lh_timing.clone(),
+                !self.strict,
+                self.lh_pad,
+                self.lh_hold.clone(),
+            ))
+            .unwrap(),
+        );
     }
 
     /// Issue a certificate and start a node with it.
@@ -400,8 +467,13 @@ impl Mesh {
         config.runtime_dir = runtime.clone();
         config.pad_data = cfg.pad_data;
         let (dev, os) = mem_pair(&format!("mem-{name}"));
-        let secret = cfg.secret.unwrap_or(self.secret);
-        let mut opts = NodeOpts::new(dir.clone(), config, cert.clone(), key, secret, dev);
+        let secrets = cfg
+            .secrets
+            .unwrap_or_else(|| SecretSet::initial(cfg.secret.unwrap_or(self.secret)));
+        // what `meshd join` leaves behind: the node's files
+        config.save(&meshd::config::config_path(&dir)).unwrap();
+        meshd::config::write_secrets(&dir, &secrets).unwrap();
+        let mut opts = NodeOpts::new(dir.clone(), config, cert.clone(), key, secrets, dev);
         opts.timing = cfg.timing.unwrap_or_else(fast_timing);
         opts.local_subnets = cfg.local_subnets;
         opts.local_ips = cfg.local_ips;
@@ -531,6 +603,32 @@ pub struct Raw {
 }
 
 impl Raw {
+    /// Does `peer` answer a first handshake message sealed under `secret`
+    /// (any answer, within `wait`)? Goes no further: it leaves no session.
+    pub fn answers(
+        peer: SocketAddr,
+        secret: &[u8; 32],
+        cert: &Cert,
+        key: &[u8; 32],
+        wait: Duration,
+    ) -> bool {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(wait)).unwrap();
+        let obfs = Obfs::new(secret);
+        let mut init = Initiator::new(key, cert.encode().unwrap()).unwrap();
+        let hs1 = Packet::Hs1 {
+            init_idx: rand::random::<u32>() | 1,
+            msg: init.write_msg1().unwrap(),
+        }
+        .encode()
+        .unwrap();
+        sock.send_to(&seal_as(&obfs, PacketKind::Handshake, &hs1).unwrap(), peer)
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        sock.recv_from(&mut buf)
+            .is_ok_and(|(n, _)| obfs.open(&buf[..n]).is_some())
+    }
+
     /// Full initiator handshake; `None` if the other side never answers HS1
     /// or its certificate does not verify.
     pub fn connect(
@@ -839,9 +937,9 @@ impl Drop for Tap {
     }
 }
 
-/// A datagram as the previous wire version (meshd 0.1) built it: the same
+/// A datagram as the previous wire version (meshd 0.2) built it: the same
 /// layout and the same keys derived from the secret, with the labels
-/// `meshd-obfs-v2`. What a node or lighthouse of the old release sends.
+/// `meshd-obfs-v3`. What a node or lighthouse of the old release sends.
 pub fn seal_as_previous_version(secret: &[u8; 32], packet: &[u8], ts: u32) -> Vec<u8> {
     use blake2::digest::Mac;
     use blake2::Blake2sMac256;
@@ -857,14 +955,14 @@ pub fn seal_as_previous_version(secret: &[u8; 32], packet: &[u8], ts: u32) -> Ve
     inner.extend_from_slice(&u16::try_from(packet.len()).unwrap().to_be_bytes());
     inner.extend_from_slice(packet);
     chacha20::XChaCha20::new(
-        &chacha20::Key::from(derive(b"meshd-obfs-v2 k_mask")),
+        &chacha20::Key::from(derive(b"meshd-obfs-v3 k_mask")),
         &chacha20::XNonce::from(nonce),
     )
     .apply_keystream(&mut inner);
     let mut out = nonce.to_vec();
     out.extend_from_slice(&inner);
     let mut m = <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(derive(
-        b"meshd-obfs-v2 k_tag",
+        b"meshd-obfs-v3 k_tag",
     )));
     m.update(&out);
     out.extend_from_slice(&m.finalize().into_bytes()[..8]);

@@ -14,6 +14,7 @@ use crate::config::{self, Config};
 use crate::error::{Error, Result};
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::obfs::{Obfs, PacketKind, PadPolicy};
+use crate::secrets::{self, SecretSet};
 use crate::session::generate_static_keypair;
 use crate::wire::Packet;
 
@@ -24,7 +25,7 @@ pub const NO_REPLY_HINT_AFTER: Duration = Duration::from_secs(15);
 /// ...and repeats it this often while there is still none.
 pub const NO_REPLY_HINT_EVERY: Duration = Duration::from_secs(120);
 /// The hint text, shared by `join` and `up`.
-pub const NO_REPLY_HINT: &str = "no reply from the lighthouse: check the address/port and firewall, that this machine's clock is within two minutes of the lighthouse's, that the join string is current, and that the lighthouse runs the same meshd release as this machine";
+pub const NO_REPLY_HINT: &str = "no reply from the lighthouse: check the address/port and firewall, that this machine's clock is within two minutes of the lighthouse's, that the join string is current, and that the lighthouse runs the same meshd release as this machine. If the mesh secret was rotated while this machine was offline for longer than the grace period, nothing it sends can be heard: get the current join string from `meshd lighthouse join-string` on the lighthouse and run `meshd rekey` (no new enrollment is needed)";
 /// How long `join` waits for approval before giving up.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3600);
 
@@ -157,6 +158,8 @@ const TAKEN_POLLS: u32 = 3;
 pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert> {
     validate_name(&opts.name)?;
     let info = parse_join_string(&opts.join_string)?;
+    // refuse early what `save` would refuse at the end
+    plan_secrets(&opts.dir, &info)?;
     let obfs = Obfs::new(&info.secret);
     let mut jitter = Jitter::new(DEFAULT_FRACTION, None);
 
@@ -289,10 +292,71 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     )))
 }
 
-/// Write `mesh.secret`, `node.cert` and `config.toml`. An existing
+/// What `join` does with the mesh secrets of the node directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecretPlan {
+    /// A new mesh, or a first join: write the join string's secret.
+    Fresh,
+    /// Already enrolled in this mesh with this very secret (a renewal):
+    /// leave the secrets file alone, a previous secret in it included.
+    Keep,
+}
+
+/// Is `dir` already enrolled in the mesh of `info` (the same CA key), and
+/// if so does the join string agree with the secret it holds? A node that
+/// has a newer secret than the string, or the string a newer one than the
+/// node, must not go through enrollment: with a newer string the right
+/// command is `meshd rekey`, which keeps the key and the certificate.
+fn plan_secrets(dir: &std::path::Path, info: &crate::ca::JoinInfo) -> Result<SecretPlan> {
+    let Ok(cfg) = Config::load(&config::config_path(dir)) else {
+        return Ok(SecretPlan::Fresh);
+    };
+    if cfg.ca_pub().ok().as_ref() != Some(&info.ca_pub) || !secrets::exists(dir) {
+        return Ok(SecretPlan::Fresh);
+    }
+    let have = config::load_secrets_any(dir)?;
+    match info.epoch.cmp(&have.epoch()) {
+        std::cmp::Ordering::Greater => Err(Error::state(format!(
+            "{} is already enrolled in this mesh (its key and certificate are fine), and this \
+             join string carries a newer mesh secret (epoch {}; this machine has epoch {}): the \
+             mesh secret was rotated. Install it with `meshd rekey` (give it the same join \
+             string), which keeps the key and certificate and needs no approval. Use `join` \
+             only to get a new certificate, after that",
+            dir.display(),
+            info.epoch,
+            have.epoch()
+        ))),
+        std::cmp::Ordering::Less => Err(Error::state(format!(
+            "this join string is for mesh secret epoch {}, older than the epoch {} this machine \
+             already has: it is out of date. Get the current one with `meshd lighthouse \
+             join-string` on the lighthouse",
+            info.epoch,
+            have.epoch()
+        ))),
+        std::cmp::Ordering::Equal => {
+            if have.current() == &info.secret {
+                Ok(SecretPlan::Keep)
+            } else {
+                Err(Error::state(format!(
+                    "this join string and this machine both say mesh secret epoch {}, but the \
+                     secrets differ: the join string is not from this mesh's lighthouse",
+                    have.epoch()
+                )))
+            }
+        }
+    }
+}
+
+/// Write the secrets, `node.cert` and `config.toml`. An existing
 /// configuration keeps its settings; only the lighthouse and CA key are
-/// replaced.
+/// replaced. Under the node lock, which the daemon's secret persistence and
+/// `rekey` also take, and the plan for the secrets is made again under it: a
+/// daemon that learned a newer secret while we waited for approval must not
+/// be overwritten with the older one of the join string.
 fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> {
+    let _lock = config::lock_node(&opts.dir)?;
+    secrets::migrate(&opts.dir)?;
+    let plan = plan_secrets(&opts.dir, info)?;
     let (endpoint, ca_pub) = (info.endpoint.as_str(), &info.ca_pub);
     let cfg_path = config::config_path(&opts.dir);
     let cfg = match fs::read_to_string(&cfg_path) {
@@ -305,11 +369,253 @@ fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> 
         Err(e) if e.kind() == io::ErrorKind::NotFound => Config::new(endpoint, ca_pub),
         Err(e) => return Err(e.into()),
     };
-    // secret first, config last: a half-finished join leaves no config that
+    // secrets first, config last: a half-finished join leaves no config that
     // names a lighthouse the node cannot talk to
-    config::write_mesh_secret(&opts.dir, &info.secret)?;
+    if plan == SecretPlan::Fresh {
+        config::write_secrets(
+            &opts.dir,
+            &SecretSet::from_parts(info.epoch, info.secret, None)?,
+        )?;
+    }
     config::write_node_cert(&opts.dir, cert)?;
     cfg.save(&cfg_path)
+}
+
+/// What [`rekey_online`] or [`rekey_offline`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RekeyOutcome {
+    /// The new secret is installed (a running `meshd up` picks it up within
+    /// a few seconds). `from_epoch` is 0 when the file held nothing usable.
+    Installed { from_epoch: u32, to_epoch: u32 },
+    /// This machine already has exactly this secret.
+    AlreadyCurrent { epoch: u32 },
+}
+
+/// How long the online `rekey` waits for the lighthouse.
+pub const DEFAULT_REKEY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The join string of a `rekey`, checked against this machine's own
+/// configuration: `meshd rekey` replaces the mesh secret of a machine that
+/// has joined, for the mesh (the CA key) it is in. Returns the parsed string,
+/// the configuration, and a note if the string names another lighthouse
+/// address than `config.toml`.
+fn prepare_rekey(
+    dir: &std::path::Path,
+    join_string: &str,
+) -> Result<(crate::ca::JoinInfo, Config, Option<String>)> {
+    let info = parse_join_string(join_string)?;
+    let cfg_path = config::config_path(dir);
+    let cfg = Config::load(&cfg_path).map_err(|e| match e {
+        Error::Io(ref io) if io.kind() == io::ErrorKind::NotFound => Error::state(format!(
+            "{} is not enrolled (no config.toml): `meshd rekey` replaces the mesh secret of a \
+             machine that has joined; use `meshd join` for a new machine",
+            dir.display()
+        )),
+        other => other,
+    })?;
+    if cfg.ca_pub()? != info.ca_pub {
+        return Err(Error::state(
+            "this join string is for another mesh: its CA key is not the one this machine is \
+             enrolled with. Nothing was changed. `meshd rekey` only installs a new secret for \
+             the mesh this machine is already in; to join a different mesh use `meshd join`",
+        ));
+    }
+    let note = (cfg.lighthouse != info.endpoint).then(|| {
+        format!(
+            "the join string names the lighthouse {} but config.toml says {}; config.toml is \
+             unchanged (edit its `lighthouse` line if the lighthouse moved)",
+            info.endpoint, cfg.lighthouse
+        )
+    });
+    Ok((info, cfg, note))
+}
+
+/// Install the mesh secret of a join string **without asking the
+/// lighthouse** (`meshd rekey --offline`), on a machine that is already
+/// enrolled, without touching its key, certificate or settings. The string
+/// is not authenticated, so it must be for this machine's mesh (the CA key),
+/// strictly newer than what is here and at most
+/// [`secrets::MAX_OFFLINE_EPOCH_JUMP`] epochs ahead; anything else is
+/// refused. The note it returns says that the string could not be verified.
+pub fn rekey_offline(
+    dir: &std::path::Path,
+    join_string: &str,
+) -> Result<(RekeyOutcome, Option<String>)> {
+    let (info, _cfg, lh_note) = prepare_rekey(dir, join_string)?;
+    let _lock = config::lock_node(dir)?;
+    secrets::migrate(dir)?;
+    let have = config::load_secrets_any(dir)?;
+    let unverified = "--offline: nothing could check this join string with the lighthouse. If its \
+                      epoch or secret is wrong this machine stays cut off; run `meshd rekey` \
+                      again, without --offline, when the lighthouse can be reached"
+        .to_owned();
+    let note = Some(match lh_note {
+        Some(n) => format!("{unverified}. Also: {n}"),
+        None => unverified,
+    });
+    if info.epoch == have.epoch() && &info.secret == have.current() {
+        return Ok((
+            RekeyOutcome::AlreadyCurrent {
+                epoch: have.epoch(),
+            },
+            None,
+        ));
+    }
+    let next = have.rekeyed(info.epoch, info.secret).map_err(|e| {
+        if info.epoch == have.epoch() {
+            Error::state(format!(
+                "this join string and this machine both say mesh secret epoch {}, but the \
+                 secrets differ: it is not from this mesh's lighthouse. Nothing was changed",
+                have.epoch()
+            ))
+        } else {
+            e
+        }
+    })?;
+    config::write_secrets(dir, &next)?;
+    Ok((
+        RekeyOutcome::Installed {
+            from_epoch: have.epoch(),
+            to_epoch: next.epoch(),
+        },
+        note,
+    ))
+}
+
+/// Install the mesh secret **the lighthouse gives**, on a machine that is
+/// already enrolled, without touching its key, certificate or settings: the
+/// way back for a node that was offline for the whole grace period of a
+/// rotation, or whose `mesh.secrets` is wrong in any way (an epoch above the
+/// lighthouse's included).
+///
+/// The join string only has to be one the lighthouse still accepts (the
+/// current one, or the previous one during its grace) and for this machine's
+/// CA. With the node's own key and certificate this contacts the lighthouse
+/// under the string's secret (an ephemeral port, nothing reported about
+/// endpoints), checks that its certificate is the lighthouse's, signed by the
+/// CA this machine is configured with (as `up` does), REGISTERs with epoch 0
+/// and installs exactly the epoch and secret of the SECRET it answers with.
+/// So the epoch and the secret both come from the lighthouse; neither is
+/// taken from the string. The file is replaced whatever epoch it holds (the
+/// authenticated lighthouse is the authority), under the node lock.
+///
+/// Gives up after `timeout` with an error that says what to check.
+pub fn rekey_online(
+    dir: &std::path::Path,
+    join_string: &str,
+    timeout: Duration,
+) -> Result<(RekeyOutcome, Option<String>)> {
+    use std::sync::Arc;
+
+    use crate::device::NullDevice;
+    use crate::node::{bind_socket, Node, NodeMode, NodeOpts, SocketOpts};
+
+    let (info, mut cfg, note) = prepare_rekey(dir, join_string)?;
+    config::migrate_secrets(dir)?;
+    let cert = config::load_node_cert(dir)?;
+    let key = config::load_node_key(dir)?;
+    let SocketAddr::V4(lighthouse) = resolve_v4(&info.endpoint)? else {
+        return Err(Error::state(format!(
+            "{} has no IPv4 address",
+            info.endpoint
+        )));
+    };
+    // the string's address is the freshest, and whichever it is, the
+    // lighthouse must prove a certificate from our CA
+    cfg.lighthouse = info.endpoint.clone();
+    let held = SecretSet::from_parts(info.epoch, info.secret, None)?;
+    let sock = {
+        // Linux: marked like the daemon's own socket, so that an exit node's
+        // policy rules do not send it into the tunnel (needs privilege; the
+        // node directory is private to root anyway)
+        let marked = SocketOpts {
+            fwmark: cfg!(target_os = "linux").then_some(cfg.fwmark),
+            bound_if: None,
+        };
+        bind_socket(0, marked).or_else(|_| bind_socket(0, SocketOpts::default()))?
+    };
+    let mut opts = NodeOpts::new(
+        dir.to_path_buf(),
+        cfg,
+        cert,
+        key,
+        held,
+        Arc::new(NullDevice::default()),
+    );
+    opts.mode = NodeMode::Rekey;
+    opts.bound_socket = Some(sock);
+    opts.lighthouse_hint = Some(lighthouse);
+    let node = Node::start(opts)?;
+    let deadline = Instant::now() + timeout;
+    let got = loop {
+        if let Some(set) = node.rekeyed() {
+            break Some(set);
+        }
+        if let Some(e) = node.fatal_error() {
+            node.shutdown();
+            return Err(Error::state(format!("cannot contact the lighthouse: {e}")));
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let heard = node.lighthouse_connected();
+    node.shutdown();
+    let Some(new) = got else {
+        return Err(Error::state(if heard {
+            format!(
+                "the lighthouse was reached but sent no mesh secret within {}s: is this \
+                 machine's certificate still valid (not revoked or expired)? Nothing was \
+                 changed",
+                timeout.as_secs()
+            )
+        } else {
+            format!(
+                "no answer from the lighthouse {} within {}s. The join string must be the \
+                 current one (or the previous one while its grace period lasts), this machine's \
+                 clock within two minutes of the lighthouse's, and the address and firewall \
+                 right. Nothing was changed. If the lighthouse cannot be reached at all, \
+                 `meshd rekey --offline` installs the secret from the string without \
+                 verifying it",
+                info.endpoint,
+                timeout.as_secs()
+            )
+        }));
+    };
+    let _lock = config::lock_node(dir)?;
+    let have = secrets::load_any(dir).ok();
+    if have
+        .as_ref()
+        .is_some_and(|h| h.epoch() == new.epoch() && h.current() == new.current())
+    {
+        return Ok((RekeyOutcome::AlreadyCurrent { epoch: new.epoch() }, note));
+    }
+    secrets::migrate(dir)?;
+    config::write_secrets(dir, &new)?;
+    let from_epoch = have.as_ref().map_or(0, SecretSet::epoch);
+    let note = if from_epoch > new.epoch() {
+        let n = format!(
+            "this machine had mesh secret epoch {from_epoch}, above the lighthouse's epoch {} \
+             (its file was wrong, or the lighthouse was restored from an older backup); \
+             replaced. A `meshd up` that is running at the higher epoch keeps it until it is \
+             restarted",
+            new.epoch()
+        );
+        Some(match note {
+            Some(m) => format!("{n}. Also: {m}"),
+            None => n,
+        })
+    } else {
+        note
+    };
+    Ok((
+        RekeyOutcome::Installed {
+            from_epoch,
+            to_epoch: new.epoch(),
+        },
+        note,
+    ))
 }
 
 #[cfg(test)]

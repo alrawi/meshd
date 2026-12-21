@@ -93,6 +93,7 @@ fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
     assert_eq!(x.recv(WAIT), Some(Message::Pong(0)));
 
     x.send(&Message::Register {
+        epoch: 1,
         endpoints: eps(&[
             "192.168.1.5:4000",
             "0.0.0.0:7",
@@ -140,7 +141,10 @@ fn register_is_answered_with_peers_and_a_pong_and_ping_with_pong() {
         "192.168.1.5:4000".parse::<SocketAddrV4>().unwrap()
     );
 
-    y.send(&Message::Register { endpoints: vec![] });
+    y.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     let reply = y.recv_all(SHORT);
     assert!(reply
         .iter()
@@ -173,9 +177,18 @@ fn register_endpoints_are_filtered_before_they_are_passed_on() {
     let mut list = eps(&hostile);
     list.push(SocketAddrV4::new(z_ip, 4000)); // another mesh address
     list.push("198.51.100.77:4000".parse().unwrap());
-    x.send(&Message::Register { endpoints: list });
-    y.send(&Message::Register { endpoints: vec![] });
-    z.send(&Message::Register { endpoints: vec![] });
+    x.send(&Message::Register {
+        epoch: 1,
+        endpoints: list,
+    });
+    y.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
+    z.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     let told: Vec<Vec<SocketAddrV4>> = y
         .recv_all(SHORT)
         .into_iter()
@@ -210,8 +223,14 @@ fn register_lists_stay_within_the_wire_limit() {
     let many: Vec<SocketAddrV4> = (1..=MAX_ENDPOINTS as u16)
         .map(|i| SocketAddrV4::new(Ipv4Addr::new(10, 9, 9, 9), 1000 + i))
         .collect();
-    x.send(&Message::Register { endpoints: many });
-    y.send(&Message::Register { endpoints: vec![] });
+    x.send(&Message::Register {
+        epoch: 1,
+        endpoints: many,
+    });
+    y.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     let msgs = y.recv_all(SHORT);
     let n = msgs
         .iter()
@@ -484,7 +503,10 @@ fn revoked_certificate_is_refused_at_handshake() {
         Kind::Lighthouse,
     )
     .expect("HS1 is answered; the certificate is only seen in HS3");
-    raw.send(&Message::Register { endpoints: vec![] });
+    raw.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     assert!(raw.recv(SHORT).is_none());
     wait_until("refusal counted", WAIT, || {
         s.lh.stats().handshakes_rejected == 1
@@ -515,7 +537,10 @@ fn refused_at_handshake(s: &Setup, cert: &Cert, key: &[u8; 32], before: u64) {
         Kind::Lighthouse,
     )
     .expect("HS1 is answered; the certificate is only seen in HS3");
-    raw.send(&Message::Register { endpoints: vec![] });
+    raw.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     assert!(raw.recv(SHORT).is_none(), "a revoked node got an answer");
     wait_until("refusal counted", WAIT, || {
         s.lh.stats().handshakes_rejected > before
@@ -589,7 +614,10 @@ fn a_crl_file_that_is_not_signed_by_the_ca_is_ignored() {
         Kind::Lighthouse,
     )
     .unwrap();
-    raw.send(&Message::Register { endpoints: vec![] });
+    raw.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     assert!(raw.recv(WAIT).is_some());
 }
 
@@ -598,8 +626,14 @@ fn revoking_pushes_the_list_and_drops_the_node() {
     let s = setup();
     let (mut x, _cx) = s.client("x");
     let (mut y, cy) = s.client("y");
-    x.send(&Message::Register { endpoints: vec![] });
-    y.send(&Message::Register { endpoints: vec![] });
+    x.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
+    y.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     x.recv_all(SHORT);
     y.recv_all(SHORT);
     assert_eq!(s.lh.stats().nodes_online, 2);
@@ -622,7 +656,10 @@ fn revoking_pushes_the_list_and_drops_the_node() {
     y.send(&Message::Ping(1));
     assert!(y.recv(SHORT).is_none());
     // X's next REGISTER carries the list again and no PEER for Y
-    x.send(&Message::Register { endpoints: vec![] });
+    x.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     let msgs = x.recv_all(SHORT);
     assert!(
         msgs.iter().any(|m| matches!(m, Message::Crl(_))),
@@ -718,7 +755,10 @@ fn a_crl_too_long_for_one_datagram_is_counted_not_lost_silently() {
         Kind::Lighthouse,
     )
     .unwrap();
-    x.send(&Message::Register { endpoints: vec![] });
+    x.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     let msgs = x.recv_all(Duration::from_millis(400));
     assert!(msgs.iter().any(|m| matches!(m, Message::Pong(0))));
     assert!(
@@ -889,6 +929,7 @@ fn a_small_register_gets_replies_not_padded_past_it() {
         x.recv_all(SHORT);
         y.recv_all(SHORT);
         let sent = x.send_unpadded(&Message::Register {
+            epoch: 1,
             endpoints: eps(&["198.51.100.7:4000"]),
         });
         let got = x.recv_lengths(SHORT);
@@ -917,6 +958,7 @@ fn a_padded_request_gets_a_reply_as_padded() {
     assert_eq!(got[0].0, size, "{got:?}");
     let sent = x.send_padded(
         &Message::Register {
+            epoch: 1,
             endpoints: eps(&["198.51.100.7:4000"]),
         },
         PadPolicy::To(size as u16),

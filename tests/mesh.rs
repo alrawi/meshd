@@ -357,7 +357,10 @@ fn node_with_a_certificate_from_another_ca_gets_nowhere() {
         Kind::Lighthouse,
     )
     .expect("the lighthouse answers HS1");
-    raw.send(&Message::Register { endpoints: vec![] });
+    raw.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     assert!(
         raw.recv(Duration::from_millis(500)).is_none(),
         "no session, no reply"
@@ -966,6 +969,7 @@ fn a_hostile_node_cannot_steer_endpoint_candidates_or_the_endpoint_hook() {
     .unwrap();
     let public: SocketAddrV4 = "203.0.113.9:53".parse().unwrap();
     m.send(&Message::Register {
+        epoch: 1,
         endpoints: vec![
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, vport),
             public,
@@ -1041,6 +1045,7 @@ fn a_hostile_member_cannot_get_an_address_it_does_not_control_marked_direct() {
     )
     .expect("handshake with the lighthouse");
     xl.send(&Message::Register {
+        epoch: 1,
         endpoints: vec![r, a],
     });
     wait_until("e to learn x", WAIT, || e.status().peer("x").is_some());
@@ -1171,7 +1176,10 @@ fn relayed_hs1_flood_from_a_mesh_node_does_not_lock_a_node_out() {
         Kind::Lighthouse,
     )
     .unwrap();
-    m.send(&Message::Register { endpoints: vec![] });
+    m.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     mesh.wait_peers(&[&a, &b]);
 
     let msg1 = fresh_msg1();
@@ -1229,7 +1237,10 @@ fn register_churn_is_limited_and_does_not_fan_out() {
         Kind::Lighthouse,
     )
     .unwrap();
-    y.send(&Message::Register { endpoints: vec![] });
+    y.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     let (mcert, mkey) = issue(&mesh.ca_dir, "m", &[], false);
     let mut m = Raw::connect(
         mesh.lh_addr,
@@ -1240,7 +1251,10 @@ fn register_churn_is_limited_and_does_not_fan_out() {
         Kind::Lighthouse,
     )
     .unwrap();
-    m.send(&Message::Register { endpoints: vec![] });
+    m.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     wait_until("A to learn m", WAIT, || a.status().peer("m").is_some());
     thread::sleep(Duration::from_millis(300));
     y.recv_all(Duration::from_millis(200)); // what happened so far
@@ -1251,7 +1265,10 @@ fn register_churn_is_limited_and_does_not_fan_out() {
     let t0 = Instant::now();
     for i in 0..n {
         let e = SocketAddrV4::new(Ipv4Addr::from(0x0101_0000u32 + i), 1);
-        m.send(&Message::Register { endpoints: vec![e] });
+        m.send(&Message::Register {
+            epoch: 1,
+            endpoints: vec![e],
+        });
         thread::sleep(Duration::from_millis(3));
     }
     let secs = t0.elapsed().as_secs_f64();
@@ -1473,7 +1490,10 @@ fn set_local_updates_endpoints_and_rebuilds_routes() {
         Kind::Lighthouse,
     )
     .unwrap();
-    y.send(&Message::Register { endpoints: vec![] });
+    y.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
     mesh.wait_peers(&[&a, &r]);
     let last_routes = || hooks.routes.lock().unwrap().last().cloned();
     wait_until("the route to be installed", WAIT, || {

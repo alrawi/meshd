@@ -26,6 +26,7 @@ pub const MSG_PEER: u8 = 11;
 pub const MSG_RELAY: u8 = 12;
 pub const MSG_CRL: u8 = 13;
 pub const MSG_PAD_DATA: u8 = 14;
+pub const MSG_SECRET: u8 = 15;
 
 /// Bytes before the ciphertext in a DATA packet: type, receiver index,
 /// counter.
@@ -209,8 +210,12 @@ pub enum Message {
     /// Echoes the nonce of the PING it answers (0 when it answers nothing,
     /// such as the lighthouse's closing PONG of a REGISTER reply).
     Pong(u64),
-    /// Node to lighthouse: my local endpoints.
-    Register { endpoints: Vec<SocketAddrV4> },
+    /// Node to lighthouse: the mesh secret epoch I know, and my local
+    /// endpoints.
+    Register {
+        epoch: u32,
+        endpoints: Vec<SocketAddrV4>,
+    },
     /// Lighthouse to node: another node's endpoints and certificate.
     Peer {
         endpoints: Vec<SocketAddrV4>,
@@ -232,7 +237,37 @@ pub enum Message {
     Crl(Vec<u8>),
     /// Lighthouse to node: the mesh-wide `pad_data` default.
     PadData(PadData),
+    /// Lighthouse to node, on the node's authenticated lighthouse session
+    /// only: the mesh secret of epoch `epoch`, and the Unix time until which
+    /// the one before it stays acceptable (0: not at all). See DESIGN.md,
+    /// "Secret rotation".
+    Secret {
+        epoch: u32,
+        current: SecretBytes,
+        previous_not_after: u64,
+    },
 }
+
+/// 32 bytes of mesh secret that never show up in `Debug` output (a message
+/// that is printed with `{:?}` in a log or a failing test must not carry
+/// the secret into it).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretBytes(pub [u8; 32]);
+
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+/// `MSG_SECRET | epoch u32 | current [32] | previous_not_after u64`.
+pub const SECRET_MSG_LEN: usize = 1 + 4 + 32 + 8;
 
 fn put_endpoints(b: &mut Vec<u8>, eps: &[SocketAddrV4]) -> Result<()> {
     if eps.len() > MAX_ENDPOINTS {
@@ -279,8 +314,9 @@ impl Message {
                 b.push(MSG_IP);
                 b.extend_from_slice(p);
             }
-            Message::Register { endpoints } => {
+            Message::Register { epoch, endpoints } => {
                 b.push(MSG_REGISTER);
+                b.extend_from_slice(&epoch.to_be_bytes());
                 put_endpoints(&mut b, endpoints)?;
             }
             Message::Peer { endpoints, cert } => {
@@ -303,6 +339,19 @@ impl Message {
                 b.push(MSG_PAD_DATA);
                 b.extend_from_slice(&p.to_wire().to_be_bytes());
             }
+            Message::Secret {
+                epoch,
+                current,
+                previous_not_after,
+            } => {
+                if *epoch == 0 {
+                    return Err(Error::invalid("secret epoch 0"));
+                }
+                b.push(MSG_SECRET);
+                b.extend_from_slice(&epoch.to_be_bytes());
+                b.extend_from_slice(&current.0);
+                b.extend_from_slice(&previous_not_after.to_be_bytes());
+            }
         }
         Ok(b)
     }
@@ -322,9 +371,10 @@ impl Message {
             }
             MSG_IP => Ok(Message::Ip(nonempty(r.rest())?)),
             MSG_REGISTER => {
+                let epoch = r.u32()?;
                 let endpoints = get_endpoints(&mut r)?;
                 r.finish()?;
-                Ok(Message::Register { endpoints })
+                Ok(Message::Register { epoch, endpoints })
             }
             MSG_PEER => {
                 let endpoints = get_endpoints(&mut r)?;
@@ -361,6 +411,23 @@ impl Message {
                 let p = PadData::from_wire(v)
                     .ok_or_else(|| Error::invalid("pad_data value out of range"))?;
                 Ok(Message::PadData(p))
+            }
+            MSG_SECRET => {
+                let epoch = r.u32()?;
+                let current = SecretBytes(r.array::<32>()?);
+                let previous_not_after = r.u64()?;
+                r.finish()?;
+                if epoch == 0 {
+                    return Err(Error::invalid("secret epoch 0"));
+                }
+                if current.0.iter().all(|b| *b == 0) {
+                    return Err(Error::invalid("secret is all zero"));
+                }
+                Ok(Message::Secret {
+                    epoch,
+                    current,
+                    previous_not_after,
+                })
             }
             t => Err(Error::invalid(format!("unknown message type {t}"))),
         }
@@ -515,8 +582,20 @@ mod tests {
         check_msg(Message::Pong(u64::MAX), 9);
         check_msg(Message::Pong(0), 9);
         check_msg(Message::Ip(vec![0x45; 60]), 2);
-        check_msg(Message::Register { endpoints: eps(3) }, 1 + 1 + 18);
-        check_msg(Message::Register { endpoints: vec![] }, 2);
+        check_msg(
+            Message::Register {
+                epoch: 1,
+                endpoints: eps(3),
+            },
+            1 + 4 + 1 + 18,
+        );
+        check_msg(
+            Message::Register {
+                epoch: 1,
+                endpoints: vec![],
+            },
+            2,
+        );
         check_msg(
             Message::Peer {
                 endpoints: eps(2),
@@ -540,6 +619,14 @@ mod tests {
             },
             8,
         );
+        check_msg(
+            Message::Secret {
+                epoch: 2,
+                current: SecretBytes([7; 32]),
+                previous_not_after: 1_800_000_000,
+            },
+            SECRET_MSG_LEN,
+        );
         check_msg(Message::PadData(PadData::Off), 3);
         check_msg(Message::PadData(PadData::Bucket(256)), 3);
         check_msg(Message::PadData(PadData::Mtu), 3);
@@ -547,27 +634,105 @@ mod tests {
     }
 
     #[test]
+    fn register_carries_the_epoch_and_an_old_shape_is_refused() {
+        let m = Message::Register {
+            epoch: 0x0102_0304,
+            endpoints: eps(1),
+        };
+        let e = m.encode().unwrap();
+        assert_eq!(&e[..6], &[MSG_REGISTER, 1, 2, 3, 4, 1]);
+        // the 0.2 REGISTER (no epoch) is not a REGISTER any more: it must not
+        // be read with its endpoint count taken for part of the epoch
+        let mut v2 = vec![MSG_REGISTER, 1];
+        v2.extend_from_slice(&[10, 0, 0, 1, 0x1f, 0x90]);
+        assert!(Message::decode(&v2).is_err());
+        assert!(
+            Message::decode(&[MSG_REGISTER, 0, 0, 0, 1]).is_err(),
+            "no count"
+        );
+    }
+
+    #[test]
+    fn secret_codec_is_strict() {
+        let m = Message::Secret {
+            epoch: 3,
+            current: SecretBytes([9; 32]),
+            previous_not_after: 77,
+        };
+        let enc = m.encode().unwrap();
+        assert_eq!(enc.len(), SECRET_MSG_LEN);
+        assert_eq!(enc[0], MSG_SECRET);
+        assert_eq!(&enc[1..5], &3u32.to_be_bytes());
+        assert_eq!(&enc[5..37], &[9; 32]);
+        assert_eq!(&enc[37..], &77u64.to_be_bytes());
+        assert_eq!(Message::decode(&enc).unwrap(), m);
+        // every strict prefix, and trailing bytes
+        for n in 0..enc.len() {
+            assert!(Message::decode(&enc[..n]).is_err(), "prefix {n}");
+        }
+        let mut long = enc.clone();
+        long.push(0);
+        assert!(Message::decode(&long).is_err());
+        // epoch 0 and an all-zero secret are refused both ways
+        let mut zero_epoch = enc.clone();
+        zero_epoch[1..5].copy_from_slice(&0u32.to_be_bytes());
+        assert!(Message::decode(&zero_epoch).is_err());
+        let mut zero_secret = enc.clone();
+        zero_secret[5..37].fill(0);
+        assert!(Message::decode(&zero_secret).is_err());
+        assert!(Message::Secret {
+            epoch: 0,
+            current: SecretBytes([1; 32]),
+            previous_not_after: 0,
+        }
+        .encode()
+        .is_err());
+        // previous_not_after 0 (no grace) is fine
+        let none = Message::Secret {
+            epoch: 2,
+            current: SecretBytes([1; 32]),
+            previous_not_after: 0,
+        };
+        assert_eq!(Message::decode(&none.encode().unwrap()).unwrap(), none);
+        // the secret does not appear when a message is printed
+        let shown = format!("{m:?}");
+        assert!(
+            shown.contains("redacted") && !shown.contains("9, 9"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn endpoint_limits() {
         let max = Message::Register {
+            epoch: 1,
             endpoints: eps(MAX_ENDPOINTS),
         };
         match Message::decode(&max.encode().unwrap()).unwrap() {
-            Message::Register { endpoints } => assert_eq!(endpoints.len(), MAX_ENDPOINTS),
+            Message::Register { endpoints, .. } => assert_eq!(endpoints.len(), MAX_ENDPOINTS),
             m => panic!("unexpected {m:?}"),
         }
         // too many endpoints is an error, never a silent truncation
-        let long = Message::Register { endpoints: eps(40) };
+        let long = Message::Register {
+            epoch: 1,
+            endpoints: eps(40),
+        };
         assert!(long.encode().is_err());
         let long = Message::Peer {
             endpoints: eps(MAX_ENDPOINTS + 1),
             cert: vec![1],
         };
         assert!(long.encode().is_err());
-        let mut raw = vec![MSG_REGISTER, 200];
-        raw.resize(2 + 200 * 6, 0);
+        let mut raw = vec![MSG_REGISTER, 0, 0, 0, 1, 200];
+        raw.resize(6 + 200 * 6, 0);
         assert!(Message::decode(&raw).is_err());
         // Register with trailing bytes
-        let mut e = Message::Register { endpoints: eps(1) }.encode().unwrap();
+        let mut e = Message::Register {
+            epoch: 1,
+            endpoints: eps(1),
+        }
+        .encode()
+        .unwrap();
         e.push(0);
         assert!(Message::decode(&e).is_err());
         assert!(Message::decode(&[99]).is_err());
@@ -591,7 +756,7 @@ mod tests {
     fn decoders_never_panic_on_garbage() {
         let mut rng = StdRng::seed_from_u64(0x6d65_7368);
         let types: Vec<u8> = vec![
-            1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 10, 11, 12, 13, 14, 99,
+            1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 10, 11, 12, 13, 14, 15, 99,
         ];
         for _ in 0..30_000 {
             let len = rng.gen_range(0..300);

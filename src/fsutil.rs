@@ -92,6 +92,18 @@ pub fn write_new(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     sync_parent(path)
 }
 
+/// What identifies one version of a file that is replaced atomically:
+/// modification time, length and inode. A watcher that remembers it sees
+/// every rename-over, and nothing else.
+pub type FileKey = (std::time::SystemTime, u64, u64);
+
+/// The [`FileKey`] of `path`, `None` if it cannot be read.
+pub fn file_key(path: &Path) -> Option<FileKey> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len(), m.ino()))
+}
+
 /// An exclusive advisory lock on a file, released when dropped (or when the
 /// process exits, however it exits). Each `lock_exclusive` call opens its own
 /// file description, so it also excludes other threads in this process.

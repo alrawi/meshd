@@ -23,15 +23,27 @@ TimeoutStopSec=15
 # The daemon runs as root, but it is boxed in so that it cannot read the CA
 # private key (only `meshd approve` and `meshd revoke`, run by hand, do):
 # the key file is hidden from the service by the kernel, not by file modes.
-# The daemon does need the mesh secret (mesh.secret, mode 0600, root): it is
-# what makes the port answer nobody who is not a member. It is read-only here
-# like the rest of the state directory and is not the CA key.
+# It is boxed in the other way too: the state directory is read-only to it
+# except for three paths, so that a compromised daemon cannot rewrite what the
+# administrator's tools trust when they build what they sign and print (the
+# revocation list, `revoked/`, `issued/`, ca.pub, mesh.toml):
+#   pending/               enrollment requests (and the temporary files it
+#                          renames into place there, and its "I am running"
+#                          lock, which `rotate-secret` looks at)
+#   ca.lock                the lock it shares with the command-line tools
+#   secrets/               mesh.secrets: it needs the mesh secrets (they make
+#                          the port answer nobody who is not a member; they
+#                          are not the CA key) and erases the previous secret
+#                          from the file when a rotation's grace ends. A
+#                          directory, not the file: a rename cannot replace a
+#                          bind-mounted file.
+# ExecStartPre moves the mesh secret of an older meshd into secrets/ (the
+# daemon reads only that place). The "+" runs it unconfined, like the
+# commands an administrator types.
 NoNewPrivileges=yes
 ProtectSystem=strict
-# The daemon writes only enrollment requests (pending/, including the temporary
-# files it renames into place there) and takes ca.lock; everything else under
-# /var/lib/meshd is read-only for it.
-ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock
+ExecStartPre=+/usr/local/bin/meshd lighthouse migrate --dir /var/lib/meshd
+ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock /var/lib/meshd/secrets
 InaccessiblePaths=-/var/lib/meshd/ca.key
 CapabilityBoundingSet=
 PrivateTmp=yes

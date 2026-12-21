@@ -75,9 +75,10 @@ routes (u8 count, each [4] + prefix u8) | signature [64]
 
 1. VPS: `meshd lighthouse init --network 10.77.0.0/24 --endpoint host:port`
    prints a join string
-   `meshd://host:port/<base64url CA public key>/<base64url mesh secret>` and
-   writes the 32-byte mesh secret to `mesh.secret` (0600) in the state
-   directory. **The join string is a secret**: whoever holds it can fingerprint
+   `meshd://host:port/<base64url CA public key>/<base64url mesh secret>[/<epoch>]`
+   (the epoch part is absent for epoch 1, see "Secret rotation") and
+   writes the 32-byte mesh secret to `secrets/mesh.secrets` (0600, in a 0700
+   directory of its own) in the state directory. **The join string is a secret**: whoever holds it can fingerprint
    the mesh's traffic and talk to the enrollment endpoint (approval, with
    `--code`, is still the gate). `meshd lighthouse join-string` prints it again.
 2. New machine: `sudo meshd join <join-string> --name studio` generates a key,
@@ -106,7 +107,7 @@ routes (u8 count, each [4] + prefix u8) | signature [64]
    revoked certificate until it expires, so its address is not reused before
    then (an explicit `--ip` is held to the same rule).
 5. The node verifies the certificate against the CA key from the join string and
-   writes `mesh.secret` (0600), `node.key`, `node.cert`, `config.toml`, in that
+   writes `secrets/mesh.secrets` (0600), `node.key`, `node.cert`, `config.toml`, in that
    order (the config last, so an interrupted join leaves no config behind).
    The secret is kept in its own file, not in `config.toml`.
 
@@ -143,32 +144,34 @@ is the packet type.
 0x10-0x13  enrollment (above)
 ```
 
-- Handshake: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"meshd-v3"`
+- Handshake: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"meshd-v4"`
   (version 1 had `"meshd-v1"`; nothing was deployed, so there is no
   compatibility with it, nor with its unwrapped wire format or two-part join
   string).
 - **Wire version.** The prologue and the labels of the obfuscation keys
-  (`meshd-obfs-v3`, below) name the wire format, and a release that changes
-  the format changes them. Version 3 (meshd 0.2.0) is version 2 (0.1.x) plus
-  the `pad` field of RELAY (below), which an older peer would misread as the
-  start of the inner packet, silently losing every relayed packet while
-  direct paths still worked, so it looks like a NAT problem. With the
-  labels changed, a peer of another release is refused at its first datagram
-  instead. **The lighthouse and every node must run the same release.** A
-  0.2 lighthouse or node recognises a 0.1 peer's datagrams (their tag is
-  valid under the version 2 key; checked only for datagrams that fail the
+  (`meshd-obfs-v4`, below) name the wire format, and a release that changes
+  the format changes them. Version 3 (meshd 0.2.0) was version 2 (0.1.x) plus
+  the `pad` field of RELAY (below). Version 4 (meshd 0.3.0) adds the mesh
+  secret epoch to REGISTER and the SECRET message (see "Secret rotation"): a
+  0.2 node would reject a longer REGISTER outright, and a 0.2 lighthouse
+  would reject the new REGISTER, so the two cannot work together and say so
+  loudly instead of failing in some quieter way. With the
+  labels changed, a peer of another release is refused at its first datagram. **The lighthouse and every node must run the same release.** A
+  0.3 lighthouse or node recognises a 0.2 peer's datagrams (their tag is
+  valid under the version 3 key; checked only for datagrams that fail the
   current tag, at most 50 times a second), never accepts or answers them,
   counts them (`from another meshd wire version` in the lighthouse's
   `SIGUSR1` report) and logs at most once a minute per source `<ip> speaks a
-  different meshd wire version (an older release) ...`. A 0.1 lighthouse or
-  node cannot know the new version: it drops a 0.2 peer's datagrams like any
+  different meshd wire version (an older release) ...`. A 0.2 lighthouse or
+  node cannot know the new version: it drops a 0.3 peer's datagrams like any
   with a bad tag, and the 0.2 side, hearing nothing, prints the "no reply
   from the lighthouse" hint, which now also asks whether both run the same
   release. Old and new nodes cannot talk to each other at all, not even
   directly; nodes of one release keep working with each other.
   Upgrading is replacing the binary everywhere, lighthouse first; keys,
-  certificates and the mesh secret are unchanged, so nobody re-enrolls (see
-  INSTALL.md, "Upgrading").
+  certificates and the mesh secret are unchanged (a bare 0.2 `mesh.secret` is
+  read as epoch 1 and moved to `secrets/mesh.secrets` by the tools), so
+  nobody re-enrolls (see INSTALL.md, "Upgrading").
 - The session API takes a required trust anchor (CA key, current CRL, time) and
   verifies the peer's certificate itself: static-key binding, then CA signature,
   validity and revocation, then the caller's own check. There is no way to obtain
@@ -234,11 +237,12 @@ DATA plaintext, first byte is the message type:
 
 ```
 0  PING | nonce u64          1  IP packet                2  PONG | nonce u64
-10 REGISTER  | n u8 | n x (ip [4] + port u16)      node -> lighthouse, every 10 s
+10 REGISTER  | epoch u32 | n u8 | n x (ip [4] + port u16)   node -> lighthouse, every 10 s
 11 PEER      | n u8 | endpoints | cert              lighthouse -> node
 12 RELAY     | ip [4] | pad u16 | inner | pad zeros  to LH: destination; from LH: source
 13 CRL       | revocation list
 14 PAD_DATA  | value u16                            lighthouse -> node: mesh-wide pad_data
+15 SECRET    | epoch u32 | secret [32] | previous_not_after u64   lighthouse -> node
 ```
 
 - A PING carries an 8-byte random nonce and the PONG echoes it. A node
@@ -344,8 +348,8 @@ What it does not do:
   leaks the sizes of what it sends, and a lighthouse that pads nothing leaks
   the sizes of what nodes that pad nothing relay. A padded packet still
   shows its timing and, with a bucket size, which bucket.
-- The secret is shared by the whole mesh and has no rotation yet; see "Future
-  work". Anyone who learns it can fingerprint the traffic, and can reach the
+- The secret is shared by the whole mesh and can be rotated (see "Secret
+  rotation"). Anyone who learns it can fingerprint the traffic, and can reach the
   enrollment endpoint (a request still needs an operator's `approve --code`).
   Hence the join string is itself a secret.
 - **A holder of the secret can still elicit replies**: a fresh, validly
@@ -359,11 +363,12 @@ What it does not do:
 datagram = nonce [24, random] | masked | tag [8]
 masked   = XChaCha20(k_mask, nonce) XOR ( ts u32 BE | len u16 BE | packet | padding )
 tag      = BLAKE2s-MAC(k_tag, nonce | masked)[..8]
-k_mask   = BLAKE2s-MAC(key = secret, "meshd-obfs-v3 k_mask")
-k_tag    = BLAKE2s-MAC(key = secret, "meshd-obfs-v3 k_tag")
+k_mask   = BLAKE2s-MAC(key = secret, "meshd-obfs-v4 k_mask")
+k_tag    = BLAKE2s-MAC(key = secret, "meshd-obfs-v4 k_tag")
 ```
 
-`secret` is the 32 bytes of `mesh.secret`. The two keys are derived with
+`secret` is the 32 bytes of the current secret in `mesh.secrets` (or, while a
+rotation's grace period runs, the previous one; see "Secret rotation"). The two keys are derived with
 different domain strings so the masking key never doubles as the MAC key. A
 receiver does, in this order: reject if the datagram is shorter than 38 bytes
 or longer than 1472; compute the tag over `nonce | masked` and compare it in
@@ -675,6 +680,170 @@ obfs::tests::seal_and_open_cost -- --nocapture` reprints it.)
   `join` poll interval (`Timing.jitter`, seedable in tests), so a periodic
   heartbeat is not a fingerprint either. There is no separate keepalive
   timer: PING and REGISTER are the keepalives.
+
+## Secret rotation
+
+The mesh secret (see "Obfuscation") can be replaced while the mesh runs. Without
+rotation a leaked join string meant a new mesh and re-joining every machine.
+
+**What it is for, and what it is not.** The secret keeps strangers from
+recognising or talking to the port at all. Rotating it removes the ability to
+produce validly tagged datagrams from whoever had the old one (a leaked join
+string, a machine that left the mesh) once the grace period is over. It is not
+what keeps a revoked machine out: revocation already blocks its handshakes
+(certificate checks come after the obfuscation layer, and a revoked certificate
+fails them). A revoked machine that still holds the secret can no longer join a
+session but can still send datagrams that pass the tag check, and the lighthouse
+answers an authentic HS1 until it sees the certificate. `revoke NAME
+--rotate-secret` closes that: after the grace period (immediately with `--grace
+0`) nothing it sends is answered, and it never receives the new secret, because
+the lighthouse sends SECRET only inside a session whose certificate is valid and
+not revoked. The price of `--grace 0` is that a node which is offline at that
+moment cannot be heard again until `meshd rekey`.
+
+**Epochs.** A rotation makes a new secret and increases the epoch (1 for the
+secret `init` makes). The lighthouse and every node keep the current secret and,
+for the length of a grace period, the previous one (`mesh.secrets`; see
+"Commands and files"). The epoch never appears on the wire in the clear: it
+would tell an observer when a rotation happened. A receiver finds the right key
+by trial.
+
+**Receiving.** `open` tries the current key and then, while `now <
+previous_not_after` on the receiver's own clock, the previous key. A datagram
+that is valid under neither costs two tag checks, plus the existing third check
+for the previous wire version, which is rate limited as before. The replay cache
+and the `ts` window are shared between the keys, so a datagram replayed under
+the other key is still a replay. Whichever key opened a request, the reply is
+sealed under the same key: a node that still has only the old secret can read
+the reply that tells it about the new one, and one that has both is never
+surprised. Anything initiated is sealed under the newest secret the sender
+knows.
+
+**Distribution.** A node reports its epoch in every REGISTER. After the Noise
+session with the lighthouse is up (so the lighthouse's certificate has been
+checked by the node and the node's by the lighthouse), the lighthouse appends a
+SECRET message (`epoch u32 | secret [32] | previous_not_after u64`) to the
+REGISTER reply whenever the node's epoch is behind. When it notices a rotation it
+also pushes SECRET to every online node, each after a small random delay (up to
+a second: a rotation is otherwise a burst of one datagram per node, visible to
+an observer of the port as an event), so that online nodes switch in a second or
+two. With `--grace 0` there are three copies, spaced 0 s, 1 s and 3 s after the
+push (a loss burst takes out one, not all), and the lighthouse keeps answering
+the old key for about two seconds after the last copy (a *bridge*: it exists
+only in memory, is never written, and is why the old secret is not refused the
+very instant `rotate-secret --grace 0` returns). Nodes whose REGISTER already
+says the new epoch get no copy. When the new secret is picked up, the
+lighthouse first reloads the revocation list and distributes nothing until that
+load succeeds (if the list cannot be read it logs once and tries again at the
+next check), so that a node revoked in the same command is never sent it. Before it sends, and at send time, it checks that the node's
+certificate is not expired and not revoked (it re-reads the revocation list
+first when the secrets file changed). SECRET is never logged, never part of
+`status`, and never sent to a revoked or expired certificate.
+
+A node accepts SECRET only from its lighthouse session (it is established only
+after verifying a certificate of kind Lighthouse; a SECRET from a peer or over a
+relayed path is dropped like any unknown message), only with a strictly higher
+epoch than its own (no rollback, replays are ignored), and never a zero or
+repeated secret. If the new epoch is exactly one more and the grace time is in
+the future (at most 90 days), the old current secret becomes the previous one
+until `previous_not_after`; otherwise it is dropped. It writes
+`secrets/mesh.secrets` atomically, then seals with the new secret. A node that
+never reaches the lighthouse cannot be told. The clear-text SECRET buffers (the
+encoded message on the lighthouse, the decrypted datagram on the node) are
+wiped after use; the message type wipes its own copy when dropped. Copies the
+implementation makes elsewhere (the Noise library's buffers, the kernel's
+socket buffers) are not reachable and are not wiped.
+
+**The ordering problem.** At the moment of a rotation nodes hold different
+secrets, and during the grace window all of these must keep working: an old-only
+node reaching the lighthouse (it is answered under its own key and receives the
+new secret), a new node talking to an old-only peer (its direct HS1 is
+unreadable to the peer; the relayed handshake works, because the inner packets
+are Noise, not obfuscated, and the lighthouse seals each leg with that leg's
+key), and a refresh within one REGISTER interval (10 s). Direct and relayed
+handshakes recover by themselves; the integration tests lose no session.
+
+**Expiry.** `previous_not_after` is a time on the receiver's clock. When it has
+passed, the previous key is erased from memory and the key ring stops trying it.
+The file is rewritten without it by a timer (the lighthouse, under `ca.lock`
+without ever blocking its socket thread; each node under its node lock,
+`node.lock` in the node directory, the same file lock that `join` and `rekey`
+take, and never over a higher epoch: whoever holds the lock and finds a higher
+epoch on disk leaves it, and the daemon adopts it) and at the next start (an expired previous secret in a file is never loaded). Key material
+is wiped with `zeroize`, a best effort: transient state of the MAC
+implementation is not.
+
+**Missed window.** A node that was off for the whole grace period holds only a
+secret nobody accepts any more, so it is silent and cannot be told. `meshd rekey
+<join string>` brings it back without touching its key, certificate or
+settings, and by default it asks the lighthouse. It handshakes with the
+lighthouse under the string's secret using the node's own key and certificate,
+REGISTERs with epoch 0 (which means "send me the secret"), and installs the SECRET
+that comes back, which only a session authenticated by a certificate of kind
+Lighthouse from the node's CA can deliver. So the epoch (and the secret) that
+the node ends up with are the lighthouse's: an epoch edited into the string, or a
+forged string for another lighthouse, installs nothing (it times out after
+`--timeout`, 30 s by default, with an error that says what to check, and the
+file is untouched). The join string's CA key must equal the node's configured CA
+key (a string for another mesh is refused: use `join`). The online rekey needs
+the node's certificate to be valid, and replaces the file **whatever epoch it
+holds**: a node whose stored epoch is above the lighthouse's (a wrong file, or a
+lighthouse restored from an older backup) is brought back by it. A `meshd up` that is
+running on that directory at the higher epoch keeps it until it is restarted;
+the rekey session also briefly overwrites the node's observed endpoint at the
+lighthouse (until the daemon's next REGISTER, about 10 s). `meshd rekey
+--offline` is for when the lighthouse cannot be reached: it installs the string's
+secret without verifying anything, says so, requires the epoch to be strictly
+above the node's and at most 16 above it, and refuses anything else. The
+lighthouse logs (rate limited, once per node per ten minutes) when a node's
+REGISTER names an epoch above its own, and counts them (`registers_ahead`). A
+running node watches `secrets/mesh.secrets` and picks a change up within a few
+seconds. `join` on an enrolled directory with a newer join string says to use
+`rekey`. The "no reply from the lighthouse" hint names this case.
+
+**Join string.** `meshd://host:port/<CA key>/<secret>[/<epoch>]`: no epoch part
+means epoch 1, so strings from `init` of 0.2 stay valid; later epochs say theirs.
+Joining with a string older than what the machine has is refused. `join`,
+`rekey` and the daemon's own saves serialise on the node lock and none of them
+writes a lower epoch than is on disk, except the online rekey, which is
+authenticated by the lighthouse.
+
+**The CA tools and the state directory.** `meshd lighthouse join-string` and
+`rotate-secret` print the CA key *derived from `ca.key`* and refuse to go on if
+`ca.pub` is not the same key (a rewritten `ca.pub` would otherwise put another
+CA into every join string and rotation output). `meshd revoke` never signs a
+list that drops serials of the previous one: if `crl` is missing, or its
+version is below `crl.version` (the highest version ever published), or
+`revoked/` lists certificates when no `crl` exists, it refuses and tells the
+administrator to restore the list from a backup; `--accept-missing-crl`
+overrides that. (A crash between `revoke`'s two writes can need the flag once.)
+`rotate-secret --grace 0` prints a prominent warning (every node that is not
+online now needs `meshd rekey`; every node, if no lighthouse daemon is running)
+and looks for the daemon through a lock that the daemon holds on
+`pending/.lighthouse.lock`; a daemon that does not hold it (an older meshd)
+cannot be told, and the command says so instead of staying silent.
+
+**Backups.** `secrets/mesh.secrets` must be backed up with `ca.key`: restoring
+a state directory from a backup older than the last rotation puts the
+lighthouse on an old epoch, with a secret that nodes no longer hold. Nodes above
+the restored epoch are then logged by the lighthouse (see above) and recovered
+with `meshd rekey`; the right fix is to restore the newer file.
+
+**Diagnosis.** `meshd status` shows `mesh secret: epoch N` and, during a grace
+period, `previous secret accepted until <time>`. The lighthouse's `SIGUSR1`
+report gives its epoch, how many online nodes are on it, how many datagrams were
+accepted under the previous key, how many SECRET messages it sent and how many
+REGISTERs named an epoch above its own.
+
+**What a hostile party can do.** A member cannot push SECRET to another node
+(only the lighthouse session is accepted), roll its epoch back, or make it drop
+its current secret (the previous secret is only ever dropped by expiry and the
+current one only replaced by a higher epoch). A holder of the old secret can
+reach the lighthouse during the grace and only then; it learns nothing new,
+because SECRET goes to sessions with valid certificates. The rotating
+lighthouse is trusted: a compromised lighthouse could already issue itself
+certificates, read relayed metadata, and hand out any CRL, so SECRET adds no
+power it lacked.
 
 ## Paths
 
@@ -996,18 +1165,51 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
 
 ## Lighthouse service
 
-The lighthouse daemon runs as root but cannot read the CA key. The unit
-`packaging/meshd-lighthouse.service` sets `InaccessiblePaths=/var/lib/meshd/
+The lighthouse daemon runs as root but cannot read the CA key, and cannot
+rewrite what the administrator's tools trust. The unit
+`packaging/meshd-lighthouse.service` sets `InaccessiblePaths=-/var/lib/meshd/
 ca.key` (the file is overmounted with an inaccessible node for this service
-only), `ProtectSystem=strict` with `ReadWritePaths=/var/lib/meshd`,
+only), `ProtectSystem=strict` with
+`ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock
+/var/lib/meshd/secrets` (the rest of the state directory is read-only to it),
 `CapabilityBoundingSet=` (empty), `NoNewPrivileges=yes`, `PrivateTmp=yes` and
-`ProtectHome=yes`. The daemon needs `lighthouse.key`, `lighthouse.cert`,
-`ca.pub`, `mesh.secret` and `crl` (read; the mesh secret is not the CA key and
-is readable like the other root-owned state), and `pending/` and `ca.lock` (write); all are owned
-by root, so the owner permission bits suffice without `CAP_DAC_OVERRIDE`.
-`ca::write_pending` opens neither `ca.key` nor anything outside those files;
-the integration tests cover a `ca.key` that is missing and one that cannot be
-opened by anyone (root included), with `ca.lock` present and absent.
+`ProtectHome=yes`. The daemon reads `ca.pub`, `lighthouse.key`,
+`lighthouse.cert`, `mesh.toml`, `crl`, and `secrets/mesh.secrets` (the mesh secret
+is not the CA key, and is readable like the other root-owned state), and
+writes only: `pending/` (enrollment requests, and the temporary files it
+renames into place there, and `pending/.lighthouse.lock`, the "a daemon is
+running" lock `rotate-secret` looks at), `ca.lock` (the lock it shares with the
+tools) and `secrets/` (it erases the previous secret from the file when a
+rotation's grace ends; a directory, not the file, because a rename cannot
+replace a bind-mounted file). It never writes `crl`, `crl.version`, `revoked/`,
+`issued/`, `ca.pub` or `mesh.toml`: a compromised daemon cannot plant a
+revocation list, an address, or a CA key for the tools to sign and print
+(the tools also check `ca.pub` against `ca.key` and the revocation list against
+`crl.version`; see "Secret rotation"). All are owned by root, so the owner
+permission bits suffice without `CAP_DAC_OVERRIDE`. `ca::write_pending` opens
+neither `ca.key` nor anything outside those files; the integration tests cover
+a `ca.key` that is missing and one that cannot be opened by anyone (root
+included), with `ca.lock` present and absent, and `tests/e2e/lighthouse-confined.sh`
+runs the daemon under an emulation of exactly these mounts and capabilities
+(`unshare -m`, read-only bind of the state directory, writable binds of the
+three paths, a mode-0 file over `ca.key`, `setpriv` with an empty bounding set)
+and checks that enrollment, a rotation picked up by the running daemon, a node's
+online `rekey`, and the expiry scrub all work, and that writes to the
+other files fail.
+
+**Layout and migration.** The secrets live in `secrets/` because the unit can
+grant a directory and not a file. An older meshd kept them in `mesh.secrets`
+(the unreleased 0.3 development layout) or `mesh.secret` (0.2, epoch 1) at the
+top level. The daemon reads only the new place and refuses to start with a hint
+if only an old one exists; `meshd lighthouse migrate` (the unit runs it, unconfined,
+as `ExecStartPre=+`) and every command-line tool that needs the secret move it
+(the highest epoch wins; an unreadable file is an error, not skipped). A node
+directory is migrated by `up`, `join` and `rekey` the same way, under the node lock.
+
+**Single daemon.** The daemon takes an exclusive lock on
+`pending/.lighthouse.lock` for as long as it runs, so a second daemon on the
+same directory (two writers of the secrets file) does not start.
+
 `meshd approve` and `revoke`, which need the key, are run by hand outside the
 service. There is no separate `meshd` user and no group-ownership scheme:
 the key is hidden from the daemon by systemd instead of by file modes, so a
@@ -1022,13 +1224,18 @@ meshd lighthouse join-string                       (print the join string again)
 ```
 
 - VPS state dir (default `/var/lib/meshd`): `ca.key` (0600), `ca.pub`,
-  `lighthouse.key` (0600), `lighthouse.cert`, `mesh.secret` (0600), `mesh.toml`, `pending/`, `issued/`,
+  `lighthouse.key` (0600), `lighthouse.cert`, `secrets/mesh.secrets` (0600, in
+  a 0700 directory), `mesh.toml`, `pending/`, `issued/`,
   `revoked/`, `expired/`, `crl`, `crl.version`, `ca.lock`. Loading `ca.key`,
-  `lighthouse.key` or `mesh.secret` fails if the file has any group or other
-  permission bit set.
-- Node dir (default `/etc/meshd`): `node.key` (0600), `mesh.secret` (0600),
-  `node.cert`, `config.toml`, `crl`. `mesh.secret` is base64 on one line like
-  the keys and is loaded under the same rule.
+  `lighthouse.key` or `secrets/mesh.secrets` fails if the file has any group or
+  other permission bit set.
+- Node dir (default `/etc/meshd`): `node.key` (0600), `secrets/mesh.secrets`
+  (0600), `node.cert`, `config.toml`, `crl`, `node.lock`. `mesh.secrets` is a small TOML file
+  (`epoch`, `current`, and during a grace period `previous` and
+  `previous_not_after`; secrets in base64), written atomically and loaded under
+  the same no-group-or-other-bits rule as the keys. The older places (`mesh.secrets` at the top level, and the bare `mesh.secret`
+  of meshd 0.2: one base64 line, read as epoch 1) are read by the tools and
+  moved into `secrets/`.
   `node.key` is the base64 X25519 private key on one line, like the lighthouse
   keys; loading it fails if group or others have any access. `join` creates
   the directory with mode 0700 and the key first, with `write_new`, so an
@@ -1067,8 +1274,8 @@ meshd lighthouse join-string                       (print the join string again)
 - `meshd lighthouse run [--dir D] [--listen 0.0.0.0:51820] [--pad-data N|mtu]`
   runs the daemon; `--pad-data` overrides `pad_data` of `mesh.toml` and
   prints what is in effect at start;
-  it reads `ca.pub`, `lighthouse.key`, `lighthouse.cert`, `mesh.secret` and `crl` and writes
-  `pending/`, never `ca.key`. It stops cleanly on SIGINT/SIGTERM.
+  it reads `ca.pub`, `lighthouse.key`, `lighthouse.cert`, `secrets/mesh.secrets` and `crl` and writes
+  `pending/`, `ca.lock` and `secrets/`, never `ca.key`. It stops cleanly on SIGINT/SIGTERM.
 - `meshd up [--dir D] [--exit-node NAME] [--relay-only]` (root) brings the
   mesh up and runs until signalled, logging to stderr. `--exit-node` and
   `--relay-only` override `config.toml` for this run.
@@ -1096,6 +1303,21 @@ meshd lighthouse join-string                       (print the join string again)
   on a directly arrived PONG and what the endpoint hook then reports; HS3
   retransmission, give-up and duplicates; half-open caps and the separate
   direct and relayed pools; `relay_only`; garbage and misplaced HS2/HS3.
+- Secret rotation (`src/secrets.rs`, the key ring in `src/obfs.rs`,
+  `tests/rotation.rs`, the rotation tests of `tests/cli.rs`, and the engine
+  test of SECRET handling): the secret set (rotate, adopt, expire, rekey, the
+  file format and a bare legacy file, strict epoch rules); the key ring (current
+  then previous, never more than two MAC checks for a datagram, expiry on the
+  receiver's clock, erasure, replay cache and `ts` rules identical under either
+  key, replies under the request's key); the SECRET codec; and over loopback
+  UDP: nodes switch without a restart, traffic across a rotation, a node
+  enrolled after a rotation reaching one that has the old secret only, silence
+  towards the old secret after the grace and at `--grace 0`, a node that missed
+  the window rekeyed by hand, `rekey` refusing another mesh, revoke plus rotate
+  (the revoked node and an expired certificate are never sent the secret), a
+  peer's SECRET ignored. The e2e script has a phase for each of these
+  (rotation under a running ping, a capture showing no reply to the revoked
+  node, rekey).
 - Obfuscation (`src/obfs.rs`, `tests/obfs.rs`): round trip for every packet
   type and padding policy; every flipped bit of a datagram is refused, as is a
   wrong or one-bit-different secret; empty, truncated, oversized and
@@ -1254,8 +1476,12 @@ meshd lighthouse join-string                       (print the join string again)
   a reply (and every 2 min after) naming the address, firewall, clock and
   join string. The status output counts stale datagrams separately
   (`drop_obfs_stale`).
-- **Zeroization.** `JoinInfo`, `Obfs` and the secret buffers, like the node
-  key, are not zeroized on drop. Left as it is for now.
+- **Zeroization.** The mesh secret itself (`SecretSet`, `Obfs` keys, the
+  SECRET message, the file's text, the encoded and decrypted SECRET datagram)
+  is wiped; `JoinInfo`, the node key and the strings a join string passes
+  through are not. Copies inside the Noise library, in kernel buffers and in the
+  command line of `rekey <join string>` (visible in `ps`; the help says to use
+  `--join-string-file` or standard input) are out of reach.
 - **IPv6.** Neither the overlay nor the underlay: the TUN drops IPv6 packets, a
   node with an IPv6-only default route has no gateway for the exit route, and
   IPv6 traffic bypasses an exit node (a leak, not a failure; meshd warns when
@@ -1296,11 +1522,6 @@ meshd lighthouse join-string                       (print the join string again)
   cannot identify, or all UDP. A TCP (port 443) transport between a node and
   the lighthouse, carrying the same wrapped datagrams with a length prefix,
   would. It is not part of this stage: meshd is UDP only for now.
-- **Mesh-secret rotation.** The secret is created once by `lighthouse init`
-  and shared by every member and the join string. Rotating it (accepting the
-  old and new secret for a period, distributing the new one inside the
-  authenticated mesh, re-issuing the join string) has no design yet. Until
-  then, a leaked secret means a new mesh secret and re-joining every node.
 - **Cookie exchange** (stateless, before the lighthouse or a node does any
   Diffie-Hellman for an HS1), against spoofing secret-holders; see Open
   questions.

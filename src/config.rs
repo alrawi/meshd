@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! <dir>/node.key     base64 X25519 private key, mode 0600
-//! <dir>/mesh.secret  base64 mesh secret of the obfuscation layer, mode 0600
+//! <dir>/mesh.secrets TOML: mesh secret epoch, current and previous secret (see
+//!                    `secrets`), mode 0600. A bare `mesh.secret` (meshd 0.2) is epoch 1.
 //! <dir>/node.cert    certificate issued by the CA
 //! <dir>/config.toml  settings below
 //! <dir>/crl          newest revocation list seen (written by the daemon)
@@ -23,6 +24,7 @@ use crate::cert::{validate_name, Cert};
 use crate::error::{Error, Result};
 use crate::fsutil::{atomic_write, MODE_PRIVATE, MODE_PUBLIC};
 use crate::pad::PadData;
+use crate::secrets::{self, SecretSet};
 
 pub const DEFAULT_NODE_DIR: &str = "/etc/meshd";
 pub const DEFAULT_RUNTIME_DIR: &str = "/var/run/meshd";
@@ -249,8 +251,9 @@ pub fn key_path(dir: &Path) -> PathBuf {
     dir.join("node.key")
 }
 
+/// The file of the mesh secrets (`secrets/mesh.secrets`).
 pub fn secret_path(dir: &Path) -> PathBuf {
-    dir.join("mesh.secret")
+    secrets::path(dir)
 }
 
 pub fn cert_path(dir: &Path) -> PathBuf {
@@ -306,16 +309,68 @@ pub fn create_node_key(dir: &Path, private: &[u8; 32]) -> io::Result<()> {
     crate::fsutil::write_new(&key_path(dir), &key_text(private), MODE_PRIVATE)
 }
 
-/// Load `mesh.secret`, refusing a file that group or others can access.
-pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
-    read_private_key32(&secret_path(dir))
+/// Load the mesh secrets from `secrets/mesh.secrets` (refusing a file that
+/// group or others can access). A previous secret whose grace has passed is
+/// not returned. Reads no legacy place: see [`migrate_secrets`].
+pub fn load_secrets(dir: &Path) -> Result<SecretSet> {
+    Ok(secrets::load(dir)?.expired(crate::cert::now_unix()))
 }
 
-/// Write `mesh.secret` (mode 0600 from the first byte, atomically), replacing
-/// an older one.
-pub fn write_mesh_secret(dir: &Path, secret: &[u8; 32]) -> Result<()> {
-    let path = secret_path(dir);
-    atomic_write(&path, &key_text(secret), MODE_PRIVATE).map_err(|e| io_ctx(&path, e))
+/// [`load_secrets`] that also finds the legacy files (`mesh.secret` of meshd
+/// 0.2, the top-level `mesh.secrets` of an earlier build), for the
+/// command-line tools.
+pub fn load_secrets_any(dir: &Path) -> Result<SecretSet> {
+    Ok(secrets::load_any(dir)?.expired(crate::cert::now_unix()))
+}
+
+/// The lock that serialises every writer of a node's secrets file: `rekey`,
+/// `join` and the running daemon (when a SECRET arrives or the previous
+/// secret expires). `<dir>/node.lock`, held until the guard is dropped. The
+/// directory must exist.
+pub fn lock_node(dir: &Path) -> Result<crate::fsutil::FileLock> {
+    let path = dir.join("node.lock");
+    crate::fsutil::lock_exclusive(&path).map_err(|e| io_ctx(&path, e))
+}
+
+/// Move a legacy secrets file into `secrets/mesh.secrets` (under the node
+/// lock). Returns whether anything moved.
+pub fn migrate_secrets(dir: &Path) -> Result<bool> {
+    if !secrets::exists(dir) {
+        return Ok(false);
+    }
+    let _lock = lock_node(dir)?;
+    secrets::migrate(dir)
+}
+
+/// Write the mesh secrets (mode 0600 from the first byte, atomically),
+/// replacing the file whatever it holds. The caller holds [`lock_node`] and
+/// has decided that replacing is right (`join` of a new mesh, a fresh
+/// install, the online `rekey`); the daemon uses [`save_secrets_guarded`].
+pub fn write_secrets(dir: &Path, set: &SecretSet) -> Result<()> {
+    secrets::save(dir, set)
+}
+
+/// What [`save_secrets_guarded`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Saved {
+    /// The file now holds the set.
+    Written,
+    /// The file already holds a higher epoch (a `meshd rekey` got there
+    /// first): nothing was written, and this is what the file holds.
+    Newer(SecretSet),
+}
+
+/// Write `set` unless the file already holds a higher epoch, under the node
+/// lock: the daemon saves what it learned from the lighthouse, and a
+/// concurrent `meshd rekey` must not be undone by it.
+pub fn save_secrets_guarded(dir: &Path, set: &SecretSet) -> Result<Saved> {
+    let _lock = lock_node(dir)?;
+    // an unreadable file (or none) is replaced: we hold a valid set
+    if let Some(disk) = secrets::load(dir).ok().filter(|d| d.epoch() > set.epoch()) {
+        return Ok(Saved::Newer(disk));
+    }
+    secrets::save(dir, set)?;
+    Ok(Saved::Written)
 }
 
 pub fn load_node_cert(dir: &Path) -> Result<Cert> {
@@ -334,15 +389,27 @@ pub struct NodeFiles {
     pub config: Config,
     pub cert: Cert,
     pub key: [u8; 32],
-    pub secret: [u8; 32],
+    pub secrets: SecretSet,
 }
 
 pub fn load_node(dir: &Path) -> Result<NodeFiles> {
+    let config = Config::load(&config_path(dir))?;
+    let cert = load_node_cert(dir)?;
+    let key = load_node_key(dir)?;
+    // a secret in a legacy place moves to its new one now (a node directory
+    // that cannot be written still starts, from the legacy file)
+    let secrets = match migrate_secrets(dir) {
+        Ok(_) => load_secrets(dir)?,
+        Err(e) => {
+            crate::errln!("meshd: cannot move the mesh secret to its new place: {e}");
+            load_secrets_any(dir)?
+        }
+    };
     Ok(NodeFiles {
-        config: Config::load(&config_path(dir))?,
-        cert: load_node_cert(dir)?,
-        key: load_node_key(dir)?,
-        secret: load_mesh_secret(dir)?,
+        config,
+        cert,
+        key,
+        secrets,
     })
 }
 
@@ -627,5 +694,45 @@ mod tests {
     fn derives_the_public_key() {
         let kp = generate_static_keypair().unwrap();
         assert_eq!(public_from_private(&kp.private).unwrap(), kp.public);
+    }
+
+    #[test]
+    fn the_daemons_save_never_lowers_the_epoch_on_disk() {
+        let d = tmp();
+        write_secrets(&d, &SecretSet::from_parts(5, [5u8; 32], None).unwrap()).unwrap();
+        let lower = SecretSet::from_parts(2, [2u8; 32], None).unwrap();
+        match save_secrets_guarded(&d, &lower).unwrap() {
+            Saved::Newer(disk) => assert_eq!(disk.epoch(), 5),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(load_secrets(&d).unwrap().epoch(), 5);
+        assert_eq!(load_secrets(&d).unwrap().current(), &[5u8; 32]);
+        // the same epoch and a higher one are written
+        let same = SecretSet::from_parts(5, [6u8; 32], None).unwrap();
+        assert_eq!(save_secrets_guarded(&d, &same).unwrap(), Saved::Written);
+        let higher = SecretSet::from_parts(6, [7u8; 32], None).unwrap();
+        assert_eq!(save_secrets_guarded(&d, &higher).unwrap(), Saved::Written);
+        assert_eq!(load_secrets(&d).unwrap().epoch(), 6);
+        // and an empty directory takes the first one
+        let e = tmp();
+        assert_eq!(save_secrets_guarded(&e, &lower).unwrap(), Saved::Written);
+    }
+
+    #[test]
+    fn the_node_lock_serialises_writers() {
+        let d = tmp();
+        write_secrets(&d, &SecretSet::from_parts(1, [1u8; 32], None).unwrap()).unwrap();
+        let held = lock_node(&d).unwrap();
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || {
+            let set = SecretSet::from_parts(2, [2u8; 32], None).unwrap();
+            save_secrets_guarded(&d2, &set).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!t.is_finished(), "the save did not wait for the lock");
+        assert_eq!(load_secrets(&d).unwrap().epoch(), 1);
+        drop(held);
+        assert_eq!(t.join().unwrap(), Saved::Written);
+        assert_eq!(load_secrets(&d).unwrap().epoch(), 2);
     }
 }
