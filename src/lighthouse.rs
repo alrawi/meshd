@@ -38,7 +38,7 @@ use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind, PadPolicy, O
 use crate::pad::{Link, PadData};
 use crate::secrets::{self, SecretSet};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
-use crate::tcp::{TcpEvent, TcpHub, TcpLimits, TcpServer};
+use crate::tcp::{Bind, TcpEvent, TcpHub, TcpLimits, TcpServer};
 use crate::wire::{Message, Packet, SecretBytes, MAX_ENDPOINTS, PKT_DATA};
 
 /// Largest inner packet the lighthouse will relay: a DATA packet carrying an
@@ -296,7 +296,7 @@ impl Stats {
              \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}, relayed without the lighthouse's own padding (budget used up) {}\n\
              \x20 obfuscation drops: {} without a valid tag, {} from another meshd wire version, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
              \x20 packets too large for one datagram, not sent: {}; datagrams dropped for a full input queue: {}\n\
-             \x20 tcp: {} connections ({} not yet authenticated); accepted {}, refused over a cap {}, authenticated {}, ended without authenticating {}, violations {}, queue drops {} data / {} control, write stalls {}, idle closed {}, closed for revocation {}, over the per-node cap {}\n\
+             \x20 tcp: {} connections ({} not yet authenticated); accepted {}, refused over a cap {}, authenticated {}, ended without authenticating {}, violations {}, queue drops {} data / {} control, write stalls {}, idle closed {}, closed unbound at the deadline {}, enrollment connections expired {}, closed for revocation {}, over the per-node cap {}\n\
              \x20 mesh secret: epoch {}{}; {} of {} online nodes on the current epoch; {} datagrams accepted under the previous secret; {} SECRET messages sent, {} rotations picked up",
             self.nodes_online,
             self.half_open,
@@ -332,6 +332,8 @@ impl Stats {
             self.tcp_queue_dropped_control,
             self.tcp_write_stalls,
             self.tcp_idle_closed,
+            self.tcp_unbound_closed,
+            self.tcp_enroll_expired,
             self.tcp_closed_revoked,
             self.tcp_closed_over_cap,
             self.secret_epoch,
@@ -440,6 +442,8 @@ pub struct Stats {
     pub tcp_queue_dropped_control: u64,
     pub tcp_write_stalls: u64,
     pub tcp_idle_closed: u64,
+    pub tcp_unbound_closed: u64,
+    pub tcp_enroll_expired: u64,
     /// Connections closed because their node was revoked (or timed out), and
     /// because a node opened more than its share.
     pub tcp_closed_revoked: u64,
@@ -536,6 +540,8 @@ impl LighthouseHandle {
             s.tcp_queue_dropped_control = get(&t.queue_dropped_control);
             s.tcp_write_stalls = get(&t.write_stalls);
             s.tcp_idle_closed = get(&t.idle_closed);
+            s.tcp_unbound_closed = get(&t.unbound_closed);
+            s.tcp_enroll_expired = get(&t.enroll_expired);
         }
         s
     }
@@ -1145,6 +1151,13 @@ impl Core {
         if !src.is_tcp() || self.conn_nodes.get(&src.conn) == Some(&ip) {
             return;
         }
+        // From here the connection counts as authenticated (an authenticated
+        // cap may refuse it: it is closed then) and has no deadline.
+        if let Some(h) = &self.tcp {
+            if !h.bind(src.conn, Bind::Node) {
+                return;
+            }
+        }
         self.conn_nodes.insert(src.conn, ip);
         let mut mine: Vec<u64> = self
             .conn_nodes
@@ -1238,7 +1251,14 @@ impl Core {
             name,
             pubkey,
         }) {
-            Ok(()) => bump(&self.ctr.enroll_accepted),
+            Ok(()) => {
+                bump(&self.ctr.enroll_accepted);
+                // an accepted exchange makes the connection an enrollment
+                // client's: authenticated, but with a bounded life
+                if let (true, Some(h)) = (src.is_tcp(), &self.tcp) {
+                    h.bind(src.conn, Bind::Enroll);
+                }
+            }
             Err(TrySendError::Full(_)) => bump(&self.ctr.enroll_queue_full),
             Err(TrySendError::Disconnected(_)) => {}
         }

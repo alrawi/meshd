@@ -725,6 +725,20 @@ server -> client:  nonce_s[24]  frame frame frame ...      (only after the
 frame = masked_len[2]  datagram[len]
 ```
 
+**The nonce never travels alone.** Each side writes its nonce in the same
+`write_all` (one buffer, so one segment with `TCP_NODELAY`) as its first
+frames: the client's nonce, its HS1 (or enrollment request) and a cover frame;
+the server's nonce and its first reply frame. A bare 24-byte segment at the
+start of a connection, in both directions, would be a size-only signature
+that needs neither entropy tests nor probing. The cover frame is a validly
+sealed datagram in the handshake length range (a random length per datagram,
+like the HS1 before it) whose one-byte packet has a type nothing uses; the
+lighthouse opens it and ignores it. The first segment of the client is
+therefore 24 + 2 + |HS1| + 2 + |cover| bytes, and the server's 24 + 2 + |HS2|,
+both with random parts; `tests/tcp.rs` reads the segment sizes of 24
+connections off a recording proxy, and the netns e2e checks a `tcpdump` of 20+
+connections (`pcap_check.py tcpsegments`).
+
 - `datagram` is exactly the UDP payload: `nonce[24] | masked | tag[8]`,
   at most 1472 bytes. The datagram is already uniformly random.
 - `masked_len` is the u16 big-endian length XORed with the next two bytes of
@@ -747,18 +761,32 @@ cache of the datagram layer. A replayed first frame is rejected like any
 replayed HS1. The server sends **nothing** (not even its nonce) until that
 first frame authenticates.
 
+A valid first frame is **not** yet a node: anyone who holds the mesh secret
+(any leaked join string) can make one with a key of their own, and the server
+answers it (its nonce and an HS2). The connection therefore goes on counting
+against the *unauthenticated* caps, and must become one of two things within
+its handshake deadline: a node's connection (a handshake with a valid
+certificate completed on it) or an enrollment client's (a request was accepted
+and queued, not rate limited). Only then does it count against the
+authenticated caps. Anything else is closed, silently, at the deadline. An
+enrollment connection has a bounded life (60 s from the first accepted
+request; `join` keeps one connection and its manager reconnects when it ends,
+so a `join` that waits an hour for approval holds an authenticated slot for at
+most that long at a time, and the request is repeated on each new connection).
+
 On any violation (bad length, bad tag, wrong first message, replayed first
 frame) the server sends nothing and does not reset. It
-keeps reading and discarding until a randomized deadline, then closes: 5-15 s
-after accept for a connection that never authenticated (the deadline is fixed
-at accept, so a violation does not shorten it, and trickling bytes does not
-extend it), and a fresh random 5-15 s after a violation on an authenticated
-connection. A prober therefore sees an open port that stays silent for a
+keeps reading and discarding until a randomized deadline, then closes: 10-15 s
+after accept for a connection that never became a node's or an enrollment's
+(the deadline is fixed at accept, so a violation does not shorten it, and
+trickling bytes does not extend it), and a fresh random 5-15 s after a
+violation on an authenticated connection. A prober therefore sees an open port that stays silent for a
 random time and then closes, whatever it sends. Random bytes, a TLS
 ClientHello and an HTTP request are tested to get zero bytes back.
 
-Limits (`TcpLimits`): unauthenticated connections 256 in all and 8 per source
-IP; authenticated 1024 and 32 per IP; 2 per node (a newer connection closes
+Limits (`TcpLimits`): unauthenticated connections (including those that sent a
+valid first frame and are not bound yet) 256 in all and 8 per source IP;
+authenticated (bound) 1024 and 32 per IP; 2 per node (a newer connection closes
 the oldest); idle authenticated connections close after 90 s (nodes send
 something every 5-10 s); a write that stalls 15 s ends the connection.
 Connections above a cap are closed at accept, before any thread is made.

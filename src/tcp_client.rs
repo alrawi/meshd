@@ -101,6 +101,8 @@ struct State {
     /// keep (target, interface).
     generation: u64,
     queue: Option<Arc<SendQueue>>,
+    /// The first frame of the current connection was queued.
+    started: bool,
     up: bool,
 }
 
@@ -226,6 +228,24 @@ impl TcpClient {
     /// Is a connection established?
     pub fn is_up(&self) -> bool {
         self.inner.lock().up
+    }
+
+    /// [`TcpClient::send`] for the engine, whose datagrams may have been
+    /// decided on before the connection they now meet was made: nothing but
+    /// a `hello` (an HS1) may be the first frame of a connection, as the
+    /// lighthouse treats anything else as a violation, so anything else is
+    /// refused until one was queued.
+    pub fn send_checked(&self, datagram: Vec<u8>, data: bool, hello: bool) -> bool {
+        {
+            let mut st = self.inner.lock();
+            if !st.started {
+                if !hello {
+                    return false;
+                }
+                st.started = true;
+            }
+        }
+        self.send(datagram, data)
     }
 
     /// Queue a sealed datagram. Never blocks; `false` when there is no
@@ -390,6 +410,7 @@ fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
     {
         let mut st = inner.lock();
         st.queue = Some(q.clone());
+        st.started = false;
         st.up = true;
     }
     (inner.on_event)(ClientEvent::Up);

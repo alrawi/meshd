@@ -17,6 +17,11 @@
 //! and replay cache) HS1 or enrollment request. Anything else, before or after
 //! authentication, is a violation: nothing is ever sent, the connection is
 //! read and discarded until a randomized deadline, and only then closed.
+//!
+//! A valid first frame does not make a node (anyone with the mesh secret can
+//! send one): the connection counts as unauthenticated, and is closed at its
+//! deadline, until the lighthouse binds it ([`TcpHub::bind`]) to a node
+//! session or an accepted enrollment exchange.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -48,10 +53,18 @@ pub struct TcpLimits {
     /// Connections one node (one certificate) may hold at a time; a newer one
     /// replaces the oldest.
     pub per_node: usize,
-    /// A connection that has not sent a valid first frame by a random time
-    /// in this range after it was accepted is closed (silently). A
-    /// violation before that time does not close it any sooner.
+    /// A connection that has not become a node's (see [`Bind`]) by a random
+    /// time in this range after it was accepted is closed, silently: that
+    /// covers a first frame that never comes or is not valid, and a valid
+    /// HS1 whose handshake never completes with a certificate. A violation
+    /// before that time does not close it any sooner. Until then the
+    /// connection counts against the unauthenticated caps.
     pub handshake_deadline: (Duration, Duration),
+    /// A connection that only did an enrollment exchange lives this long at
+    /// most (counted from the first accepted request): `join` keeps one
+    /// connection and the manager reconnects when it ends, so a client
+    /// waiting for approval holds a slot for at most this long at a time.
+    pub enroll_lifetime: Duration,
     /// After a violation on an authenticated connection: read and discard
     /// for a random time in this range, then close.
     pub violation_linger: (Duration, Duration),
@@ -78,7 +91,8 @@ impl Default for TcpLimits {
             max_auth: 1024,
             auth_per_ip: 32,
             per_node: 2,
-            handshake_deadline: (Duration::from_secs(5), Duration::from_secs(15)),
+            handshake_deadline: (Duration::from_secs(10), Duration::from_secs(15)),
+            enroll_lifetime: Duration::from_secs(60),
             violation_linger: (Duration::from_secs(5), Duration::from_secs(15)),
             idle_timeout: Duration::from_secs(90),
             write_stall: Duration::from_secs(15),
@@ -344,6 +358,11 @@ pub struct TcpStats {
     pub queue_dropped_control: AtomicU64,
     pub write_stalls: AtomicU64,
     pub idle_closed: AtomicU64,
+    /// Connections with a valid first frame that were closed at the
+    /// deadline without having become a node's or an enrollment's.
+    pub unbound_closed: AtomicU64,
+    /// Enrollment connections closed at the end of their lifetime.
+    pub enroll_expired: AtomicU64,
     /// Datagrams delivered to the lighthouse (all frames, not only first).
     pub frames_in: AtomicU64,
     pub frames_out: AtomicU64,
@@ -356,6 +375,26 @@ pub struct Conn {
     q: SendQueue,
     closed: AtomicBool,
     stream: TcpStream,
+    /// Counted against the authenticated caps (set under the `caps` lock).
+    bound: AtomicBool,
+    /// By when it must be bound, or it is closed.
+    deadline: Instant,
+    /// The end of the connection's life when it only did enrollment.
+    life: Mutex<Option<Instant>>,
+    /// It was bound as a node's (never has a bounded life again).
+    node: AtomicBool,
+    /// [`TcpEvent::Closed`] has been sent.
+    told: AtomicBool,
+}
+
+/// What a connection became, as far as the lighthouse can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bind {
+    /// A node's: a handshake with a valid certificate completed on it (or a
+    /// session's packet arrived).
+    Node,
+    /// An enrollment request was accepted on it (not rate limited, queued).
+    Enroll,
 }
 
 impl Conn {
@@ -526,6 +565,52 @@ impl TcpHub {
                 .fetch_add(u64::from(p.dropped_control), Ordering::Relaxed);
         }
         p.queued
+    }
+
+    /// The lighthouse says what connection `conn` is (see [`Bind`]): it now
+    /// counts against the authenticated caps instead of the unauthenticated
+    /// ones, and is not closed at the handshake deadline. An enrollment
+    /// connection gets a bounded life; a node's has none. False when the
+    /// connection is gone, or an authenticated cap refused it (it is closed
+    /// then).
+    pub fn bind(&self, conn: u64, what: Bind) -> bool {
+        let Some(c) = lock(&self.inner.conns).get(&conn).cloned() else {
+            return false;
+        };
+        let mut caps = lock(&self.inner.caps);
+        if c.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !c.bound.load(Ordering::Relaxed) {
+            if caps.promote(*c.peer.ip()).is_err() {
+                drop(caps);
+                self.inner
+                    .stats
+                    .rejected_cap
+                    .fetch_add(1, Ordering::Relaxed);
+                c.shut();
+                return false;
+            }
+            c.bound.store(true, Ordering::Relaxed);
+            self.inner
+                .stats
+                .authenticated
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        drop(caps);
+        let mut life = c.life.lock().unwrap_or_else(PoisonError::into_inner);
+        match what {
+            Bind::Node => {
+                c.node.store(true, Ordering::Relaxed);
+                *life = None;
+            }
+            Bind::Enroll => {
+                if life.is_none() && !c.node.load(Ordering::Relaxed) {
+                    *life = Some(Instant::now() + self.inner.limits.enroll_lifetime);
+                }
+            }
+        }
+        true
     }
 
     /// Close connection `conn` (it ends its threads and says so through
@@ -776,18 +861,14 @@ fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
             return;
         }
     };
-    if lock(&inner.caps).promote(ip).is_err() {
-        // authenticated, but over an authenticated cap: treated like a
-        // violation (nothing is sent)
-        inner.stats.rejected_cap.fetch_add(1, Ordering::Relaxed);
-        linger(inner, &mut stream, deadline, None);
-        lock(&inner.caps).release_unauth(ip);
-        return;
-    }
-    inner.stats.authenticated.fetch_add(1, Ordering::Relaxed);
+    // A valid first frame is not yet a node: anyone who holds the mesh
+    // secret can make one with a key of their own. The connection goes on
+    // counting against the unauthenticated caps, and is closed at its
+    // deadline, until the lighthouse binds it (`TcpHub::bind`: a handshake
+    // with a valid certificate completed, or an enrollment was accepted).
     let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
     let Ok(wstream) = stream.try_clone() else {
-        lock(&inner.caps).release_auth(ip);
+        lock(&inner.caps).release_unauth(ip);
         return;
     };
     let conn = Arc::new(Conn {
@@ -796,6 +877,11 @@ fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
         q: SendQueue::new(inner.limits.queue_bytes),
         closed: AtomicBool::new(false),
         stream: wstream,
+        bound: AtomicBool::new(false),
+        deadline,
+        life: Mutex::new(None),
+        node: AtomicBool::new(false),
+        told: AtomicBool::new(false),
     });
     lock(&inner.conns).insert(id, conn.clone());
     // the writer starts the server's half of the stream: its nonce goes out
@@ -823,11 +909,26 @@ fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
     inner.stats.frames_in.fetch_add(1, Ordering::Relaxed);
     let reader = FrameReader::resume(authed.mask, &authed.rest);
     read_loop(inner, &conn, &mut stream, reader);
-    // gone: no more sends, tell the lighthouse
+    // gone: no more sends, tell the lighthouse (once)
     conn.shut();
     lock(&inner.conns).remove(&id);
-    lock(&inner.caps).release_auth(ip);
-    (inner.deliver)(TcpEvent::Closed { conn: id });
+    {
+        let mut caps = lock(&inner.caps);
+        if conn.bound.load(Ordering::Relaxed) {
+            caps.release_auth(ip);
+        } else {
+            caps.release_unauth(ip);
+        }
+    }
+    announce_closed(inner, &conn);
+}
+
+/// Tell the lighthouse the connection is gone: once, whichever of the
+/// violation and the end of the connection gets here first.
+fn announce_closed(inner: &Inner, conn: &Conn) {
+    if !conn.told.swap(true, Ordering::Relaxed) {
+        (inner.deliver)(TcpEvent::Closed { conn: conn.id });
+    }
 }
 
 fn read_loop(
@@ -883,6 +984,17 @@ fn read_loop(
         if inner.stop.load(Ordering::Relaxed) || conn.closed.load(Ordering::Relaxed) {
             return;
         }
+        let now = Instant::now();
+        if !conn.bound.load(Ordering::Relaxed) && now >= conn.deadline {
+            // a valid first frame, but never a node or an enrollment
+            inner.stats.unbound_closed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let life = *conn.life.lock().unwrap_or_else(PoisonError::into_inner);
+        if life.is_some_and(|t| now >= t) {
+            inner.stats.enroll_expired.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if last_rx.elapsed() >= inner.limits.idle_timeout {
             inner.stats.idle_closed.fetch_add(1, Ordering::Relaxed);
             return;
@@ -913,7 +1025,7 @@ fn violation(inner: &Arc<Inner>, conn: &Arc<Conn>, stream: &mut TcpStream) {
     lock(&inner.conns).remove(&conn.id);
     conn.q.close();
     conn.closed.store(true, Ordering::Relaxed);
-    (inner.deliver)(TcpEvent::Closed { conn: conn.id });
+    announce_closed(inner, conn);
     let deadline = Instant::now() + rand_between(inner.limits.violation_linger);
     // `closed` is set, which would end `linger` at once; the linger of a
     // violation ignores it and runs to its deadline

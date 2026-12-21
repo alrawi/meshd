@@ -349,7 +349,59 @@ fn join_works_over_tcp_when_udp_is_dropped() {
         );
         assert!(o.dir.join("node.cert").exists());
     }
-    assert!(mesh.lh().stats().tcp_authenticated >= 2);
+    let st = mesh.lh().stats();
+    assert!(st.tcp_authenticated >= 2, "{st:?}");
+}
+
+/// `join` keeps one connection and waits for the operator, possibly for an
+/// hour. The lighthouse does not let an enrollment connection idle in an
+/// authenticated slot for longer than its lifetime: it closes it, and the
+/// client's connection manager reconnects and asks again.
+#[test]
+fn a_join_waiting_for_approval_does_not_hold_a_slot_beyond_the_enrollment_lifetime() {
+    let limits = meshd::tcp::TcpLimits {
+        enroll_lifetime: Duration::from_millis(1200),
+        ..meshd::tcp::TcpLimits::default()
+    };
+    let mesh = Mesh::with_tcp_limits(limits);
+    let tap = Tap::start(mesh.lh_addr);
+    tap.set_blocked(true);
+    let s = join_string_via(&mesh, &tap.addr.to_string(), 1, &mesh.secret);
+    let mut o = JoinOpts::new(&s, "slow", mesh.tmp.join("join-slow"));
+    o.poll_interval = Duration::from_millis(150);
+    o.timeout = Duration::from_secs(40);
+    o.transport = Some(TransportMode::Tcp);
+    let mut t = o.tcp_timing.clone();
+    t.backoff_min = Duration::from_millis(50);
+    t.backoff_max = Duration::from_millis(200);
+    o.tcp_timing = t;
+    let joiner = thread::spawn(move || enroll::join(&o, |_| {}));
+    // nobody approves for a while: the connection is closed at the end of
+    // its lifetime again and again, and the client keeps asking
+    let mut max_held = 0;
+    wait_until(
+        "three enrollment lifetimes to pass",
+        Duration::from_secs(30),
+        || {
+            let st = mesh.lh().stats();
+            max_held = max_held.max(st.tcp_connections);
+            st.tcp_enroll_expired >= 3
+        },
+    );
+    assert!(max_held <= 1, "{max_held} connections for one client");
+    assert!(mesh.lh().stats().enroll_accepted >= 3);
+    wait_until("the request to be pending", WAIT, || {
+        ca::list_pending(&mesh.ca_dir)
+            .unwrap()
+            .iter()
+            .any(|r| r.name == "slow")
+    });
+    ca::approve(&mesh.ca_dir, "slow", ApproveOpts::default()).unwrap();
+    let cert = joiner
+        .join()
+        .unwrap()
+        .expect("join completes after approval");
+    assert_eq!(cert.name, "slow");
 }
 
 #[test]
@@ -551,6 +603,147 @@ fn clients_without_the_secret_get_no_bytes_and_are_closed_only_at_the_deadline()
     let s = mesh.lh().stats();
     assert_eq!(s.tcp_authenticated, 0);
     assert!(s.tcp_unauthenticated_closed >= 6, "{s:?}");
+}
+
+// ------------------------------------------------- authenticated slots
+
+/// The first flight of a connection from a holder of the mesh secret who is
+/// no member: a fresh HS1 from a throwaway key, sealed under the secret,
+/// framed on a new stream. The lighthouse answers it (nonce and HS2) and
+/// waits for an HS3 with a certificate that never comes.
+fn throwaway_first_flight(mesh: &Mesh) -> Vec<u8> {
+    use meshd::stream::{Dir, FrameWriter, LenMask};
+    use rand::RngCore;
+    let obfs = meshd::obfs::Obfs::with_secrets(&secrets_of(&mesh.ca_dir));
+    let hs1 = meshd::wire::Packet::Hs1 {
+        init_idx: rand::random::<u32>() | 1,
+        msg: fresh_msg1(),
+    }
+    .encode()
+    .unwrap();
+    let datagram = seal_as(&obfs, meshd::obfs::PacketKind::Handshake, &hs1).unwrap();
+    let mut nonce = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let mut w = FrameWriter::new(LenMask::new(
+        &obfs.newest_stream_key(),
+        Dir::ClientToServer,
+        &nonce,
+    ));
+    let mut out = nonce.to_vec();
+    w.encode(&datagram, &mut out).unwrap();
+    out
+}
+
+/// Connect from the loopback address `from` and send `flight`.
+fn connect_from(from: [u8; 4], to: std::net::SocketAddr, flight: &[u8]) -> TcpStream {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    sock.bind(&std::net::SocketAddr::from((from, 0)).into())
+        .unwrap();
+    sock.connect(&to.into()).unwrap();
+    let mut s = TcpStream::from(sock);
+    s.write_all(flight).unwrap();
+    s
+}
+
+/// Read until the peer closes (or `patience` runs out): what came, and when
+/// the end came (`None`: still open).
+fn read_to_end(mut s: TcpStream, patience: Duration) -> (usize, Option<Duration>) {
+    let start = Instant::now();
+    s.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut total = 0;
+    let mut buf = [0u8; 4096];
+    while start.elapsed() < patience {
+        match s.read(&mut buf) {
+            Ok(0) => return (total, Some(start.elapsed())),
+            Ok(n) => total += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return (total, Some(start.elapsed())),
+        }
+    }
+    (total, None)
+}
+
+/// A holder of the mesh secret (any leaked join string) used to be able to
+/// take every authenticated slot with HS1s from throwaway keys: one fresh
+/// HS1 promoted the connection, and nothing bounded it but the 90 s idle
+/// timeout, renewable with another HS1. Such a connection is now counted as
+/// unauthenticated until a handshake with a valid certificate completes.
+#[test]
+fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
+    let limits = meshd::tcp::TcpLimits {
+        max_unauth: 100,
+        unauth_per_ip: 8,
+        max_auth: 6,
+        auth_per_ip: 3,
+        handshake_deadline: (Duration::from_secs(20), Duration::from_secs(30)),
+        ..meshd::tcp::TcpLimits::default()
+    };
+    let mesh = Mesh::with_tcp_limits(limits);
+    // 4 source addresses with 8 connections each: more than every
+    // authenticated cap (6 in all, 3 per address) allows
+    let mut held = Vec::new();
+    for host in 2..=5u8 {
+        for _ in 0..8 {
+            held.push(connect_from(
+                [127, 0, 0, host],
+                mesh.tcp_addr(),
+                &throwaway_first_flight(&mesh),
+            ));
+        }
+    }
+    // the lighthouse answers each (nonce and HS2), as it did before ...
+    for s in &mut held {
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let mut b = [0u8; 24];
+        s.read_exact(&mut b).expect("the lighthouse's nonce");
+    }
+    // ... but none of them is an authenticated connection
+    assert_eq!(mesh.lh().stats().tcp_authenticated, 0);
+    assert!(mesh.lh().stats().tcp_unauthenticated >= 32);
+    // so a real node still gets in, while all 32 are still connected
+    let a = mesh.node("a", NodeCfg::tcp());
+    wait_until("a is up over tcp", WAIT, || up(&a));
+    let st = mesh.lh().stats();
+    assert_eq!(st.tcp_authenticated, 1, "{st:?}");
+    assert!(st.tcp_unauthenticated >= 32, "{st:?}");
+    drop(held);
+}
+
+/// ... and they are closed, silently, at the handshake deadline.
+#[test]
+fn a_valid_hs1_without_a_certificate_is_closed_at_the_deadline() {
+    let mesh = Mesh::with_tcp_limits(quick_limits());
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (addr, flight) = (mesh.tcp_addr(), throwaway_first_flight(&mesh));
+            thread::spawn(move || {
+                let s = connect_from([127, 0, 0, 2], addr, &flight);
+                read_to_end(s, Duration::from_secs(8))
+            })
+        })
+        .collect();
+    for h in handles {
+        let (bytes, closed) = h.join().unwrap();
+        let closed = closed.expect("closed at the deadline");
+        assert!(
+            closed >= Duration::from_millis(700) && closed <= Duration::from_millis(3500),
+            "{closed:?}"
+        );
+        // the nonce and the HS2, nothing after
+        assert!(bytes > 24 && bytes <= 24 + 2 + 1472, "{bytes} bytes");
+    }
+    let st = mesh.lh().stats();
+    assert_eq!(st.tcp_authenticated, 0, "{st:?}");
+    assert!(st.tcp_unbound_closed >= 8, "{st:?}");
+    wait_until("the slots to come back", WAIT, || {
+        mesh.lh().stats().tcp_unauthenticated == 0
+    });
 }
 
 #[test]

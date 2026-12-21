@@ -3072,9 +3072,10 @@ impl Shared {
                 }
                 continue;
             };
-            c.send(
+            c.send_checked(
                 datagram,
                 matches!(kind, PacketKind::Data | PacketKind::Sized),
+                kind == PacketKind::Handshake,
             );
         }
         for pkt in out.dev {
