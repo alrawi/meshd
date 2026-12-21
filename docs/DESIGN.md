@@ -281,6 +281,14 @@ DATA plaintext, first byte is the message type:
   are dropped. A RELAY is only honoured inside the node's lighthouse session
   and only once: what it carries is processed like a UDP packet, with the
   sender's mesh IP as the path.
+- **Which session and path the lighthouse sends a node on**: the latest
+  authenticated packet's (the latest speaker wins; a second process with the
+  same identity, an earlier run that was killed). A packet of an *older*
+  session within 250 ms of the node's newer session's data is taken for a
+  reordered straggler and does not move it back. When the TCP connection a
+  node is on closes, the node goes back at once to the path it was on before
+  if that is still usable (another open connection, or UDP carrying packets
+  in the last 10 s); otherwise it waits for the node's next packet.
 - Endpoint hygiene, applied by the lighthouse to REGISTER (and to the observed
   address it adds) and again by every node to the endpoints in a PEER: an
   endpoint is refused if its port is 0 or its address is in 0/8 (including the
