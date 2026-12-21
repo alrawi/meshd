@@ -668,6 +668,63 @@ put_file() {
   CHANGED=1
 }
 
+# Keep what the user added to the ExecStart line of an installed unit: their
+# flags (--pad-data, --relay-only, ...) and their --listen address. --dir is ours.
+merge_exec() { # NEW OLD SUBCOMMAND
+  [ -f "$2" ] || return 0
+  OLD_EXEC=$(sed -n 's/^ExecStart=//p' "$2" | tail -n 1) SUB="$3" awk '
+    BEGIN {
+      n = split(ENVIRON["OLD_EXEC"], t, /[ \t]+/); start = 0; extra = ""; listen = ""
+      for (i = 2; i <= n; i++) if (t[i] == ENVIRON["SUB"]) { start = i + 1; break }
+      if (start) for (i = start; i <= n; i++) {
+        if (t[i] == "--dir") { i++; continue }
+        if (t[i] ~ /^--dir=/ || t[i] == "") continue
+        if (t[i] == "--listen") { listen = t[++i]; continue }
+        if (t[i] ~ /^--listen=/) { listen = substr(t[i], 10); continue }
+        extra = extra " " t[i]
+      }
+    }
+    /^ExecStart=/ {
+      if (listen != "" && (i = index($0, "--listen "))) {
+        rest = substr($0, i + 9); sp = index(rest, " ")
+        $0 = substr($0, 1, i + 8) listen (sp ? substr(rest, sp) : "")
+      }
+      $0 = $0 extra
+    }
+    { print }' "$1" > "$1.merged" && mv "$1.merged" "$1"
+}
+# the arguments of a launchd file, one per line
+plist_args() {
+  awk '/<key>ProgramArguments<\/key>/ { f = 1 }
+       f && /<string>/ { l = $0; sub(/^[^<]*<string>/, "", l); sub(/<\/string>.*$/, "", l); print l }
+       f && /<\/array>/ { exit }' "$1"
+}
+merge_plist() { # NEW OLD
+  [ -f "$2" ] || return 0
+  mp_extra=$(plist_args "$2" | awk 'f && skip { skip = 0; next } f && $0 == "--dir" { skip = 1; next } f { print } $0 == "up" { f = 1 }')
+  [ -n "$mp_extra" ] || return 0
+  EXTRA="$mp_extra" awk '/<key>ProgramArguments<\/key>/ { f = 1 }
+    f && /<\/array>/ { n = split(ENVIRON["EXTRA"], a, "\n"); for (i = 1; i <= n; i++) print "        <string>" a[i] "</string>"; f = 0 }
+    { print }' "$1" > "$1.merged" && mv "$1.merged" "$1"
+}
+unit_port() { sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | tail -n 1; }
+# Install a service file. One that differs is shown, and kept as a backup; the
+# user may keep theirs. Sets CHANGED.
+put_unit() { # NEW DEST
+  CHANGED=0
+  if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
+    say "  $2 is different from the one this release ships"
+    say "  (your extra options on its start line are carried over):"
+    diff -u "$2" "$1" 2>/dev/null | sed -n '3,$p' | grep '^[-+]' | sed 's/^/      /' || true
+    if ! ask_yn "Replace it? (your file is kept as a backup)" y; then say "  kept your file"; return 0; fi
+    pu_bak="$2.bak-$(date +%Y%m%d-%H%M%S)"
+    [ ! -e "$pu_bak" ] || pu_bak="$pu_bak.$$"
+    priv cp -p "$2" "$pu_bak" || die "could not back up $2"
+    say "  your old file is saved as $pu_bak"
+  fi
+  put_file "$1" "$2"
+}
+
 check_unit_paths() {
   valid_unit_path "$MESHD" || die "the program path '$MESHD' has characters that do not belong in a service file; use --dir with a plain path (letters, digits, . _ / + -)"
   valid_unit_path "$1" || die "the directory '$1' has characters that do not belong in a service file; use a plain path (letters, digits, . _ / + -)"
@@ -1217,6 +1274,8 @@ do_lighthouse() {
     note "  Keep a backup of $STATE_DIR (ca.key and secrets/) somewhere safe."
   fi
   lh_service_step "$PORT"
+  lh_listen=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
+  [ -z "$lh_listen" ] || PORT="$lh_listen"
   # a service that is already running counts, whatever was asked for now
   if [ "$HAVE_SYSTEMD" = 1 ] && { [ "$LH_SERVICE" = yes ] || svc_active "$LH_UNIT"; }; then
     firewall_step "$PORT"
@@ -1257,7 +1316,8 @@ lh_service_step() { # port
   lu_dest="$UNIT_DIR/$LH_UNIT.service"
   was_active=0
   if svc_active "$LH_UNIT"; then was_active=1; fi
-  put_file "$tmp/lh.service" "$lu_dest" || die "could not write $lu_dest"
+  merge_exec "$tmp/lh.service" "$lu_dest" run
+  put_unit "$tmp/lh.service" "$lu_dest" || die "could not write $lu_dest"
   if [ "$CHANGED" = 1 ]; then
     ok "wrote $lu_dest"
     did "wrote $lu_dest"
@@ -1299,7 +1359,9 @@ lh_status() {
   head1 "Lighthouse status"
   lh_exists || { say "This machine is not a lighthouse (no keys in $STATE_DIR)."; return 0; }
   ls_ep=$(mesh_toml_value endpoint); ls_net=$(mesh_toml_value network)
-  ls_port="${ls_ep##*:}"; valid_port "$ls_port" || ls_port=51820
+  ls_port=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
+  [ -n "$ls_port" ] || ls_port="${ls_ep##*:}"
+  valid_port "$ls_port" || ls_port=51820
   say "  mesh $ls_net, address others use: $ls_ep"
   ls_bad=0
   if [ "$HAVE_SYSTEMD" = 1 ]; then
@@ -1629,7 +1691,8 @@ node_service_step() {
     mark_start
     mac_loaded || FRESH=1
     ns_dest="$UNIT_DIR/$MAC_LABEL.plist"
-    put_file "$tmp/meshd.plist" "$ns_dest" || die "could not write $ns_dest"
+    merge_plist "$tmp/meshd.plist" "$ns_dest"
+    put_unit "$tmp/meshd.plist" "$ns_dest" || die "could not write $ns_dest"
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the launchd file is already up to date"; fi
     [ "$CHANGED" = 0 ] || FRESH=1
     mac_load "$ns_dest" "$CHANGED"
@@ -1639,7 +1702,8 @@ node_service_step() {
     ns_dest="$UNIT_DIR/$NODE_UNIT.service"
     ns_was=0; svc_active "$NODE_UNIT" && ns_was=1
     mark_start
-    put_file "$tmp/meshd.service" "$ns_dest" || die "could not write $ns_dest"
+    merge_exec "$tmp/meshd.service" "$ns_dest" up
+    put_unit "$tmp/meshd.service" "$ns_dest" || die "could not write $ns_dest"
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the service file is already up to date"; fi
     [ "$ns_was" = 1 ] && [ "$CHANGED" = 0 ] || FRESH=1
     priv systemctl daemon-reload || die "systemctl daemon-reload failed"

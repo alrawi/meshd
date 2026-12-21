@@ -1075,6 +1075,44 @@ if [ "$(grep -n 'launchctl enable' "$FAKE_LOG" | head -n 1 | cut -d: -f1)" -lt "
 stop_bg "$LH_PID"
 fi
 
+if want S3; then
+new_test "S3: repair keeps added flags, shows the diff and leaves a backup"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp "s/^ExecStart=.*lighthouse run.*/& --pad-data 256/; s/^RestartSec=5/RestartSec=9/" "$u"; rm -f "$u.tmp"
+run_installer --role lighthouse --yes
+a_rc 0 "exit 0"
+a_grep "^ExecStart=$T/bin/meshd lighthouse run --dir $T/lh --listen 0.0.0.0:$P --pad-data 256\$" "$u" "--pad-data kept"
+a_grep "^RestartSec=5" "$u" "the rest is the shipped unit again"
+a_out "-RestartSec=9" "diff shown"
+a_out "your old file is saved as $u.bak-" "backup path printed"
+if grep -q '^RestartSec=9' "$u".bak-*; then pass "backup holds the old file"; else fail "no backup"; fi
+new_test "S3: a changed listen port is kept, and it is the one that is checked"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp "s/--listen 0.0.0.0:$P/--listen 0.0.0.0:$((P + 7))/" "$u"; rm -f "$u.tmp"; rm -f "$T/fake/active.meshd-lighthouse"
+run_installer --role lighthouse --yes
+a_grep "listen 0.0.0.0:$((P + 7))\$" "$u" "kept"
+a_out "UDP port $((P + 7)) is open" "checked"
+new_test "S3: answering n keeps the user's file"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+u="$T/units/meshd-lighthouse.service"; echo '# mine' >> "$u"
+printf 'y\nn\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_out "Replace it?" "asked"
+a_grep '^# mine' "$u" "kept"
+new_test "S3: launchd arguments the user added are kept too"
+FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+f="$T/units/com.meshd.plist"
+awk '{ print } /<string>up<\/string>/ { print "        <string>--relay-only</string>" }' "$f" > "$f.n" && mv "$f.n" "$f"
+run_installer --role node --yes
+a_grep '<string>--relay-only</string>' "$f" "kept"
+a_grep "<string>$T/node</string>" "$f" "--dir still there"
+stop_bg "$LH_PID"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
