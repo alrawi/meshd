@@ -379,6 +379,20 @@ impl Mesh {
         Mesh::build(strict, fast_lh_timing(), None)
     }
 
+    /// [`Mesh::with_tcp`] whose lighthouse does not send SECRET messages
+    /// while `hold` is set (see [`Mesh::with_secret_hold`]).
+    pub fn with_tcp_secret_hold(hold: Arc<AtomicBool>) -> Mesh {
+        let mut m = Mesh::build_tcp(
+            false,
+            fast_lh_timing(),
+            None,
+            Some(hold),
+            Some(meshd::tcp::TcpLimits::default()),
+        );
+        m.tcp = Some(m.lh().tcp_addrs()[0].port());
+        m
+    }
+
     /// A mesh whose lighthouse also listens on TCP (127.0.0.1, any port).
     pub fn with_tcp() -> Mesh {
         Mesh::with_tcp_limits(meshd::tcp::TcpLimits::default())

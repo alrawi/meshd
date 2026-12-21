@@ -53,6 +53,13 @@ pub struct ClientTiming {
     /// A connection that lived this long resets the backoff.
     pub healthy: Duration,
     pub queue_bytes: usize,
+    /// After the node adopted a new mesh secret, its connection (whose
+    /// stream key derives from the old one) is replaced after a random delay
+    /// in this range, so that a mesh does not reconnect all at once.
+    pub rekey_delay: (Duration, Duration),
+    /// How long a connection that is being replaced is given to write out
+    /// what is queued.
+    pub drain: Duration,
 }
 
 impl Default for ClientTiming {
@@ -65,6 +72,8 @@ impl Default for ClientTiming {
             backoff_max: Duration::from_secs(60),
             healthy: Duration::from_secs(30),
             queue_bytes: DEFAULT_QUEUE_BYTES,
+            rekey_delay: (Duration::from_millis(500), Duration::from_secs(5)),
+            drain: Duration::from_secs(2),
         }
     }
 }
@@ -103,6 +112,12 @@ struct State {
     queue: Option<Arc<SendQueue>>,
     /// The first frame of the current connection was queued.
     started: bool,
+    /// When to replace the connection because the node's mesh secret
+    /// changed under it (see [`TcpClient::rekey_stream`]).
+    rekey_at: Option<Instant>,
+    /// The next connection is made without waiting out the backoff (it
+    /// replaces one that was closed on purpose).
+    no_backoff: bool,
     up: bool,
 }
 
@@ -213,6 +228,27 @@ impl TcpClient {
         if st.wanted != wanted {
             st.wanted = wanted;
             st.generation += 1;
+        }
+        drop(st);
+        self.inner.cv.notify_all();
+    }
+
+    /// The node adopted a new mesh secret: the connection's stream key still
+    /// derives from the old one. After a random delay (`rekey_delay`) the
+    /// connection is replaced, gracefully (what is queued is written first)
+    /// and at once (no backoff), by one whose nonces and stream keys come
+    /// from the new secret. A connection that already uses the newest key is
+    /// left alone.
+    pub fn rekey_stream(&self) {
+        let (lo, hi) = self.inner.timing.rekey_delay;
+        let delay = if hi > lo {
+            rand::thread_rng().gen_range(lo..=hi)
+        } else {
+            lo
+        };
+        let mut st = self.inner.lock();
+        if st.rekey_at.is_none() {
+            st.rekey_at = Some(Instant::now() + delay);
         }
         drop(st);
         self.inner.cv.notify_all();
@@ -360,7 +396,14 @@ fn manager(inner: &Arc<Inner>) {
             }
         };
         // wait out the backoff, but a change of settings ends it at once
-        let delay = jittered(backoff.after(lived));
+        // (and a connection closed to be replaced by one under a new secret
+        // is not a failure: its replacement comes at once)
+        let replaced = std::mem::take(&mut inner.lock().no_backoff);
+        let delay = if replaced {
+            Duration::ZERO
+        } else {
+            jittered(backoff.after(lived))
+        };
         let until = Instant::now() + delay;
         loop {
             if inner.stop.load(Ordering::Relaxed) {
@@ -414,7 +457,7 @@ fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
         st.up = true;
     }
     (inner.on_event)(ClientEvent::Up);
-    read_loop(inner, &mut rstream, &key, generation, &dead);
+    read_loop(inner, &mut rstream, &key, generation, &dead, &q);
     // gone
     dead.store(true, Ordering::Relaxed);
     {
@@ -426,6 +469,25 @@ fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
     let _ = rstream.shutdown(Shutdown::Both);
     let _ = writer.join();
     (inner.on_event)(ClientEvent::Down);
+}
+
+/// Is it time to replace the connection (see [`TcpClient::rekey_stream`])?
+/// Clears the request when the connection already uses the newest key.
+fn rekey_due(inner: &Inner, key: &StreamKey) -> bool {
+    let at = inner.lock().rekey_at;
+    let Some(at) = at else {
+        return false;
+    };
+    if Instant::now() < at {
+        return false;
+    }
+    match (inner.key)() {
+        Some(newest) if newest.epoch != key.epoch => true,
+        _ => {
+            inner.lock().rekey_at = None;
+            false
+        }
+    }
 }
 
 fn should_stop(inner: &Inner, generation: u64, dead: &AtomicBool) -> bool {
@@ -442,6 +504,7 @@ fn read_loop(
     key: &StreamKey,
     generation: u64,
     dead: &AtomicBool,
+    q: &SendQueue,
 ) {
     let started = Instant::now();
     let mut chunk = [0u8; 4096];
@@ -452,6 +515,21 @@ fn read_loop(
             return;
         }
         if reader.is_none() && started.elapsed() >= inner.timing.hello_timeout {
+            return;
+        }
+        if rekey_due(inner, key) {
+            // graceful: what is queued goes out first (the writer drains
+            // the queue; this waits for it, not for long), then the
+            // connection ends and the manager makes the next at once
+            let until = Instant::now() + inner.timing.drain;
+            while !q.is_empty() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // the writer has taken the last batch; let it finish writing it
+            thread::sleep(Duration::from_millis(50));
+            let mut st = inner.lock();
+            st.rekey_at = None;
+            st.no_backoff = true;
             return;
         }
         let n = match stream.read(&mut chunk) {

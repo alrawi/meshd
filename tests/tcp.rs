@@ -443,27 +443,88 @@ fn meshd_secrets(mesh: &Mesh) -> SecretSet {
     secrets_of(&mesh.ca_dir)
 }
 
+/// The epochs of the mesh secrets whose stream keys can read the client's
+/// half of a recorded connection (`up`: nonce and frames): the keys of
+/// `secrets` that decode every length field of it.
+fn stream_epochs(up: &[u8], secrets: &SecretSet) -> Vec<u32> {
+    use meshd::stream::{Dir, FrameReader, LenMask};
+    let obfs = meshd::obfs::Obfs::with_secrets(secrets);
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&up[..24]);
+    obfs.stream_keys(meshd::cert::now_unix())
+        .into_iter()
+        .filter(|k| {
+            let mut r = FrameReader::new(LenMask::new(k, Dir::ClientToServer, &nonce));
+            r.push(&up[24..]);
+            let mut frames = 0;
+            loop {
+                match r.next_frame() {
+                    Ok(Some(_)) => frames += 1,
+                    Ok(None) => break frames >= 2,
+                    Err(_) => break false,
+                }
+            }
+        })
+        .map(|k| k.epoch)
+        .collect()
+}
+
+/// A connection keeps its stream key for its whole life, so after a rotation
+/// the node replaces its connection by one whose nonces and stream keys come
+/// from the new secret (a retired, possibly leaked, secret must not keep
+/// unmasking the lengths of a long-lived stream), and carries on.
 #[test]
-fn a_rotation_reaches_a_tcp_node_and_the_stream_goes_on() {
+fn a_rotation_reaches_a_tcp_node_which_reconnects_under_the_new_secret() {
     let mesh = Mesh::with_tcp();
-    let a = mesh.node("a", NodeCfg::tcp());
+    let tap = TcpTap::start(mesh.tcp_addr());
+    let mut t = fast_timing();
+    t.tcp_client.rekey_delay = (Duration::from_millis(50), Duration::from_millis(300));
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(t),
+            transport: Some(TransportMode::Tcp),
+            lighthouse_tcp: Some(tap.addr.to_string()),
+            ..NodeCfg::default()
+        },
+    );
     let b = mesh.node("b", NodeCfg::default());
     mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 1);
     assert_eq!(a.status().secret_epoch, 1);
+    let newest = |tap: &TcpTap| tap.connections().last().unwrap().0.clone();
+    assert_eq!(stream_epochs(&newest(&tap), &meshd_secrets(&mesh)), [1]);
+    assert_eq!(tap.connections().len(), 1);
 
     let set = ca::rotate_secret(&mesh.ca_dir, 600, false).unwrap().secrets;
     assert_eq!(set.epoch(), 2);
     wait_until("the TCP node to learn the new secret", WAIT, || {
         a.status().secret_epoch == 2 && b.status().secret_epoch == 2
     });
+    // the previous secret is still accepted (grace), yet the node moves its
+    // stream to the new one
+    wait_until("a to reconnect under epoch 2", WAIT, || {
+        tap.connections().len() >= 2 && up(&a)
+    });
+    assert_eq!(stream_epochs(&newest(&tap), &set), [2]);
+    mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 31);
-    // the end of the grace: the old secret goes, the stream (opened under
-    // it) carries on, and a node that reconnects uses the new one
+
+    // the end of the grace: the old secret goes at once, and the node's
+    // stream is under the new one again
     let set = ca::rotate_secret(&mesh.ca_dir, 0, true).unwrap().secrets;
     assert_eq!(set.epoch(), 3);
     wait_until("epoch 3", WAIT, || a.status().secret_epoch == 3);
+    wait_until("a to reconnect under epoch 3", WAIT, || {
+        tap.connections().len() >= 3 && up(&a)
+    });
+    assert_eq!(stream_epochs(&newest(&tap), &set), [3]);
+    mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 41);
+    wait_until("one connection left", WAIT, || {
+        mesh.lh().stats().tcp_connections == 1
+    });
+    // ... and a node that starts under epoch 3 joins over tcp
     let before = mesh.lh().stats().tcp_accepted;
     let c = mesh.node(
         "c",
@@ -480,6 +541,52 @@ fn a_rotation_reaches_a_tcp_node_and_the_stream_goes_on() {
     assert!(mesh.lh().stats().tcp_accepted > before);
     mesh.wait_peers(&[&a, &c]);
     exchange(&a, &c, 51);
+}
+
+/// A node that never learns of a rotation (it was offline, or its SECRET
+/// was lost) keeps a stream under a secret the lighthouse stops accepting:
+/// the lighthouse closes the connection when the grace ends, not 90 s of
+/// silence later.
+#[test]
+fn the_lighthouse_closes_streams_keyed_by_a_retired_secret_when_the_grace_ends() {
+    let hold = Arc::new(AtomicBool::new(true));
+    let mesh = Mesh::with_tcp_secret_hold(hold.clone());
+    let a = mesh.node("a", NodeCfg::tcp());
+    wait_until("a up over tcp", WAIT, || up(&a));
+    assert_eq!(mesh.lh().stats().tcp_connections, 1);
+
+    // grace of 3 s: the stream stays while the old secret is accepted
+    ca::rotate_secret(&mesh.ca_dir, 3, false).unwrap();
+    wait_until("the lighthouse to rotate", WAIT, || {
+        mesh.lh().stats().secret_epoch == 2
+    });
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(a.status().secret_epoch, 1, "the SECRET is held back");
+    let st = mesh.lh().stats();
+    assert_eq!(st.tcp_stale_key_closed, 0, "{st:?}");
+    assert_eq!(st.tcp_connections, 1, "{st:?}");
+    // the grace ends: the connection goes
+    wait_until("the stale stream to be closed", WAIT, || {
+        mesh.lh().stats().tcp_stale_key_closed >= 1
+    });
+    wait_until("no connection left", WAIT, || {
+        mesh.lh().stats().tcp_connections == 0
+    });
+}
+
+/// ... and with `--grace 0` as soon as the short bridge after the rotation
+/// is over.
+#[test]
+fn a_rotation_with_no_grace_closes_streams_keyed_by_the_old_secret() {
+    let hold = Arc::new(AtomicBool::new(true));
+    let mesh = Mesh::with_tcp_secret_hold(hold.clone());
+    let a = mesh.node("a", NodeCfg::tcp());
+    wait_until("a up over tcp", WAIT, || up(&a));
+    ca::rotate_secret(&mesh.ca_dir, 0, true).unwrap();
+    wait_until("the stale stream to be closed", WAIT, || {
+        mesh.lh().stats().tcp_stale_key_closed >= 1
+    });
+    assert_eq!(a.status().secret_epoch, 1);
 }
 
 #[test]

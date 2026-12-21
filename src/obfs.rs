@@ -568,8 +568,10 @@ impl KeySet {
 
 /// The key that masks the length fields of one TCP connection, derived from
 /// one mesh secret. A connection holds the one its client used when it
-/// connected for its whole life (a rotation later on changes the datagrams,
-/// not the stream), and wipes it on drop.
+/// connected until it ends (a rotation changes the datagrams at once, but not
+/// the stream, which is why the node replaces its connection after adopting a
+/// new secret and the lighthouse closes one whose secret is no longer
+/// accepted), and wipes it on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StreamKey {
     /// The epoch of the secret it comes from. Local knowledge.

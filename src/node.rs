@@ -3030,6 +3030,11 @@ impl Shared {
         // that tells the lighthouse the new epoch included, uses them.
         if let Some((set, persist)) = out.secrets.take() {
             self.obfs.install(&set);
+            // the TCP connection's stream key derives from the secret it
+            // was opened under: replace it by one under the new secret
+            if let Some(c) = &self.tcp {
+                c.rekey_stream();
+            }
             if persist {
                 self.save_secrets(&set);
             }

@@ -296,7 +296,7 @@ impl Stats {
              \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}, relayed without the lighthouse's own padding (budget used up) {}\n\
              \x20 obfuscation drops: {} without a valid tag, {} from another meshd wire version, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
              \x20 packets too large for one datagram, not sent: {}; datagrams dropped for a full input queue: {}\n\
-             \x20 tcp: {} connections ({} not yet authenticated); accepted {}, refused over a cap {}, authenticated {}, ended without authenticating {}, violations {}, queue drops {} data / {} control, write stalls {}, idle closed {}, closed unbound at the deadline {}, enrollment connections expired {}, closed for revocation {}, over the per-node cap {}\n\
+             \x20 tcp: {} connections ({} not yet authenticated); accepted {}, refused over a cap {}, authenticated {}, ended without authenticating {}, violations {}, queue drops {} data / {} control, write stalls {}, idle closed {}, closed unbound at the deadline {}, enrollment connections expired {}, closed for a retired stream key {}, closed for revocation {}, over the per-node cap {}\n\
              \x20 mesh secret: epoch {}{}; {} of {} online nodes on the current epoch; {} datagrams accepted under the previous secret; {} SECRET messages sent, {} rotations picked up",
             self.nodes_online,
             self.half_open,
@@ -334,6 +334,7 @@ impl Stats {
             self.tcp_idle_closed,
             self.tcp_unbound_closed,
             self.tcp_enroll_expired,
+            self.tcp_stale_key_closed,
             self.tcp_closed_revoked,
             self.tcp_closed_over_cap,
             self.secret_epoch,
@@ -444,6 +445,7 @@ pub struct Stats {
     pub tcp_idle_closed: u64,
     pub tcp_unbound_closed: u64,
     pub tcp_enroll_expired: u64,
+    pub tcp_stale_key_closed: u64,
     /// Connections closed because their node was revoked (or timed out), and
     /// because a node opened more than its share.
     pub tcp_closed_revoked: u64,
@@ -542,6 +544,7 @@ impl LighthouseHandle {
             s.tcp_idle_closed = get(&t.idle_closed);
             s.tcp_unbound_closed = get(&t.unbound_closed);
             s.tcp_enroll_expired = get(&t.enroll_expired);
+            s.tcp_stale_key_closed = get(&t.stale_key_closed);
         }
         s
     }
@@ -1821,6 +1824,7 @@ impl Core {
         if self.secret_pushes.is_empty() && self.bridge_ends.is_some_and(|t| now >= t) {
             self.bridge_ends = None;
             self.obfs.install(&self.secrets);
+            self.close_stale_streams();
         }
     }
 
@@ -1877,6 +1881,20 @@ impl Core {
         }
         if self.scrub_pending {
             self.scrub_secrets_file(unix);
+        }
+        self.close_stale_streams();
+    }
+
+    /// Close the TCP connections whose stream keys derive from a secret
+    /// that is no longer current or in grace.
+    fn close_stale_streams(&self) {
+        if let Some(h) = &self.tcp {
+            let n = h.close_stale_keys();
+            if n > 0 {
+                crate::errln!(
+                    "meshd: lighthouse: closed {n} TCP connection(s) opened under a retired mesh secret"
+                );
+            }
         }
     }
 

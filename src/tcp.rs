@@ -363,6 +363,9 @@ pub struct TcpStats {
     pub unbound_closed: AtomicU64,
     /// Enrollment connections closed at the end of their lifetime.
     pub enroll_expired: AtomicU64,
+    /// Connections closed because the secret their stream key derives from
+    /// is no longer current or in its grace.
+    pub stale_key_closed: AtomicU64,
     /// Datagrams delivered to the lighthouse (all frames, not only first).
     pub frames_in: AtomicU64,
     pub frames_out: AtomicU64,
@@ -385,6 +388,8 @@ pub struct Conn {
     node: AtomicBool,
     /// [`TcpEvent::Closed`] has been sent.
     told: AtomicBool,
+    /// The epoch of the mesh secret the connection's stream key derives from.
+    key_epoch: u32,
 }
 
 /// What a connection became, as far as the lighthouse can tell.
@@ -611,6 +616,36 @@ impl TcpHub {
             }
         }
         true
+    }
+
+    /// Close every connection whose stream key derives from a secret the
+    /// lighthouse no longer accepts (neither the current one nor the
+    /// previous one within its grace): a connection keeps its stream key for
+    /// its whole life, so without this a retired, possibly leaked, secret
+    /// would go on unmasking the lengths of long-lived streams. The node
+    /// reconnects under the new secret long before (see
+    /// `TcpClient::rekey_stream`). Returns how many were closed.
+    pub fn close_stale_keys(&self) -> usize {
+        let live: Vec<u32> = self
+            .inner
+            .obfs
+            .stream_keys(now_unix())
+            .iter()
+            .map(|k| k.epoch)
+            .collect();
+        let stale: Vec<Arc<Conn>> = lock(&self.inner.conns)
+            .values()
+            .filter(|c| !live.contains(&c.key_epoch))
+            .cloned()
+            .collect();
+        for c in &stale {
+            c.shut();
+        }
+        self.inner
+            .stats
+            .stale_key_closed
+            .fetch_add(stale.len() as u64, Ordering::Relaxed);
+        stale.len()
     }
 
     /// Close connection `conn` (it ends its threads and says so through
@@ -882,6 +917,7 @@ fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
         life: Mutex::new(None),
         node: AtomicBool::new(false),
         told: AtomicBool::new(false),
+        key_epoch: authed.key.epoch,
     });
     lock(&inner.conns).insert(id, conn.clone());
     // the writer starts the server's half of the stream: its nonce goes out

@@ -750,6 +750,21 @@ connections (`pcap_check.py tcpsegments`).
 - `k_stream` derives from the mesh secret like the other obfuscation keys
   and rotates with it. The server tries the current and the previous
   secret's stream key, the same grace as for datagrams.
+- **A connection keeps its stream key until it ends**, so a rotation is
+  carried through to the stream explicitly. When a node adopts a new secret
+  epoch it replaces its TCP connection after a random 0.5-5 s (so a mesh does
+  not reconnect in one instant): the queued writes are finished, the
+  connection is closed and a new one is made at once, with new nonces and
+  stream keys under the new secret and a fresh lighthouse handshake as its
+  first frame; the node is without a lighthouse path for the length of one
+  connect and handshake. The lighthouse, for its part, closes every
+  connection whose stream key derives from a secret that is neither current
+  nor in its grace (at the end of the grace, or right after the bridge of a
+  `--grace 0` rotation), so a retired, possibly leaked, secret stops
+  unmasking the lengths of a stream within a second of its retirement
+  (`closed for a retired stream key` in the `SIGUSR1` report). A node that
+  was offline across the whole grace is cut off the same way, which only
+  repeats that its datagrams are no longer accepted.
 - A length of 0 or above 1472 is a violation. Padding (`pad_data`) applies to
   the datagram as on UDP, so frame sizes hide packet sizes the same way.
 
