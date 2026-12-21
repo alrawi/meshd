@@ -20,6 +20,50 @@ The commands below that need root say `sudo`. Examples use the mesh network
 - [Renewing an expired certificate](#renewing-an-expired-certificate)
 - [Troubleshooting](#troubleshooting)
 
+## Install from a prebuilt binary
+
+Releases ship static Linux binaries and ad-hoc-signed macOS binaries, so a
+machine does not need a Rust toolchain. Pick the archive for the machine:
+
+| Machine | Archive |
+| --- | --- |
+| Ubuntu (or any Linux), Intel/AMD 64-bit | `meshd-<tag>-x86_64-unknown-linux-musl.tar.gz` |
+| Ubuntu (or any Linux), arm64 | `meshd-<tag>-aarch64-unknown-linux-musl.tar.gz` |
+| Mac, Apple Silicon (M1 and later) | `meshd-<tag>-aarch64-apple-darwin.tar.gz` |
+| Mac, Intel | `meshd-<tag>-x86_64-apple-darwin.tar.gz` |
+
+The Linux builds are statically linked (musl), so they run on any distribution.
+`uname -m` tells you the architecture (`x86_64`, `aarch64`/`arm64`).
+
+The repository is private, so download with the GitHub CLI (`gh auth login`
+once), or from the repository's **Releases** page in a browser while signed in:
+
+```sh
+gh release download v0.1.0 --repo alrawi/meshd --pattern '*x86_64-unknown-linux-musl*'
+```
+
+Verify the checksum, unpack and install:
+
+```sh
+sha256sum -c meshd-*.tar.gz.sha256          # macOS: shasum -a 256 -c meshd-*.tar.gz.sha256
+tar xzf meshd-*.tar.gz && cd meshd-v0.1.0-*/
+sudo install -m 0755 meshd /usr/local/bin/meshd
+meshd --version
+```
+
+The release also has a `SHA256SUMS` file covering every archive. The archive
+holds `meshd`, `README.md`, `docs/INSTALL.md` and `packaging/` (the systemd units
+`meshd.service` and `meshd-lighthouse.service`, and the launchd plist
+`com.meshd.plist`), which the sections below refer to.
+
+macOS binaries are signed ad hoc, not notarized. `gh` downloads are not
+quarantined, but a browser download is, and macOS will refuse to run it. Clear the
+flag once:
+
+```sh
+xattr -d com.apple.quarantine meshd
+```
+
 ## Build
 
 You need a recent stable Rust toolchain (<https://rustup.rs>) on each machine,
