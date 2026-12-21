@@ -340,7 +340,7 @@ ask_yn() {
 
 # choose PROMPT DEFAULT_KEY, items in MENU as lines "key:label" -> CHOICE.
 choose() {
-  ch_n=1; ch_def=1; ch_quit=""
+  ch_n=1; ch_def=""; ch_quit=""
   while IFS= read -r ch_l; do
     [ -n "$ch_l" ] || continue
     # "quit" (always last) is 0, so that no slip of one digit lands on it or from it
@@ -1714,7 +1714,12 @@ main_menu() {
 node:A node: one of your computers joining an existing mesh
 binary:Just install the program
 "
-      mm_def=lighthouse
+      # no risky default: offer one only when the machine says which it is
+      mm_addr=$(default_route_addr)
+      if join_given; then mm_def=node
+      elif [ -z "$mm_addr" ]; then mm_def=""
+      elif is_public_v4 "$mm_addr"; then mm_def=lighthouse
+      else mm_def=node; fi
     else
       MENU="node:A node: one of your computers joining an existing mesh
 binary:Just install the program
@@ -1732,6 +1737,8 @@ status:Show the lighthouse status
 joinstring:Show the join string (a secret)
 repair:Check / repair the lighthouse service
 "
+    [ "$mm_nd" = 1 ] || MENU="${MENU}addnode:Also join this machine to the mesh as a node
+"
     if svc_active "$LH_UNIT"; then
       if [ -n "$(pending_lines)" ]; then mm_def=approve; else mm_def=status; fi
     else mm_def=repair; fi
@@ -1741,6 +1748,10 @@ repair:Check / repair the lighthouse service
 noderepair:Check / repair the meshd service
 rekey:Use a new join string (after the mesh secret was rotated)
 "
+    if [ "$mm_lh" = 0 ] && [ "$OS" = Linux ]; then
+      MENU="${MENU}addlighthouse:Also make this machine the lighthouse (only an always-on server with a public address)
+"
+    fi
     [ -n "$mm_def" ] || mm_def=nodestatus
   fi
   MENU="${MENU}uninstall:Uninstall meshd from this machine
@@ -1755,6 +1766,10 @@ ACTION=""
 run_action() {
   case "$ACTION" in
     lighthouse) do_lighthouse ;;
+    addlighthouse)
+      if ask_yn "Make this computer the lighthouse of a NEW mesh? Only for an always-on public server." n; then do_lighthouse
+      else say "Nothing was changed."; fi ;;
+    addnode) do_node ;;
     node) do_node ;;
     binary) finish_binary_only ;;
     approve) lh_approve ;;

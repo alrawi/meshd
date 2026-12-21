@@ -529,7 +529,7 @@ if want pty; then
 new_test "pty: lighthouse wizard end to end with bare Enter"
 touch "$T/fake/ufw-active"; FAKE_SRC=10.0.0.5; export FAKE_SRC
 cat > "$T/script" <<'EOS'
-What is this machine?	
+What is this machine?	1
 Look it up with a web service	
 Public address of this server	bad host!
 not an IP address or a host name	%WAIT%
@@ -875,6 +875,37 @@ run_answers "$T/ans"
 a_out "0) Quit" "Quit is number 0"
 a_rc 0 "0 quits"
 a_file "$T/bin/meshd" "and removes nothing"
+fi
+
+if want S5; then
+new_test "S5: private address: node is the default"
+FAKE_SRC=192.168.1.20; export FAKE_SRC
+printf '\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "What is this machine? [2]" "default node"
+a_noout "Public address" "Enter did not start a lighthouse"
+a_nofile "$T/lh" "nothing created"
+new_test "S5: public address: lighthouse; join string supplied: node"
+FAKE_SRC=198.51.100.20; export FAKE_SRC
+printf '0\n' > "$T/ans"; run_answers "$T/ans"
+a_out "What is this machine? [1]" "public: lighthouse"
+printf 'meshd://127.0.0.1:1/AAAAAAAA/BBBBBBBB\n' > "$T/join.txt"; chmod 600 "$T/join.txt"
+printf '0\n' > "$T/ans"; run_answers "$T/ans" --join-string-file "$T/join.txt"
+a_out "What is this machine? [2]" "join string: node"
+new_test "S5: unknown address: no default, a number must be typed"
+FAKE_SRC=none; export FAKE_SRC
+printf '\n0\n' > "$T/ans"; run_answers "$T/ans"
+a_out "please type a number" "Enter is not an answer"
+a_noout "What is this machine? [" "no default shown"
+new_test "S5: a lighthouse offers to join as a node; a node offers lighthouse only with a confirmation"
+lh_ready
+printf '0\n' > "$T/ans"; run_answers "$T/ans"
+a_out "Also join this machine to the mesh as a node" "offered on a lighthouse"
+rm -rf "$T/lh" "$T/fake/active.meshd-lighthouse"; mkdir -p "$T/node"; echo cert > "$T/node/node.cert"
+printf '4\n\n' > "$T/ans"; run_answers "$T/ans"
+a_out "Also make this machine the lighthouse" "offered on a node"
+a_out "Nothing was changed" "Enter declines"
+a_nofile "$T/lh" "no lighthouse created"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
