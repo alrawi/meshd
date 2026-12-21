@@ -46,6 +46,24 @@ real address, while an exit node is in use (meshd warns; see
 available the client fails open and says so (`exit_strict = true` blocks IPv4
 instead, on Linux).
 
+## Install from a prebuilt binary
+
+Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
+macOS (Apple Silicon and Intel), each with a `.sha256` file. The repository is
+private, so download with `gh` (or from the Releases page in a browser):
+
+```sh
+gh release download v0.1.0 --repo alrawi/meshd --pattern '*aarch64-apple-darwin*'
+shasum -a 256 -c meshd-*.tar.gz.sha256       # Linux: sha256sum -c
+tar xzf meshd-*.tar.gz && cd meshd-v0.1.0-*/
+sudo install -m 0755 meshd /usr/local/bin/meshd
+```
+
+The service files are in `packaging/` inside the archive. Which asset fits which
+machine, and the macOS quarantine note for browser downloads, are in
+[docs/INSTALL.md](docs/INSTALL.md#install-from-a-prebuilt-binary). Maintainers:
+see [packaging/RELEASING.md](packaging/RELEASING.md).
+
 ## Build
 
 ```sh
