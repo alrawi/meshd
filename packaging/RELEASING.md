@@ -22,6 +22,17 @@ release` job only runs for tags. A pull request that edits `release.yml` builds
 the same matrix with the version `0.0.0-<short sha>` and uploads workflow
 artifacts without publishing.
 
+**Same release everywhere.** The lighthouse and all nodes must run the same
+release: a release that changes the wire format (a packet layout, a field)
+must also bump the wire version, that is the labels `meshd-obfs-vN` in
+`src/obfs.rs` (keep the old tag label as `DOMAIN_TAG_PREVIOUS`, so the new
+release can name its predecessor in its log) and the Noise prologue
+`meshd-vN` in `src/session.rs`, so that a mixed pair fails at the first
+datagram instead of silently losing relayed packets. Say in the release notes
+that upgrading means replacing the binary on every machine, **lighthouse
+first**, and that nobody re-enrolls (keys, certificates and the mesh secret
+are unchanged); the procedure is in `docs/INSTALL.md`, "Upgrading".
+
 To redo a failed release, delete the release and the tag
 (`gh release delete vX.Y.Z --cleanup-tag --repo alrawi/meshd`), fix the problem
 and tag again.

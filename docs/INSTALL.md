@@ -19,6 +19,7 @@ The commands below that need root say `sudo`. Examples use the mesh network
 - [An exit node](#an-exit-node)
 - [Revoking a machine](#revoking-a-machine)
 - [Renewing an expired certificate](#renewing-an-expired-certificate)
+- [Upgrading](#upgrading)
 - [Troubleshooting](#troubleshooting)
 
 ## Install from a prebuilt binary
@@ -153,10 +154,16 @@ Everything below runs as root on the VPS.
    512 to blur the sizes of ordinary traffic cheaply, and `mtu` when sizes
    must tell nothing and the bandwidth is there. A node's own `pad_data` in
    `config.toml` (even `0`) always wins over the mesh-wide default, and
-   `meshd status` shows which one is in effect. See
+   `meshd status` shows which one is in effect. The lighthouse never pads a
+   reply past the request that caused it, and pads relayed packets of its own
+   accord (beyond what their sender asked) only up to 256 KiB at once and
+   64 KiB/s per node, so a node that pads nothing gets small replies, and
+   nobody can use a padding lighthouse to multiply traffic. See
    [DESIGN.md](DESIGN.md), "Padding and overhead". A change in `mesh.toml` or
    the flag takes effect when the lighthouse is restarted, and reaches nodes
-   within about 10 seconds after that.
+   after about 35 to 45 seconds: a node notices that the lighthouse restarted
+   only after 35 s of silence, reconnects, and learns the new default from
+   the first reply.
 
 2. Run the daemon as a service. The unit hides `ca.key` from the daemon (the
    key is only read by `meshd approve` and `meshd revoke`, which you run by
@@ -532,6 +539,41 @@ the old address is free again). Then `sudo systemctl restart meshd` (or
 restart the launchd job). To renew early, `revoke` first, as an unexpired
 certificate is returned to the machine unchanged by `join`.
 
+## Upgrading
+
+**The lighthouse and every node must run the same release.** The wire format
+changes between releases (0.2.0 added a field to the relay message), and a
+release that changes it also changes the names the packets are keyed with, so
+machines on different releases do not talk to each other at all, not even
+directly. They are refused, not misread: nothing half-works.
+
+To upgrade, replace the binary on every machine and restart the service,
+**the lighthouse first**, then each node:
+
+```sh
+# on each machine, with the new archive unpacked (see "Install from a prebuilt
+# binary", or `cargo build --release`)
+sudo install -m 0755 meshd /usr/local/bin/meshd
+sudo systemctl restart meshd-lighthouse    # on the lighthouse
+sudo systemctl restart meshd               # on each Ubuntu node (macOS: launchctl kickstart -k system/com.meshd)
+```
+
+Nothing else changes: keys, certificates, the mesh secret, the join string and
+`config.toml` are the same, so **nobody re-enrolls**. Nodes reconnect on their
+own once both ends run the new release. Until then, a machine that is behind
+cannot reach the lighthouse (so it finds no new peers and has no relay) and
+cannot talk to the upgraded nodes; machines still on the old release keep
+working with each other. Upgrade them all in one sitting.
+
+A mixed pair shows itself. An upgraded (0.2) lighthouse or node logs, at most
+once a minute per machine, `<ip> speaks a different meshd wire version (an
+older release) ...`, and its counters (`SIGUSR1` on the lighthouse) count
+"from another meshd wire version"; it never answers such a machine. An old
+(0.1) lighthouse or node knows nothing of the new version: it drops the new
+machine's datagrams like any it cannot verify, so the new side hears nothing
+and, after 15 s, prints "no reply from the lighthouse: ... and that the
+lighthouse runs the same meshd release as this machine".
+
 ## Troubleshooting
 
 ### Read `meshd status`
@@ -719,7 +761,10 @@ restart meshd): that is the point of the option.
 - `config: ... unknown field`: `config.toml` rejects keys it does not know, so a
   typo cannot silently leave a setting at its default.
 - `join` or `up` never connects, though the lighthouse is up: the mesh secret
-  or a clock is wrong, a firewall is in the way, or the join string is old.
+  or a clock is wrong, a firewall is in the way, the join string is old, or the
+  machine runs another meshd release than the lighthouse (see
+  [Upgrading](#upgrading); the lighthouse logs `speaks a different meshd wire
+  version` for a machine of the previous release).
   meshd never answers a datagram it cannot verify, so the machine itself gets
   no error; after 15 s `join` and `up` print "no reply from the lighthouse:
   check ...". Look at the *lighthouse*: its log (`journalctl -u

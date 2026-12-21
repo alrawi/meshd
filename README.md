@@ -64,6 +64,13 @@ machine, and the macOS quarantine note for browser downloads, are in
 [docs/INSTALL.md](docs/INSTALL.md#install-from-a-prebuilt-binary). Maintainers:
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
+**The lighthouse and every node must run the same release.** The wire format
+changes between releases (0.2.0 changed it), and machines on different
+releases refuse each other's datagrams. To upgrade, replace the binary on
+every machine and restart, lighthouse first; keys, certificates and the join
+string stay as they are, so nobody re-enrolls. See
+[docs/INSTALL.md](docs/INSTALL.md#upgrading).
+
 ## Build
 
 ```sh
@@ -102,10 +109,12 @@ On the VPS (the lighthouse and certificate authority):
 ```sh
 meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
 meshd lighthouse run --listen 0.0.0.0:51820      # runs until stopped
-# optional: pad the lengths of data packets for the whole mesh, relayed ones
-# included (a number, or `mtu` for one constant size; see below)
-meshd lighthouse init ... --pad-data 256
 ```
+
+To pad the lengths of data packets for the whole mesh, relayed ones included
+(a number, or `mtu` for one constant size; see below), initialise with `meshd
+lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
+--pad-data 256` instead (or give `--pad-data 256` to `lighthouse run`).
 
 `init` prints a join string,
 `meshd://vps.example.com:51820/<CA key>/<mesh secret>` (again with `meshd

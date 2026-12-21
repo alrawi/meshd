@@ -143,10 +143,32 @@ is the packet type.
 0x10-0x13  enrollment (above)
 ```
 
-- Handshake: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"meshd-v2"`
+- Handshake: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"meshd-v3"`
   (version 1 had `"meshd-v1"`; nothing was deployed, so there is no
   compatibility with it, nor with its unwrapped wire format or two-part join
   string).
+- **Wire version.** The prologue and the labels of the obfuscation keys
+  (`meshd-obfs-v3`, below) name the wire format, and a release that changes
+  the format changes them. Version 3 (meshd 0.2.0) is version 2 (0.1.x) plus
+  the `pad` field of RELAY (below), which an older peer would misread as the
+  start of the inner packet, silently losing every relayed packet while
+  direct paths still worked, so it looks like a NAT problem. With the
+  labels changed, a peer of another release is refused at its first datagram
+  instead. **The lighthouse and every node must run the same release.** A
+  0.2 lighthouse or node recognises a 0.1 peer's datagrams (their tag is
+  valid under the version 2 key; checked only for datagrams that fail the
+  current tag, at most 50 times a second), never accepts or answers them,
+  counts them (`from another meshd wire version` in the lighthouse's
+  `SIGUSR1` report) and logs at most once a minute per source `<ip> speaks a
+  different meshd wire version (an older release) ...`. A 0.1 lighthouse or
+  node cannot know the new version: it drops a 0.2 peer's datagrams like any
+  with a bad tag, and the 0.2 side, hearing nothing, prints the "no reply
+  from the lighthouse" hint, which now also asks whether both run the same
+  release. Old and new nodes cannot talk to each other at all, not even
+  directly; nodes of one release keep working with each other.
+  Upgrading is replacing the binary everywhere, lighthouse first; keys,
+  certificates and the mesh secret are unchanged, so nobody re-enrolls (see
+  INSTALL.md, "Upgrading").
 - The session API takes a required trust anchor (CA key, current CRL, time) and
   verifies the peer's certificate itself: static-key binding, then CA signature,
   validity and revocation, then the caller's own check. There is no way to obtain
@@ -337,8 +359,8 @@ What it does not do:
 datagram = nonce [24, random] | masked | tag [8]
 masked   = XChaCha20(k_mask, nonce) XOR ( ts u32 BE | len u16 BE | packet | padding )
 tag      = BLAKE2s-MAC(k_tag, nonce | masked)[..8]
-k_mask   = BLAKE2s-MAC(key = secret, "meshd-obfs-v2 k_mask")
-k_tag    = BLAKE2s-MAC(key = secret, "meshd-obfs-v2 k_tag")
+k_mask   = BLAKE2s-MAC(key = secret, "meshd-obfs-v3 k_mask")
+k_tag    = BLAKE2s-MAC(key = secret, "meshd-obfs-v3 k_tag")
 ```
 
 `secret` is the 32 bytes of `mesh.secret`. The two keys are derived with
@@ -441,8 +463,10 @@ Handshakes keep their range.
 **Who pads what, and the default.** A node pads what it sends, to a peer and
 to the lighthouse, with its effective `pad_data`: its own `config.toml`
 setting if there is one (an explicit `0` included), otherwise the mesh-wide
-default, otherwise nothing. The lighthouse pads every datagram it sends, its
-own messages and the relayed ones, with its own setting. `lighthouse init
+default, otherwise nothing. The lighthouse pads the datagrams it sends, its
+own messages and the relayed ones, with its own setting, within the two bounds
+described under "What a padding lighthouse can be made to send" below.
+`lighthouse init
 --pad-data` writes the setting into `mesh.toml`, `lighthouse run --pad-data`
 overrides it for the run (`0` turns it off); the one effective value both
 pads the lighthouse's datagrams and is the **mesh-wide default**: the
@@ -473,12 +497,21 @@ knows the class, and carried where the lighthouse can repeat it:
   lighthouse, so it is authenticated and encrypted like the rest.
 - The lighthouse repeats the amount on its leg (the RELAY it sends to the
   destination has the same `pad`), and then its own `pad_data` applies to that
-  datagram like to any other it sends: with a bucket size or constant size it
-  rounds the whole datagram up (never taking padding away). So with the
-  lighthouse at default the second leg has the length of the first, and
-  relayed keepalives are as unpredictable on it as on any direct link; with
-  the lighthouse padding, every datagram of either leg is a multiple of its
+  datagram: with a bucket size or constant size it rounds the whole datagram
+  up (never taking padding away), as far as the sender's budget for the
+  lighthouse's own padding allows (below). So with the lighthouse at default
+  the second leg has the length of the first, and relayed keepalives are as
+  unpredictable on it as on any direct link; with the lighthouse padding and
+  the budget not spent, every datagram of either leg is a multiple of its
   bucket size, whatever the sender does.
+- **A relayed packet has the same length on both legs** (at default the
+  lighthouse mirrors the sender's padding; with its own padding on, the
+  length out is a function of the length in). An observer who sees both legs,
+  that is the lighthouse's network or its operator, can match a flow across
+  the lighthouse by length and timing; padding does not hide that. It is
+  inherent to mirroring the sender's choice. Padding the second leg
+  independently would help only against the length half of the match (the
+  timing still links the legs); it is future work.
 - The final receiver gets the RELAY, checks that the last `pad` bytes are all
   zero and that a packet is left before them, and throws the padding away: what
   it passes on is the byte-exact inner packet. A padding length longer than the
@@ -513,7 +546,7 @@ at most `N - 1`):
 | traffic | off | `N = 256` | `"mtu"` |
 |---|---|---|---|
 | idle keepalive, a PING or PONG (direct) | 76 B (+0..63) | 256 B (3.4x) | 1368 B (18x) |
-| idle peer: a PING and a PONG each way every 5 s | 30 B/s | 102 B/s | 547 B/s (47 MB a day) |
+| idle peer: a PING and a PONG each way every 5 s, per direction | 43 B/s (30 B/s without the random control padding) | 102 B/s | 547 B/s (47 MB a day) |
 | small packet, a 100-byte IP packet, direct | 168 B | 256 B (1.5x) | 1368 B (8.1x of the unpadded datagram) |
 | same, relayed (each leg) | 204 B | 256 B | 1404 B |
 | bulk, 1300-byte packets, direct | 1368 B | 1536 > 1472, so 1472 B (+8%) | 1368 B (no cost) |
@@ -532,6 +565,62 @@ so a relayed small packet costs the same on both legs. Use a bucket size
 moderate price; use `"mtu"` when packet sizes must tell nothing, for links that
 carry bulk or a steady stream anyway, or that are not metered.
 
+**What a padding lighthouse can be made to send.** Padding makes the
+lighthouse's datagrams longer than the requests behind them, so it has to be
+kept from becoming a reflector for anyone with a certificate (a leaked join
+string is not enough: the certificate is needed for everything below).
+Two rules bound it:
+
+- *Replies are never padded past the request.* A datagram the lighthouse
+  sends because of one it received (the PONG for a PING; the PEER, CRL,
+  PAD_DATA and PONG replies to a REGISTER, each datagram on its own; the PING
+  that confirms a handshake; the PEER pushes a REGISTER causes) gets no
+  padding from `pad_data` beyond the larger of its own unpadded length and
+  the length of the datagram that caused it. A node that pads its requests as
+  the mesh default says (every node that sets nothing, once it has heard the
+  default) gets replies of the same size as before: in `mtu` mode a 1404-byte
+  PING gets a 1404-byte PONG, in bucket mode a 256-byte one a 256-byte one.
+  A node that pads nothing (an explicit `0`, or one that has not yet heard the
+  default) gets unpadded replies: a small request, a small reply. Handshake
+  replies are not bound (they keep the common 501..=756 range: an HS1 is
+  already padded into it by every honest sender), nor is the 0..=63 random
+  padding of control messages when `pad_data` is off.
+- *Relayed DATA gets the lighthouse's own padding only from a budget.* What
+  the sender put in `pad` is mirrored as it is. Padding the lighthouse adds on
+  top comes out of a per-sending-node token bucket of **256 KiB burst, refilled
+  at 64 KiB/s** (`Timing::relay_pad_budget`), taken whole for a packet or not
+  at all. When the budget cannot pay for a packet's padding it is relayed with
+  its sender's padding only. Nothing is dropped for this reason, and each such
+  packet is counted as `pad_budget_exhausted` (in the `SIGUSR1` report, as
+  "relayed without the lighthouse's own padding"). Nodes that pad themselves
+  (the default once the mesh default is set) add nothing and use none of it;
+  a node that does not pad itself gets the full padding for its ordinary
+  traffic (the bucket pays for about 50 tiny packets a second in `mtu` mode,
+  or 500 a second with 256-byte buckets, indefinitely, and for far more in a
+  burst), and a flood of tiny packets cannot be turned into a flood of
+  1404-byte ones.
+
+Measured against a lighthouse with `pad_data = mtu` (a member that seals its
+requests without padding; the datagram lengths on the wire):
+
+| request | padding off | `mtu` before the bounds | `mtu` now |
+|---|---|---|---|
+| PING (76 B) | PONG 101 B (random control padding, up to 139) | PONG 1404 B (18.5x) | PONG 76 B (1.0x) |
+| REGISTER (75 B), one other node online | 3 datagrams, 465 B (6.2x) | 3 x 1404 B = 4212 B (56x) | 3 datagrams, 357 B (4.8x) |
+| relayed DATA, 1-byte inner (75 B), flood of 600 in 1.6 s | 75 B each, 1.0x | 1404 B each, 18.7x | first 256 KiB of padding, then 1.0x (356 KB of padding in all: 8.9x overall in that burst) |
+
+The factors that remain, for a member that holds a certificate and spoofs its
+source address (its authenticated packets move the address the lighthouse
+sends its replies to, as for any node's roaming): **replies are at most
+the request or their natural size** (the REGISTER reply is one PEER of about
+200 bytes per other online node, plus PAD_DATA and PONG, and that natural size
+predates padding; REGISTERs are limited to a burst of 3 and 1 a second per
+session), and **relayed traffic is 1:1 plus at most the first 256 KiB of
+padding per certificate, then 64 KiB/s (0.5 Mbit/s) per certificate**, which is
+up to 18.7x on tiny packets for the first burst and falls below 2x once the
+sender passes 1000 packets a second. With padding off none of this exists.
+Revoking the certificate ends it.
+
 - A revocation list is one CRL message in one DATA datagram, never
   fragmented: at most **166 serials** (`MAX_CRL_SERIALS`; 76 + 8 per serial
   bytes inside the message). `meshd revoke` drops serials of certificates
@@ -545,6 +634,19 @@ carry bulk or a steady stream anyway, or that are not metered.
   inner packet a RELAY may carry, 1500 before) is **1398**. A maximal IP
   packet relayed is then exactly 1472 bytes, so no datagram is ever sent that
   could fragment on a 1500-byte path. The default MTU of 1300 is unchanged.
+- **The constant sizes assume the tunnel MTU of 1300** (`platform::tun::MTU`,
+  compiled in; meshd sets it and has no setting for it). 1368 and 1404 are
+  derived from that constant, not read from the interface. If an administrator
+  raises the MTU of `mesh0` by hand, IP packets of 1301 to 1368 bytes (the
+  engine's routing limit) are longer than the constant (up to 1436 direct, a
+  few over 1404 relayed) and stand out from it; the claim that the TUN "does
+  not produce" packets above the constant holds while the MTU is left alone.
+  Reading the interface's MTU at run time would fix it but needs a platform
+  call on both systems; not done.
+- An inner packet that is neither a handshake packet nor DATA (a first byte
+  the destination cannot parse) is relayed like DATA for the padding, but
+  counted as a handshake and charged to the handshake limiter. It is harmless
+  and predates this feature; the lighthouse could simply drop such types.
 
 ### Cost
 
@@ -1106,6 +1208,17 @@ meshd lighthouse join-string                       (print the join string again)
   HS1 budget, and reflect: an HS1 is padded into the common handshake range
   now, so the reflection is about 1:1 rather than 7:1. A stateless cookie exchange would
   close that; it needs a wire change and now only matters against secret-holders.
+- **Reflection through a padding lighthouse.** With `pad_data` set, the
+  lighthouse's datagrams are longer than the requests that cause them, which a
+  certificate holder (not just a secret holder) could use: replies are now
+  held to the request's size and the lighthouse's own padding on relayed DATA
+  to a per-sender budget of 256 KiB plus 64 KiB/s, see "What a padding
+  lighthouse can be made to send". What is left is a first-burst factor of up
+  to 18.7x on tiny relayed packets, bounded by that budget, per certificate;
+  replies at most as large as their request or natural length (the REGISTER
+  reply still grows with the number of online nodes, as it always did); and
+  1:1 beyond that. The in/out length correlation of a relayed packet for an
+  observer of both legs is separate and not hidden (see "The relayed leg").
 - **Certificate expiry and lighthouse restarts.** A certificate is checked when
   a session is established (and again at each rekey), not while it runs, so a
   session outlives its certificate by up to an hour. A restarted lighthouse

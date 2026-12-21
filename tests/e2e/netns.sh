@@ -1054,8 +1054,14 @@ eventually "at least 200 meshd datagrams were captured at the lighthouse (enroll
 # leg to the destination is not a fixed size either) and the REGISTERs all
 # have lengths of their own, and the tests' pings (see ping_from) vary in size.
 # The unit and integration tests hold keepalives to the same 5%. What is left
-# of this capture's most common length is the relayed handshake and PEER
-# traffic of the phases; it measured about 3% over 2400 datagrams.
+# of this capture's most common length is the test's own traffic, not a product
+# pattern: the relayed 52-byte TCP ACKs of its transfers (156 bytes on the wire
+# on both legs, 3.4% of 2400 datagrams) and the relayed 60-byte SYNs (164
+# bytes, 1.7%). Relayed handshakes cannot stand out, they are uniform over 256
+# lengths. It is unpadded relayed DATA, as expected with padding off (phase 5c
+# is the padded run). More TCP in phases 1 to 5b raises that peak: the headroom
+# under 5% is about 1.5 points. This capture ends before phase 5c, so the
+# crash, revocation and CRL phases after it are not judged for length.
 # Show why, if it fails (no pipefail: the status of the check itself is below).
 python3 "$PCHECK" "$LH_PCAP" 51820 random 0.05 2>&1 | sed 's/^/  pcap_check: /'
 ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length is more than 5%" python3 "$PCHECK" "$LH_PCAP" 51820 random 0.05
