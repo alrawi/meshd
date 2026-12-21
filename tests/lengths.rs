@@ -801,7 +801,11 @@ fn a_node_pads_what_it_sends_straight_to_a_peer() {
             })
             .map(Vec::len)
             .collect();
-        assert!(from_node.len() >= sizes.len(), "{} datagrams", from_node.len());
+        assert!(
+            from_node.len() >= sizes.len(),
+            "{} datagrams",
+            from_node.len()
+        );
         match pad {
             PadData::Mtu => assert!(
                 from_node.iter().all(|l| *l == direct_max()),

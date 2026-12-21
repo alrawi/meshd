@@ -717,3 +717,121 @@ fn a_crl_too_long_for_one_datagram_is_counted_not_lost_silently() {
     );
     assert!(lh.stats().oversize >= 1, "{:?}", lh.stats());
 }
+
+/// `pad_data` of the lighthouse: from `mesh.toml`, overridden by the flag
+/// (`0` included), refused when it is not a setting.
+#[test]
+fn lighthouse_pad_data_comes_from_mesh_toml_and_the_flag_wins() {
+    use meshd::pad::PadData;
+    let tmp = TempDir::new();
+    let dir = tmp.join("lh");
+    ca::init_with(
+        &dir,
+        "10.77.0.0/24",
+        "127.0.0.1:1",
+        Some(PadData::Bucket(64)),
+    )
+    .unwrap();
+    let start = |flag: Option<PadData>| {
+        let mut o =
+            meshd::lighthouse::LighthouseOpts::new(dir.clone(), "127.0.0.1:0".parse().unwrap());
+        o.timing = fast_lh_timing();
+        o.pad_data = flag;
+        meshd::lighthouse::start(o)
+    };
+    assert_eq!(start(None).unwrap().pad_data(), PadData::Bucket(64));
+    assert_eq!(start(Some(PadData::Mtu)).unwrap().pad_data(), PadData::Mtu);
+    assert_eq!(
+        start(Some(PadData::Off)).unwrap().pad_data(),
+        PadData::Off,
+        "--pad-data 0 turns the file's setting off"
+    );
+    // a mesh.toml with something that is not a setting: the lighthouse does
+    // not start (it would otherwise run unpadded without saying so)
+    let toml = std::fs::read_to_string(dir.join("mesh.toml")).unwrap();
+    for bad in ["pad_data = 1", "pad_data = 5000", "pad_data = \"big\""] {
+        let text = toml
+            .lines()
+            .filter(|l| !l.starts_with("pad_data"))
+            .chain([bad])
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("mesh.toml"), text).unwrap();
+        let e = start(None).err().expect("must not start").to_string();
+        assert!(
+            e.contains("mesh.toml") && e.contains("pad_data"),
+            "{bad}: {e}"
+        );
+    }
+}
+
+/// A RELAY whose padding field is wrong (longer than the message, not zero,
+/// nothing left for the packet) is dropped without a word and without
+/// harm: nothing is relayed, the session still works, and the one with the
+/// right padding goes through, the padding repeated on the second leg.
+#[test]
+fn a_relay_with_malformed_padding_is_dropped_and_a_good_one_is_relayed_with_its_padding() {
+    let s = setup();
+    let (mut x, _cx) = s.client("x");
+    let (mut y, cy) = s.client("y");
+    y.recv_all(SHORT);
+    x.recv_all(SHORT);
+    let send_plain = |x: &mut Raw, plain: &[u8]| {
+        let (counter, ct) = x.sess.seal(plain).unwrap();
+        let wire = Packet::Data {
+            receiver_idx: x.remote_idx,
+            counter,
+            ciphertext: ct,
+        }
+        .encode()
+        .unwrap();
+        x.send_packet(&wire);
+    };
+    let header = |pad: u16| {
+        let mut b = vec![meshd::wire::MSG_RELAY];
+        b.extend_from_slice(&cy.ip.octets());
+        b.extend_from_slice(&pad.to_be_bytes());
+        b
+    };
+    let relayed_before = s.lh.stats().relayed;
+    for (pad, body) in [
+        (9u16, vec![4u8, 1, 2]), // longer than the message
+        (2, vec![4, 0, 1]),      // padding that is not zero
+        (2, vec![0, 0]),         // no packet left
+        (u16::MAX, vec![4; 30]), // absurd
+    ] {
+        let mut plain = header(pad);
+        plain.extend_from_slice(&body);
+        send_plain(&mut x, &plain);
+    }
+    assert!(y.recv(SHORT).is_none(), "nothing may be relayed");
+    assert_eq!(s.lh.stats().relayed, relayed_before);
+    // the session is fine
+    x.send(&Message::Ping(5));
+    assert_eq!(x.recv(WAIT), Some(Message::Pong(5)));
+    // a good one: 40 bytes of padding on the way in and on the way out
+    let inner = vec![0x04u8; 50];
+    x.send(&Message::Relay {
+        ip: cy.ip,
+        inner: inner.clone(),
+        pad: 40,
+    });
+    let before = y.capture.borrow().len();
+    match y.recv(WAIT) {
+        Some(Message::Relay {
+            inner: got, pad, ..
+        }) => {
+            assert_eq!(got, inner);
+            assert_eq!(pad, 40, "the lighthouse repeats the sender's padding");
+        }
+        m => panic!("{m:?}"),
+    }
+    let leg = y.capture.borrow()[before..]
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap();
+    // 38 + 13 + 16 + 7 + 50 + 40 (and only that: the lighthouse is not
+    // padding)
+    assert_eq!(leg, 38 + 13 + 16 + 7 + 50 + 40);
+}

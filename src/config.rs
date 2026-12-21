@@ -417,6 +417,50 @@ mod tests {
     }
 
     #[test]
+    fn pad_data_is_a_number_the_word_mtu_or_unset() {
+        let d = tmp();
+        let ca = [7u8; 32];
+        let p = config_path(&d);
+        let base = Config::new("vps.example.com:51820", &ca);
+        assert_eq!(base.pad_data, None);
+        // not set: not written either, so that the lighthouse's default
+        // keeps applying after a save
+        base.save(&p).unwrap();
+        assert!(!fs::read_to_string(&p).unwrap().contains("pad_data"));
+        for (text, want) in [
+            ("pad_data = 0", PadData::Off),
+            ("pad_data = 256", PadData::Bucket(256)),
+            ("pad_data = 1472", PadData::Bucket(1472)),
+            ("pad_data = \"mtu\"", PadData::Mtu),
+        ] {
+            let body = fs::read_to_string(&p)
+                .unwrap()
+                .replace("pad_data = 0\n", "");
+            fs::write(&p, format!("{body}{text}\n")).unwrap();
+            let c = Config::load(&p).unwrap();
+            assert_eq!(c.pad_data, Some(want), "{text}");
+            c.save(&p).unwrap();
+            assert_eq!(Config::load(&p).unwrap(), c);
+            base.save(&p).unwrap();
+        }
+        for bad in [
+            "pad_data = 1",
+            "pad_data = 1473",
+            "pad_data = -1",
+            "pad_data = \"auto\"",
+            "pad_data = \"\"",
+            "pad_data = 256.5",
+            "pad_data = true",
+        ] {
+            base.save(&p).unwrap();
+            let body = fs::read_to_string(&p).unwrap();
+            fs::write(&p, format!("{body}{bad}\n")).unwrap();
+            let e = Config::load(&p).unwrap_err().to_string();
+            assert!(e.contains("pad_data"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn the_last_lighthouse_address_is_remembered_for_the_same_setting_only() {
         let d = tmp();
         let a: std::net::SocketAddrV4 = "203.0.113.1:51820".parse().unwrap();
