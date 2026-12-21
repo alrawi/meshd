@@ -1482,29 +1482,33 @@ do_rekey() {
 # Runs in the background while `meshd join` waits: shows the code, prints the
 # approval line, notices "no reply", and prints a heartbeat.
 join_watcher() { # log name host port
-  jw_shown=0; jw_diag=0; jw_t=0
+  jw_code=""; jw_shown=0; jw_diag=0; jw_t=0
   while :; do
-    if [ "$jw_shown" = 0 ]; then
+    if [ -z "$jw_code" ]; then
       jw_code=$(sed -n 's/^Verification code: *//p' "$1" 2>/dev/null | head -n 1)
-      if [ -n "$jw_code" ]; then
-        box "${C_B}Verification code:  $jw_code${C_0}" \
-            "" \
-            "On the LIGHTHOUSE, run this one line (compare the code first):" \
-            "" \
-            "    ${C_B}sudo meshd approve $2 --code $jw_code${C_0}" \
-            "" \
-            "or run 'sudo meshd-setup' there and choose 'approve a computer'."
-        say "waiting for approval$WAITM (Ctrl-C to stop; running  $SETUP_CMD  again resumes)"
-        jw_shown=1
-      fi
-    elif [ "$jw_diag" = 0 ] && grep -q 'no reply from the lighthouse' "$1" 2>/dev/null; then
+      [ -z "$jw_code" ] || say "Contacting the lighthouse$WAITM (this computer's code is $jw_code)"
+    fi
+    # the approve line only once the lighthouse has the request: before that,
+    # pasting it there cannot work
+    if [ "$jw_shown" = 0 ] && grep -q 'has your request' "$1" 2>/dev/null; then
+      box "${C_B}Verification code:  $jw_code${C_0}" \
+          "" \
+          "The lighthouse has your request. On the LIGHTHOUSE, run this one" \
+          "line (compare the code first):" \
+          "" \
+          "    ${C_B}sudo meshd approve $2 --code $jw_code${C_0}" \
+          "" \
+          "or run 'sudo meshd-setup' there and choose 'approve a computer'."
+      say "waiting for approval$WAITM (Ctrl-C to stop; running  $SETUP_CMD  again resumes)"
+      jw_shown=1
+    elif [ "$jw_shown" = 0 ] && [ "$jw_diag" = 0 ] && grep -q 'no reply from the lighthouse' "$1" 2>/dev/null; then
       jw_diag=1
       diagnose_no_reply "$3" "$4"
     fi
-    sleep 2
-    jw_t=$((jw_t + 2))
-    if [ "$jw_shown" = 1 ] && [ $((jw_t % 60)) -eq 0 ]; then
-      say "  still waiting for approval$WAITM ($((jw_t / 60)) min)"
+    sleep 1
+    jw_t=$((jw_t + 1))
+    if [ -n "$jw_code" ] && [ $((jw_t % 60)) -eq 0 ]; then
+      say "  still waiting$WAITM ($((jw_t / 60)) min)"
     fi
   done
 }

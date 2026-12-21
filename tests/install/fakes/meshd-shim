@@ -19,6 +19,8 @@ case "${1:-}" in
         echo "Verification code: AAAA-BBBB-CCCC-DDDD"
         echo "meshd: no reply from the lighthouse: check the address/port and firewall, ..."
         sleep 7
+        echo "The lighthouse has your request."
+        sleep 2
         shift; dir=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && dir="$2"; shift; done
         mkdir -p "$dir"; echo cert > "$dir/node.cert"
         echo "Approved: slow is 10.77.0.2 on the mesh (certificate expires 2099-01-01)."

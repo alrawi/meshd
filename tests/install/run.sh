@@ -213,7 +213,7 @@ printf 'meshd://nonexistent.invalid:51820/AAAAAAAA/BBBBBBBB\n' > "$T/join.txt"
 run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
 a_out "cannot look up 'nonexistent.invalid'" "names DNS as the cause"
 a_noout "not answering on" "and only that cause"
-a_out "waiting for approval" "still waiting"
+a_out "Contacting the lighthouse" "still waiting"
 
 new_test "diagnosis: unsynchronised clock is named"
 FAKE_JOIN=noreply; FAKE_NTP=no; export FAKE_JOIN FAKE_NTP
@@ -991,6 +991,21 @@ printf 'y\ny\nn\n' > "$T/ans"
 run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea --service no
 a_log "timedatectl set-ntp true" "turned on after yes"
 a_out "not answering on 127.0.0.1:$P" "the lighthouse check still runs"
+fi
+
+if want S11; then
+new_test "S11: no approve line while the lighthouse has not got the request"
+FAKE_JOIN=noreply; export FAKE_JOIN
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_out "AAAA-BBBB-CCCC-DDDD" "the code is shown"
+a_noout "meshd approve nodea" "but no line to paste"
+new_test "S11: the approve line comes after 'The lighthouse has your request'"
+FAKE_JOIN=slow; export FAKE_JOIN; canned_status "$P"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name slow --yes
+a_out "sudo meshd approve slow --code AAAA-BBBB-CCCC-DDDD" "shown once pending"
+a_grep "The lighthouse has your request. On the LIGHTHOUSE" "$T/out" "and says so"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
