@@ -50,20 +50,23 @@ instead, on Linux).
 
 Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
 macOS (Apple Silicon and Intel), each with a `.sha256` file. The repository is
-private, so download with `gh` (or from the Releases page in a browser):
-
-(`vX.Y.Z` stands for a release tag: use the latest one from the Releases page or
-`gh release list --repo alrawi/meshd`.)
+public, so they download with plain `curl`, no GitHub account or tools needed:
 
 ```sh
-gh release download vX.Y.Z --repo alrawi/meshd --pattern '*aarch64-apple-darwin*'
-shasum -a 256 -c meshd-*.tar.gz.sha256       # Linux: sha256sum -c
-tar xzf meshd-*.tar.gz && cd meshd-vX.Y.Z-*/
+TAG=vX.Y.Z                          # the latest tag on the Releases page
+TARGET=x86_64-unknown-linux-musl    # or aarch64-unknown-linux-musl,
+                                    #    aarch64-apple-darwin, x86_64-apple-darwin
+BASE=https://github.com/alrawi/meshd/releases/download/$TAG
+curl -fLO "$BASE/meshd-$TAG-$TARGET.tar.gz" -fLO "$BASE/meshd-$TAG-$TARGET.tar.gz.sha256"
+sha256sum -c "meshd-$TAG-$TARGET.tar.gz.sha256"    # macOS: shasum -a 256 -c
+tar xzf "meshd-$TAG-$TARGET.tar.gz" && cd "meshd-$TAG-$TARGET"
 sudo install -m 0755 meshd /usr/local/bin/meshd
 ```
 
+Releases: <https://github.com/alrawi/meshd/releases>.
+
 The service files are in `packaging/` inside the archive. Which asset fits which
-machine, and the macOS quarantine note for browser downloads, are in
+machine, and the macOS note for downloads made in a browser, are in
 [docs/INSTALL.md](docs/INSTALL.md#install-from-a-prebuilt-binary). Maintainers:
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
