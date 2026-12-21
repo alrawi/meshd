@@ -28,6 +28,7 @@ pub mod pad;
 pub mod platform;
 pub mod routing;
 pub mod secrets;
+pub mod stream;
 pub mod session;
 pub mod wire;
 
