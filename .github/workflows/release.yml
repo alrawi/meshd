@@ -171,7 +171,13 @@ jobs:
 
           \`SHA256SUMS\` lists the checksum of every archive.
 
-          Install (pick your target from the table):
+          Install this release with the script (detects the machine, verifies the checksum):
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --version $TAG
+          \`\`\`
+
+          Or by hand (pick your target from the table):
 
           \`\`\`sh
           TARGET=x86_64-unknown-linux-musl

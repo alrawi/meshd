@@ -49,8 +49,21 @@ instead, on Linux).
 ## Install from a prebuilt binary
 
 Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
-macOS (Apple Silicon and Intel), each with a `.sha256` file. The repository is
-public, so they download with plain `curl`, no GitHub account or tools needed:
+macOS (Apple Silicon and Intel), each with a `.sha256` file. The quickest way
+is the install script, which detects the OS and CPU, downloads the matching
+archive of the latest release, verifies its checksum and installs `meshd` to
+`/usr/local/bin` (asking for `sudo` if it needs it):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
+```
+
+A specific release: `... | sh -s -- --version vX.Y.Z`. Other options
+(`--dir`, `--keep`) are in `install.sh --help`. Run the same line on every
+machine: they must all be on the same release.
+
+Or by hand. The repository is public, so plain `curl` works, with no GitHub
+account or tools needed:
 
 ```sh
 TAG=vX.Y.Z                          # the latest tag on the Releases page
