@@ -1276,7 +1276,7 @@ for ns in e a inet; do   # packet sizes and times, for a failure below
 done
 nsx nat3 nft delete table ip udpblock
 eventually "E's status shows the lighthouse over udp again (UDP probe within the re-probe window)" 90 status_has e '^lighthouse: .* up (udp)'
-eventually "E still pings A (a fresh session: direct tries first, then the relay)" 90 has_ping e "$A_IP"
+eventually "E still pings A" 30 has_ping e "$A_IP"
 if ! has_ping e "$A_IP"; then   # diagnostics for a failure
   echo "---- E status"; cat "$WORK/run/e/status" 2>/dev/null
   echo "---- A status"; cat "$WORK/run/a/status" 2>/dev/null
