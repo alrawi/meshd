@@ -3846,6 +3846,63 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_from_the_lighthouse_session_is_adopted_only_when_newer() {
+        use crate::wire::SecretBytes;
+        let mut n = net();
+        let now = n.w.at(10);
+        let far = now_unix() + 3600;
+        let secret = |epoch: u32, byte: u8, until: u64| Message::Secret {
+            epoch,
+            current: SecretBytes([byte; 32]),
+            previous_not_after: until,
+        };
+        let adopted = |n: &mut Net, m: &Message| {
+            let w = n.lh.seal(m);
+            feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w)
+                .secrets
+                .map(|(s, persist)| (s.epoch(), persist))
+        };
+        assert_eq!(n.f.e.secrets.epoch(), 1);
+        // not newer: the same epoch, or an older one, changes nothing
+        assert_eq!(adopted(&mut n, &secret(1, 9, far)), None);
+        assert_eq!(n.f.e.secrets.epoch(), 1);
+        // newer: adopted, persisted, the former secret is kept as previous
+        assert_eq!(adopted(&mut n, &secret(2, 9, far)), Some((2, true)));
+        assert_eq!(n.f.e.secrets.current(), &[9u8; 32]);
+        assert!(n.f.e.secrets.previous().is_some());
+        // a rollback or a replay of the same message is ignored
+        assert_eq!(adopted(&mut n, &secret(1, 5, far)), None);
+        assert_eq!(adopted(&mut n, &secret(2, 9, far)), None);
+        assert_eq!(adopted(&mut n, &secret(2, 5, far)), None);
+        assert_eq!(n.f.e.secrets.epoch(), 2);
+        assert_eq!(n.f.e.secrets.current(), &[9u8; 32]);
+        assert_eq!(n.f.e.ctr.secrets_adopted, 1);
+        assert_eq!(n.f.e.ctr.secrets_ignored, 4);
+        // the node's own REGISTER now names the new epoch
+        let out = tick(&mut n.f.e, n.w.at(20));
+        let regs: Vec<_> =
+            n.lh.read(&out)
+                .into_iter()
+                .filter_map(|m| match m {
+                    Message::Register { epoch, .. } => Some(epoch),
+                    _ => None,
+                })
+                .collect();
+        assert!(regs.iter().all(|e| *e == 2), "{regs:?}");
+        // a secret from the file of `meshd rekey` is taken only if newer
+        let mut out = Out::default();
+        n.f.e
+            .on_secrets_file(SecretSet::initial([4u8; 32]), &mut out);
+        assert!(out.secrets.is_none());
+        n.f.e
+            .on_secrets_file(SecretSet::from_parts(5, [4u8; 32], None).unwrap(), &mut out);
+        assert_eq!(
+            out.secrets.as_ref().map(|(s, p)| (s.epoch(), *p)),
+            Some((5, false))
+        );
+    }
+
+    #[test]
     fn a_relayed_hs3_must_carry_the_certificate_of_the_peer_it_is_relayed_from() {
         let mut n = net();
         let now = n.w.at(10);
