@@ -1,182 +1,1485 @@
 #!/bin/sh
-# meshd installer: detects the OS and CPU, downloads the matching prebuilt
-# archive from the GitHub release, verifies its checksum and installs the
-# binary.
+# meshd installer and setup wizard.
 #
 #   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 #
-# Options (as arguments after `sh -s --`, or as environment variables):
-#   --version vX.Y.Z   MESHD_VERSION      release to install (default: latest)
-#   --dir DIR          MESHD_INSTALL_DIR  where to put the binary (default: /usr/local/bin)
-#   --keep             MESHD_KEEP=1       keep the unpacked archive (service files,
-#                                         INSTALL.md) in ./meshd-<tag>-<target>
-#   --help
+# It installs (or upgrades) the meshd binary for this machine, then asks what
+# this machine is and sets it up: the lighthouse (the always-on server) or a
+# node (one of your computers), including the service, the firewall question
+# and a check that everything works. Questions are read from the terminal, so
+# the one-liner above is interactive. Without a terminal, or with --role and
+# friends, it is scriptable (see --help).
 #
 # Every machine of one mesh must run the same release.
 
+# shellcheck disable=SC2317
+# (functions called through trap and poll look unreachable to shellcheck)
 set -eu
 
 REPO="alrawi/meshd"
 BASE_URL="${MESHD_BASE_URL:-https://github.com/$REPO}"
+RAW_URL="https://raw.githubusercontent.com/$REPO/main/install.sh"
+
 VERSION="${MESHD_VERSION:-}"
 INSTALL_DIR="${MESHD_INSTALL_DIR:-/usr/local/bin}"
 KEEP="${MESHD_KEEP:-}"
+LOCAL_BIN="${MESHD_BINARY:-}"
+PKG_DIR="${MESHD_PACKAGING:-}"
+ROLE="${MESHD_ROLE:-}"
+ENDPOINT="${MESHD_ENDPOINT:-}"
+PORT="${MESHD_PORT:-}"
+NETWORK="${MESHD_NETWORK:-}"
+NAME="${MESHD_NAME:-}"
+JOIN_FILE="${MESHD_JOIN_STRING_FILE:-}"
+JOIN_STDIN=0
+SERVICE="${MESHD_SERVICE:-}"
+OPEN_FW="${MESHD_OPEN_FIREWALL:-}"
+YES="${MESHD_YES:-}"
+UNINSTALL=""
+STATE_DIR="${MESHD_STATE_DIR:-/var/lib/meshd}"
+NODE_DIR="${MESHD_NODE_DIR:-/etc/meshd}"
+UNIT_DIR="${MESHD_UNIT_DIR:-}"
+TTY_DEV="${MESHD_TTY:-/dev/tty}"
+POLL_SLEEP="${MESHD_POLL_SLEEP:-1}"
+
+LH_UNIT="meshd-lighthouse"
+NODE_UNIT="meshd"
+MAC_LABEL="com.meshd"
+
+# runtime state
+INTERACTIVE=0
+ROOT_OK=0
+MY_UID=$(id -u)
+JOIN_STRING=""
+STTY_SAVED=""
+POLLER_PID=""
+tmp=""
+DONE=""
+CHECK_HINTS=""
+UNDO_HINTS=""
+MESHD=""
+OS=""
+HAVE_SYSTEMD=0
+CHANGED=0
+REPLY=""
+MENU=""
+CHOICE=""
+
+# --- output ---------------------------------------------------------------------
+C_B=""; C_G=""; C_R=""; C_Y=""; C_D=""; C_0=""
+OKM="[ok]"; BADM="[FAIL]"; WAITM="..."
+setup_ui() {
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+    esc=$(printf '\033')
+    C_B="${esc}[1m"; C_G="${esc}[32m"; C_R="${esc}[31m"; C_Y="${esc}[33m"
+    C_D="${esc}[2m"; C_0="${esc}[0m"
+  fi
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8*|*utf-8*|*UTF8*|*utf8*) OKM="✔"; BADM="✘"; WAITM="…" ;;
+  esac
+}
 
 say() { printf '%s\n' "$*"; }
-die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+head1() { printf '\n%s%s%s\n' "$C_B" "$*" "$C_0"; }
+note() { printf '%s%s%s\n' "$C_D" "$*" "$C_0"; }
+ok() { printf '  %s%s%s %s\n' "$C_G" "$OKM" "$C_0" "$*"; }
+bad() { printf '  %s%s%s %s\n' "$C_R" "$BADM" "$C_0" "$*"; }
+warn() { printf '%swarning:%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+did() { DONE="${DONE}  - $1
+"; }
+check_hint() { CHECK_HINTS="${CHECK_HINTS}  $1
+"; }
+undo_hint() { UNDO_HINTS="${UNDO_HINTS}  $1
+"; }
+
+die() {
+  printf '%sinstall.sh:%s %s\n' "$C_R" "$C_0" "$*" >&2
+  if [ -n "$DONE" ]; then
+    printf '\nAlready done before this failed:\n%s' "$DONE" >&2
+    printf 'To undo it: sh install.sh --uninstall   (your keys and certificates are kept)\n' >&2
+  fi
+  exit 1
+}
+
+# A box for things the user must not miss.
+box() {
+  printf '\n  %s+----------------------------------------------------------+%s\n' "$C_Y" "$C_0"
+  for b_line in "$@"; do printf '  %s|%s %s\n' "$C_Y" "$C_0" "$b_line"; done
+  printf '  %s+----------------------------------------------------------+%s\n\n' "$C_Y" "$C_0"
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+trim() { printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
 
 usage() {
   cat <<'USAGE'
-meshd installer: downloads the prebuilt binary for this machine and installs it.
+meshd installer: installs the program, then walks you through setting it up.
 
   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
-  curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --version vX.Y.Z
 
+Run it on the always-on server first (choose "lighthouse"), then on each of
+your computers (choose "node"). Run it again any time for status, approving a
+computer, repair or uninstall.
+
+Scripting (no questions are asked when every answer is given):
+  --role lighthouse|node|binary   what this machine is   [MESHD_ROLE]
+  --endpoint HOST[:PORT]          lighthouse: public address of this server
+  --port PORT                     lighthouse: UDP port (default 51820)
+  --network CIDR                  lighthouse: mesh network (default 10.77.0.0/24)
+  --name NAME                     node: this computer's name (a-z, 0-9, -)
+  --join-string-file PATH         node: file that holds the join string
+  --join-string -                 node: read the join string from stdin
+                                  (not with `curl | sh`: use the file)
+  --service yes|no                install and start the service (default yes)
+  --open-firewall yes|no          lighthouse: open the UDP port in ufw/firewalld
+                                  (default: ask; no when not asking)
+  --yes                           never ask; accept every default
+  --uninstall                     remove services and the program; keep keys
+Other:
   --version vX.Y.Z   release to install (default: the latest)   [MESHD_VERSION]
-  --dir DIR          where to put the binary (default: /usr/local/bin)   [MESHD_INSTALL_DIR]
-  --keep             keep the unpacked archive (service files, INSTALL.md)   [MESHD_KEEP=1]
+  --dir DIR          where to put the binary (/usr/local/bin)   [MESHD_INSTALL_DIR]
+  --keep             keep the unpacked archive in ./meshd-<tag>-<target>
+  --binary PATH      use this meshd binary instead of downloading (testing)
+  --packaging DIR    use the service files in DIR instead of the archive's
+  -h, --help
+
+Each option also has an environment variable, MESHD_<NAME> (see above).
+Files read by the setup: state dirs MESHD_STATE_DIR (/var/lib/meshd),
+MESHD_NODE_DIR (/etc/meshd), MESHD_UNIT_DIR (the service file directory).
 USAGE
   exit 0
 }
 
-while [ $# -gt 0 ]; do
+# --- arguments ----------------------------------------------------------------
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--network|--name|--join-string-file|--join-string|--service|--open-firewall)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        pa_opt="$1"; pa_val="$2"; shift 2 ;;
+      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*)
+        pa_opt="${1%%=*}"; pa_val="${1#*=}"; shift ;;
+      --keep) KEEP=1; shift; continue ;;
+      --yes|-y) YES=1; shift; continue ;;
+      --uninstall) UNINSTALL=1; shift; continue ;;
+      -h|--help) usage ;;
+      *) die "unknown option: $1 (try --help)" ;;
+    esac
+    case "$pa_opt" in
+      --version) VERSION="$pa_val" ;;
+      --dir) INSTALL_DIR="$pa_val" ;;
+      --binary) LOCAL_BIN="$pa_val" ;;
+      --packaging) PKG_DIR="$pa_val" ;;
+      --role) ROLE="$pa_val" ;;
+      --endpoint) ENDPOINT="$pa_val" ;;
+      --port) PORT="$pa_val" ;;
+      --network) NETWORK="$pa_val" ;;
+      --name) NAME="$pa_val" ;;
+      --join-string-file) JOIN_FILE="$pa_val" ;;
+      --join-string)
+        [ "$pa_val" = "-" ] || die "--join-string only accepts - (read it from stdin): a secret on the command line shows up in ps and shell history; use --join-string-file"
+        JOIN_STDIN=1 ;;
+      --service) SERVICE="$pa_val" ;;
+      --open-firewall) OPEN_FW="$pa_val" ;;
+    esac
+  done
+}
+
+# --- validators -----------------------------------------------------------------
+valid_port() {
+  case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac
+  [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+valid_ipv4() {
+  case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+  vi_old=$IFS; IFS=.
+  # shellcheck disable=SC2086
+  set -- $1
+  IFS=$vi_old
+  [ $# -eq 4 ] || return 1
+  for vi_o in "$@"; do
+    [ "${#vi_o}" -le 3 ] && [ "$vi_o" -le 255 ] || return 1
+  done
+}
+valid_hostname() {
+  case "$1" in ''|-*|.*|*.|*..*|*[!A-Za-z0-9.-]*) return 1 ;; esac
+  [ "${#1}" -le 253 ]
+}
+valid_host() {
   case "$1" in
-    --version) [ $# -ge 2 ] || die "--version needs a value"; VERSION="$2"; shift 2 ;;
-    --version=*) VERSION="${1#*=}"; shift ;;
-    --dir) [ $# -ge 2 ] || die "--dir needs a value"; INSTALL_DIR="$2"; shift 2 ;;
-    --dir=*) INSTALL_DIR="${1#*=}"; shift ;;
-    --keep) KEEP=1; shift ;;
-    -h|--help) usage ;;
-    *) die "unknown option: $1 (try --help)" ;;
+    *[!0-9.]*) valid_hostname "$1" ;;
+    *) valid_ipv4 "$1" ;;
   esac
-done
-
-have() { command -v "$1" >/dev/null 2>&1; }
-
-# --- what machine is this ---------------------------------------------------
-os=$(uname -s)
-arch=$(uname -m)
-case "$os" in
-  Linux)
-    case "$arch" in
-      x86_64|amd64) target="x86_64-unknown-linux-musl" ;;
-      aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
-      *) die "no prebuilt binary for Linux on $arch; build from source (see docs/INSTALL.md)" ;;
-    esac ;;
-  Darwin)
-    case "$arch" in
-      arm64|aarch64) target="aarch64-apple-darwin" ;;
-      x86_64)
-        # A shell running under Rosetta on Apple Silicon reports x86_64.
-        if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
-          target="aarch64-apple-darwin"
-        else
-          target="x86_64-apple-darwin"
-        fi ;;
-      *) die "no prebuilt binary for macOS on $arch" ;;
-    esac ;;
-  *) die "no prebuilt binary for $os; meshd supports Linux and macOS" ;;
-esac
-
-# --- tools --------------------------------------------------------------------
-if have curl; then
-  fetch() { curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
-  # Prints the URL a redirect chain ends at, without downloading the page.
-  final_url() { curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
-elif have wget; then
-  fetch() { wget -q -O "$2" "$1"; }
-  final_url() { wget -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
-else
-  die "need curl or wget"
-fi
-# MESHD_BASE_URL may point at a plain-http test server; the https-only flags
-# above would refuse it.
-case "$BASE_URL" in
-  http://*)
-    if have curl; then
-      fetch() { curl -fsSL -o "$2" "$1"; }
-      final_url() { curl -fsSLI -o /dev/null -w '%{url_effective}' "$1"; }
-    fi ;;
-esac
-
-if have sha256sum; then
-  sha256() { sha256sum "$1" | awk '{print $1}'; }
-elif have shasum; then
-  sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
-else
-  die "need sha256sum or shasum to verify the download"
-fi
-have tar || die "need tar"
-
-# --- which release ------------------------------------------------------------
-if [ -z "$VERSION" ]; then
-  latest=$(final_url "$BASE_URL/releases/latest") || latest=""
-  case "$latest" in
-    */releases/tag/*) VERSION="${latest##*/releases/tag/}" ;;
-    */releases|*/releases/)
-      die "$REPO has no published release yet, so there is nothing to download. Publish one on $BASE_URL/releases (see packaging/RELEASING.md), then run this again." ;;
-    *) die "could not reach $BASE_URL to find the latest release; check the network and try again" ;;
+}
+valid_cidr() {
+  case "$1" in */*) ;; *) return 1 ;; esac
+  vc_ip="${1%/*}"; vc_len="${1#*/}"
+  valid_ipv4 "$vc_ip" || return 1
+  case "$vc_len" in ''|*[!0-9]*|0*) return 1 ;; esac
+  [ "$vc_len" -ge 8 ] && [ "$vc_len" -le 30 ]
+}
+valid_name() {
+  case "$1" in ''|*[!a-z0-9-]*) return 1 ;; esac
+  [ "${#1}" -le 32 ]
+}
+valid_yesno() { case "$1" in yes|no) return 0 ;; *) return 1 ;; esac; }
+valid_join() {
+  case "$1" in
+    meshd://?*/?*) ;;
+    *) return 1 ;;
   esac
-fi
-case "$VERSION" in
-  v[0-9]*) ;;
-  [0-9]*) VERSION="v$VERSION" ;;
-  *) die "not a release tag: $VERSION (expected vX.Y.Z)" ;;
-esac
-case "$VERSION" in
-  *[!A-Za-z0-9._-]*) die "not a release tag: $VERSION" ;;
-esac
+  case "$1" in *[!A-Za-z0-9._:/+=-]*) return 1 ;; esac
+  return 0
+}
+# directories that go into service files: a plain absolute path only.
+valid_unit_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in *[!A-Za-z0-9._/+-]*) return 1 ;; esac
+  return 0
+}
+is_public_v4() {
+  case "$1" in
+    10.*|127.*|0.*|169.254.*|192.168.*|172.1[6-9].*|172.2?.*|172.3[01].*) return 1 ;;
+    100.6[4-9].*|100.[7-9]?.*|100.1[01]?.*|100.12[0-7].*) return 1 ;;
+    22[4-9].*|23?.*|24?.*|25?.*) return 1 ;;
+  esac
+  valid_ipv4 "$1"
+}
 
-name="meshd-$VERSION-$target"
-url="$BASE_URL/releases/download/$VERSION/$name.tar.gz"
+# --- questions ------------------------------------------------------------------
+tty_usable() { ( exec 3<"$TTY_DEV" ) 2>/dev/null; }
 
-# --- download, verify, unpack ---------------------------------------------------
-tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install)
-cleanup() { rm -rf "$tmp"; }
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT TERM
-
-say "meshd $VERSION for $target"
-say "downloading $url"
-fetch "$url" "$tmp/$name.tar.gz" || die "could not download $url
-If release $VERSION was published in the last few minutes, its binaries are still being built: wait about five minutes and run this again. Otherwise check $BASE_URL/releases/tag/$VERSION."
-fetch "$url.sha256" "$tmp/$name.tar.gz.sha256" || die "download failed: $url.sha256"
-
-want=$(awk 'NR==1{print $1}' "$tmp/$name.tar.gz.sha256")
-got=$(sha256 "$tmp/$name.tar.gz")
-[ -n "$want" ] || die "empty checksum file"
-[ "$want" = "$got" ] || die "checksum mismatch for $name.tar.gz (expected $want, got $got); not installing"
-say "checksum ok"
-
-tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
-bin="$tmp/$name/meshd"
-[ -f "$bin" ] || die "archive does not contain $name/meshd"
-chmod 0755 "$bin"
-"$bin" --version >/dev/null 2>&1 || die "the downloaded binary does not run on this machine"
-
-# --- install --------------------------------------------------------------------
-as_root() {
-  if [ "$(id -u)" = "0" ]; then "$@"
-  elif have sudo; then say "(using sudo to write to $INSTALL_DIR)"; sudo "$@"
-  else die "cannot write to $INSTALL_DIR and sudo is not available; re-run as root or pass --dir"
+restore_tty() {
+  if [ -n "$STTY_SAVED" ]; then
+    stty "$STTY_SAVED" <&3 2>/dev/null || true
+    STTY_SAVED=""
   fi
 }
-if [ -d "$INSTALL_DIR" ] && [ -w "$INSTALL_DIR" ]; then
-  install -m 0755 "$bin" "$INSTALL_DIR/meshd"
-else
-  [ -d "$INSTALL_DIR" ] || as_root mkdir -p "$INSTALL_DIR"
-  as_root install -m 0755 "$bin" "$INSTALL_DIR/meshd"
-fi
 
-if [ -n "$KEEP" ]; then
-  rm -rf "./$name"
-  cp -R "$tmp/$name" "./$name"
-  say "kept the archive contents in ./$name (packaging/ has the service files)"
-fi
+# ask_line PROMPT DEFAULT -> REPLY. Enter takes the default. Without a
+# terminal the default is the answer (callers made sure that is allowed).
+ask_line() {
+  if [ "$INTERACTIVE" != 1 ]; then REPLY="$2"; return 0; fi
+  if [ -n "$2" ]; then printf '%s%s%s [%s] ' "$C_B" "$1" "$C_0" "$2"
+  else printf '%s%s%s ' "$C_B" "$1" "$C_0"; fi
+  if ! IFS= read -r REPLY <&3; then printf '\n'; die "no more input from the terminal; run again, or use --yes and the flags (--help)"; fi
+  REPLY=$(trim "$REPLY")
+  [ -n "$REPLY" ] || REPLY="$2"
+}
 
-say "installed $("$INSTALL_DIR/meshd" --version) to $INSTALL_DIR/meshd"
-case ":$PATH:" in
-  *":$INSTALL_DIR:"*) ;;
-  *) say "note: $INSTALL_DIR is not on your PATH" ;;
-esac
-say "next: https://github.com/$REPO/blob/$VERSION/docs/INSTALL.md"
+# ask_secret PROMPT -> REPLY, typed text is not shown.
+ask_secret() {
+  printf '%s%s%s ' "$C_B" "$1" "$C_0"
+  if STTY_SAVED=$(stty -g <&3 2>/dev/null); then
+    stty -echo <&3 2>/dev/null || STTY_SAVED=""
+  else
+    STTY_SAVED=""
+  fi
+  if ! IFS= read -r REPLY <&3; then restore_tty; printf '\n'; die "no more input from the terminal"; fi
+  restore_tty
+  printf '\n'
+  REPLY=$(printf '%s' "$REPLY" | tr -d '\r[:space:]')
+}
+
+# ask_yn QUESTION DEFAULT(y|n): returns 0 for yes.
+ask_yn() {
+  if [ "$INTERACTIVE" != 1 ]; then [ "$2" = y ]; return; fi
+  if [ "$2" = y ]; then ay_d="Y/n"; else ay_d="y/N"; fi
+  while :; do
+    printf '%s%s%s [%s] ' "$C_B" "$1" "$C_0" "$ay_d"
+    if ! IFS= read -r REPLY <&3; then printf '\n'; die "no more input from the terminal"; fi
+    REPLY=$(trim "$REPLY")
+    case "$REPLY" in
+      '') [ "$2" = y ]; return ;;
+      y|Y|yes|YES|Yes) return 0 ;;
+      n|N|no|NO|No) return 1 ;;
+      *) say "  please answer y or n" ;;
+    esac
+  done
+}
+
+# choose PROMPT DEFAULT_KEY, items in MENU as lines "key:label" -> CHOICE.
+choose() {
+  ch_n=1; ch_def=1
+  while IFS= read -r ch_l; do
+    [ -n "$ch_l" ] || continue
+    printf '  %s) %s\n' "$ch_n" "${ch_l#*:}"
+    [ "${ch_l%%:*}" = "$2" ] && ch_def=$ch_n
+    ch_n=$((ch_n + 1))
+  done <<EOF
+$MENU
+EOF
+  ch_n=$((ch_n - 1))
+  while :; do
+    ask_line "$1" "$ch_def"
+    case "$REPLY" in
+      ''|*[!0-9]*|0*) ;;
+      *) if [ "$REPLY" -le "$ch_n" ]; then
+           CHOICE=$(printf '%s\n' "$MENU" | grep . | sed -n "${REPLY}p")
+           CHOICE="${CHOICE%%:*}"
+           return 0
+         fi ;;
+    esac
+    say "  please type a number from 1 to $ch_n"
+  done
+}
+
+# A required answer that was not given by a flag: ask, or fail naming the flag.
+need_flag() { die "$1 is required here ($2); there is no terminal to ask on"; }
+
+# --- privileges -------------------------------------------------------------------
+ensure_root() {
+  [ "$ROOT_OK" = 1 ] && return 0
+  if [ "$MY_UID" = 0 ]; then ROOT_OK=1; return 0; fi
+  have sudo || die "this needs administrator rights and sudo is not installed; run it as root instead"
+  say "Setting up meshd changes system files and services, so it needs administrator"
+  say "rights. I will run those steps with sudo (it may ask for your password)."
+  sudo -v || die "sudo did not work; run again as root, or with a user that may use sudo"
+  ROOT_OK=1
+}
+# priv CMD ARGS...: run as root. Call ensure_root first (never in a $(...)).
+priv() {
+  if [ "$MY_UID" = 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+# --- polling --------------------------------------------------------------------
+poll() {
+  po_n=$1; shift
+  while :; do
+    if "$@"; then return 0; fi
+    po_n=$((po_n - 1))
+    [ "$po_n" -gt 0 ] || return 1
+    sleep "$POLL_SLEEP"
+  done
+}
+
+cleanup() {
+  restore_tty
+  if [ -n "$POLLER_PID" ]; then kill "$POLLER_PID" 2>/dev/null || true; POLLER_PID=""; fi
+  JOIN_STRING=""
+  if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+}
+
+# --- platform ---------------------------------------------------------------------
+detect_platform() {
+  OS=$(uname -s)
+  case "$OS" in
+    Linux)
+      [ -n "$UNIT_DIR" ] || UNIT_DIR=/etc/systemd/system
+      if [ -d /run/systemd/system ] || [ -n "${MESHD_TEST_SYSTEMD:-}" ]; then
+        have systemctl && HAVE_SYSTEMD=1
+      fi ;;
+    Darwin)
+      [ -n "$UNIT_DIR" ] || UNIT_DIR=/Library/LaunchDaemons ;;
+    *) die "meshd supports Linux and macOS, not $OS" ;;
+  esac
+}
+
+# --- fetch tools and the download -------------------------------------------------
+setup_fetch() {
+  if have curl; then
+    fetch() { curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
+    final_url() { curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
+  elif have wget; then
+    fetch() { wget -q -O "$2" "$1"; }
+    final_url() { wget -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
+  else
+    die "need curl or wget"
+  fi
+  # MESHD_BASE_URL may point at a plain-http test server.
+  case "$BASE_URL" in
+    http://*)
+      if have curl; then
+        fetch() { curl -fsSL -o "$2" "$1"; }
+        final_url() { curl -fsSLI -o /dev/null -w '%{url_effective}' "$1"; }
+      fi ;;
+  esac
+  if have sha256sum; then
+    sha256() { sha256sum "$1" | awk '{print $1}'; }
+  elif have shasum; then
+    sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
+  else
+    die "need sha256sum or shasum to verify the download"
+  fi
+  have tar || die "need tar"
+}
+
+pick_target() {
+  arch=$(uname -m)
+  case "$OS" in
+    Linux)
+      case "$arch" in
+        x86_64|amd64) target="x86_64-unknown-linux-musl" ;;
+        aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
+        *) die "no prebuilt binary for Linux on $arch; build from source (see docs/INSTALL.md)" ;;
+      esac ;;
+    Darwin)
+      case "$arch" in
+        arm64|aarch64) target="aarch64-apple-darwin" ;;
+        x86_64)
+          # A shell running under Rosetta on Apple Silicon reports x86_64.
+          if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+            target="aarch64-apple-darwin"
+          else
+            target="x86_64-apple-darwin"
+          fi ;;
+        *) die "no prebuilt binary for macOS on $arch" ;;
+      esac ;;
+  esac
+}
+
+resolve_version() {
+  if [ -z "$VERSION" ]; then
+    latest=$(final_url "$BASE_URL/releases/latest") || latest=""
+    case "$latest" in
+      */releases/tag/*) VERSION="${latest##*/releases/tag/}" ;;
+      */releases|*/releases/)
+        die "$REPO has no published release yet, so there is nothing to download. Publish one on $BASE_URL/releases (see packaging/RELEASING.md), then run this again." ;;
+      *) die "could not reach $BASE_URL to find the latest release; check the network and try again" ;;
+    esac
+  fi
+  case "$VERSION" in
+    v[0-9]*) ;;
+    [0-9]*) VERSION="v$VERSION" ;;
+    *) die "not a release tag: $VERSION (expected vX.Y.Z)" ;;
+  esac
+  case "$VERSION" in
+    *[!A-Za-z0-9._-]*) die "not a release tag: $VERSION" ;;
+  esac
+}
+
+ARCHIVE_BIN=""
+# Downloads and verifies the archive; sets ARCHIVE_BIN and, unless --packaging
+# was given, PKG_DIR.
+fetch_archive() {
+  [ -z "$ARCHIVE_BIN" ] || return 0
+  pick_target
+  fa_name="meshd-$VERSION-$target"
+  fa_url="$BASE_URL/releases/download/$VERSION/$fa_name.tar.gz"
+  say "downloading $fa_url"
+  fetch "$fa_url" "$tmp/$fa_name.tar.gz" || die "could not download $fa_url
+If release $VERSION was published in the last few minutes, its binaries are still being built: wait about five minutes and run this again. Otherwise check $BASE_URL/releases/tag/$VERSION."
+  fetch "$fa_url.sha256" "$tmp/$fa_name.tar.gz.sha256" || die "download failed: $fa_url.sha256"
+  fa_want=$(awk 'NR==1{print $1}' "$tmp/$fa_name.tar.gz.sha256")
+  fa_got=$(sha256 "$tmp/$fa_name.tar.gz")
+  [ -n "$fa_want" ] || die "empty checksum file"
+  [ "$fa_want" = "$fa_got" ] || die "checksum mismatch for $fa_name.tar.gz (expected $fa_want, got $fa_got); not installing"
+  say "checksum ok"
+  tar -xzf "$tmp/$fa_name.tar.gz" -C "$tmp"
+  ARCHIVE_BIN="$tmp/$fa_name/meshd"
+  [ -f "$ARCHIVE_BIN" ] || die "archive does not contain $fa_name/meshd"
+  chmod 0755 "$ARCHIVE_BIN"
+  "$ARCHIVE_BIN" --version >/dev/null 2>&1 || die "the downloaded binary does not run on this machine"
+  [ -n "$PKG_DIR" ] || PKG_DIR="$tmp/$fa_name/packaging"
+  if [ -n "$KEEP" ]; then
+    rm -rf "./$fa_name"
+    cp -R "$tmp/$fa_name" "./$fa_name"
+    say "kept the archive contents in ./$fa_name (packaging/ has the service files)"
+  fi
+}
+
+# Service files come from the release archive; fetch it if we have not yet.
+ensure_packaging() {
+  if [ -z "$PKG_DIR" ]; then
+    [ -z "$LOCAL_BIN" ] || die "the service files are needed: also pass --packaging DIR with --binary"
+    resolve_version
+    fetch_archive
+  fi
+  [ -d "$PKG_DIR" ] || die "no service files in $PKG_DIR"
+}
+
+# --- step a: the binary ---------------------------------------------------------------
+installed_version() {
+  [ -x "$MESHD" ] || return 1
+  "$MESHD" --version 2>/dev/null | awk 'NR==1{print $2}'
+}
+
+install_bin() { # SRC
+  ib_dir="$INSTALL_DIR"
+  if [ -d "$ib_dir" ] && [ -w "$ib_dir" ]; then
+    install -m 0755 "$1" "$ib_dir/meshd"
+  else
+    ensure_root
+    [ -d "$ib_dir" ] || priv mkdir -p "$ib_dir"
+    priv install -m 0755 "$1" "$ib_dir/meshd"
+  fi
+}
+
+BIN_CHANGED_FROM=""
+step_binary() {
+  case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
+  MESHD="$INSTALL_DIR/meshd"
+  head1 "1. The program"
+  sb_old=$(installed_version || true)
+  if [ -n "$LOCAL_BIN" ]; then
+    [ -f "$LOCAL_BIN" ] || die "--binary: no such file: $LOCAL_BIN"
+    sb_new=$("$LOCAL_BIN" --version 2>/dev/null | awk 'NR==1{print $2}') || die "--binary does not run here"
+    if [ -x "$MESHD" ] && cmp -s "$LOCAL_BIN" "$MESHD"; then
+      ok "meshd $sb_new is already installed in $INSTALL_DIR"
+    else
+      install_bin "$LOCAL_BIN"
+      ok "installed meshd $sb_new to $MESHD"
+      did "installed $MESHD"
+      [ -z "$sb_old" ] || BIN_CHANGED_FROM="$sb_old"
+    fi
+    return 0
+  fi
+  resolve_version
+  if [ -n "$sb_old" ] && [ "$sb_old" = "${VERSION#v}" ] && [ -z "$KEEP" ]; then
+    ok "meshd $VERSION is already installed in $INSTALL_DIR"
+    return 0
+  fi
+  say "meshd $VERSION"
+  fetch_archive
+  install_bin "$ARCHIVE_BIN"
+  if [ -n "$sb_old" ]; then
+    ok "upgraded meshd $sb_old -> ${VERSION#v}"
+    BIN_CHANGED_FROM="$sb_old"
+  else
+    ok "installed $("$MESHD" --version) to $MESHD"
+  fi
+  did "installed $MESHD"
+  undo_hint "remove the program: sh install.sh --uninstall"
+  case ":$PATH:" in
+    *":$INSTALL_DIR:"*) ;;
+    *) say "  note: $INSTALL_DIR is not on your PATH" ;;
+  esac
+}
+
+# --- service files ---------------------------------------------------------------------
+# put_file SRC DEST: atomic, mode 0644, root-owned (we write as root). Sets CHANGED.
+put_file() {
+  if [ -f "$2" ] && cmp -s "$1" "$2"; then CHANGED=0; return 0; fi
+  priv mkdir -p "$(dirname "$2")" || return 1
+  priv install -m 0644 "$1" "$2.new.$$" || return 1
+  priv mv -f "$2.new.$$" "$2" || { priv rm -f "$2.new.$$"; return 1; }
+  CHANGED=1
+}
+
+check_unit_paths() {
+  valid_unit_path "$MESHD" || die "the program path '$MESHD' has characters that do not belong in a service file; use --dir with a plain path (letters, digits, . _ / + -)"
+  valid_unit_path "$1" || die "the directory '$1' has characters that do not belong in a service file; use a plain path (letters, digits, . _ / + -)"
+}
+
+make_lh_unit() { # OUT
+  check_unit_paths "$STATE_DIR"
+  sed -e "s|/usr/local/bin/meshd|$MESHD|g" \
+      -e "s|/var/lib/meshd|$STATE_DIR|g" \
+      -e "s|--listen 0.0.0.0:51820|--listen 0.0.0.0:$PORT|g" \
+      "$PKG_DIR/meshd-lighthouse.service" > "$1"
+  # The hardening of the shipped unit must survive the edits.
+  grep -q "^ExecStart=$MESHD lighthouse run --dir $STATE_DIR --listen 0.0.0.0:$PORT\$" "$1" || die "could not adapt the lighthouse service file (ExecStart)"
+  grep -q "^ReadWritePaths=$STATE_DIR/pending $STATE_DIR/ca.lock $STATE_DIR/secrets\$" "$1" || die "could not adapt the lighthouse service file (ReadWritePaths)"
+  grep -q "^InaccessiblePaths=-$STATE_DIR/ca.key\$" "$1" || die "could not adapt the lighthouse service file (InaccessiblePaths)"
+  grep -q '^ProtectSystem=strict$' "$1" || die "the lighthouse service file lost ProtectSystem=strict"
+}
+
+make_node_unit() { # OUT
+  check_unit_paths "$NODE_DIR"
+  mn_extra=""
+  [ "$NODE_DIR" = /etc/meshd ] || mn_extra=" --dir $NODE_DIR"
+  sed -e "s|^ExecStart=/usr/local/bin/meshd up\$|ExecStart=$MESHD up$mn_extra|" \
+      "$PKG_DIR/meshd.service" > "$1"
+  grep -q "^ExecStart=$MESHD up$mn_extra\$" "$1" || die "could not adapt the node service file"
+}
+
+make_plist() { # OUT
+  check_unit_paths "$NODE_DIR"
+  if [ "$NODE_DIR" = /etc/meshd ]; then
+    sed -e "s|<string>/usr/local/bin/meshd</string>|<string>$MESHD</string>|" \
+        "$PKG_DIR/com.meshd.plist" > "$1"
+  else
+    sed -e "s|<string>/usr/local/bin/meshd</string>|<string>$MESHD</string>|" \
+        -e "s|<string>up</string>|<string>up</string>\\
+        <string>--dir</string>\\
+        <string>$NODE_DIR</string>|" \
+        "$PKG_DIR/com.meshd.plist" > "$1"
+  fi
+  grep -q "<string>$MESHD</string>" "$1" || die "could not adapt the launchd file"
+}
+
+svc_active() { # linux unit name
+  systemctl is-active --quiet "$1" 2>/dev/null
+}
+mac_loaded() { launchctl print "system/$MAC_LABEL" >/dev/null 2>&1; }
+mac_running() { launchctl print "system/$MAC_LABEL" 2>/dev/null | grep -Eq 'state = running|"PID" = [0-9]'; }
+
+# --- step: lighthouse ----------------------------------------------------------------------
+lh_exists() { [ -f "$STATE_DIR/ca.pub" ] || [ -f "$STATE_DIR/ca.key" ]; }
+node_exists() { [ -f "$NODE_DIR/node.cert" ] || { [ "$MY_UID" != 0 ] && [ "$ROOT_OK" = 1 ] && priv test -f "$NODE_DIR/node.cert"; }; }
+
+mesh_toml_value() { # KEY
+  sed -n "s/^$1 *= *\"\\(.*\\)\"\$/\\1/p" "$STATE_DIR/mesh.toml" 2>/dev/null | head -n 1
+}
+
+default_route_addr() {
+  dr=""
+  if have ip; then
+    dr=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
+  fi
+  if [ -z "$dr" ] && have hostname; then
+    dr=$(hostname -I 2>/dev/null | awk '{print $1}')
+  fi
+  valid_ipv4 "$dr" && printf '%s' "$dr"
+  return 0
+}
+
+ask_endpoint_host() { # sets EP_HOST
+  ep_def=""
+  ep_src=$(default_route_addr)
+  if [ -n "$ep_src" ] && is_public_v4 "$ep_src"; then
+    ep_def="$ep_src"
+    say "This server's address looks public: $ep_src"
+  elif [ -n "$ep_src" ]; then
+    say "This server's own address is $ep_src, which is private (cloud servers often"
+    say "sit behind a NAT, so the public address is a different one)."
+    note "  Your provider's console shows the public address."
+    if ask_yn "Look it up with a web service (api.ipify.org)? That contacts a third party." n; then
+      ep_ip=$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]') || ep_ip=""
+      if valid_ipv4 "$ep_ip"; then ep_def="$ep_ip"; say "  found: $ep_ip"; else say "  could not look it up; please type it"; fi
+    fi
+  fi
+  while :; do
+    ask_line "Public address of this server (an IP, or a name like vps.example.com):" "$ep_def"
+    if valid_host "$REPLY"; then EP_HOST="$REPLY"; return 0; fi
+    say "  that is not an IP address or a host name"
+  done
+}
+
+lh_questions() {
+  EP_HOST=""
+  # --endpoint HOST[:PORT]
+  if [ -n "$ENDPOINT" ]; then
+    case "$ENDPOINT" in
+      *:*) EP_HOST="${ENDPOINT%:*}"; ep_p="${ENDPOINT##*:}"
+           [ -z "$PORT" ] || [ "$PORT" = "$ep_p" ] || die "--endpoint and --port disagree ($ep_p vs $PORT)"
+           PORT="$ep_p" ;;
+      *) EP_HOST="$ENDPOINT" ;;
+    esac
+    valid_host "$EP_HOST" || die "--endpoint: '$EP_HOST' is not an IP address or host name"
+  fi
+  if [ -z "$EP_HOST" ]; then
+    if [ "$INTERACTIVE" = 1 ]; then ask_endpoint_host; else need_flag "--endpoint HOST[:PORT]" "the public address of this server"; fi
+  fi
+  if [ -z "$PORT" ]; then
+    if [ "$INTERACTIVE" = 1 ]; then
+      while :; do
+        ask_line "UDP port:" 51820
+        valid_port "$REPLY" && break
+        say "  a port is a number from 1 to 65535"
+      done
+      PORT="$REPLY"
+    else PORT=51820; fi
+  fi
+  valid_port "$PORT" || die "not a valid port: $PORT (1 to 65535)"
+  if [ -z "$NETWORK" ]; then
+    if [ "$INTERACTIVE" = 1 ]; then
+      while :; do
+        ask_line "Mesh network (the private addresses your computers will get):" 10.77.0.0/24
+        valid_cidr "$REPLY" && break
+        say "  write it like 10.77.0.0/24 (prefix 8 to 30)"
+      done
+      NETWORK="$REPLY"
+    else NETWORK=10.77.0.0/24; fi
+  fi
+  valid_cidr "$NETWORK" || die "not a valid network: $NETWORK (like 10.77.0.0/24, prefix 8 to 30)"
+}
+
+firewall_kind() {
+  FW=""
+  if have ufw && priv ufw status 2>/dev/null | grep -q '^Status: active'; then FW=ufw
+  elif have firewall-cmd && priv firewall-cmd --state 2>/dev/null | grep -q running; then FW=firewalld
+  fi
+}
+
+firewall_step() {
+  fs_port="$1"
+  firewall_kind
+  case "$FW" in
+    ufw)
+      if priv ufw status 2>/dev/null | grep -Eq "(^|[^0-9])$fs_port/udp.*ALLOW"; then
+        ok "the firewall (ufw) already allows UDP $fs_port"; return 0
+      fi
+      fs_cmd="ufw allow $fs_port/udp" ;;
+    firewalld)
+      if priv firewall-cmd --query-port="$fs_port/udp" 2>/dev/null | grep -q '^yes'; then
+        ok "the firewall (firewalld) already allows UDP $fs_port"; return 0
+      fi
+      fs_cmd="firewall-cmd --permanent --add-port=$fs_port/udp && firewall-cmd --reload" ;;
+    *) return 0 ;;
+  esac
+  case "$OPEN_FW" in
+    yes) fs_go=1 ;;
+    no) fs_go=0 ;;
+    *) if [ "$INTERACTIVE" = 1 ] && ask_yn "The firewall on this server ($FW) is on. Open UDP $fs_port with: sudo $fs_cmd ?" y; then fs_go=1; else fs_go=0; fi ;;
+  esac
+  if [ "$fs_go" = 1 ]; then
+    if [ "$FW" = ufw ]; then
+      priv ufw allow "$fs_port/udp" >/dev/null || die "the firewall command failed: ufw allow $fs_port/udp"
+    else
+      priv firewall-cmd --permanent --add-port="$fs_port/udp" >/dev/null || die "the firewall command failed: $fs_cmd"
+      priv firewall-cmd --reload >/dev/null || die "the firewall command failed: firewall-cmd --reload"
+    fi
+    ok "opened UDP $fs_port in the firewall ($FW)"
+    did "opened UDP $fs_port in $FW"
+    case "$FW" in
+      ufw) undo_hint "close the port: sudo ufw delete allow $fs_port/udp" ;;
+      *) undo_hint "close the port: sudo firewall-cmd --permanent --remove-port=$fs_port/udp && sudo firewall-cmd --reload" ;;
+    esac
+  else
+    say "  not opened. When you are ready:  sudo $fs_cmd"
+  fi
+}
+
+# Does a probe through the advertised address reach the lighthouse? Prints a
+# verdict line. Sets PROBE=yes|no|skipped.
+PROBE=skipped
+self_test_probe() { # JOIN_STRING in $1
+  PROBE=skipped
+  have timeout || { say "  (no 'timeout' command here: skipping the test request)"; return 0; }
+  st_dir="$tmp/probe"
+  mkdir -p "$st_dir"
+  chmod 0700 "$st_dir"
+  st_log="$tmp/probe.log"
+  : > "$st_log"
+  ( printf '%s\n' "$1" | timeout 20 "$MESHD" join - --name meshd-selftest --dir "$st_dir" >"$st_log" 2>&1 ) &
+  st_pid=$!
+  st_n=0
+  while [ "$st_n" -lt 15 ]; do
+    if grep -q 'has your request' "$st_log" 2>/dev/null; then PROBE=yes; break; fi
+    st_n=$((st_n + 1)); sleep "$POLL_SLEEP"
+  done
+  kill "$st_pid" 2>/dev/null || true
+  wait "$st_pid" 2>/dev/null || true
+  [ "$PROBE" = yes ] || PROBE=no
+  # the test request must not stay in the list
+  if priv "$MESHD" pending --dir "$STATE_DIR" 2>/dev/null | grep -q '^meshd-selftest '; then
+    priv "$MESHD" deny meshd-selftest --dir "$STATE_DIR" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$st_dir"
+}
+
+lh_verify() { # port
+  lv_port="$1"; lv_fail=0
+  head1 "Checking that it works"
+  if poll 12 svc_active "$LH_UNIT"; then ok "the service is running ($LH_UNIT)"
+  else bad "the service is not running"; check_hint "see why: journalctl -u $LH_UNIT -e"; lv_fail=1; fi
+  if poll 8 port_bound "$lv_port"; then ok "UDP port $lv_port is open on this server"
+  else bad "nothing is listening on UDP $lv_port"; say "      fix: see what holds the port:  sudo ss -ulnp | grep $lv_port"; lv_fail=1; fi
+  lv_log=$(priv journalctl -u "$LH_UNIT" -n 20 --no-pager -o cat 2>/dev/null || true)
+  lv_err=$(printf '%s\n' "$lv_log" | grep -Ei 'meshd: error|panic|fatal|failed to|Failed with|Main process exited' || true)
+  if [ -z "$lv_err" ]; then ok "no errors in the log"
+  else bad "the log shows errors:"; printf '%s\n' "$lv_err" | sed 's/^/        /'; say "      fix: read the whole log:  journalctl -u $LH_UNIT -e"; lv_fail=1; fi
+  if [ "$lv_fail" = 0 ]; then
+    lv_js=$(priv "$MESHD" lighthouse join-string --dir "$STATE_DIR" 2>/dev/null | grep -o 'meshd://[^[:space:]]*' | head -n 1) || lv_js=""
+    if [ -n "$lv_js" ]; then
+      self_test_probe "$lv_js"
+      lv_js=""
+      case "$PROBE" in
+        yes) ok "a test request sent to $EP_SHOW was answered by the lighthouse" ;;
+        no) say "  ? a test request sent to $EP_SHOW got no answer. Servers often cannot reach"
+            say "    their own public address, so this does not prove a fault. Test from a"
+            say "    computer: run this installer there and choose 'node'." ;;
+      esac
+    fi
+  fi
+  [ "$lv_fail" = 0 ]
+}
+
+port_bound() { ss -uln 2>/dev/null | grep -Eq "[:.]$1[[:space:]]"; }
+
+cloud_firewall_box() { # port
+  box "${C_B}One thing only you can check:${C_0}" \
+      "your hosting provider's firewall (security group / cloud firewall)" \
+      "must allow inbound UDP $1 from anywhere. The server cannot see that" \
+      "setting. If computers cannot reach it, this is the usual reason."
+}
+
+show_join_string() {
+  sj_js=$(priv "$MESHD" lighthouse join-string --dir "$STATE_DIR" 2>/dev/null | grep -o 'meshd://[^[:space:]]*' | head -n 1) || sj_js=""
+  [ -n "$sj_js" ] || die "could not read the join string; is $STATE_DIR a lighthouse? (sudo $MESHD lighthouse join-string)"
+  say ""
+  say "  $sj_js"
+  say ""
+  note "  Keep this private: it lets a computer ask to join (you still approve each one)."
+  sj_js=""
+}
+
+do_lighthouse() {
+  head1 "2. The lighthouse"
+  [ "$OS" = Linux ] || { say "A lighthouse needs an always-on Linux server with a public address."; say "On this Mac, run the installer again and choose 'node' instead."; [ "$INTERACTIVE" = 1 ] && return 0; exit 1; }
+  ensure_root
+  if lh_exists; then
+    ok "this machine is already a lighthouse (state in $STATE_DIR); keeping its keys"
+    PORT_ST=$(mesh_toml_value endpoint); PORT_ST="${PORT_ST##*:}"
+    EP_SHOW=$(mesh_toml_value endpoint)
+    if [ -n "$PORT_ST" ] && valid_port "$PORT_ST"; then PORT="$PORT_ST"; fi
+    [ -n "$PORT" ] || PORT=51820
+  else
+    if [ "$INTERACTIVE" = 1 ]; then
+      say "Answer a few questions. Enter accepts the answer in [brackets]."
+      say ""
+    fi
+    lh_questions
+    EP_SHOW="$EP_HOST:$PORT"
+    if [ "$INTERACTIVE" = 1 ]; then
+      say ""
+      say "${C_B}This is what I will do:${C_0}"
+      say "  create the mesh $NETWORK, with this server at $EP_SHOW"
+      say "  (new keys go in $STATE_DIR; they are kept if you ever uninstall)"
+      ask_yn "Continue?" y || { say "Nothing was changed."; exit 0; }
+    fi
+    "$MESHD" lighthouse --help >/dev/null 2>&1 || die "$MESHD does not run"
+    priv "$MESHD" lighthouse init --network "$NETWORK" --endpoint "$EP_SHOW" --dir "$STATE_DIR" >/dev/null || die "creating the lighthouse failed (see the message above); nothing else was changed"
+    ok "created the mesh $NETWORK (keys in $STATE_DIR)"
+    did "created the certificate authority and keys in $STATE_DIR"
+    check_hint "back up $STATE_DIR (ca.key and secrets/) somewhere safe"
+  fi
+  lh_service_step "$PORT"
+  if [ "$HAVE_SYSTEMD" = 1 ] && [ "$LH_SERVICE" = yes ]; then
+    firewall_step "$PORT"
+    if lh_verify "$PORT"; then LH_OK=1; else LH_OK=0; fi
+    cloud_firewall_box "$PORT"
+  else
+    cloud_firewall_box "$PORT"
+    LH_OK=1
+  fi
+  lh_finish
+}
+
+LH_SERVICE=no
+LH_OK=1
+lh_service_step() { # port
+  LH_SERVICE=no
+  if [ "$HAVE_SYSTEMD" != 1 ]; then
+    say "  systemd is not running here, so I cannot install a service. Start it by hand:"
+    say "    sudo $MESHD lighthouse run --dir $STATE_DIR --listen 0.0.0.0:$1"
+    return 0
+  fi
+  case "$SERVICE" in
+    yes) LH_SERVICE=yes ;;
+    no) LH_SERVICE=no ;;
+    *) if ask_yn "Run the lighthouse as a service (starts now and at every boot)?" y; then LH_SERVICE=yes; else LH_SERVICE=no; fi ;;
+  esac
+  if [ "$LH_SERVICE" != yes ]; then
+    say "  not installed. Start it by hand:  sudo $MESHD lighthouse run --dir $STATE_DIR --listen 0.0.0.0:$1"
+    return 0
+  fi
+  ensure_packaging
+  make_lh_unit "$tmp/lh.service"
+  lu_dest="$UNIT_DIR/$LH_UNIT.service"
+  was_active=0
+  if svc_active "$LH_UNIT"; then was_active=1; fi
+  put_file "$tmp/lh.service" "$lu_dest" || die "could not write $lu_dest"
+  if [ "$CHANGED" = 1 ]; then
+    ok "wrote $lu_dest"
+    did "wrote $lu_dest"
+    undo_hint "stop and remove the service: sh install.sh --uninstall"
+  else
+    ok "the service file is already up to date"
+  fi
+  priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+  priv systemctl enable --now "$LH_UNIT" || die "could not start the service; look at: journalctl -u $LH_UNIT -e"
+  if [ "$CHANGED" = 1 ] && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || die "could not restart the service"; fi
+  [ "$CHANGED" = 0 ] || did "enabled and started $LH_UNIT"
+}
+
+lh_finish() {
+  say ""
+  if [ "$LH_OK" = 1 ]; then
+    say "${C_B}${C_G}The lighthouse is ready.${C_0}"
+  else
+    say "${C_B}${C_R}The lighthouse is set up but something above needs attention.${C_0}"
+  fi
+  check_hint "sh install.sh      (choose 'show status': it explains what it sees)"
+  check_hint "systemctl status $LH_UNIT"
+  if [ "$INTERACTIVE" = 1 ]; then
+    say ""
+    note "The join string lets your computers find this lighthouse. It is a secret."
+    if ask_yn "Show the join string now?" y; then show_join_string
+    else say "  Show it later with:  sudo $MESHD lighthouse join-string --dir $STATE_DIR"; fi
+  else
+    say "Show the join string with:  sudo $MESHD lighthouse join-string --dir $STATE_DIR"
+  fi
+  say ""
+  say "${C_B}Next:${C_0} on each computer run the same installer and choose 'node';"
+  say "then come back here, run it again and choose 'approve a computer'."
+  say "  curl -fsSL $RAW_URL | sh"
+  [ "$LH_OK" = 1 ] || LH_RC=1
+}
+LH_RC=0
+
+# --- lighthouse: status, approve ------------------------------------------------------------
+pending_lines() { priv "$MESHD" pending --dir "$STATE_DIR" 2>/dev/null | grep -E '^[a-z0-9-]+ +code ' || true; }
+
+lh_status() {
+  ensure_root
+  head1 "Lighthouse status"
+  lh_exists || { say "This machine is not a lighthouse (no keys in $STATE_DIR)."; return 0; }
+  ls_ep=$(mesh_toml_value endpoint); ls_net=$(mesh_toml_value network)
+  ls_port="${ls_ep##*:}"; valid_port "$ls_port" || ls_port=51820
+  say "  mesh $ls_net, address others use: $ls_ep"
+  ls_bad=0
+  if [ "$HAVE_SYSTEMD" = 1 ]; then
+    if svc_active "$LH_UNIT"; then ok "the service is running"
+    else bad "the service is not running"; say "      fix: choose 'check / repair the service' in this menu, or: sudo systemctl start $LH_UNIT"; ls_bad=1; fi
+    if port_bound "$ls_port"; then ok "UDP port $ls_port is open on this server"
+    else bad "nothing listens on UDP $ls_port"; ls_bad=1; fi
+    if svc_active "$LH_UNIT"; then
+      priv systemctl kill -s USR1 "$LH_UNIT" >/dev/null 2>&1 || true
+      sleep "$POLL_SLEEP"
+    fi
+    ls_log=$(priv journalctl -u "$LH_UNIT" -n 40 --no-pager -o cat 2>/dev/null || true)
+    say "  last log lines:"
+    printf '%s\n' "$ls_log" | grep -v '^ ' | tail -n 4 | sed 's/^/      /'
+    ls_online=$(printf '%s\n' "$ls_log" | sed -n 's/.*nodes online \([0-9]*\).*/\1/p' | tail -n 1)
+    ls_drops=$(printf '%s\n' "$ls_log" | sed -n 's/.*obfuscation drops: \([0-9]*\) without a valid tag, \([0-9]*\) from another meshd wire version, \([0-9]*\) stale.*/\1 \2 \3/p' | tail -n 1)
+    if [ -n "$ls_online" ]; then say "  computers online now: $ls_online"; fi
+    if [ -n "$ls_drops" ]; then
+      # shellcheck disable=SC2086
+      set -- $ls_drops
+      [ "$1" = 0 ] || { bad "$1 datagrams had no valid tag: a computer is using an old or wrong join string"; say "      fix: on that computer run the installer again with the current join string"; ls_bad=1; }
+      [ "$2" = 0 ] || { bad "$2 datagrams came from another meshd version: a computer runs a different release"; say "      fix: run the installer again on every machine (same release; lighthouse first)"; ls_bad=1; }
+      [ "$3" = 0 ] || { bad "$3 datagrams were stale: a computer's clock is wrong"; say "      fix: on that computer: sudo timedatectl set-ntp true  (macOS: sudo sntp -sS time.apple.com)"; ls_bad=1; }
+    fi
+  fi
+  ls_pend=$(pending_lines)
+  if [ -n "$ls_pend" ]; then
+    bad "computers waiting for approval:"; printf '%s\n' "$ls_pend" | sed 's/^/        /'
+    say "      fix: run this installer and choose 'approve a computer'"
+  else ok "nobody is waiting for approval"; fi
+  say "  issued certificates:"
+  priv "$MESHD" list --dir "$STATE_DIR" 2>/dev/null | sed 's/^/      /' || true
+  if [ "$ls_bad" = 0 ]; then say ""; say "${C_G}Verdict: healthy.${C_0} Reminder: the provider's firewall must allow UDP $ls_port."
+  else say ""; say "${C_R}Verdict: needs attention (see ✘ above).${C_0}"; fi
+}
+
+lh_approve() {
+  ensure_root
+  head1 "Approve a computer"
+  lh_exists || { say "This machine is not a lighthouse."; return 0; }
+  ap_list=$(pending_lines)
+  if [ -z "$ap_list" ]; then
+    say "Nobody is waiting. On the new computer, run the installer, choose 'node' and"
+    say "paste the join string; it appears here within a few seconds."
+    return 0
+  fi
+  MENU=""
+  while IFS= read -r ap_l; do
+    ap_n=${ap_l%% *}
+    MENU="${MENU}${ap_n}:${ap_l}
+"
+  done <<EOF
+$ap_list
+EOF
+  say "Waiting to join:"
+  CHOICE=""
+  ap_cnt=$(printf '%s\n' "$ap_list" | grep -c .)
+  if [ "$ap_cnt" -gt 1 ]; then choose "Which one?" "${MENU%%:*}"; ap_name="$CHOICE"
+  else ap_name=${ap_list%% *}; fi
+  ap_line=$(printf '%s\n' "$ap_list" | grep "^$ap_name ") || die "no such request"
+  ap_code=$(printf '%s\n' "$ap_line" | sed -n 's/.* code \([0-9A-Fa-f-]*\).*/\1/p')
+  say ""
+  say "  name:    $ap_name"
+  say "  code:    ${C_B}$ap_code${C_0}"
+  say "  from:    $(printf '%s\n' "$ap_line" | sed -n 's/.* from \([^ ]*\).*/\1/p')"
+  say ""
+  note "  Look at the screen of that computer. Does it show this exact code?"
+  if [ "$INTERACTIVE" = 1 ]; then
+    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo meshd deny $ap_name)"; return 0; }
+  fi
+  priv "$MESHD" approve "$ap_name" --code "$ap_code" --dir "$STATE_DIR" || die "approving failed (see the message above)"
+  ok "approved $ap_name; it finishes joining by itself within a few seconds"
+}
+
+# --- step: node -------------------------------------------------------------------------------
+default_name() {
+  dn=$( (hostname -s 2>/dev/null || hostname 2>/dev/null) | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | cut -c1-32)
+  dn=${dn#-}; dn=${dn%-}
+  [ -n "$dn" ] || dn=node
+  printf '%s' "$dn"
+}
+
+# the name in a node.cert, if we can tell (it is stored as text between binary)
+cert_name() {
+  cn=""
+  if [ -x "$MESHD" ]; then
+    cn=$(priv "$MESHD" status --dir "$NODE_DIR" 2>/dev/null | sed -n 's/^node: \([a-z0-9-]*\) .*/\1/p' | head -n 1) || cn=""
+  fi
+  if [ -z "$cn" ]; then
+    cn=$(priv cat "$NODE_DIR/node.cert" 2>/dev/null | LC_ALL=C tr -c 'a-z0-9-' '\n' | grep -E '^[a-z0-9-]{3,32}$' | head -n 1) || cn=""
+  fi
+  printf '%s' "$cn"
+}
+
+read_join_string() {
+  JOIN_STRING=""
+  if [ "$JOIN_STDIN" = 1 ]; then
+    IFS= read -r JOIN_STRING || true
+  elif [ -n "$JOIN_FILE" ]; then
+    [ -f "$JOIN_FILE" ] || die "--join-string-file: no such file: $JOIN_FILE"
+    IFS= read -r JOIN_STRING < "$JOIN_FILE" || true
+  elif [ "$INTERACTIVE" = 1 ]; then
+    say "Paste the join string from your lighthouse. It stays hidden while you type."
+    note "  (On the lighthouse: run this installer and choose 'show the join string'.)"
+    while :; do
+      ask_secret "Join string:"
+      if valid_join "$REPLY"; then JOIN_STRING="$REPLY"; REPLY=""; break; fi
+      say "  that does not look like a join string (it starts with meshd://)"
+    done
+    return 0
+  else
+    need_flag "--join-string-file PATH (or --join-string -)" "the join string from the lighthouse"
+  fi
+  JOIN_STRING=$(printf '%s' "$JOIN_STRING" | tr -d '\r[:space:]')
+  valid_join "$JOIN_STRING" || { JOIN_STRING=""; die "the join string is not valid (it should start with meshd://host:port/...)"; }
+}
+
+dns_ok() { # host
+  case "$1" in *[!0-9.]*) ;; *) return 0 ;; esac
+  if have getent; then getent hosts "$1" >/dev/null 2>&1
+  elif have dscacheutil; then dscacheutil -q host -a name "$1" 2>/dev/null | grep -q ip_address
+  elif have host; then host "$1" >/dev/null 2>&1
+  else return 0; fi
+}
+
+# seconds this clock is ahead (+) or behind (-) a web server's Date header
+web_clock_skew() {
+  wc_hdr=$(curl -fsSI --max-time 8 https://www.google.com 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -n 1) || wc_hdr=""
+  [ -n "$wc_hdr" ] || return 1
+  wc_then=$(date -u -d "$wc_hdr" +%s 2>/dev/null || date -j -u -f '%a, %d %b %Y %H:%M:%S GMT' "$wc_hdr" +%s 2>/dev/null) || return 1
+  printf '%s' $(( $(date +%s) - wc_then ))
+}
+
+# Prints the one most likely cause of "no reply from the lighthouse".
+diagnose_no_reply() { # host port
+  dg_host="$1"; dg_port="$2"
+  say ""
+  say "${C_B}No reply yet from the lighthouse. Looking for the cause...${C_0}"
+  if ! dns_ok "$dg_host"; then
+    bad "this computer cannot look up '$dg_host'"
+    say "      fix: check the name is right (and has an address record), or that this"
+    say "      computer has internet access. Then run the installer again."
+    return 0
+  fi
+  if [ "$OS" = Linux ] && have timedatectl && [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = no ]; then
+    bad "this computer's clock is not synchronised"
+    say "      The lighthouse ignores machines whose clock is off by more than 2 minutes."
+    say "      fix: sudo timedatectl set-ntp true     then run the installer again"
+    return 0
+  fi
+  if [ "$INTERACTIVE" = 1 ] && have curl && ask_yn "Compare this computer's clock with a web server (www.google.com)? That contacts a third party." n; then
+    if dg_skew=$(web_clock_skew); then
+      dg_abs=${dg_skew#-}
+      if [ "$dg_abs" -gt 90 ]; then
+        bad "this computer's clock is off by about $dg_skew seconds"
+        say "      The lighthouse ignores machines whose clock is off by more than 2 minutes."
+        if [ "$OS" = Darwin ]; then say "      fix: sudo sntp -sS time.apple.com     then run the installer again"
+        else say "      fix: sudo timedatectl set-ntp true     then run the installer again"; fi
+        return 0
+      fi
+      ok "the clock is fine (off by $dg_skew s)"
+    else
+      say "  could not read the time from the web server; skipping the clock check"
+    fi
+  fi
+  bad "the lighthouse is not answering on $dg_host:$dg_port"
+  say "      On the lighthouse run:  sudo sh install.sh   and choose 'show status'."
+  say "      Make sure the hosting provider's firewall allows inbound UDP $dg_port."
+  say "      This computer runs meshd $("$MESHD" --version 2>/dev/null | awk 'NR==1{print $2}'); the lighthouse must run the same"
+  say "      (check with:  meshd --version   there). I keep trying; this continues by itself."
+}
+
+# Runs in the background while `meshd join` waits: shows the code, prints the
+# approval line, notices "no reply", and prints a heartbeat.
+join_watcher() { # log name host port
+  jw_shown=0; jw_diag=0; jw_t=0
+  while :; do
+    if [ "$jw_shown" = 0 ]; then
+      jw_code=$(sed -n 's/^Verification code: *//p' "$1" 2>/dev/null | head -n 1)
+      if [ -n "$jw_code" ]; then
+        box "${C_B}Verification code:  $jw_code${C_0}" \
+            "" \
+            "On the LIGHTHOUSE, run this one line (compare the code first):" \
+            "" \
+            "    ${C_B}sudo meshd approve $2 --code $jw_code${C_0}" \
+            "" \
+            "or run this installer there and choose 'approve a computer'."
+        say "waiting for approval$WAITM (Ctrl-C to stop; running the installer again resumes)"
+        jw_shown=1
+      fi
+    elif [ "$jw_diag" = 0 ] && grep -q 'no reply from the lighthouse' "$1" 2>/dev/null; then
+      jw_diag=1
+      diagnose_no_reply "$3" "$4"
+    fi
+    sleep 2
+    jw_t=$((jw_t + 2))
+    if [ "$jw_shown" = 1 ] && [ $((jw_t % 60)) -eq 0 ]; then
+      say "  still waiting for approval$WAITM ($((jw_t / 60)) min)"
+    fi
+  done
+}
+
+do_node() {
+  head1 "2. This computer"
+  case "$OS" in Linux|Darwin) ;; esac
+  ensure_root
+  if node_exists; then
+    nd_name=$(cert_name)
+    ok "this machine already joined the mesh${nd_name:+ as $nd_name}; keeping its keys"
+  else
+    nd_js_host=""
+    if [ "$INTERACTIVE" = 1 ]; then say "Answer a few questions. Enter accepts the answer in [brackets]."; say ""; fi
+    read_join_string
+    nd_js_host=${JOIN_STRING#meshd://}; nd_js_host=${nd_js_host%%/*}
+    if [ -z "$NAME" ]; then
+      if [ "$INTERACTIVE" = 1 ]; then
+        while :; do
+          ask_line "Name for this computer (a-z, 0-9, -):" "$(default_name)"
+          valid_name "$REPLY" && break
+          say "  use 1 to 32 characters: a-z, 0-9 and -"
+        done
+        NAME="$REPLY"
+      else NAME=$(default_name); fi
+    fi
+    valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -)"
+    if [ "$INTERACTIVE" = 1 ]; then
+      say ""
+      say "${C_B}This is what I will do:${C_0}"
+      say "  ask the lighthouse at $nd_js_host to let this computer in, as '$NAME'"
+      say "  (keys go in $NODE_DIR)"
+      ask_yn "Continue?" y || { JOIN_STRING=""; say "Nothing was changed."; exit 0; }
+    fi
+    nd_host=${nd_js_host%:*}; nd_port=${nd_js_host##*:}
+    nd_log="$tmp/join.log"
+    : > "$nd_log"
+    join_watcher "$nd_log" "$NAME" "$nd_host" "$nd_port" &
+    POLLER_PID=$!
+    nd_rc=0
+    printf '%s\n' "$JOIN_STRING" | priv "$MESHD" join - --name "$NAME" --dir "$NODE_DIR" >"$nd_log" 2>&1 || nd_rc=$?
+    JOIN_STRING=""
+    kill "$POLLER_PID" 2>/dev/null || true
+    wait "$POLLER_PID" 2>/dev/null || true
+    POLLER_PID=""
+    if [ "$nd_rc" != 0 ]; then
+      say ""
+      grep -v '^Verification code:' "$nd_log" | sed 's/^/  /' >&2
+      die "joining did not finish (the request may need approval, or the lighthouse did not answer). Nothing was installed except the program. Run the installer again to resume."
+    fi
+    ok "approved: $(grep '^Approved' "$nd_log" | head -n 1)"
+    did "joined the mesh as $NAME (keys and certificate in $NODE_DIR)"
+  fi
+  node_service_step
+  node_finish
+}
+
+ND_RC=0
+node_service_step() {
+  case "$SERVICE" in
+    yes) ns_go=1 ;;
+    no) ns_go=0 ;;
+    *) if ask_yn "Start meshd now and at every boot?" y; then ns_go=1; else ns_go=0; fi ;;
+  esac
+  ND_SERVICE=$ns_go
+  if [ "$ns_go" = 0 ]; then
+    say "  not installed. Start it by hand when you like:  sudo $MESHD up --dir $NODE_DIR"
+    return 0
+  fi
+  if [ "$OS" = Linux ] && [ "$HAVE_SYSTEMD" != 1 ]; then
+    say "  systemd is not running here, so I cannot install a service. Start it by hand:"
+    say "    sudo $MESHD up --dir $NODE_DIR"
+    ND_SERVICE=0
+    return 0
+  fi
+  ensure_packaging
+  if [ "$OS" = Darwin ]; then
+    make_plist "$tmp/meshd.plist"
+    ns_dest="$UNIT_DIR/$MAC_LABEL.plist"
+    put_file "$tmp/meshd.plist" "$ns_dest" || die "could not write $ns_dest"
+    if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the launchd file is already up to date"; fi
+    if mac_loaded && [ "$CHANGED" = 1 ]; then priv launchctl bootout "system/$MAC_LABEL" >/dev/null 2>&1 || true; fi
+    if ! mac_loaded; then
+      priv launchctl bootstrap system "$ns_dest" || die "launchctl could not load $ns_dest"
+      did "loaded $MAC_LABEL into launchd"
+    fi
+    priv launchctl enable "system/$MAC_LABEL" || die "launchctl enable failed"
+    undo_hint "stop and remove it: sh install.sh --uninstall"
+  else
+    make_node_unit "$tmp/meshd.service"
+    ns_dest="$UNIT_DIR/$NODE_UNIT.service"
+    ns_was=0; svc_active "$NODE_UNIT" && ns_was=1
+    put_file "$tmp/meshd.service" "$ns_dest" || die "could not write $ns_dest"
+    if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the service file is already up to date"; fi
+    priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+    priv systemctl enable --now "$NODE_UNIT" || die "could not start the service; look at: journalctl -u $NODE_UNIT -e"
+    if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then priv systemctl restart "$NODE_UNIT" || die "could not restart the service"; fi
+    [ "$CHANGED" = 0 ] || did "enabled and started $NODE_UNIT"
+    undo_hint "stop and remove it: sh install.sh --uninstall"
+  fi
+}
+ND_SERVICE=0
+
+node_status_line() { priv "$MESHD" status --dir "$NODE_DIR" 2>/dev/null; }
+lh_up() { node_status_line | grep -Eq '^lighthouse: .* up'; }
+ND_IP=""
+node_ip() {
+  ND_IP=$(node_status_line | sed -n 's/^node: [^ ]* \([0-9.]*\)\/.*/\1/p' | head -n 1)
+  [ -n "$ND_IP" ]
+}
+iface_has_ip() {
+  if [ "$OS" = Darwin ]; then ifconfig 2>/dev/null | grep -q "inet $1 "
+  else ip -o -4 addr show 2>/dev/null | grep -q "inet $1/"; fi
+}
+
+node_verify() {
+  head1 "Checking that it works"
+  nv_fail=0
+  if [ "$OS" = Darwin ]; then
+    if poll 12 mac_running; then ok "the launchd service is running ($MAC_LABEL)"
+    else bad "the service is not running"; say "      fix: tail /var/log/meshd.log"; nv_fail=1; fi
+  else
+    if poll 12 svc_active "$NODE_UNIT"; then ok "the service is running ($NODE_UNIT)"
+    else bad "the service is not running"; say "      fix: journalctl -u $NODE_UNIT -e"; nv_fail=1; fi
+  fi
+  if poll 20 lh_up; then ok "connected to the lighthouse"
+  else bad "not connected to the lighthouse yet"; say "      fix: run  sudo $MESHD status  and read the line 'lighthouse:'; see docs/INSTALL.md, Troubleshooting"; nv_fail=1; fi
+  if node_ip; then
+    if iface_has_ip "$ND_IP"; then ok "mesh address $ND_IP is on the network interface"
+    else bad "mesh address $ND_IP is not on any interface"; nv_fail=1; fi
+  else
+    bad "the mesh address is not known yet"; nv_fail=1
+  fi
+  node_status_line | sed -n '/^peers:/,$p' | sed 's/^/      /' || true
+  [ "$nv_fail" = 0 ]
+}
+
+node_finish() {
+  say ""
+  ND_OK=1
+  if [ "$ND_SERVICE" = 1 ]; then
+    node_verify || ND_OK=0
+  fi
+  check_hint "sudo meshd status"
+  if [ "$ND_OK" = 1 ]; then say "${C_B}${C_G}This computer is on the mesh.${C_0}"
+  else say "${C_B}${C_R}This computer joined, but something above needs attention.${C_0}"; ND_RC=1; fi
+}
+ND_OK=1
+
+# --- uninstall ------------------------------------------------------------------------------------
+do_uninstall() {
+  head1 "Uninstall meshd"
+  ensure_root
+  un_any=0
+  if [ "$OS" = Darwin ]; then
+    un_p="$UNIT_DIR/$MAC_LABEL.plist"
+    if [ -f "$un_p" ] || mac_loaded; then
+      priv launchctl bootout "system/$MAC_LABEL" >/dev/null 2>&1 || true
+      priv rm -f "$un_p"
+      ok "stopped and removed the launchd service"; un_any=1
+    fi
+  else
+    for un_u in "$LH_UNIT" "$NODE_UNIT"; do
+      un_f="$UNIT_DIR/$un_u.service"
+      if [ -f "$un_f" ]; then
+        if [ "$HAVE_SYSTEMD" = 1 ]; then priv systemctl disable --now "$un_u" >/dev/null 2>&1 || true; fi
+        priv rm -f "$un_f"
+        ok "stopped, disabled and removed $un_u"; un_any=1
+      fi
+    done
+    [ "$HAVE_SYSTEMD" != 1 ] || { [ "$un_any" = 0 ] || priv systemctl daemon-reload || true; }
+  fi
+  INSTALL_DIR_RESOLVED="$INSTALL_DIR"
+  case "$INSTALL_DIR_RESOLVED" in /*) ;; *) INSTALL_DIR_RESOLVED="$(pwd)/$INSTALL_DIR_RESOLVED" ;; esac
+  un_bin="$INSTALL_DIR_RESOLVED/meshd"
+  if [ -e "$un_bin" ]; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
+  for un_d in "$STATE_DIR" "$NODE_DIR"; do
+    [ -d "$un_d" ] || { priv test -d "$un_d" 2>/dev/null || continue; }
+    un_any=1
+    say "  kept $un_d (keys and certificates)"
+    if [ "$INTERACTIVE" = 1 ]; then
+      case "$un_d" in
+        /|/etc|/var|/var/lib|/usr|/home|/root|"") ;;
+        *)
+          note "  To delete it for good, type its path. Without the keys this machine cannot"
+          note "  rejoin or approve anyone. Press Enter to keep it."
+          ask_line "Type $un_d to delete it:" ""
+          if [ "$REPLY" = "$un_d" ]; then priv rm -rf "$un_d"; ok "deleted $un_d"; else say "  kept $un_d"; fi ;;
+      esac
+    fi
+  done
+  [ "$un_any" = 1 ] || say "Nothing to uninstall: meshd is not installed here."
+  say ""
+  say "If you opened a firewall port for the lighthouse, close it yourself, for example:"
+  say "  sudo ufw delete allow 51820/udp"
+  say "Delete the state later with:  sudo rm -rf $STATE_DIR $NODE_DIR"
+}
+
+# --- summary -------------------------------------------------------------------------------------------
+print_summary() {
+  [ -n "$DONE$CHECK_HINTS$UNDO_HINTS" ] || return 0
+  head1 "Summary"
+  if [ -n "$DONE" ]; then say "What was done:"; printf '%s' "$DONE"; else say "What was done: nothing new (everything was already in place)."; fi
+  if [ -n "$CHECK_HINTS" ]; then say "How to check:"; printf '%s' "$CHECK_HINTS"; fi
+  if [ -n "$UNDO_HINTS" ]; then say "How to undo:"; printf '%s' "$UNDO_HINTS"; fi
+  say "  (keys and certificates are kept unless you delete $STATE_DIR / $NODE_DIR yourself)"
+}
+
+# --- the menu -----------------------------------------------------------------------------------------
+main_menu() {
+  mm_lh=0; mm_nd=0
+  lh_exists && mm_lh=1
+  node_exists && mm_nd=1
+  head1 "What would you like to do?"
+  [ "$mm_lh" = 1 ] && ok "this machine is already a lighthouse"
+  if [ "$mm_nd" = 1 ]; then
+    mm_n=$(cert_name); ok "this machine already joined as ${mm_n:-a node}"
+  fi
+  MENU=""; mm_def=""
+  if [ "$mm_lh" = 0 ] && [ "$mm_nd" = 0 ]; then
+    say ""
+    if [ "$OS" = Linux ]; then
+      MENU="lighthouse:The lighthouse: the always-on server with a public address that your computers meet through (do this one first)
+node:A node: one of your computers joining an existing mesh
+binary:Just install the program
+"
+      mm_def=lighthouse
+    else
+      MENU="node:A node: one of your computers joining an existing mesh
+binary:Just install the program
+"
+      mm_def=node
+      note "(A lighthouse needs an always-on Linux server, so it is not offered on a Mac.)"
+    fi
+    choose "What is this machine?" "$mm_def"
+    ACTION="$CHOICE"
+    return 0
+  fi
+  if [ "$mm_lh" = 1 ]; then
+    MENU="${MENU}approve:Approve a computer that is waiting to join
+status:Show the lighthouse status
+joinstring:Show the join string (a secret)
+repair:Check / repair the lighthouse service
+"
+    if svc_active "$LH_UNIT"; then
+      if [ -n "$(pending_lines)" ]; then mm_def=approve; else mm_def=status; fi
+    else mm_def=repair; fi
+  fi
+  if [ "$mm_nd" = 1 ]; then
+    MENU="${MENU}nodestatus:Show this computer's status
+noderepair:Check / repair the meshd service
+"
+    [ -n "$mm_def" ] || mm_def=nodestatus
+  fi
+  MENU="${MENU}uninstall:Uninstall meshd from this machine
+quit:Quit
+"
+  say ""
+  choose "What next?" "$mm_def"
+  ACTION="$CHOICE"
+}
+
+ACTION=""
+run_action() {
+  case "$ACTION" in
+    lighthouse) do_lighthouse ;;
+    node) do_node ;;
+    binary) finish_binary_only ;;
+    approve) lh_approve ;;
+    status) lh_status ;;
+    joinstring)
+      ensure_root; head1 "The join string"; show_join_string ;;
+    repair) ensure_root; do_lighthouse ;;
+    nodestatus)
+      ensure_root; head1 "This computer's status"
+      node_status_line || say "meshd is not running (no status). Try: choose 'check / repair'."
+      ND_SERVICE=0 ;;
+    noderepair) ensure_root; do_node ;;
+    uninstall) do_uninstall ;;
+    quit|"") ;;
+    *) die "internal error: unknown action $ACTION" ;;
+  esac
+}
+
+finish_binary_only() {
+  say ""
+  say "meshd is installed. To finish setting up, run this in a terminal:"
+  say "  curl -fsSL $RAW_URL | sh"
+  say "  (or:  sh install.sh   if you saved the script)"
+}
+
+restart_after_upgrade() {
+  [ -n "$BIN_CHANGED_FROM" ] || return 0
+  if [ "$OS" = Darwin ]; then
+    mac_loaded || return 0
+    say "  restarting the running service to use the new version"
+    ensure_root; priv launchctl kickstart -k "system/$MAC_LABEL" || warn "could not restart $MAC_LABEL"
+  elif [ "$HAVE_SYSTEMD" = 1 ]; then
+    for ra_u in "$LH_UNIT" "$NODE_UNIT"; do
+      if svc_active "$ra_u"; then
+        say "  restarting $ra_u to use the new version (lighthouse first, then nodes)"
+        ensure_root; priv systemctl restart "$ra_u" || warn "could not restart $ra_u"
+      fi
+    done
+  fi
+}
+
+# --- main --------------------------------------------------------------------------------------------------
+main() {
+  parse_args "$@"
+  setup_ui
+  detect_platform
+
+  case "$ROLE" in ''|lighthouse|node|binary) ;; *) die "--role must be lighthouse, node or binary" ;; esac
+  [ -z "$SERVICE" ] || valid_yesno "$SERVICE" || die "--service must be yes or no"
+  [ -z "$OPEN_FW" ] || valid_yesno "$OPEN_FW" || die "--open-firewall must be yes or no"
+  [ -z "$NAME" ] || valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -)"
+  [ -z "$PORT" ] || valid_port "$PORT" || die "not a valid port: $PORT"
+  [ -z "$NETWORK" ] || valid_cidr "$NETWORK" || die "not a valid network: $NETWORK (like 10.77.0.0/24)"
+  if [ "$YES" = 1 ] && [ -z "$UNINSTALL" ] && [ -z "$ROLE" ]; then
+    die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"
+  fi
+
+  tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install)
+  trap cleanup EXIT
+  trap 'cleanup; exit 130' INT TERM
+
+  if [ "$YES" != 1 ] && tty_usable; then
+    INTERACTIVE=1
+    exec 3<"$TTY_DEV"
+  fi
+  # stdin is the script when piped, or the join string with --join-string -.
+  [ "$JOIN_STDIN" = 1 ] || exec </dev/null
+
+  setup_fetch
+  if [ -n "$UNINSTALL" ]; then
+    case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
+    MESHD="$INSTALL_DIR/meshd"
+    do_uninstall
+    exit 0
+  fi
+
+  say "${C_B}meshd installer${C_0}"
+  step_binary
+  restart_after_upgrade
+
+  if [ -z "$ROLE" ]; then
+    if [ "$INTERACTIVE" != 1 ]; then
+      finish_binary_only
+      exit 0
+    fi
+    ensure_root
+    main_menu
+  else
+    ACTION="$ROLE"
+    if [ "$ROLE" != binary ]; then ensure_root; fi
+  fi
+  run_action
+  print_summary
+  case "$ACTION" in
+    lighthouse|repair) exit "$LH_RC" ;;
+    node|noderepair) exit "$ND_RC" ;;
+  esac
+  exit 0
+}
+
+main "$@"
