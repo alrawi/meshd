@@ -66,9 +66,13 @@ def main():
         time.sleep(0.15)
         if act == "%HUP%":
             os.kill(pid, signal.SIGHUP)
-            # sh runs the trap once its `read` returns
+            # dash runs the trap only once its `read` returns; bash (macOS
+            # /bin/sh) runs it at once and is gone by then (EIO)
             time.sleep(0.3)
-            os.write(fd, b"\n")
+            try:
+                os.write(fd, b"\n")
+            except OSError:
+                pass
         elif act == "%CTRL-C%":
             os.write(fd, b"\x03")
         elif act == "%WAIT%":

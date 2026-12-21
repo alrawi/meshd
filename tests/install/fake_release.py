@@ -7,7 +7,7 @@ ROOT/latest holds the latest tag (absent: no release yet), ROOT/dl/TAG/NAME the
 release assets, ROOT/raw/REF/install.sh the raw script. Requests are logged to
 ROOT/requests.log.
 """
-import http.server, os, sys
+import http.server, os, socketserver, sys
 
 root, portfile = sys.argv[1], sys.argv[2]
 
@@ -50,7 +50,16 @@ class H(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
 
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind calls socket.getfqdn(), a reverse DNS lookup
+        # that can take many seconds on a macOS CI runner.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+
+
+srv = Server(("127.0.0.1", 0), H)
 with open(portfile + ".tmp", "w") as f:
     f.write(str(srv.server_address[1]))
 os.rename(portfile + ".tmp", portfile)

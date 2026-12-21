@@ -234,12 +234,20 @@ jobs:
       - name: A rotated secret is taken with rekey
         run: |
           set -eu
-          sudo meshd lighthouse rotate-secret > /dev/null
+          # A running node is sent the new secret by itself, within seconds. Stop
+          # it, so that it is the installer's rekey that brings the new epoch.
+          sudo systemctl stop meshd
+          sudo meshd lighthouse rotate-secret | tee rotate.out
+          grep -q 'now epoch 2' rotate.out
+          sleep 3   # the running lighthouse reloads the file
           sudo meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join.txt"
           sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" --role node \
             --join-string-file "$RUNNER_TEMP/join.txt" --yes | tee rekey.out
-          grep -q 'Installed mesh secret epoch' rekey.out
+          grep -q 'Installed mesh secret epoch 2 (was epoch 1)' rekey.out
           grep -q 'is on the mesh' rekey.out
+          systemctl is-active meshd
+          sudo meshd status | tee status.out
+          grep -q 'mesh secret: epoch 2' status.out
       - name: Uninstall keeps the state
         run: |
           set -eu

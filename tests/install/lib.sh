@@ -123,10 +123,11 @@ run_installer_for() { # secs args...
 # a local release server; files go under $T/srv (see fake_release.py)
 start_release_server() {
   mkdir -p "$T/srv"
-  python3 -I "$HERE/fake_release.py" "$T/srv" "$T/srv.port" >/dev/null 2>&1 &
+  python3 -I "$HERE/fake_release.py" "$T/srv" "$T/srv.port" >"$T/srv.err" 2>&1 &
   BGPIDS="$BGPIDS $!"
   sr_n=0
-  while [ ! -f "$T/srv.port" ] && [ "$sr_n" -lt 50 ]; do sleep 0.1; sr_n=$((sr_n + 1)); done
+  while [ ! -f "$T/srv.port" ] && [ "$sr_n" -lt 300 ]; do sleep 0.1; sr_n=$((sr_n + 1)); done
+  [ -f "$T/srv.port" ] || fail "the local release server did not start" "$(cat "$T/srv.err")"
   SRV="http://127.0.0.1:$(cat "$T/srv.port")"
   MESHD_BASE_URL="$SRV"; MESHD_RAW_BASE="$SRV/raw"; export MESHD_BASE_URL MESHD_RAW_BASE
 }
