@@ -111,7 +111,7 @@ ok "the node has its certificate and its secrets file in secrets/" bash -c "[ -f
 # ---------------------------------------------------------------------------
 echo "---- a rotation picked up by the running daemon"
 "$MESHD" lighthouse rotate-secret --grace 4s --dir "$LH" >"$WORK/rotate1.out" 2>&1
-ok "rotate-secret (unconfined) succeeded and printed an epoch 2 string" grep -Eq 'meshd://[^ ]*/2$' "$WORK/rotate1.out"
+ok "rotate-secret (unconfined) succeeded and printed an epoch 2 string" grep -Eq 'meshd://[^ ?]*/2(\?tcp=[^ ]*)?$' "$WORK/rotate1.out"
 eventually "the daemon switched to epoch 2 without a restart" 10 grep -q "mesh secret rotated: now epoch 2" "$LOG"
 JOIN2=$(grep -o 'meshd://[^ ]*' "$WORK/rotate1.out" | head -1)
 "$MESHD" rekey "$JOIN2" --dir "$NODE" >"$WORK/rekey.out" 2>&1

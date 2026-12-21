@@ -421,8 +421,14 @@ impl TcpServer {
     ) -> io::Result<TcpServer> {
         let mut listeners = Vec::new();
         for a in listen {
-            let l = TcpListener::bind(a)
-                .map_err(|e| io::Error::new(e.kind(), format!("cannot listen on TCP {a}: {e}")))?;
+            let l = TcpListener::bind(a).map_err(|e| {
+                let hint = if e.kind() == io::ErrorKind::PermissionDenied && a.port() < 1024 {
+                    " (a port below 1024 needs root or CAP_NET_BIND_SERVICE; see the systemd unit)"
+                } else {
+                    ""
+                };
+                io::Error::new(e.kind(), format!("cannot listen on TCP {a}: {e}{hint}"))
+            })?;
             listeners.push(l);
         }
         let addrs: Vec<SocketAddr> = listeners
