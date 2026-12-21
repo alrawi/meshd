@@ -1,5 +1,5 @@
 # Test helpers, sourced by run.sh. POSIX sh.
-# shellcheck disable=SC2034,SC2154,SC2015,SC2086,SC2143,SC2153,SC1091
+# shellcheck disable=SC2034,SC2154,SC2329,SC2317,SC2015,SC2086,SC2143,SC2153,SC1091
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 FAKE_BIN="$HERE/fakes"

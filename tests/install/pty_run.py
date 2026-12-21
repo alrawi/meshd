@@ -26,6 +26,9 @@ def main():
     timeout = float(os.environ.get("PTY_TIMEOUT", "90"))
     pid, fd = pty.fork()
     if pid == 0:
+        # a runner started in the background has SIGINT ignored, and a shell
+        # cannot trap a signal that was ignored when it started
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
         os.execvp(cmd[0], cmd)
     buf = b""
     pos = 0

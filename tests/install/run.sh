@@ -1,5 +1,5 @@
 #!/bin/sh
-# shellcheck disable=SC2034,SC2154,SC2015,SC2086,SC2143,SC2153,SC1091
+# shellcheck disable=SC2034,SC2154,SC2329,SC2317,SC2015,SC2086,SC2143,SC2153,SC1091
 # Test suite for install.sh. Fake systemctl/launchctl/ufw/sudo/... are put
 # first on PATH; the meshd binary is real (MESHD_REAL), so init, join, pending
 # and approve are the genuine article and a real lighthouse daemon runs on

@@ -12,7 +12,7 @@
 #
 # Every machine of one mesh must run the same release.
 
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 # (functions called through trap and poll look unreachable to shellcheck)
 set -eu
 
