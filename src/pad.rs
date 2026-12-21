@@ -609,7 +609,7 @@ mod tests {
                 let n = usize::from(n);
                 let last = MAX_DATAGRAM / n * n;
                 assert!(
-                    len % n == 0 || len == MAX_DATAGRAM,
+                    len.is_multiple_of(n) || len == MAX_DATAGRAM,
                     "{mode:?}: {len} (natural {natural})"
                 );
                 assert!(len >= natural);
