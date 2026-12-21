@@ -53,6 +53,7 @@ MY_UID=$(id -u)
 JOIN_STRING=""
 STTY_SAVED=""
 POLLER_PID=""
+PROBE_PID=""
 tmp=""
 DONE=""
 CHECK_HINTS=""
@@ -356,6 +357,7 @@ poll() {
 cleanup() {
   restore_tty
   if [ -n "$POLLER_PID" ]; then kill "$POLLER_PID" 2>/dev/null || true; POLLER_PID=""; fi
+  if [ -n "$PROBE_PID" ]; then kill "$PROBE_PID" 2>/dev/null || true; PROBE_PID=""; fi
   JOIN_STRING=""
   if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
 }
@@ -736,26 +738,26 @@ firewall_step() {
 PROBE=skipped
 self_test_probe() { # JOIN_STRING in $1
   PROBE=skipped
-  have timeout || { say "  (no 'timeout' command here: skipping the test request)"; return 0; }
   st_dir="$tmp/probe"
   mkdir -p "$st_dir"
   chmod 0700 "$st_dir"
   st_log="$tmp/probe.log"
   : > "$st_log"
-  # The join string goes in through a pipe (never an argument); $! is then the
-  # `timeout` itself, which can be killed together with the join it runs.
+  # The join string goes in through a named pipe (never an argument), so that $!
+  # is the join itself and can be killed, also by cleanup on Ctrl-C.
   st_fifo="$tmp/probe.fifo"
   mkfifo "$st_fifo"
-  timeout 20 "$MESHD" join - --name meshd-selftest --dir "$st_dir" <"$st_fifo" >"$st_log" 2>&1 &
-  st_pid=$!
+  "$MESHD" join - --name meshd-selftest --dir "$st_dir" <"$st_fifo" >"$st_log" 2>&1 &
+  PROBE_PID=$!
   printf '%s\n' "$1" >"$st_fifo"
   st_n=0
   while [ "$st_n" -lt "${MESHD_PROBE_TRIES:-40}" ]; do
     if grep -q 'has your request' "$st_log" 2>/dev/null; then PROBE=yes; break; fi
     st_n=$((st_n + 1)); sleep 0.25
   done
-  kill "$st_pid" 2>/dev/null || true
-  wait "$st_pid" 2>/dev/null || true
+  kill "$PROBE_PID" 2>/dev/null || true
+  wait "$PROBE_PID" 2>/dev/null || true
+  PROBE_PID=""
   [ "$PROBE" = yes ] || PROBE=no
   # the test request must not stay in the list
   if priv "$MESHD" pending --dir "$STATE_DIR" 2>/dev/null | grep -q '^meshd-selftest '; then

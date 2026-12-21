@@ -104,7 +104,7 @@ tree_sum() { find "$@" -type f 2>/dev/null | sort | while read -r f; do printf '
 # run the installer in its own process group for SECS seconds, then stop it
 run_installer_for() { # secs args...
   rf_s="$1"; shift
-  env PATH="$FAKE_BIN:$BASEPATH" setsid sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
+  env PATH="$FAKE_BIN:$BASEPATH" python3 -I -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' sh "$ROOT/install.sh" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
     >"$T/out" 2>&1 </dev/null &
   rf_pid=$!
   sleep "$rf_s"
