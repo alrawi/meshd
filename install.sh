@@ -1396,6 +1396,23 @@ diagnose_no_reply() { # host port
   say "      (check with:  meshd --version   there). I keep trying; this continues by itself."
 }
 
+join_given() { [ -n "$JOIN_FILE" ] || [ "$JOIN_STDIN" = 1 ]; }
+
+# The mesh secret was rotated while this node was away: take the new one from a
+# new join string. Key, certificate and settings stay.
+do_rekey() {
+  read_join_string
+  rk_log="$tmp/rekey.log"
+  rk_rc=0
+  printf '%s\n' "$JOIN_STRING" | priv "$MESHD" rekey - --dir "$NODE_DIR" >"$rk_log" 2>&1 || rk_rc=$?
+  JOIN_STRING=""
+  sed 's/^/  /' "$rk_log"
+  [ "$rk_rc" = 0 ] || die "the new join string was NOT taken (see above); nothing was changed" \
+    "get the current join string on the lighthouse (sudo meshd lighthouse join-string), then run:  $SETUP_CMD"
+  ok "the join string was accepted by the lighthouse"
+  grep -q 'already has' "$rk_log" || did "installed the new mesh secret in $NODE_DIR"
+}
+
 # Runs in the background while `meshd join` waits: shows the code, prints the
 # approval line, notices "no reply", and prints a heartbeat.
 join_watcher() { # log name host port
@@ -1435,6 +1452,8 @@ do_node() {
   if node_exists; then
     nd_name=$(cert_name)
     ok "this machine already joined the mesh${nd_name:+ as $nd_name}; keeping its keys"
+    # a join string given here is never ignored
+    if [ "$ACTION" = rekey ] || join_given; then do_rekey; fi
   else
     nd_js_host=""
     if [ "$INTERACTIVE" = 1 ]; then say "Answer a few questions. Enter accepts the answer in [brackets]."; say ""; fi
@@ -1486,7 +1505,8 @@ node_service_step() {
   case "$SERVICE" in
     yes) ns_go=1 ;;
     no) ns_go=0 ;;
-    *) if ask_yn "Start meshd now and at every boot?" y; then ns_go=1; else ns_go=0; fi ;;
+    *) if node_active; then ns_go=1  # it is running: nothing to ask
+       elif ask_yn "Start meshd now and at every boot?" y; then ns_go=1; else ns_go=0; fi ;;
   esac
   ND_SERVICE=$ns_go
   if [ "$ns_go" = 0 ]; then
@@ -1706,6 +1726,7 @@ repair:Check / repair the lighthouse service
   if [ "$mm_nd" = 1 ]; then
     MENU="${MENU}nodestatus:Show this computer's status
 noderepair:Check / repair the meshd service
+rekey:Use a new join string (after the mesh secret was rotated)
 "
     [ -n "$mm_def" ] || mm_def=nodestatus
   fi
@@ -1732,7 +1753,7 @@ run_action() {
       ensure_root; head1 "This computer's status"
       node_status_line || say "meshd is not running (no status). Try: choose 'check / repair'."
       ND_SERVICE=0 ;;
-    noderepair) ensure_root; do_node ;;
+    noderepair|rekey) ensure_root; do_node ;;
     uninstall) do_uninstall ;;
     quit|"") ;;
     *) die "internal error: unknown action $ACTION" ;;
@@ -1776,7 +1797,7 @@ main() {
   [ -z "$NAME" ] || valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -)"
   [ -z "$PORT" ] || valid_port "$PORT" || die "not a valid port: $PORT"
   [ -z "$NETWORK" ] || valid_cidr "$NETWORK" || die "not a valid network: $NETWORK (like 10.77.0.0/24)"
-  if [ "$YES" = 1 ] && [ -z "$UNINSTALL" ] && [ -z "$ROLE" ]; then
+  if [ "$YES" = 1 ] && [ -z "$UNINSTALL" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
     die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"
   fi
 
@@ -1805,6 +1826,20 @@ main() {
   install_helper
   restart_after_upgrade
 
+  if join_given; then
+    case "$ROLE" in
+      ''|node) ;;
+      *) die "a join string is only for a node, not --role $ROLE" "leave out --join-string-file, or use --role node" ;;
+    esac
+    if [ -z "$ROLE" ]; then
+      ensure_root
+      if node_exists; then ROLE=node
+      elif [ "$INTERACTIVE" != 1 ]; then
+        die "a join string was given but not what to do with it" "add  --role node  to join this computer"
+      fi
+    fi
+  fi
+
   if [ -z "$ROLE" ]; then
     if [ "$INTERACTIVE" != 1 ]; then
       finish_binary_only
@@ -1812,6 +1847,12 @@ main() {
     fi
     ensure_root
     main_menu
+    if join_given; then
+      case "$ACTION" in
+        node|quit) ;;
+        *) die "a join string was given, but it is only used to join as a node" "run it again and choose 'node', or leave out --join-string-file" ;;
+      esac
+    fi
   else
     ACTION="$ROLE"
     if [ "$ROLE" != binary ]; then ensure_root; fi
@@ -1821,7 +1862,7 @@ main() {
   final_box
   case "$ACTION" in
     lighthouse|repair) exit "$LH_RC" ;;
-    node|noderepair) exit "$ND_RC" ;;
+    node|noderepair|rekey) exit "$ND_RC" ;;
   esac
   exit 0
 }

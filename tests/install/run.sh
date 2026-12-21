@@ -794,6 +794,60 @@ run_installer --role binary --yes
 if cmp -s "$SCRIPT" "$T/bin/meshd-setup"; then pass "copied"; else fail "not copied"; fi
 fi
 
+if want B5; then
+joined_node() { # a real lighthouse and a node that has joined it
+  node_setup
+  run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+  a_rc 0 "joined"
+}
+rotate() { # -> new join string in $T/new.txt
+  "$REAL_MESHD" lighthouse rotate-secret --force --dir "$T/lhd" >"$T/rot.log" 2>&1
+  join_string "$T/lhd" > "$T/new.txt"; chmod 600 "$T/new.txt"; sleep 2
+}
+new_test "B5: menu: 'use a new join string' runs rekey (hidden prompt, stdin)"
+joined_node; rotate
+NEWJS=$(cat "$T/new.txt")
+cat > "$T/script" <<EOS
+What next?	3
+Join string:	$NEWJS
+RUNNING	%WAIT%
+EOS
+: > "$FAKE_LOG"; snapshot_ps "$T/ps.txt" & PSP=$!
+run_pty "$T/script"
+kill $PSP 2>/dev/null; wait $PSP 2>/dev/null
+a_rc 0 "exit 0"
+a_out "Use a new join string (after the mesh secret was rotated)" "menu entry"
+a_out "Installed mesh secret epoch" "the real rekey installed the new secret"
+a_log "meshd rekey - --dir $T/node" "string passed on stdin"
+JS=$NEWJS; leak_check "menu rekey"
+
+new_test "B5: --join-string-file on an enrolled node rekeys, or fails loudly"
+joined_node; rotate
+run_installer --role node --join-string-file "$T/new.txt" --yes
+a_rc 0 "role node: exit 0"
+a_out "Installed mesh secret epoch" "rekeyed"
+rotate
+run_installer_in "$T/new.txt" --join-string - --yes
+a_rc 0 "no role, no terminal: exit 0"
+a_out "Installed mesh secret epoch" "rekeyed"
+"$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$((P + 2000))" --dir "$T/other" >/dev/null
+join_string "$T/other" > "$T/other.txt"; chmod 600 "$T/other.txt"
+run_installer --role node --join-string-file "$T/other.txt" --yes
+a_rc 1 "another mesh's string: exit 1"
+a_out "another mesh" "the reason"
+a_out "FAILED" "end state"
+a_noout "is on the mesh" "no success line"
+run_installer --role binary --join-string-file "$T/new.txt" --yes
+a_rc 1 "a join string with --role binary is refused, not ignored"
+stop_bg "$LH_PID"
+
+new_test "B5: a join string without --role on a fresh machine is not dropped silently"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --join-string-file "$T/join.txt"
+a_rc 1 "exit 1"
+a_out "--role node" "says how"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
