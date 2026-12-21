@@ -142,8 +142,10 @@ final_box() {
     failed) box "${C_B}${C_R}FAILED $BADM${C_0}" "$END_WHAT" "" "Do this next:" "  $END_NEXT" ;;
   esac
   [ -z "$HELPER" ] || say "Run '$SETUP_CMD' any time to check status, approve a computer, repair or uninstall."
+  [ -z "$END_STATE" ] || BOXED=1
   END_STATE=""
 }
+BOXED=0
 
 # A box for things the user must not miss.
 box() {
@@ -409,7 +411,7 @@ on_exit() {
   oe_rc=$?
   cleanup
   case "$oe_rc" in 0|129|130|143) return 0 ;; esac
-  [ "$SETUP_STARTED" = 1 ] || return 0
+  [ "$SETUP_STARTED" = 1 ] && [ "$BOXED" = 0 ] || return 0
   if [ -z "$END_STATE" ]; then
     END_STATE=failed
     END_WHAT="Setup did not finish; the reason is above."
@@ -445,7 +447,7 @@ detect_platform() {
 setup_fetch() {
   if have curl; then
     fetch() { curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
-    final_url() { curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
+    final_url() { curl -fsSLI --max-time 15 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
   elif have wget; then
     fetch() { wget -q -O "$2" "$1"; }
     final_url() { wget -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
@@ -457,7 +459,7 @@ setup_fetch() {
     http://*)
       if have curl; then
         fetch() { curl -fsSL -o "$2" "$1"; }
-        final_url() { curl -fsSLI -o /dev/null -w '%{url_effective}' "$1"; }
+        final_url() { curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "$1"; }
       fi ;;
   esac
   if have sha256sum; then
@@ -619,6 +621,40 @@ install_helper() {
 }
 
 BIN_CHANGED_FROM=""
+# something of meshd is already set up here (visible without root)
+setup_exists() {
+  [ -e "$UNIT_DIR/$LH_UNIT.service" ] || [ -e "$UNIT_DIR/$NODE_UNIT.service" ] ||
+    [ -e "$UNIT_DIR/$MAC_LABEL.plist" ] || [ -e "$STATE_DIR" ] || [ -e "$NODE_DIR" ]
+}
+# the newest release's tag; quietly nothing when it cannot be found out
+latest_release() {
+  lr=$(final_url "$BASE_URL/releases/latest" 2>/dev/null) || return 1
+  case "$lr" in */releases/tag/v[0-9]*) ;; *) return 1 ;; esac
+  lr=${lr##*/releases/tag/}
+  case "$lr" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+  printf '%s' "$lr"
+}
+version_newer() { # A B: is A newer than B
+  awk -v a="${1#v}" -v b="${2#v}" 'BEGIN { split(a, x, /[.-]/); split(b, y, /[.-]/)
+    for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 }
+    exit 1 }'
+}
+# A machine that is set up is never upgraded by merely running this again: that
+# is asked for. Sets VERSION to what should be installed.
+offer_upgrade() { # INSTALLED
+  VERSION="v$1"
+  ou_new=$(latest_release) || return 0
+  version_newer "$ou_new" "$1" || return 0
+  say "A newer release, $ou_new, is available (this machine has v$1)."
+  if [ "$INTERACTIVE" = 1 ]; then
+    say "All machines of a mesh must run the same release: upgrade the LIGHTHOUSE first,"
+    say "then every computer."
+    if ask_yn "Upgrade this machine now?" n; then VERSION="$ou_new"; fi
+  else
+    say "  not upgraded. To upgrade:  $CURL_CMD -s -- --version $ou_new --role $ROLE"
+  fi
+}
+
 step_binary() {
   case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
   MESHD="$INSTALL_DIR/meshd"
@@ -636,6 +672,10 @@ step_binary() {
       [ -z "$sb_old" ] || BIN_CHANGED_FROM="$sb_old"
     fi
     return 0
+  fi
+  if [ -n "$sb_old" ] && [ -z "$VERSION" ] && setup_exists && [ "$ROLE" != binary ] &&
+    { [ "$INTERACTIVE" = 1 ] || [ -n "$ROLE" ]; }; then
+    offer_upgrade "$sb_old"
   fi
   resolve_version
   if [ -n "$sb_old" ] && [ "$sb_old" = "${VERSION#v}" ] && [ -z "$KEEP" ]; then
@@ -1347,9 +1387,7 @@ lh_finish() {
   say "${C_B}Next:${C_0} on each computer run this and choose 'node':"
   say "  $CURL_CMD"
   say "then come back here, run  $SETUP_CMD  and choose 'approve a computer'."
-  [ "$END_STATE" != failed ] || LH_RC=1
 }
-LH_RC=0
 
 # --- lighthouse: status, approve ------------------------------------------------------------
 pending_lines() { priv "$MESHD" pending --dir "$STATE_DIR" 2>/dev/null | grep -E '^[a-z0-9-]+ +code ' || true; }
@@ -1666,7 +1704,6 @@ do_node() {
   node_finish
 }
 
-ND_RC=0
 node_service_step() {
   case "$SERVICE" in
     yes) ns_go=1 ;;
@@ -1772,7 +1809,6 @@ node_finish() {
       end_state running "This computer is on the mesh${ND_IP:+ at $ND_IP}." ""
     else
       end_state failed "This computer joined the mesh, but meshd does not work yet: see $BADM above." "$ND_NEXT"
-      ND_RC=1
     fi
   else
     end_state stopped "This computer joined the mesh, but meshd is not running." "sudo $MESHD up$nf_dir"
@@ -1947,19 +1983,50 @@ finish_binary_only() {
   say "  $SETUP_CMD"
 }
 
+# After an upgrade: bring each running service's file up to the new release,
+# restart it, and check that it stays up.
 restart_after_upgrade() {
   [ -n "$BIN_CHANGED_FROM" ] || return 0
   if [ "$OS" = Darwin ]; then
     mac_loaded || return 0
     say "  restarting the running service to use the new version"
-    ensure_root; priv launchctl kickstart -k "system/$MAC_LABEL" || warn "could not restart $MAC_LABEL"
+    ensure_root; ensure_packaging
+    make_plist "$tmp/meshd.plist"
+    merge_plist "$tmp/meshd.plist" "$UNIT_DIR/$MAC_LABEL.plist"
+    put_unit "$tmp/meshd.plist" "$UNIT_DIR/$MAC_LABEL.plist" || die "could not write the launchd file"
+    mark_start; FRESH=1
+    if [ "$CHANGED" = 1 ]; then mac_load "$UNIT_DIR/$MAC_LABEL.plist" 1
+    else priv launchctl kickstart -k "system/$MAC_LABEL" || warn "could not restart $MAC_LABEL"; fi
+    check_restarted "$MAC_LABEL"
   elif [ "$HAVE_SYSTEMD" = 1 ]; then
     for ra_u in "$LH_UNIT" "$NODE_UNIT"; do
-      if svc_active "$ra_u"; then
-        say "  restarting $ra_u to use the new version (lighthouse first, then nodes)"
-        ensure_root; priv systemctl restart "$ra_u" || warn "could not restart $ra_u"
+      svc_active "$ra_u" || continue
+      say "  restarting $ra_u to use the new version"
+      ensure_root; ensure_packaging
+      ra_dest="$UNIT_DIR/$ra_u.service"
+      if [ "$ra_u" = "$LH_UNIT" ]; then
+        PORT=$(unit_port "$ra_dest"); [ -n "$PORT" ] || { PORT=$(mesh_toml_value endpoint); PORT=${PORT##*:}; }
+        valid_port "$PORT" || die "cannot tell the lighthouse's port from $ra_dest"
+        make_lh_unit "$tmp/ra.service"; merge_exec "$tmp/ra.service" "$ra_dest" run
+      else
+        make_node_unit "$tmp/ra.service"; merge_exec "$tmp/ra.service" "$ra_dest" up
       fi
+      put_unit "$tmp/ra.service" "$ra_dest" || die "could not write $ra_dest"
+      priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+      mark_start; FRESH=1
+      priv systemctl restart "$ra_u" || warn "could not restart $ra_u"
+      check_restarted "$ra_u"
     done
+    PORT=""
+  fi
+}
+check_restarted() { # unit
+  if stays_up "$1"; then ok "$1 is running the new version"
+  else
+    bad "$1 does not stay running after the upgrade"
+    explain_failure "$1"
+    end_state failed "The upgrade is installed, but $1 does not stay running." \
+      "${CAUSE_NEXT:-run:  $SETUP_CMD   and choose 'check / repair'}"
   fi
 }
 
@@ -2040,12 +2107,11 @@ main() {
   fi
   run_action
   print_summary
+  # 0 for running, set up but not running, and everything that is not a setup
+  mn_rc=0
+  [ "$END_STATE" != failed ] || mn_rc=1
   final_box
-  case "$ACTION" in
-    lighthouse|repair) exit "$LH_RC" ;;
-    node|noderepair|rekey) exit "$ND_RC" ;;
-  esac
-  exit 0
+  exit "$mn_rc"
 }
 
 main "$@"

@@ -661,6 +661,7 @@ a_rc 1 "exit 1"
 a_out "FAILED" "end state"
 a_out "Do this next:" "next action"
 a_noout "ready" "never says ready"
+[ "$(grep -c 'FAILED' "$T/out")" = 1 ] && pass "one final box only" || fail "boxes" "$(cat "$T/out")"
 rm -rf "$T/lh"
 run_installer --role node --join-string-file "$T/nonexistent" --yes
 a_rc 1 "exit 1"
@@ -1111,6 +1112,62 @@ run_installer --role node --yes
 a_grep '<string>--relay-only</string>' "$f" "kept"
 a_grep "<string>$T/node</string>" "$f" "--dir still there"
 stop_bg "$LH_PID"
+fi
+
+if want S2; then
+# releases v0.3.0 and v0.3.1 (the same program, another version number)
+make_release() { # tag
+  target=x86_64-unknown-linux-musl; n="meshd-$1-$target"; d="$T/build/$n"
+  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/com.meshd.plist "$d/packaging/"
+  printf '#!/bin/sh\n[ "$1" = --version ] && { echo "meshd %s"; exit 0; }\nexec "%s" "$@"\n' "${1#v}" "$SHIM" > "$d/meshd"
+  chmod 755 "$d/meshd"
+  (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
+  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
+}
+run_dl() { # args: the installer as a user runs it, downloading
+  RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" "$@" >"$T/out" 2>&1 </dev/null || RC=$?
+}
+setup_old() { # a lighthouse set up with v0.3.0, then v0.3.1 is published
+  start_release_server; make_release v0.3.0; make_release v0.3.1; serve_raw main "$SCRIPT"
+  echo v0.3.0 > "$T/srv/latest"
+  run_dl --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  a_rc 0 "set up with v0.3.0"
+  echo v0.3.1 > "$T/srv/latest"; : > "$FAKE_LOG"
+}
+new_test "S2: opening the menu does not upgrade or restart anything by itself"
+setup_old
+printf '\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_out "A newer release, v0.3.1, is available" "tells"
+a_out "upgrade the LIGHTHOUSE first" "reminder"
+a_out "Upgrade this machine now? [y/N]" "asks, default no"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.0' "$T/v" "binary untouched"
+a_nolog "systemctl restart" "nothing restarted"
+run_dl --role lighthouse --yes
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.0' "$T/v" "scripted --role run does not upgrade either"
+a_out "To upgrade:" "but says how"
+new_test "S2: answering y upgrades, refreshes the unit, restarts and verifies"
+setup_old
+printf 'y\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "upgraded"
+a_log "systemctl restart meshd-lighthouse" "restarted"
+a_out "is running the new version" "verified"
+new_test "S2: an upgrade whose service does not stay up ends FAILED"
+setup_old; touch "$T/fake/flap"; rm -f "$T/fake"/seen.*
+printf 'y\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 1 "exit 1"
+a_out "does not stay running after the upgrade" "says so"
+new_test "S2: the menu works when GitHub cannot be reached"
+setup_old
+MESHD_BASE_URL="http://127.0.0.1:1"; export MESHD_BASE_URL
+printf '0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_out "What would you like to do?" "menu shown"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
