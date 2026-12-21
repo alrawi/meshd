@@ -1241,9 +1241,15 @@ lh_status() {
     if [ -n "$ls_drops" ]; then
       # shellcheck disable=SC2086
       set -- $ls_drops
-      [ "$1" = 0 ] || { bad "$1 datagrams had no valid tag: a computer is using an old or wrong join string"; say "      fix: run 'sudo meshd-setup' on that computer and choose 'use a new join string'"; ls_bad=1; }
-      [ "$2" = 0 ] || { bad "$2 datagrams came from another meshd version: a computer runs a different release"; say "      fix: run 'sudo meshd-setup' on every machine and upgrade (lighthouse first)"; ls_bad=1; }
-      [ "$3" = 0 ] || { bad "$3 datagrams were stale: a computer's clock is wrong"; say "      fix: on that computer: sudo timedatectl set-ntp true  (macOS: sudo sntp -sS time.apple.com)"; ls_bad=1; }
+      # Cumulative since the service started, and any internet scan adds to
+      # the first: information, never part of the verdict.
+      if [ "$1$2$3" != 000 ]; then
+        say "  ignored since the service started (information, not by itself a fault):"
+        [ "$1" = 0 ] || say "      $1 datagrams without a valid tag (usually internet scans; also an old join string)"
+        [ "$2" = 0 ] || say "      $2 datagrams from another meshd version"
+        [ "$3" = 0 ] || say "      $3 stale datagrams (a clock that is off, or an old recording)"
+        say "      If one of your computers cannot connect, run 'sudo meshd-setup' on it."
+      fi
     fi
   fi
   ls_pend=$(pending_lines)

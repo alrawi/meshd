@@ -295,10 +295,11 @@ a_rc 0 "exit 0"
 a_out "the service is running" "service state"
 a_out "UDP port $P is open on this server" "port state"
 a_out "computers online now: 2" "online count from SIGUSR1 counters"
-a_out "3 datagrams had no valid tag: a computer is using an old or wrong join string" "wrong join string"
-a_out "1 datagrams came from another meshd version: a computer runs a different release" "different release"
-a_out "5 datagrams were stale: a computer's clock is wrong" "wrong clock"
-a_out "needs attention" "verdict: needs attention"
+a_out "3 datagrams without a valid tag (usually internet scans" "wrong tags are information"
+a_out "1 datagrams from another meshd version" "other release"
+a_out "5 stale datagrams" "stale"
+a_out "Verdict: healthy" "S1: counters do not make a healthy lighthouse unhealthy"
+a_noout "needs attention" "no red verdict"
 a_log "systemctl kill -s USR1 meshd-lighthouse" "asked the daemon for its counters"
 a_out "last log lines" "log lines"
 
@@ -846,6 +847,18 @@ printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 60
 run_installer --join-string-file "$T/join.txt"
 a_rc 1 "exit 1"
 a_out "--role node" "says how"
+fi
+
+if want S1; then
+new_test "S1: one stray datagram to a real lighthouse leaves the verdict healthy"
+FAKE_RUN=1; MESHD_PROBE_TRIES=40; export FAKE_RUN MESHD_PROBE_TRIES
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+python3 -I -c 'import socket,sys; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x"*40, ("127.0.0.1", int(sys.argv[1])))' "$P"
+sleep 1; : > "$T/fake/journal"; echo 2 > "$T/ans"
+run_answers "$T/ans"
+a_out "1 datagrams without a valid tag" "the packet is counted"
+a_out "Verdict: healthy" "and the verdict is healthy"
+stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
