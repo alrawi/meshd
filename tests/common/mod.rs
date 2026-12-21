@@ -1072,6 +1072,9 @@ pub struct TcpTap {
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
+/// When each `read` of a proxy returned, and how many bytes.
+pub type Chunks = Vec<(Instant, usize)>;
+
 /// What passed through one proxied connection.
 #[derive(Default)]
 pub struct TapConn {
@@ -1084,8 +1087,8 @@ pub struct TapConn {
     /// these are the segment sizes an observer on the wire sees (as long as
     /// the proxy keeps up, which loopback makes all but certain for the
     /// first flight of a connection).
-    pub up_chunks: Vec<(Instant, usize)>,
-    pub down_chunks: Vec<(Instant, usize)>,
+    pub up_chunks: Chunks,
+    pub down_chunks: Chunks,
 }
 
 impl TcpTap {
@@ -1204,7 +1207,7 @@ impl TcpTap {
     }
 
     /// The chunks (see [`TapConn`]) of each connection, oldest first.
-    pub fn chunks(&self) -> Vec<(Vec<(Instant, usize)>, Vec<(Instant, usize)>)> {
+    pub fn chunks(&self) -> Vec<(Chunks, Chunks)> {
         self.conns
             .lock()
             .unwrap()
