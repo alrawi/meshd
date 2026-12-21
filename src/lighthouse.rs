@@ -118,6 +118,15 @@ pub struct Timing {
     /// When the copies of a `--grace 0` rotation's SECRET go out, counted from
     /// the first one: a loss burst takes out one copy, not all three.
     pub secret_copies: [Duration; 3],
+    /// A packet of an older session that arrives within this long after a
+    /// newer session of the same node sent one is taken for a reordered
+    /// straggler: it does not move the session (and path) the lighthouse
+    /// sends the node on back. After it, the latest speaker wins.
+    pub reorder_slack: Duration,
+    /// A UDP path the node was on before counts as live for the fallback
+    /// when its closed TCP connection was the node's path (see
+    /// `Route::conn_closed`) if it carried a packet this recently.
+    pub alt_fresh: Duration,
     /// Sessions with no traffic for this long are dropped.
     pub session_idle: Duration,
     /// Socket read timeout; bounds shutdown latency and housekeeping delay.
@@ -160,6 +169,8 @@ impl Default for Timing {
                 Duration::from_secs(1),
                 Duration::from_secs(3),
             ],
+            reorder_slack: Duration::from_millis(250),
+            alt_fresh: Duration::from_secs(10),
             session_idle: Duration::from_secs(120),
             tick: Duration::from_millis(50),
             enroll_per_ip: Limit {
@@ -293,6 +304,7 @@ struct Counters {
     /// TCP datagrams refused because TCP's share of the input queue was
     /// full.
     tcp_queue_full: AtomicU64,
+    tcp_fell_back_to_alt: AtomicU64,
     /// Gauges, refreshed every housekeeping tick.
     half_open: AtomicUsize,
     limiter_entries: AtomicUsize,
@@ -479,6 +491,8 @@ pub struct Stats {
     pub tcp_closed_revoked: u64,
     pub tcp_closed_over_cap: u64,
     pub tcp_queue_full: u64,
+    /// Nodes moved to their previous path when their TCP connection closed.
+    pub tcp_fell_back_to_alt: u64,
 }
 
 /// The TCP hub, once there is one: the packet thread and the enrollment
@@ -584,6 +598,7 @@ impl LighthouseHandle {
             tcp_closed_revoked: get(&c.tcp_closed_revoked),
             tcp_closed_over_cap: get(&c.tcp_closed_over_cap),
             tcp_queue_full: get(&c.tcp_queue_full),
+            tcp_fell_back_to_alt: get(&c.tcp_fell_back_to_alt),
             ..self.tcp_stats()
         }
     }
@@ -695,6 +710,9 @@ struct LhSess {
     serial: u64,
     created: Instant,
     last_rx: Instant,
+    /// The last authenticated transport packet (the handshake does not
+    /// count): what says a session is being used, not just established.
+    last_data: Option<Instant>,
     heard: bool,
     last_dup_ping: Option<Instant>,
     /// REGISTER budget of this session.
@@ -722,8 +740,7 @@ struct NodeRec {
     cert: Cert,
     cert_bytes: Vec<u8>,
     /// Session used to send to this node.
-    current: u32,
-    observed: PathId,
+    route: Route,
     reported: Vec<SocketAddrV4>,
     /// Endpoint list last pushed to the other nodes (`None`: never pushed).
     advertised: Option<Vec<SocketAddrV4>>,
@@ -736,6 +753,51 @@ struct NodeRec {
     push_trigger: usize,
     /// The mesh secret epoch this node named in its last REGISTER.
     epoch: Option<u32>,
+}
+
+/// Where a node is sent to: the path its latest authenticated packet came
+/// on, the session of that packet, and what they replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Route {
+    observed: PathId,
+    current: u32,
+    /// The path and session before the last change of either: where the
+    /// node's packets go when the connection it is on closes.
+    alt: Option<(PathId, u32)>,
+}
+
+impl Route {
+    /// Send on `path`, in session `idx` from now on, remembering what that
+    /// replaces.
+    fn to(&mut self, path: PathId, idx: u32) {
+        if (self.observed, self.current) != (path, idx) {
+            self.alt = Some((self.observed, self.current));
+        }
+        self.observed = path;
+        self.current = idx;
+    }
+
+    /// The TCP connection `conn` is gone. If the node was on it, the path it
+    /// was on before comes back at once when `usable` says so (an open TCP
+    /// connection of the node's, or a UDP path with a session in use), so
+    /// what is relayed to the node does not go into a closed connection
+    /// until the node's next packet says where it is. `true`: moved.
+    fn conn_closed(&mut self, conn: u64, usable: impl Fn(&PathId, u32) -> bool) -> bool {
+        if self.alt.is_some_and(|(p, _)| p.conn == conn) {
+            self.alt = None;
+        }
+        if self.observed.conn != conn {
+            return false;
+        }
+        match self.alt.take() {
+            Some((p, i)) if usable(&p, i) => {
+                self.observed = p;
+                self.current = i;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What limits the padding the lighthouse adds to the datagram it sends.
@@ -1289,7 +1351,7 @@ impl Core {
     fn endpoints_of(&self, rec: &NodeRec) -> Vec<SocketAddrV4> {
         let mut v: Vec<SocketAddrV4> = Vec::new();
         // a TCP connection is no endpoint: nobody can send UDP to it
-        let observed = (!rec.observed.is_tcp()).then_some(&rec.observed.addr);
+        let observed = (!rec.route.observed.is_tcp()).then_some(&rec.route.observed.addr);
         for e in observed.into_iter().chain(&rec.reported) {
             if self.endpoint_ok(e) && !v.contains(e) {
                 v.push(*e);
@@ -1338,7 +1400,25 @@ impl Core {
 
     /// A TCP connection ended.
     fn on_tcp_closed(&mut self, conn: u64) {
-        self.conn_nodes.remove(&conn);
+        let Some(ip) = self.conn_nodes.remove(&conn) else {
+            return;
+        };
+        let (conns, sessions, now) = (&self.conn_nodes, &self.sessions, Instant::now());
+        let fresh = self.timing.alt_fresh;
+        if let Some(rec) = self.nodes.get_mut(&ip) {
+            if rec.route.conn_closed(conn, |p, i| {
+                sessions.get(&i).is_some_and(|s| {
+                    (if p.is_tcp() {
+                        conns.get(&p.conn) == Some(&ip)
+                    } else {
+                        s.last_data
+                            .is_some_and(|t| now.saturating_duration_since(t) < fresh)
+                    }) && s.ip == ip
+                })
+            }) {
+                bump(&self.ctr.tcp_fell_back_to_alt);
+            }
+        }
     }
 
     /// A packet of node `ip`'s session arrived on `src`: if that is a TCP
@@ -1593,6 +1673,7 @@ impl Core {
                 serial: ident.cert.serial,
                 created: now,
                 last_rx: now,
+                last_data: None,
                 heard: false,
                 last_dup_ping: None,
                 reg: TokenBucket::new(self.timing.register_per_session, now),
@@ -1607,8 +1688,7 @@ impl Core {
                     rec.cert = ident.cert;
                     rec.cert_bytes = ident.cert_bytes;
                 }
-                rec.current = idx;
-                rec.observed = src;
+                rec.route.to(src, idx);
                 rec.last_seen = now;
             }
             None => {
@@ -1617,8 +1697,11 @@ impl Core {
                     NodeRec {
                         cert: ident.cert,
                         cert_bytes: ident.cert_bytes,
-                        current: idx,
-                        observed: src,
+                        route: Route {
+                            observed: src,
+                            current: idx,
+                            alt: None,
+                        },
                         reported: Vec::new(),
                         advertised: None,
                         push_pending: false,
@@ -1641,7 +1724,7 @@ impl Core {
     /// Keep at most [`MAX_SESSIONS_PER_NODE`] sessions per node, dropping the
     /// oldest that are not current.
     fn trim_sessions(&mut self, ip: Ipv4Addr) {
-        let current = self.nodes.get(&ip).map(|r| r.current);
+        let current = self.nodes.get(&ip).map(|r| r.route.current);
         let mut mine: Vec<(Instant, u32)> = self
             .sessions
             .iter()
@@ -1694,7 +1777,7 @@ impl Core {
         let Some(rec) = self.nodes.get(&ip) else {
             return false;
         };
-        let (idx, to) = (rec.current, rec.observed);
+        let (idx, to) = (rec.route.current, rec.route.observed);
         self.send_on(idx, to, msg)
     }
 
@@ -1718,23 +1801,41 @@ impl Core {
             return;
         };
         s.last_rx = now;
+        s.last_data = Some(now);
         s.heard = true;
         s.rx_epoch = self.cur_epoch.or(s.rx_epoch);
         let ip = s.ip;
+        let created = s.created;
         let Some(rec) = self.nodes.get_mut(&ip) else {
             return;
         };
+        rec.last_seen = now;
+        // Is this packet a reordered straggler of an older session? The
+        // session the lighthouse sends on is then still the one that spoke
+        // a moment ago.
+        let slack = self.timing.reorder_slack;
+        let straggler = rec.route.current != idx
+            && self.sessions.get(&rec.route.current).is_some_and(|c| {
+                c.created > created
+                    && c.last_data
+                        .is_some_and(|t| now.saturating_duration_since(t) < slack)
+            });
+        if straggler {
+            self.bind_conn(ip, src);
+            return;
+        }
         // Every authenticated packet refreshes the node's address (or its
         // TCP connection: the latest authenticated path wins).
-        rec.observed = src;
-        rec.last_seen = now;
+        let Some(rec) = self.nodes.get_mut(&ip) else {
+            return;
+        };
+        rec.route.to(src, idx);
         // ... and its session: another process with the same identity (a
         // `meshd rekey` next to the daemon, an earlier run that was killed)
         // may have completed a handshake after this one; what the lighthouse
         // sends the node (relayed packets, PEER pushes) must be sealed in a
         // session somebody is still using, or the node hears nothing until
         // the dead one times out.
-        rec.current = idx;
         self.bind_conn(ip, src);
         let Ok(msg) = Message::decode(&plain) else {
             return;
@@ -2005,7 +2106,7 @@ impl Core {
                 if rec.epoch.is_some_and(|e| e >= self.secrets.epoch()) {
                     continue;
                 }
-                let (idx, to) = (rec.current, rec.observed);
+                let (idx, to) = (rec.route.current, rec.route.observed);
                 let Some(msg) = self.secret_message_for(p.ip, idx) else {
                     continue;
                 };
@@ -2279,7 +2380,7 @@ impl Core {
         let Some(rec) = self.nodes.get_mut(&ip) else {
             return;
         };
-        if rec.current != idx {
+        if rec.route.current != idx {
             return;
         }
         // Fall back to the newest session that is left, if any.
@@ -2290,7 +2391,7 @@ impl Core {
             .max_by_key(|(_, s)| s.created)
             .map(|(i, _)| *i);
         match next {
-            Some(i) => rec.current = i,
+            Some(i) => rec.route.current = i,
             None => {
                 self.nodes.remove(&ip);
                 self.close_conns_of(ip);
@@ -2402,5 +2503,67 @@ impl Core {
             self.close_conns_of(ip);
         }
         self.update_online(now);
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn udp(port: u16) -> PathId {
+        PathId::udp(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+    }
+
+    fn tcp(conn: u64) -> PathId {
+        PathId::tcp(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5000 + conn as u16),
+            conn,
+        )
+    }
+
+    #[test]
+    fn a_node_goes_back_to_its_other_live_path_when_its_connection_closes() {
+        // the node spoke on connection 7 (session 1), then on connection 9
+        // (session 2, the rekey): connection 7 closes after the node's last
+        // packet came on it
+        let mut r = Route {
+            observed: tcp(7),
+            current: 1,
+            alt: None,
+        };
+        r.to(tcp(9), 2);
+        r.to(tcp(7), 1); // a late packet of the old connection
+        assert_eq!((r.observed, r.current), (tcp(7), 1));
+        assert_eq!(r.alt, Some((tcp(9), 2)));
+        assert!(r.conn_closed(7, |p, i| p.conn == 9 && i == 2));
+        assert_eq!((r.observed, r.current), (tcp(9), 2));
+        assert_eq!(r.alt, None);
+    }
+
+    #[test]
+    fn nothing_moves_when_the_closed_connection_is_not_the_nodes_path_or_the_other_is_dead() {
+        let mut r = Route {
+            observed: udp(1),
+            current: 3,
+            alt: Some((tcp(7), 2)),
+        };
+        // another connection closes: the node stays, but the dead path is forgotten
+        assert!(!r.conn_closed(7, |_, _| true));
+        assert_eq!((r.observed, r.current, r.alt), (udp(1), 3, None));
+        // the path it was on closes, and the one before is not usable
+        let mut r = Route {
+            observed: tcp(7),
+            current: 2,
+            alt: Some((udp(1), 3)),
+        };
+        assert!(!r.conn_closed(7, |_, _| false));
+        assert_eq!((r.observed, r.current), (tcp(7), 2));
+        // no previous path at all
+        let mut r = Route {
+            observed: tcp(7),
+            current: 2,
+            alt: None,
+        };
+        assert!(!r.conn_closed(7, |_, _| true));
     }
 }

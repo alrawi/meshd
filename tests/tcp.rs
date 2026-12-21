@@ -1172,6 +1172,16 @@ fn a_tcp_reader_that_never_reads_does_not_block_the_lighthouse() {
 // ---------------------------------------------------- stream statistics
 
 /// Chi-square statistic of `bytes` against the uniform distribution.
+///
+/// What this can and cannot show: a byte histogram that is flat (and a
+/// first-byte histogram over many connections that is flat) rules out a
+/// fixed header, a skewed length field or a constant first byte. It says
+/// nothing about anything else a classifier can measure: the *sizes* and
+/// timing of segments (see `no_connection_opens_with_a_lone_nonce_segment...`
+/// and DESIGN.md, "TCP fallback"), byte-pair or positional structure, or
+/// entropy tests that need no histogram at all. Ciphertext passes it by
+/// construction; it is a regression guard against someone leaving plaintext
+/// in the stream, not evidence that the stream is indistinguishable.
 fn chi_square(bytes: &[u8]) -> f64 {
     let mut count = [0u64; 256];
     for b in bytes {

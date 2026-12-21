@@ -1139,3 +1139,59 @@ fn relayed_packets_follow_the_session_the_node_is_still_using() {
         .iter()
         .any(|m| matches!(m, Message::Relay { .. })));
 }
+
+/// A packet of an older session that arrives a moment after the newer
+/// session's own (the network reordered them) does not take the node back to
+/// the older one: relayed packets keep going to the session that spoke last
+/// *in time*. Once the newer one has been quiet for a while, the older
+/// speaker wins again (see the test above).
+#[test]
+fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "x", &[], false);
+    let connect = |s: &Setup| {
+        let mut raw = Raw::connect(
+            s.lh.local_addr(),
+            &s.secret,
+            &cert,
+            &key,
+            &s.ca_pub,
+            Kind::Lighthouse,
+        )
+        .expect("handshake with the lighthouse");
+        assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
+        raw
+    };
+    let mut old = connect(&s);
+    let (mut y, _cy) = s.client("y");
+    let mut new = connect(&s);
+    let relayed = |r: &mut Raw| {
+        r.recv_all(SHORT)
+            .iter()
+            .any(|m| matches!(m, Message::Relay { .. }))
+    };
+
+    // the newer session speaks, then a straggler of the older one arrives
+    new.send(&Message::Ping(1));
+    old.send(&Message::Ping(2));
+    let _ = new.recv_all(SHORT);
+    let _ = old.recv_all(SHORT);
+    y.send(&Message::Relay {
+        ip: cert.ip,
+        inner: vec![0x01, 1, 2, 3],
+        pad: 0,
+    });
+    assert!(relayed(&mut new), "the newer session keeps the node");
+    assert!(!relayed(&mut old), "the straggler took the node back");
+
+    // later, the older one is the one that speaks: it gets them
+    std::thread::sleep(Duration::from_millis(600));
+    old.send(&Message::Ping(3));
+    let _ = old.recv_all(SHORT);
+    y.send(&Message::Relay {
+        ip: cert.ip,
+        inner: vec![0x01, 4, 5, 6],
+        pad: 0,
+    });
+    assert!(relayed(&mut old));
+}
