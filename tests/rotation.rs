@@ -897,8 +897,10 @@ fn the_copies_of_a_grace_zero_secret_are_spaced_out() {
         endpoints: vec![],
     });
     std::thread::sleep(Duration::from_millis(300));
-    rotate(&mesh, 0);
+    // taken before the rotation: nothing can be sent before it, so the
+    // bounds below hold however slow the machine is
     let t0 = Instant::now();
+    rotate(&mesh, 0);
     let mut at = Vec::new();
     while at.len() < 3 {
         match x.recv(Duration::from_secs(5)) {
@@ -908,18 +910,12 @@ fn the_copies_of_a_grace_zero_secret_are_spaced_out() {
         }
     }
     assert_eq!(at.len(), 3, "copies of the SECRET: {at:?}");
-    // lower bounds only: a slow machine makes the gaps longer, never shorter
-    let slack = Duration::from_millis(60);
-    assert!(
-        at[1] - at[0] + slack >= gaps[1],
-        "first two copies {:?} apart",
-        at[1] - at[0]
-    );
-    assert!(
-        at[2] - at[1] + slack >= gaps[2] - gaps[1],
-        "last two copies {:?} apart",
-        at[2] - at[1]
-    );
+    // Each copy no earlier than its own offset after the rotation. (The gap
+    // between two arrivals is no bound: a first copy held up on a busy
+    // machine arrives closer to the second.) A burst would have the second
+    // and third arrive at once, well before these.
+    assert!(at[1] >= gaps[1], "copies at {at:?}");
+    assert!(at[2] >= gaps[2], "copies at {at:?}");
 }
 
 #[test]
