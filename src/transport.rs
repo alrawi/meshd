@@ -454,8 +454,16 @@ mod tests {
         let mut b = Backoff::new(S, Duration::from_secs(60), Duration::from_secs(30));
         let seq: Vec<u64> = (0..9).map(|_| b.after(Duration::ZERO).as_secs()).collect();
         assert_eq!(seq, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
-        assert_eq!(b.after(Duration::from_secs(31)).as_secs(), 1, "a long-lived connection resets");
-        assert_eq!(b.after(Duration::from_secs(2)).as_secs(), 2, "a short one does not");
+        assert_eq!(
+            b.after(Duration::from_secs(31)).as_secs(),
+            1,
+            "a long-lived connection resets"
+        );
+        assert_eq!(
+            b.after(Duration::from_secs(2)).as_secs(),
+            2,
+            "a short one does not"
+        );
     }
 
     #[test]

@@ -34,7 +34,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -99,9 +99,45 @@ pub struct MeshConfig {
     /// overhead"). Absent: off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad_data: Option<PadData>,
+    /// TCP addresses (`ADDR:PORT`) the lighthouse listens on for the TCP
+    /// fallback unless `lighthouse run --listen-tcp` says otherwise. Absent:
+    /// no TCP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen_tcp: Vec<String>,
+    /// The TCP port nodes should use, if it is not the port of the first
+    /// `listen_tcp` entry (a firewall or port mapping in between). It is
+    /// what the join string carries (`?tcp=PORT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_port: Option<u16>,
 }
 
 impl MeshConfig {
+    /// The TCP port the join string advertises: `tcp_port`, else the port of
+    /// the first `listen_tcp`. `None`: TCP is not enabled in this file.
+    pub fn advertised_tcp(&self) -> Option<u16> {
+        self.tcp_port.or_else(|| {
+            self.listen_tcp
+                .first()
+                .and_then(|a| a.parse::<SocketAddrV4>().ok())
+                .map(|a| a.port())
+        })
+    }
+
+    /// `listen_tcp` as addresses.
+    pub fn listen_tcp_addrs(&self) -> Result<Vec<SocketAddrV4>> {
+        self.listen_tcp
+            .iter()
+            .map(|a| {
+                a.parse::<SocketAddrV4>().map_err(|_| {
+                    Error::state(format!(
+                        "mesh.toml: listen_tcp entry {a:?} is not ADDR:PORT (for example \
+                         \"0.0.0.0:443\")"
+                    ))
+                })
+            })
+            .collect()
+    }
+
     pub fn net(&self) -> Result<(Ipv4Addr, u8)> {
         parse_cidr(&self.network)
     }
@@ -115,6 +151,10 @@ pub fn load_mesh(dir: &Path) -> Result<MeshConfig> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct JoinInfo {
     pub endpoint: String,
+    /// Where the lighthouse listens for the TCP fallback if the string says
+    /// (`?tcp=PORT` or `?tcp=host:port`): a port, or `host:port`. `None`:
+    /// port 443 on the host of `endpoint`.
+    pub tcp: Option<String>,
     pub ca_pub: [u8; 32],
     /// The mesh secret of the obfuscation layer (see `obfs`). Whoever holds
     /// the join string holds it.
@@ -128,6 +168,7 @@ impl std::fmt::Debug for JoinInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JoinInfo")
             .field("endpoint", &self.endpoint)
+            .field("tcp", &self.tcp)
             .field("ca_pub", &self.ca_pub)
             .field("secret", &"<redacted>")
             .field("epoch", &self.epoch)
@@ -169,6 +210,21 @@ pub fn make_join_string_at(
     secret: &[u8; 32],
     epoch: u32,
 ) -> String {
+    make_join_string_tcp(endpoint, ca_pub, secret, epoch, None)
+}
+
+/// [`make_join_string_at`] with the lighthouse's TCP fallback endpoint:
+/// `?tcp=PORT` (the port on the host of `endpoint`) or `?tcp=host:port`,
+/// after the last part. A string without it means port 443 on the same
+/// host. (A 0.3 node cannot read a string with the suffix, and says so; one
+/// without it is unchanged.)
+pub fn make_join_string_tcp(
+    endpoint: &str,
+    ca_pub: &[u8; 32],
+    secret: &[u8; 32],
+    epoch: u32,
+    tcp: Option<&str>,
+) -> String {
     let mut s = format!(
         "meshd://{endpoint}/{}/{}",
         URL_SAFE_NO_PAD.encode(ca_pub),
@@ -177,7 +233,25 @@ pub fn make_join_string_at(
     if epoch > 1 {
         s.push_str(&format!("/{epoch}"));
     }
+    if let Some(t) = tcp {
+        s.push_str(&format!("?tcp={t}"));
+    }
     s
+}
+
+/// The `tcp=` value of a join string: a port, or `host:port`.
+fn parse_tcp_hint(v: &str) -> Result<String> {
+    if !v.is_empty() && v.len() <= 5 && v.bytes().all(|b| b.is_ascii_digit()) {
+        return match v.parse::<u16>() {
+            Ok(n) if n != 0 => Ok(n.to_string()),
+            _ => Err(Error::invalid(
+                "the TCP port in the join string must be 1-65535",
+            )),
+        };
+    }
+    validate_endpoint(v)
+        .map_err(|e| Error::invalid(format!("the tcp= part of the join string: {e}")))?;
+    Ok(v.to_owned())
 }
 
 fn decode_key_part(part: &str, what: &str) -> Result<[u8; 32]> {
@@ -193,6 +267,17 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     let rest = s
         .strip_prefix("meshd://")
         .ok_or_else(|| Error::invalid("join string must start with meshd://"))?;
+    let (rest, tcp) = match rest.split_once('?') {
+        None => (rest, None),
+        Some((path, query)) => match query.strip_prefix("tcp=") {
+            Some(v) => (path, Some(parse_tcp_hint(v)?)),
+            None => {
+                return Err(Error::invalid(
+                    "the join string has a query part other than ?tcp=PORT",
+                ))
+            }
+        },
+    };
     let mut parts = rest.split('/');
     let endpoint = parts.next().unwrap_or_default();
     let ca = parts
@@ -228,6 +313,7 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     validate_endpoint(endpoint)?;
     Ok(JoinInfo {
         endpoint: endpoint.to_owned(),
+        tcp,
         ca_pub: decode_key_part(ca, "CA key")?,
         secret: decode_key_part(secret, "mesh secret")?,
         epoch,
@@ -364,11 +450,12 @@ pub fn join_string(dir: &Path) -> Result<String> {
     let ca_pub = verified_ca_pub(dir)?;
     let mesh = load_mesh(dir)?;
     let set = load_secrets(dir)?;
-    Ok(make_join_string_at(
+    Ok(make_join_string_tcp(
         &mesh.endpoint,
         &ca_pub,
         set.current(),
         set.epoch(),
+        mesh.advertised_tcp().map(|p| p.to_string()).as_deref(),
     ))
 }
 
@@ -400,6 +487,22 @@ pub fn init_with(
     endpoint: &str,
     pad_data: Option<PadData>,
 ) -> Result<String> {
+    init_full(dir, network_cidr, endpoint, pad_data, None)
+}
+
+/// [`init_with`] and the TCP fallback: with `tcp_port` the lighthouse
+/// listens on `0.0.0.0:<port>` (`mesh.toml`'s `listen_tcp` and `tcp_port`)
+/// and the join string carries `?tcp=<port>`.
+pub fn init_full(
+    dir: &Path,
+    network_cidr: &str,
+    endpoint: &str,
+    pad_data: Option<PadData>,
+    tcp_port: Option<u16>,
+) -> Result<String> {
+    if tcp_port == Some(0) {
+        return Err(Error::invalid("the TCP port must be 1-65535"));
+    }
     let (net, prefix) = parse_cidr(network_cidr)?;
     if !(8..=30).contains(&prefix) {
         return Err(Error::invalid("network prefix must be between /8 and /30"));
@@ -417,7 +520,9 @@ pub fn init_with(
     let stage = dir.join(format!(".init-{:016x}", rand::random::<u64>()));
     fs::DirBuilder::new().mode(0o700).create(&stage)?;
     let mut moved: Vec<PathBuf> = Vec::new();
-    let res = init_staged(dir, &stage, &mut moved, net, prefix, endpoint, pad_data);
+    let res = init_staged(
+        dir, &stage, &mut moved, net, prefix, endpoint, pad_data, tcp_port,
+    );
     if res.is_err() {
         for path in moved.iter().rev() {
             // every directory in `moved` was created by this very init
@@ -434,6 +539,7 @@ pub fn init_with(
     Ok(join)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn init_staged(
     dir: &Path,
     stage: &Path,
@@ -442,6 +548,7 @@ fn init_staged(
     prefix: u8,
     endpoint: &str,
     pad_data: Option<PadData>,
+    tcp_port: Option<u16>,
 ) -> Result<String> {
     let lh_ip = Ipv4Addr::from(u32::from(net) + 1);
     let seed = SigningKey::generate(&mut OsRng);
@@ -484,6 +591,10 @@ fn init_staged(
         network: format_cidr(net, prefix),
         endpoint: endpoint.to_owned(),
         pad_data,
+        listen_tcp: tcp_port
+            .map(|p| vec![format!("0.0.0.0:{p}")])
+            .unwrap_or_default(),
+        tcp_port: None,
     };
     let text = toml::to_string(&cfg).map_err(|e| Error::state(e.to_string()))?;
     atomic_write(&stage.join("mesh.toml"), text.as_bytes(), MODE_PUBLIC)?;
@@ -519,7 +630,13 @@ fn init_staged(
         }
         Err(e) => return Err(io_ctx(&to, e)),
     }
-    Ok(make_join_string(endpoint, &ca_pub, &secret))
+    Ok(make_join_string_tcp(
+        endpoint,
+        &ca_pub,
+        &secret,
+        1,
+        tcp_port.map(|p| p.to_string()).as_deref(),
+    ))
 }
 
 // ---------- pending requests ----------
@@ -1181,11 +1298,13 @@ impl std::fmt::Debug for Rotation {
 }
 
 fn rotation_result(dir: &Path, set: SecretSet, ca_pub: &[u8; 32]) -> Result<Rotation> {
-    let join_string = make_join_string_at(
-        &load_mesh(dir)?.endpoint,
+    let mesh = load_mesh(dir)?;
+    let join_string = make_join_string_tcp(
+        &mesh.endpoint,
         ca_pub,
         set.current(),
         set.epoch(),
+        mesh.advertised_tcp().map(|p| p.to_string()).as_deref(),
     );
     Ok(Rotation {
         secrets: set,
@@ -1366,6 +1485,65 @@ mod tests {
     }
 
     #[test]
+    fn join_string_tcp_hint() {
+        let key = [7u8; 32];
+        let secret = [9u8; 32];
+        let plain = make_join_string("1.2.3.4:99", &key, &secret);
+        for (hint, want) in [
+            ("443", "443"),
+            ("8443", "8443"),
+            ("5.6.7.8:443", "5.6.7.8:443"),
+        ] {
+            let s = make_join_string_tcp("1.2.3.4:99", &key, &secret, 3, Some(hint));
+            assert!(s.ends_with(&format!("/3?tcp={hint}")), "{s}");
+            let info = parse_join_string(&s).unwrap();
+            assert_eq!(info.tcp.as_deref(), Some(want));
+            assert_eq!(info.epoch, 3);
+            assert_eq!(info.endpoint, "1.2.3.4:99");
+        }
+        // without a hint the string is the old one
+        assert_eq!(
+            make_join_string_tcp("1.2.3.4:99", &key, &secret, 1, None),
+            plain
+        );
+        assert_eq!(parse_join_string(&plain).unwrap().tcp, None);
+        for bad in [
+            "?tcp=",
+            "?tcp=0",
+            "?tcp=65536",
+            "?tcp=x",
+            "?udp=5",
+            "?",
+            "?tcp=1&x=2",
+            "?tcp=1?tcp=2",
+        ] {
+            assert!(
+                parse_join_string(&format!("{plain}{bad}")).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_toml_tcp_settings() {
+        let mut m = MeshConfig {
+            network: "10.9.0.0/24".into(),
+            endpoint: "1.2.3.4:99".into(),
+            pad_data: None,
+            listen_tcp: vec![],
+            tcp_port: None,
+        };
+        assert_eq!(m.advertised_tcp(), None);
+        m.listen_tcp = vec!["0.0.0.0:443".into()];
+        assert_eq!(m.advertised_tcp(), Some(443));
+        assert_eq!(m.listen_tcp_addrs().unwrap().len(), 1);
+        m.tcp_port = Some(8443);
+        assert_eq!(m.advertised_tcp(), Some(8443));
+        m.listen_tcp = vec!["nonsense".into()];
+        assert!(m.listen_tcp_addrs().is_err());
+    }
+
+    #[test]
     fn join_string_parsing() {
         let key = [7u8; 32];
         let secret = [9u8; 32];
@@ -1374,6 +1552,7 @@ mod tests {
             parse_join_string(&s).unwrap(),
             JoinInfo {
                 endpoint: "1.2.3.4:99".into(),
+                tcp: None,
                 ca_pub: key,
                 secret,
                 epoch: 1,

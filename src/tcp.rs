@@ -414,9 +414,8 @@ impl TcpServer {
     ) -> io::Result<TcpServer> {
         let mut listeners = Vec::new();
         for a in listen {
-            let l = TcpListener::bind(a).map_err(|e| {
-                io::Error::new(e.kind(), format!("cannot listen on TCP {a}: {e}"))
-            })?;
+            let l = TcpListener::bind(a)
+                .map_err(|e| io::Error::new(e.kind(), format!("cannot listen on TCP {a}: {e}")))?;
             listeners.push(l);
         }
         let addrs: Vec<SocketAddr> = listeners
@@ -606,8 +605,7 @@ fn read_to(
 ) -> Result<(), Stop> {
     let mut chunk = [0u8; 2048];
     while buf.len() < need {
-        if inner.stop.load(Ordering::Relaxed) || closed.is_some_and(|c| c.load(Ordering::Relaxed))
-        {
+        if inner.stop.load(Ordering::Relaxed) || closed.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(Stop::Shutdown);
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -634,8 +632,7 @@ fn read_to(
 fn linger(inner: &Inner, stream: &mut TcpStream, deadline: Instant, closed: Option<&AtomicBool>) {
     let mut sink = [0u8; 2048];
     loop {
-        if inner.stop.load(Ordering::Relaxed) || closed.is_some_and(|c| c.load(Ordering::Relaxed))
-        {
+        if inner.stop.load(Ordering::Relaxed) || closed.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return;
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -683,8 +680,15 @@ fn first_frame(
     deadline: Instant,
 ) -> Result<Authed, FirstFailure> {
     let mut buf: Vec<u8> = Vec::with_capacity(NONCE_LEN + LEN_BYTES + 1472);
-    read_to(inner, stream, &mut buf, NONCE_LEN + LEN_BYTES, deadline, None)
-        .map_err(|_: Stop| FirstFailure::Stopped)?;
+    read_to(
+        inner,
+        stream,
+        &mut buf,
+        NONCE_LEN + LEN_BYTES,
+        deadline,
+        None,
+    )
+    .map_err(|_: Stop| FirstFailure::Stopped)?;
     let nonce: [u8; NONCE_LEN] = buf[..NONCE_LEN].try_into().expect("length checked");
     let raw = [buf[NONCE_LEN], buf[NONCE_LEN + 1]];
     let keys = inner.obfs.stream_keys(now_unix());
@@ -809,7 +813,12 @@ fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
     (inner.deliver)(TcpEvent::Closed { conn: id });
 }
 
-fn read_loop(inner: &Arc<Inner>, conn: &Arc<Conn>, stream: &mut TcpStream, mut reader: FrameReader) {
+fn read_loop(
+    inner: &Arc<Inner>,
+    conn: &Arc<Conn>,
+    stream: &mut TcpStream,
+    mut reader: FrameReader,
+) {
     let mut chunk = [0u8; 4096];
     let mut last_rx = Instant::now();
     let mut pending: Vec<u8> = Vec::new();
@@ -1044,7 +1053,10 @@ mod tests {
         assert!(c.admit(b).is_ok());
         assert!(c.admit(Ipv4Addr::new(3, 3, 3, 3)).is_ok());
         assert_eq!(c.unauth_total(), 5);
-        assert_eq!(c.admit(Ipv4Addr::new(4, 4, 4, 4)), Err(CapKind::UnauthTotal));
+        assert_eq!(
+            c.admit(Ipv4Addr::new(4, 4, 4, 4)),
+            Err(CapKind::UnauthTotal)
+        );
         // promoting frees an unauthenticated slot
         assert!(c.promote(a).is_ok());
         assert_eq!(c.unauth_total(), 4);
@@ -1053,7 +1065,10 @@ mod tests {
         assert!(c.promote(a).is_ok());
         assert_eq!(c.promote(a), Err(CapKind::AuthPerIp));
         assert!(c.promote(b).is_ok());
-        assert_eq!(c.promote(Ipv4Addr::new(3, 3, 3, 3)), Err(CapKind::AuthTotal));
+        assert_eq!(
+            c.promote(Ipv4Addr::new(3, 3, 3, 3)),
+            Err(CapKind::AuthTotal)
+        );
         c.release_auth(a);
         assert_eq!(c.auth_total(), 2);
         c.release_unauth(Ipv4Addr::new(3, 3, 3, 3));

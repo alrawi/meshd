@@ -203,6 +203,11 @@ enum LighthouseCommand {
         /// its own `pad_data`
         #[arg(long, value_name = "N|mtu", value_parser = parse_pad_arg)]
         pad_data: Option<PadData>,
+        /// Enable the TCP fallback: listen on this TCP port (0.0.0.0) and put
+        /// `?tcp=PORT` in the join string. Written to mesh.toml as
+        /// `listen_tcp`. Port 443 is the usual choice
+        #[arg(long, value_name = "PORT")]
+        tcp_port: Option<u16>,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -237,6 +242,11 @@ enum LighthouseCommand {
         /// mesh.toml
         #[arg(long, value_name = "N|mtu", value_parser = parse_pad_arg)]
         pad_data: Option<PadData>,
+        /// TCP address to listen on for the TCP fallback (repeatable; off
+        /// unless given here or as `listen_tcp` in mesh.toml). Port 443
+        /// needs CAP_NET_BIND_SERVICE
+        #[arg(long, value_name = "ADDR:PORT")]
+        listen_tcp: Vec<SocketAddrV4>,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -351,9 +361,10 @@ fn run(cli: Cli) -> Result<()> {
                 network,
                 endpoint,
                 pad_data,
+                tcp_port,
                 dir,
             } => {
-                let join = ca::init_with(&dir.dir, &network, &endpoint, pad_data)?;
+                let join = ca::init_full(&dir.dir, &network, &endpoint, pad_data, tcp_port)?;
                 outln!("Lighthouse initialised in {}", dir.dir.display());
                 outln!("Join string (give this to new machines):\n\n  {join}\n");
                 outln!(
@@ -387,10 +398,16 @@ fn run(cli: Cli) -> Result<()> {
             LighthouseCommand::Run {
                 listen,
                 pad_data,
+                listen_tcp,
                 dir,
             } => {
                 let mut opts = LighthouseOpts::new(dir.dir.clone(), listen);
                 opts.pad_data = pad_data;
+                opts.listen_tcp = if listen_tcp.is_empty() {
+                    ca::load_mesh(&dir.dir)?.listen_tcp_addrs()?
+                } else {
+                    listen_tcp
+                };
                 meshd::platform::run_lighthouse(opts)
             }
         },

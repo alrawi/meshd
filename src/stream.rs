@@ -101,9 +101,8 @@ impl LenMask {
         if frame > MAX_FRAMES {
             return Err(FrameError::CounterExhausted);
         }
-        let mut mac = <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(
-            *key.bytes(),
-        ));
+        let mut mac =
+            <Blake2sMac256 as Mac>::new(&blake2::digest::Key::<Blake2sMac256>::from(*key.bytes()));
         mac.update(dir.label());
         let mut k: [u8; 32] = mac.finalize().into_bytes().into();
         let mut cipher = XChaCha20::new(&Key::from(k), &XNonce::from(*nonce));
@@ -467,7 +466,7 @@ mod tests {
         );
         assert!(out.is_empty());
         assert_eq!(w.frames(), 0, "a refused frame must not use keystream");
-        w.encode(&vec![0; MIN_FRAME], &mut out).unwrap();
+        w.encode(&[0; MIN_FRAME], &mut out).unwrap();
         w.encode(&vec![0; MAX_FRAME], &mut out).unwrap();
     }
 
@@ -500,7 +499,8 @@ mod tests {
     #[test]
     fn the_frame_counter_stops_at_its_limit() {
         let (k, n) = (key(1), nonce(1));
-        let mut w = FrameWriter::new(LenMask::at(&k, Dir::ClientToServer, &n, MAX_FRAMES - 2).unwrap());
+        let mut w =
+            FrameWriter::new(LenMask::at(&k, Dir::ClientToServer, &n, MAX_FRAMES - 2).unwrap());
         let mut out = Vec::new();
         let d = vec![1u8; 100];
         w.encode(&d, &mut out).unwrap();
@@ -510,7 +510,8 @@ mod tests {
         assert_eq!(w.encode(&d, &mut out), Err(FrameError::CounterExhausted));
         assert_eq!(out.len(), before);
         // a reader at the same place agrees, and stops the same way
-        let mut r = FrameReader::new(LenMask::at(&k, Dir::ClientToServer, &n, MAX_FRAMES - 2).unwrap());
+        let mut r =
+            FrameReader::new(LenMask::at(&k, Dir::ClientToServer, &n, MAX_FRAMES - 2).unwrap());
         r.push(&out);
         assert_eq!(r.next_frame().unwrap().unwrap(), d);
         assert_eq!(r.next_frame().unwrap().unwrap(), d);
@@ -538,7 +539,7 @@ mod tests {
         // carrying on from there reads the second frame
         let rest = &wire[LEN_BYTES + right.len..];
         let mut r = FrameReader::resume(
-            first_frame_candidates(&[old.clone()], &n, [wire[0], wire[1]])
+            first_frame_candidates(std::slice::from_ref(&old), &n, [wire[0], wire[1]])
                 .remove(0)
                 .mask,
             rest,

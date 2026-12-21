@@ -457,6 +457,9 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
         handle.local_addr(),
         dir.display()
     );
+    for a in handle.tcp_addrs() {
+        crate::outln!("meshd: lighthouse listening on {a} (TCP fallback)");
+    }
     crate::outln!(
         "meshd: lighthouse pad_data: {}",
         match handle.pad_data() {
