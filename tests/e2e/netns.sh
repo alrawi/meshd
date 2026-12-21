@@ -1271,7 +1271,7 @@ done
 info "phase 5d: UDP works again: E moves back to it by itself"
 nsx nat3 nft delete table ip udpblock
 eventually "E's status shows the lighthouse over udp again (UDP probe within the re-probe window)" 90 status_has e '^lighthouse: .* up (udp)'
-eventually "E still pings A" 30 has_ping e "$A_IP"
+eventually "E still pings A (a fresh session: direct tries first, then the relay)" 90 has_ping e "$A_IP"
 if ! has_ping e "$A_IP"; then   # diagnostics for a failure
   echo "---- E status"; cat "$WORK/run/e/status" 2>/dev/null
   echo "---- E log"; tail -40 "$LOG/e.log" 2>/dev/null; echo "---- lighthouse log"; tail -15 "$LOG/lighthouse.log" 2>/dev/null
@@ -1604,7 +1604,8 @@ eventually "the lighthouse is on epoch 5 and has not heard from A: C is its only
 JOIN5=$("$MESHD" lighthouse join-string --dir "$WORK/lh")
 # a join string whose epoch was edited by hand (500 instead of 5): offline it is
 # refused (the jump is capped), and nothing changes
-EDITED5="${JOIN5%/5}/500"
+JOIN5BASE=${JOIN5%%\?tcp=*}; JOIN5TAIL=${JOIN5#"$JOIN5BASE"}   # the "?tcp=443" suffix, if any
+EDITED5="${JOIN5BASE%/5}/500$JOIN5TAIL"
 ip netns exec "$P-a" "$MESHD" rekey --offline "$EDITED5" --dir "$WORK/nodes/a" >"$LOG/rekey-offline-refused.log" 2>&1
 ok "rekey --offline refuses a join string whose epoch is far ahead" test $? -ne 0
 ok "... saying why" grep -qi 'epoch' "$LOG/rekey-offline-refused.log"
