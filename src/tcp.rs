@@ -635,7 +635,7 @@ impl TcpHub {
             .collect();
         let stale: Vec<Arc<Conn>> = lock(&self.inner.conns)
             .values()
-            .filter(|c| !live.contains(&c.key_epoch))
+            .filter(|c| !live.contains(&c.key_epoch) && !c.closed.load(Ordering::Relaxed))
             .cloned()
             .collect();
         for c in &stale {
@@ -959,6 +959,15 @@ fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
     announce_closed(inner, &conn);
 }
 
+/// Is the stream key of secret epoch `epoch` still current or in grace?
+fn key_is_live(inner: &Inner, epoch: u32) -> bool {
+    inner
+        .obfs
+        .stream_keys(now_unix())
+        .iter()
+        .any(|k| k.epoch == epoch)
+}
+
 /// Tell the lighthouse the connection is gone: once, whichever of the
 /// violation and the end of the connection gets here first.
 fn announce_closed(inner: &Inner, conn: &Conn) {
@@ -999,6 +1008,15 @@ fn read_loop(
                             });
                         }
                         Err(r) => {
+                            // the secret this stream was opened under has
+                            // just been retired: what no longer opens is the
+                            // node's own traffic, not a stranger's, and
+                            // `close_stale_keys` has not come round yet
+                            if !key_is_live(inner, conn.key_epoch) {
+                                inner.stats.stale_key_closed.fetch_add(1, Ordering::Relaxed);
+                                conn.shut();
+                                return;
+                            }
                             if let Some(line) =
                                 inner.drops.reject(r, *conn.peer.ip(), "lighthouse (tcp)")
                             {

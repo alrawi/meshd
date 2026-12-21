@@ -731,6 +731,35 @@ fn the_lighthouse_closes_streams_keyed_by_a_retired_secret_when_the_grace_ends()
     });
 }
 
+/// The node's own traffic can reach the lighthouse between the end of the
+/// grace and the lighthouse's next secrets check. That frame no longer
+/// opens: it is a stale stream, closed as such, and not a violation (whose
+/// linger is meant for strangers).
+#[test]
+fn a_frame_under_a_just_retired_secret_closes_the_stream_as_stale() {
+    let hold = Arc::new(AtomicBool::new(true));
+    let h2 = hold.clone();
+    let mesh = Mesh::with_tcp_opts(move |o| {
+        o.hold_secret_for_test = Some(h2);
+        // wide enough that the node speaks before the lighthouse looks
+        o.timing.secrets_check = Duration::from_secs(5);
+    });
+    let a = mesh.node("a", NodeCfg::tcp());
+    wait_until("a up over tcp", WAIT, || up(&a));
+    ca::rotate_secret(&mesh.ca_dir, 7, false).unwrap();
+    wait_until(
+        "the stale stream to be closed",
+        Duration::from_secs(20),
+        || {
+            let st = mesh.lh().stats();
+            st.tcp_stale_key_closed >= 1 || st.tcp_violations >= 1
+        },
+    );
+    let st = mesh.lh().stats();
+    assert_eq!(st.tcp_violations, 0, "{st:?}");
+    assert!(st.tcp_stale_key_closed >= 1, "{st:?}");
+}
+
 /// ... and with `--grace 0` as soon as the short bridge after the rotation
 /// is over.
 #[test]
