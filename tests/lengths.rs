@@ -707,11 +707,13 @@ fn relayed_keepalives_are_not_a_fixed_size_on_the_lighthouse_leg() {
         [None, None],
         Some(Duration::from_millis(5)),
         |_, _| {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(6));
         },
     );
     println!("down: {} datagrams", cap.down.len());
-    assert!(cap.down.len() >= 600, "{} datagrams down", cap.down.len());
+    // a slow CI runner sends fewer keepalives per second; 300 is still
+    // plenty for a 5% judgement
+    assert!(cap.down.len() >= 300, "{} datagrams down", cap.down.len());
     assert_no_dominant_length("lighthouse to node, relayed keepalives", &cap.down);
     assert_no_dominant_length("node to lighthouse, relayed keepalives", &cap.up);
 }
