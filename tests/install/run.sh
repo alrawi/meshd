@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2034,SC2154,SC2015,SC2086,SC2143,SC2153,SC1091
 # Test suite for install.sh. Fake systemctl/launchctl/ufw/sudo/... are put
 # first on PATH; the meshd binary is real (MESHD_REAL), so init, join, pending
 # and approve are the genuine article and a real lighthouse daemon runs on
@@ -194,7 +195,6 @@ a_out "ps and shell history" "with the reason"
 
 new_test "node: no systemd -> no service, tells how to run it"
 node_setup; MESHD_TEST_SYSTEMD=""; export MESHD_TEST_SYSTEMD
-mkdir -p "$T/nosd"; ln -sf "$FAKE_BIN/meshd-shim" "$T/nosd/x"
 run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
 if [ -d /run/systemd/system ]; then pass "(host has systemd; skipped)"; else
 a_rc 0 "exit 0"; a_out "systemd is not running here" "explains"; a_nofile "$T/units/meshd.service" "no unit written"; fi

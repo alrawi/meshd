@@ -6,10 +6,12 @@ authority and introduces the machines to each other; machines talk directly
 when their NATs allow it and through the lighthouse otherwise. How it works is
 in [DESIGN.md](DESIGN.md); this page is the practical part.
 
-The commands below that need root say `sudo`. Examples use the mesh network
+Everything from "Install from a prebuilt binary" on is the manual procedure
+("by hand") that the wizard automates. The commands below that need root say `sudo`. Examples use the mesh network
 `10.77.0.0/24` and a lighthouse at `vps.example.com`; change them to yours.
 
-- [Install from a prebuilt binary](#install-from-a-prebuilt-binary)
+- [The quick way: the wizard](#the-quick-way-the-wizard)
+- [Install from a prebuilt binary (by hand)](#install-from-a-prebuilt-binary-by-hand)
 - [Build](#build)
 - [Set up the lighthouse (the VPS)](#set-up-the-lighthouse-the-vps)
 - [Enroll a machine on Ubuntu](#enroll-a-machine-on-ubuntu)
@@ -22,7 +24,125 @@ The commands below that need root say `sudo`. Examples use the mesh network
 - [Upgrading](#upgrading)
 - [Troubleshooting](#troubleshooting)
 
-## Install from a prebuilt binary
+## The quick way: the wizard
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
+```
+
+(`wget -qO- … | sh` works where there is no `curl`. To read the script first:
+`curl -fsSLO …/install.sh`, then `sh install.sh`.) The script detects the OS and
+CPU, downloads the matching archive of the latest release, verifies its SHA-256
+checksum, installs `meshd` to `/usr/local/bin`, and then sets the machine up.
+It reads your answers from the terminal, so the pipe does not matter; every
+question has a default in `[brackets]` that Enter accepts. Run it again at any
+time: it notices what is already there ("this machine is already a
+lighthouse") and offers a menu instead of starting over. **It never overwrites
+an existing CA, key or certificate.**
+
+### Order
+
+1. **On the always-on server:** run it, choose *the lighthouse*. It asks for the
+   public address (it proposes this server's address when that is public; if it
+   is a private one, as on most clouds, it offers to look the public one up with
+   a web service, only if you agree; you can always type a name), the UDP port
+   `[51820]` and the mesh network `[10.77.0.0/24]`, shows a summary, creates the
+   mesh, installs and starts `meshd-lighthouse.service`, offers to open the port
+   in `ufw`/`firewalld`, and checks:
+   service active, UDP port bound, no errors in the log, and a test enrollment
+   request sent to the advertised public address (it is denied again at once;
+   a server often cannot reach its own public address, so "no answer" is
+   reported as inconclusive, not as a failure). It always reminds you that the
+   hosting provider's firewall / security group must allow inbound UDP on the
+   port: nothing on the server can see that. It ends by offering to show the
+   **join string** (a secret) and tells you the next step.
+2. **On each computer** (Ubuntu or macOS): run it, choose *a node*. Paste the join
+   string (hidden while typed), accept the name (the host name, lowercased and
+   reduced to `a-z`, `0-9`, `-`). It runs `meshd join`, shows the verification
+   code in a box with the single line to run on the lighthouse
+   (`sudo meshd approve NAME --code CODE`) and waits, visibly. If the lighthouse
+   does not answer within about 15 s it looks for the cause and prints the most
+   likely one with its fix: the name does not resolve, this computer's clock is
+   off (checked with `timedatectl`, or against a web server's `Date:` header
+   only if you agree), or the lighthouse is not answering (what to look at on
+   the lighthouse, the cloud firewall, the versions to compare). It keeps
+   waiting meanwhile and continues by itself when the reply comes.
+3. **On the lighthouse:** run it again, choose *approve a computer*: it lists
+   what is waiting with name, code and source address; you compare the code with
+   the one on the new computer's screen and answer y/N. (Or paste the
+   `meshd approve` line.)
+4. The node then asks "start meshd now and at every boot?" and installs
+   `meshd.service` (Linux) or the launchd daemon `com.meshd` (macOS), and
+   verifies: service running, `meshd status` shows `lighthouse: … up` (waits up
+   to ~20 s), the mesh address is on the interface. It prints the peers.
+
+The lighthouse menu also has *show status* (service, port, last log lines, the
+lighthouse's own counters read with `SIGUSR1`, and a plain-words verdict: "a
+computer is using an old or wrong join string", "a computer's clock is wrong",
+"a computer runs a different release", and who is waiting for approval),
+*show the join string*, *check / repair the service* and *uninstall*.
+
+### Options
+
+Every option can also be an environment variable `MESHD_<NAME>` (for example
+`MESHD_ROLE`, `MESHD_ENDPOINT`, `MESHD_JOIN_STRING_FILE`). With `curl | sh`
+pass options after `sh -s --`.
+
+| Option | Meaning |
+| --- | --- |
+| `--role lighthouse\|node\|binary` | what this machine is; `binary` installs the program only |
+| `--endpoint HOST[:PORT]` | lighthouse: the public address (IP or name) others will use |
+| `--port PORT` | lighthouse: UDP port (default 51820) |
+| `--network CIDR` | lighthouse: the mesh network (default `10.77.0.0/24`, prefix 8 to 30) |
+| `--name NAME` | node: name on the mesh (`a-z`, `0-9`, `-`, up to 32) |
+| `--join-string-file PATH` | node: file holding the join string |
+| `--join-string -` | node: read the join string from stdin (not with `curl \| sh`, where stdin is the script: use the file) |
+| `--service yes\|no` | install, enable and start the service (default yes) |
+| `--open-firewall yes\|no` | lighthouse: open the port in an active `ufw`/`firewalld` (default: ask; `no` when not asking) |
+| `--yes` | never ask; take every default; a missing required answer is an error that names the flag |
+| `--uninstall` | stop and remove the services and the program; keep the state |
+| `--version vX.Y.Z` | release to install (default: the latest) |
+| `--dir DIR` | where to put the binary (default `/usr/local/bin`) |
+| `--keep` | keep the unpacked archive in `./meshd-<tag>-<target>` |
+| `--binary PATH`, `--packaging DIR` | use a local binary and service files instead of downloading (testing) |
+
+Without a terminal and without `--role` the script only installs the binary and
+prints how to finish the setup. Re-running with the same answers changes
+nothing. The join string is never put on a command line: it is read hidden, or
+from a file or stdin, and passed on stdin to `meshd join -`. The script needs
+root for the setup; when it is not root it says so and uses `sudo` (or tells
+you to re-run as root when there is none).
+
+### What the wizard changes
+
+| What | Where |
+| --- | --- |
+| the program | `/usr/local/bin/meshd` (`--dir`) |
+| lighthouse state: CA, keys, mesh secret, issued certificates | `/var/lib/meshd` |
+| node state: key, certificate, `config.toml` | `/etc/meshd` |
+| lighthouse service (Linux) | `/etc/systemd/system/meshd-lighthouse.service`, the shipped unit with only `ExecStart` path/port and state dir adapted; hardening unchanged |
+| node service (Linux) | `/etc/systemd/system/meshd.service` |
+| node service (macOS) | `/Library/LaunchDaemons/com.meshd.plist` (root:wheel 0644), loaded with `launchctl bootstrap` |
+| firewall | only if you agree: `ufw allow PORT/udp` or `firewall-cmd --permanent --add-port=PORT/udp` and `--reload` |
+
+Unit files are written atomically, mode 0644, owned by root. Environment
+overrides for tests: `MESHD_STATE_DIR`, `MESHD_NODE_DIR`, `MESHD_UNIT_DIR`.
+
+### Undo
+
+`sh install.sh --uninstall` (or the menu) stops and disables the services,
+removes the unit files and the binary. The state directories are **kept**; the
+interactive uninstall deletes one only if you type its path. A firewall rule the
+wizard added is not removed automatically: `sudo ufw delete allow PORT/udp`.
+To delete everything: `sudo rm -rf /var/lib/meshd /etc/meshd`.
+
+### Limits
+
+A lighthouse needs Linux with systemd (on a Mac the wizard says so). Subnet
+routes and exit nodes are not part of the wizard: see below. With `--yes` and no
+terminal the firewall is left alone unless `--open-firewall yes`.
+
+## Install from a prebuilt binary (by hand)
 
 Releases ship static Linux binaries and ad-hoc-signed macOS binaries, so a
 machine does not need a Rust toolchain. Pick the archive for the machine:
@@ -36,93 +156,6 @@ machine does not need a Rust toolchain. Pick the archive for the machine:
 
 The Linux builds are statically linked (musl), so they run on any distribution.
 `uname -m` tells you the architecture (`x86_64`, `aarch64`/`arm64`).
-
-### The quick way: the install script
-
-One line detects the OS and CPU, downloads the matching archive of the latest
-release, verifies its SHA-256 checksum and installs `meshd` to
-`/usr/local/bin` (it asks for `sudo` only if it cannot write there):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
-```
-
-Useful variations:
-
-```sh
-# a specific release (every machine of a mesh must run the same one)
-curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --version vX.Y.Z
-# also keep the unpacked archive here, for the service files in packaging/
-curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --keep
-# another directory
-curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --dir ~/.local/bin
-```
-
-`wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`
-works where there is no `curl`. If you would rather read a script before
-running it, download it first (`curl -fsSLO .../install.sh`, then
-`sh install.sh`); it is under 200 lines. Upgrading is the same line again,
-lighthouse first, then `sudo systemctl restart` the service.
-
-### By hand
-
-The repository is public, so the archives download with plain `curl`; no
-GitHub account, sign-in or `gh` tool is needed. Set the release tag (the latest
-one on <https://github.com/alrawi/meshd/releases>) and the target from the
-table, then download the archive and its checksum:
-
-```sh
-TAG=vX.Y.Z
-TARGET=x86_64-unknown-linux-musl
-BASE=https://github.com/alrawi/meshd/releases/download/$TAG
-curl -fLO "$BASE/meshd-$TAG-$TARGET.tar.gz" -fLO "$BASE/meshd-$TAG-$TARGET.tar.gz.sha256"
-```
-
-(`wget "$BASE/meshd-$TAG-$TARGET.tar.gz" "$BASE/meshd-$TAG-$TARGET.tar.gz.sha256"`
-does the same. The Releases page in a browser works too, and so does
-`gh release download $TAG --repo alrawi/meshd --pattern "*$TARGET*"` if you
-already use the GitHub CLI.)
-
-Verify the checksum, unpack and install:
-
-```sh
-sha256sum -c "meshd-$TAG-$TARGET.tar.gz.sha256"     # macOS: shasum -a 256 -c "meshd-$TAG-$TARGET.tar.gz.sha256"
-tar xzf "meshd-$TAG-$TARGET.tar.gz" && cd "meshd-$TAG-$TARGET"
-sudo install -m 0755 meshd /usr/local/bin/meshd
-meshd --version
-```
-
-Every machine of one mesh must run the same release.
-
-The release also has a `SHA256SUMS` file covering every archive. The archive
-holds `meshd`, `README.md`, `docs/INSTALL.md` and `packaging/` (the systemd units
-`meshd.service` and `meshd-lighthouse.service`, and the launchd plist
-`com.meshd.plist`), which the sections below refer to.
-
-macOS binaries are signed ad hoc, not notarized. Downloads made with `curl`
-(or `gh`) are not quarantined, but a browser download is, and macOS will refuse
-to run it. Clear the flag once:
-
-```sh
-xattr -d com.apple.quarantine meshd
-```
-
-## Build
-
-You need a recent stable Rust toolchain (<https://rustup.rs>) on each machine,
-or build once per platform and copy the binary.
-
-```sh
-git clone https://github.com/alrawi/meshd && cd meshd
-cargo build --release
-sudo install -m 0755 target/release/meshd /usr/local/bin/meshd
-meshd --version
-```
-
-The OS tools meshd drives must be present: `ip` (and `nft`, or else
-`iptables`, on a machine that routes for others) on Linux; `ifconfig`, `route`,
-`sysctl` and `pfctl` on macOS (all part of the system). Nothing else is
-needed at run time.
 
 ## Set up the lighthouse (the VPS)
 
