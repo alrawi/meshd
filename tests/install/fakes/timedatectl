@@ -1,2 +1,4 @@
 #!/bin/sh
+echo "timedatectl $*" >> "${FAKE_LOG:-/dev/null}"
+case "$1" in set-ntp) exit 0 ;; esac
 echo "${FAKE_NTP:-yes}"

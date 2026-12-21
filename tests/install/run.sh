@@ -221,7 +221,8 @@ printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"
 run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
 a_out "clock is not synchronised" "names the clock"
 a_out "sudo timedatectl set-ntp true" "gives the fix"
-a_noout "not answering on" "only that cause"
+a_out "not answering on" "S10: and still checks the lighthouse"
+a_nolog "set-ntp" "not changed without being asked"
 
 new_test "diagnosis: web clock check (asked first) finds a 5 minute skew"
 FAKE_JOIN=noreply; FAKE_SKEW=300; export FAKE_JOIN FAKE_SKEW
@@ -980,6 +981,16 @@ touch "$T/fake/journal-unreadable"
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
 a_out "could not read the log" "says so"
 a_noout "no errors in the log" "no false claim"
+fi
+
+if want S10; then
+new_test "S10: unsynchronised clock: offers to fix it, then checks the lighthouse too"
+FAKE_JOIN=noreply; FAKE_NTP=no; export FAKE_JOIN FAKE_NTP
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+printf 'y\ny\nn\n' > "$T/ans"
+run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea --service no
+a_log "timedatectl set-ntp true" "turned on after yes"
+a_out "not answering on 127.0.0.1:$P" "the lighthouse check still runs"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

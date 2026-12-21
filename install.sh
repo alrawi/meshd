@@ -1427,11 +1427,16 @@ diagnose_no_reply() { # host port
     say "      computer has internet access. Then run:  $SETUP_CMD"
     return 0
   fi
+  # "not synchronised" does not mean the clock is wrong: mention it, offer to
+  # turn synchronisation on, and go on looking.
   if [ "$OS" = Linux ] && have timedatectl && [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = no ]; then
-    bad "this computer's clock is not synchronised"
-    say "      The lighthouse ignores machines whose clock is off by more than 2 minutes."
-    say "      fix: sudo timedatectl set-ntp true     then run:  $SETUP_CMD"
-    return 0
+    say "  note: this computer's clock is not synchronised (the lighthouse ignores a clock"
+    say "  that is off by more than 2 minutes; this may or may not be the problem)."
+    if [ "$INTERACTIVE" = 1 ] && ask_yn "Turn time synchronisation on (timedatectl set-ntp true)?" y; then
+      if priv timedatectl set-ntp true; then ok "time synchronisation is on"; else say "  that did not work"; fi
+    else
+      say "      to turn it on:  sudo timedatectl set-ntp true"
+    fi
   fi
   if [ "$INTERACTIVE" = 1 ] && have curl && ask_yn "Compare this computer's clock with a web server (www.google.com)? That contacts a third party." n; then
     if dg_skew=$(web_clock_skew); then
