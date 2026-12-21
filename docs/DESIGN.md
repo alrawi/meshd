@@ -824,8 +824,8 @@ queue drops and TCP connections in its `SIGUSR1` report.
 Integration tests (`tests/tcp.rs`) cover relay between TCP and UDP nodes,
 auto fallback and return, join and online rekey over TCP, rotation, revocation,
 the connection caps, probe silence, stalled readers, and statistics of the
-stream (chi-square over 240 first-64-byte prefixes and over more than a
-megabyte in each direction). The netns e2e has a phase where a node behind a
+stream (chi-square over 240 first-64-byte prefixes and over at least half a
+megabyte in each direction, under load). The netns e2e has a phase where a node behind a
 router that drops all UDP joins and operates over TCP, and checks the capture.
 
 ## Secret rotation
