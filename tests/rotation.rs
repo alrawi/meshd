@@ -660,7 +660,9 @@ fn rekey_does_not_take_the_epoch_of_a_join_string_on_trust() {
     assert!(e.contains("no answer"), "{e}");
     assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);
     // and without the lighthouse's say-so the jump is capped
-    let e = enroll::rekey_offline(&dir, &forged).unwrap_err().to_string();
+    let e = enroll::rekey_offline(&dir, &forged)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("epoch"), "{e}");
     assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);
 }
@@ -741,12 +743,7 @@ fn rekey_against_a_lighthouse_of_another_ca_installs_nothing() {
     let before = fs::read_to_string(secrets::path(&dir)).unwrap();
     // the string names the other lighthouse and its secret, but this mesh's
     // CA: that lighthouse cannot prove a certificate from our CA
-    let s = ca::make_join_string_at(
-        &other.lh_addr.to_string(),
-        &mesh.ca_pub,
-        &other.secret,
-        2,
-    );
+    let s = ca::make_join_string_at(&other.lh_addr.to_string(), &mesh.ca_pub, &other.secret, 2);
     let e = enroll::rekey_online(&dir, &s, Duration::from_secs(3)).unwrap_err();
     assert!(!e.to_string().is_empty());
     assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);

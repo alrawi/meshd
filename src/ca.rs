@@ -2140,9 +2140,17 @@ mod tests {
         let r = rotate_secret(&d, 0, false).unwrap();
         let shown = format!("{r:?} {:#?}", r);
         assert!(!shown.contains("meshd://"), "{shown}");
-        let hex: String = r.secrets.current().iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = r
+            .secrets
+            .current()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert!(!shown.contains(&hex), "{shown}");
-        assert!(!shown.contains(&format!("{:?}", r.secrets.current())), "{shown}");
+        assert!(
+            !shown.contains(&format!("{:?}", r.secrets.current())),
+            "{shown}"
+        );
         assert!(shown.contains("redacted"), "{shown}");
     }
 

@@ -1353,7 +1353,11 @@ impl Core {
     /// has not proved a certificate does not exist here at all (sessions
     /// are only created after the certificate verified at HS3).
     fn secret_message_for(&self, ip: Ipv4Addr, idx: u32) -> Option<Message> {
-        if self.hold_secret.as_ref().is_some_and(|h| h.load(Ordering::SeqCst)) {
+        if self
+            .hold_secret
+            .as_ref()
+            .is_some_and(|h| h.load(Ordering::SeqCst))
+        {
             return None;
         }
         let s = self.sessions.get(&idx)?;
