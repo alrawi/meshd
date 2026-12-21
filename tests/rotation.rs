@@ -530,3 +530,43 @@ fn a_node_with_an_expired_previous_secret_erases_it_at_start() {
     assert_eq!(a.status().secret_previous_until, None);
     assert_eq!(secrets::load(&a.dir).unwrap().current(), &cur);
 }
+
+#[test]
+fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
+    let mesh = Mesh::new();
+    // a certificate with a few seconds left
+    let kp = meshd::session::generate_static_keypair().unwrap();
+    ca::write_pending(
+        &mesh.ca_dir,
+        "old",
+        &kp.public,
+        "127.0.0.1:1".parse().unwrap(),
+    )
+    .unwrap();
+    let cert = ca::approve_at(
+        &mesh.ca_dir,
+        "old",
+        ca::ApproveOpts {
+            days: 1,
+            ..ca::ApproveOpts::default()
+        },
+        now_unix() - 86_400 + 4,
+    )
+    .unwrap();
+    let a = mesh.node_with("old", cert, kp.private, &mesh.ca_pub, NodeCfg::default());
+    let b = mesh.node("b", NodeCfg::default());
+    wait_until("both up", WAIT, || {
+        a.status().lighthouse == LighthouseState::Up && b.status().lighthouse == LighthouseState::Up
+    });
+    // let it expire, and rotate afterwards
+    std::thread::sleep(Duration::from_secs(5));
+    rotate(&mesh, 600);
+    wait_until("b on epoch 2", WAIT, || epoch_of(&b) == 2);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        epoch_of(&a),
+        1,
+        "an expired certificate was sent the secret"
+    );
+    assert_eq!(mesh.lh().stats().secrets_sent, 1, "only b was sent it");
+}
