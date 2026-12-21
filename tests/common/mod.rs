@@ -431,6 +431,11 @@ impl Mesh {
         m
     }
 
+    /// A mesh with the lighthouse's options edited by `edit` (no TCP).
+    pub fn with_lh_opts(edit: impl FnOnce(&mut LighthouseOpts)) -> Mesh {
+        Mesh::build_opts(false, fast_lh_timing(), None, None, None, edit)
+    }
+
     /// Where the lighthouse listens for TCP.
     pub fn tcp_addr(&self) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::LOCALHOST, self.tcp.expect("no TCP listener")))

@@ -127,6 +127,9 @@ pub struct Timing {
     /// when its closed TCP connection was the node's path (see
     /// `Route::conn_closed`) if it carried a packet this recently.
     pub alt_fresh: Duration,
+    /// A REGISTER naming an old secret epoch is not answered with SECRET
+    /// again this soon after one went to the same session.
+    pub secret_resend_gap: Duration,
     /// Sessions with no traffic for this long are dropped.
     pub session_idle: Duration,
     /// Socket read timeout; bounds shutdown latency and housekeeping delay.
@@ -171,6 +174,7 @@ impl Default for Timing {
             ],
             reorder_slack: Duration::from_millis(250),
             alt_fresh: Duration::from_secs(10),
+            secret_resend_gap: Duration::from_secs(1),
             session_idle: Duration::from_secs(120),
             tick: Duration::from_millis(50),
             enroll_per_ip: Limit {
@@ -235,6 +239,10 @@ pub struct LighthouseOpts {
     /// the packet thread takes nothing from its input queue, so that a test
     /// can fill the queue and see who gets in.
     pub pause_for_test: Option<Arc<AtomicBool>>,
+    /// Test-only (not read from any file or flag): seconds added to the
+    /// clock that decides whether a node's certificate is still good for a
+    /// SECRET, so that a test can expire one without waiting for it.
+    pub cert_clock_skew_for_test: Option<Arc<AtomicU64>>,
     /// How often a TCP listener that could not be bound is tried again.
     pub tcp_bind_retry: Duration,
     /// How many TCP datagrams may wait for the packet thread at once; the
@@ -255,6 +263,7 @@ impl LighthouseOpts {
             panic_worker_for_test: false,
             hold_secret_for_test: None,
             pause_for_test: None,
+            cert_clock_skew_for_test: None,
             tcp_bind_retry: Duration::from_secs(30),
             tcp_queue: TCP_EVENT_QUEUE,
         }
@@ -282,6 +291,8 @@ struct Counters {
     crl_reloads: AtomicU64,
     /// SECRET messages sent (pushes after a rotation and REGISTER replies).
     secrets_sent: AtomicU64,
+    /// The same, by the mesh address of the node sent to.
+    secrets_by_node: Mutex<HashMap<Ipv4Addr, u64>>,
     /// Rotations picked up from `mesh.secrets` while running.
     rotations: AtomicU64,
     /// REGISTERs from a node that claims a secret epoch above this
@@ -551,6 +562,17 @@ impl LighthouseHandle {
             .unwrap_or_default()
     }
 
+    /// How many SECRET messages have gone to the node with mesh address `ip`.
+    pub fn secrets_sent_to(&self, ip: Ipv4Addr) -> u64 {
+        self.counters
+            .secrets_by_node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&ip)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The `pad_data` in effect (flag, else `mesh.toml`, else off).
     pub fn pad_data(&self) -> PadData {
         self.pad
@@ -753,6 +775,8 @@ struct NodeRec {
     push_trigger: usize,
     /// The mesh secret epoch this node named in its last REGISTER.
     epoch: Option<u32>,
+    /// The last SECRET sent to the node: its epoch, the session, and when.
+    secret_sent: Option<(u32, u32, Instant)>,
 }
 
 /// Where a node is sent to: the path its latest authenticated packet came
@@ -848,6 +872,7 @@ struct Core {
     scrub_pending: bool,
     /// Do not send SECRET while set (test-only).
     hold_secret: Option<Arc<AtomicBool>>,
+    cert_skew: Option<Arc<AtomicU64>>,
     /// SECRET messages of the last rotation that are still to go out, and
     /// when the short bridge of a `--grace 0` rotation ends.
     secret_pushes: Vec<SecretPush>,
@@ -1110,6 +1135,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         // now (or as soon as the CA lock is free)
         scrub_pending: true,
         hold_secret: opts.hold_secret_for_test.clone(),
+        cert_skew: opts.cert_clock_skew_for_test.clone(),
         secret_pushes: Vec::new(),
         bridge_ends: None,
         ahead_logged: HashMap::new(),
@@ -1709,6 +1735,7 @@ impl Core {
                         last_seen: now,
                         push_trigger: 0,
                         epoch: None,
+                        secret_sent: None,
                     },
                 );
             }
@@ -1932,10 +1959,15 @@ impl Core {
         // The new mesh secret goes last: a node that has not got it yet
         // reads everything above under the key it still has, and once it
         // has switched, what is still in flight need not be readable.
-        if node_epoch < self.secrets.epoch() {
+        if node_epoch < self.secrets.epoch() && !self.secret_just_sent(ip, idx, now) {
             if let Some(m) = self.secret_message_for(ip, idx) {
                 replies.push(m);
-                bump(&self.ctr.secrets_sent);
+                self.note_secret_sent(ip, idx, now);
+                // the reply carries what the push that is still waiting would
+                // (not with `--grace 0`, whose copies are there against loss)
+                if self.bridge_ends.is_none() {
+                    self.secret_pushes.retain(|p| p.ip != ip);
+                }
             }
         }
         for m in &replies {
@@ -1994,9 +2026,11 @@ impl Core {
         }
         let rec = self.nodes.get(&ip)?;
         let unix = now_unix();
+        let skew = self.cert_skew.as_ref();
+        let cert_now = unix + skew.map_or(0, |s| s.load(Ordering::SeqCst));
         let valid = rec.cert.not_before <= unix
-            && unix <= s.not_after
-            && unix <= rec.cert.not_after
+            && cert_now <= s.not_after
+            && cert_now <= rec.cert.not_after
             && !self.crl.as_ref().is_some_and(|c| c.contains(s.serial))
             && !self
                 .crl
@@ -2013,6 +2047,35 @@ impl Core {
                 .live_previous(unix)
                 .map_or(0, |(_, until)| until),
         })
+    }
+
+    /// Was the SECRET of the current epoch sent to `ip` in session `idx` a
+    /// moment ago? A REGISTER that still names the old epoch then most likely
+    /// crossed it on the way; after `secret_resend_gap` it is taken for lost.
+    fn secret_just_sent(&self, ip: Ipv4Addr, idx: u32, now: Instant) -> bool {
+        self.nodes
+            .get(&ip)
+            .and_then(|r| r.secret_sent)
+            .is_some_and(|(epoch, sess, at)| {
+                epoch == self.secrets.epoch()
+                    && sess == idx
+                    && now.saturating_duration_since(at) < self.timing.secret_resend_gap
+            })
+    }
+
+    fn note_secret_sent(&mut self, ip: Ipv4Addr, idx: u32, now: Instant) {
+        let epoch = self.secrets.epoch();
+        if let Some(rec) = self.nodes.get_mut(&ip) {
+            rec.secret_sent = Some((epoch, idx, now));
+        }
+        bump(&self.ctr.secrets_sent);
+        *self
+            .ctr
+            .secrets_by_node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(ip)
+            .or_insert(0) += 1;
     }
 
     /// Switch to a rotated set of secrets and tell the online nodes that are
@@ -2111,7 +2174,7 @@ impl Core {
                     continue;
                 };
                 if self.send_on(idx, to, &msg) {
-                    bump(&self.ctr.secrets_sent);
+                    self.note_secret_sent(p.ip, idx, now);
                 }
             }
             self.bound = outer;

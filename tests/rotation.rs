@@ -5,7 +5,7 @@
 mod common;
 
 use std::fs;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -568,9 +568,10 @@ fn a_node_with_an_expired_previous_secret_erases_it_at_start() {
 
 #[test]
 fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
-    let mesh = Mesh::new();
-    // a certificate with enough time left for a slow machine to bring both
-    // nodes up; the test then waits for the clock, not for a guess
+    // the lighthouse's certificate clock is moved, not waited for
+    let skew = Arc::new(AtomicU64::new(0));
+    let s2 = skew.clone();
+    let mesh = Mesh::with_lh_opts(move |o| o.cert_clock_skew_for_test = Some(s2));
     let kp = meshd::session::generate_static_keypair().unwrap();
     ca::write_pending(
         &mesh.ca_dir,
@@ -579,43 +580,81 @@ fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
         "127.0.0.1:1".parse().unwrap(),
     )
     .unwrap();
-    let cert = ca::approve_at(
+    let cert = ca::approve(
         &mesh.ca_dir,
         "old",
         ca::ApproveOpts {
             days: 1,
             ..ca::ApproveOpts::default()
         },
-        now_unix() - 86_400 + 15,
     )
     .unwrap();
-    let not_after = cert.not_after;
     let a = mesh.node_with("old", cert, kp.private, &mesh.ca_pub, NodeCfg::default());
     let b = mesh.node("b", NodeCfg::default());
     wait_until("both up", WAIT, || {
         a.status().lighthouse == LighthouseState::Up && b.status().lighthouse == LighthouseState::Up
     });
-    assert!(
-        now_unix() < not_after,
-        "the machine was too slow for this test: the certificate expired before the node was up"
-    );
-    // let it expire, and rotate afterwards
-    wait_until("certificate expired", Duration::from_secs(30), || {
-        now_unix() > not_after
-    });
+    // two days on: a's one-day certificate is over, b's is not
+    skew.store(2 * 86_400, Ordering::SeqCst);
     rotate(&mesh, 600);
     wait_until("b on epoch 2", WAIT, || epoch_of(&b) == 2);
-    std::thread::sleep(Duration::from_secs(1));
+    // a is still online and goes on saying it is on epoch 1
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(mesh.lh().stats().nodes_online, 2);
     assert_eq!(
         epoch_of(&a),
         1,
         "an expired certificate was sent the secret"
     );
-    // b is sent it once, or twice when its REGISTER (still on epoch 1)
-    // crosses the scheduled push on a slow machine; the expired node never
-    // (its epoch, checked above, is the evidence that matters)
-    let sent = mesh.lh().stats().secrets_sent;
-    assert!((1..=2).contains(&sent), "only b was sent it: {sent}");
+    assert_eq!(mesh.lh().secrets_sent_to(a.ip()), 0, "a was sent it");
+    // b may be sent it again if its REGISTER was slow; nobody else is
+    let to_b = mesh.lh().secrets_sent_to(b.ip());
+    assert!(to_b >= 1);
+    assert_eq!(mesh.lh().stats().secrets_sent, to_b);
+}
+
+/// The push of a rotation and the reply to a REGISTER that still names the
+/// old epoch carry the same thing: whichever goes first, the node gets one.
+/// A REGISTER that still says so a while later is answered again (the copy
+/// was lost).
+#[test]
+fn a_register_crossing_the_push_does_not_get_the_secret_twice() {
+    let mesh = Mesh::with_lighthouse_timing(lighthouse::Timing {
+        rotation_stagger: Duration::from_millis(600),
+        ..fast_lh_timing()
+    });
+    let (xcert, xkey) = issue(&mesh.ca_dir, "x", &[], false);
+    let mut x = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &xcert,
+        &xkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
+    let register = Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    };
+    x.send(&register);
+    let _ = x.recv_all(Duration::from_millis(300));
+    rotate(&mesh, 600);
+    wait_until("the rotation", WAIT, || mesh.lh().stats().rotations == 1);
+    x.send(&register);
+    let got = x.recv_all(Duration::from_millis(900));
+    let secrets = |m: &[Message]| {
+        m.iter()
+            .filter(|m| matches!(m, Message::Secret { .. }))
+            .count()
+    };
+    assert_eq!(secrets(&got), 1, "{got:?}");
+
+    // past the resend gap (1 s), still on epoch 1: sent again
+    std::thread::sleep(Duration::from_millis(1200));
+    x.send(&register);
+    let got = x.recv_all(Duration::from_millis(600));
+    assert_eq!(secrets(&got), 1, "{got:?}");
 }
 
 // ---------------------------------------------------------------------------

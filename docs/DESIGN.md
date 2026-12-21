@@ -968,7 +968,10 @@ push (a loss burst takes out one, not all), and the lighthouse keeps answering
 the old key for about two seconds after the last copy (a *bridge*: it exists
 only in memory, is never written, and is why the old secret is not refused the
 very instant `rotate-secret --grace 0` returns). Nodes whose REGISTER already
-says the new epoch get no copy. When the new secret is picked up, the
+says the new epoch get no copy, and a REGISTER that still names the old one
+within a second of a SECRET to that session is taken to have crossed it on the
+way and is not answered with a second (with a grace period, the REGISTER reply
+also cancels the push still waiting for that node). When the new secret is picked up, the
 lighthouse first reloads the revocation list and distributes nothing until that
 load succeeds (if the list cannot be read it logs once and tries again at the
 next check), so that a node revoked in the same command is never sent it. Before it sends, and at send time, it checks that the node's
