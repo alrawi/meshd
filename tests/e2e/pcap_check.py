@@ -13,8 +13,15 @@
         the first 64 bytes sent to TCP port PORT, in each of at least
         MIN_CONNS connections, look random: no byte offset holds the same
         value in all of them, each prefix has at least 40 distinct byte
-        values, no two connections start alike, and the lighthouse never
-        sent a byte on a connection before the client had sent 64
+        values, no two connections start alike; and the lighthouse never
+        sent a byte on a connection before the client's first data segment
+        (capture order), nor on a connection whose client sent nothing
+    pcap_check.py FILE PORT tcpsegments MIN_CONNS
+        what a passive observer sees segment by segment (not the reassembled
+        stream): in each of at least MIN_CONNS connections that carried data
+        both ways, the first data segment of each direction is longer than
+        24 bytes (never the bare nonce), and the first-segment sizes take at
+        least 10 distinct values in each direction
     pcap_check.py selftest
         the `random` check must pass on synthetic obfuscated-looking traffic
         and FAIL on synthetic plain v1-style packets (fixed type byte, zero
@@ -101,7 +108,8 @@ def check_random(payloads, max_share=0.05):
 
 
 def tcp_segments(path, port):
-    """Yield (client, to_server, seq, payload) for IPv4/TCP packets of `port`."""
+    """Yield (client, to_server, seq, flags, payload, index) for IPv4/TCP
+    packets of `port`, in capture order (`index` counts them)."""
     with open(path, "rb") as f:
         data = f.read()
     if len(data) < 24:
@@ -113,6 +121,7 @@ def tcp_segments(path, port):
         sys.exit("unsupported link type %d" % link)
     hdr, proto_off = LINK_HEADERS[link]
     pos = 24
+    index = 0
     while pos + 16 <= len(data):
         incl = struct.unpack(end + "I", data[pos + 8 : pos + 12])[0]
         pkt = data[pos + 16 : pos + 16 + incl]
@@ -135,26 +144,35 @@ def tcp_segments(path, port):
         payload = tcp[off:]
         src = socket_ip(ip[12:16])
         dst = socket_ip(ip[16:20])
+        index += 1
         if dport == port:
-            yield (src, sport), True, seq, flags, payload
+            yield (src, sport), True, seq, flags, payload, index
         elif sport == port:
-            yield (dst, dport), False, seq, flags, payload
+            yield (dst, dport), False, seq, flags, payload, index
 
 
 def socket_ip(b):
     return ".".join(str(x) for x in b)
 
 
-def tcp_prefixes(path, port, need=64):
-    """{client: (to_server_prefix, server_bytes_seen_before_client_had_64)}."""
+def tcp_prefixes(path, port):
+    """{client: connection}, a connection being a dict with `up` and `down`
+    (the reassembled bytes each way), `first_up` and `first_down` (capture
+    index of the first data segment each way, or None) and `up_first` and
+    `down_first` (its payload length, or None)."""
     conns = {}
-    for client, to_server, seq, flags, payload in tcp_segments(path, port):
-        c = conns.setdefault(client, {"up": {}, "down": {}, "isn_up": None, "isn_down": None})
+    for client, to_server, seq, flags, payload, index in tcp_segments(path, port):
+        c = conns.setdefault(client, {
+            "up": {}, "down": {}, "isn_up": None, "isn_down": None,
+            "first_up": None, "first_down": None, "up_first": None, "down_first": None})
         side = "up" if to_server else "down"
         if flags & 2:  # SYN
             c["isn_" + side] = seq + 1
             continue
         if payload and c["isn_" + side] is not None:
+            if c["first_" + side] is None:
+                c["first_" + side] = index
+                c[side + "_first"] = len(payload)
             c[side][seq - c["isn_" + side]] = payload
     out = {}
     for client, c in conns.items():
@@ -167,14 +185,28 @@ def tcp_prefixes(path, port, need=64):
                 if off + len(chunk) > len(buf):
                     buf += chunk[len(buf) - off:]
             return bytes(buf)
-        up, down = stream(c["up"]), stream(c["down"])
-        out[client] = (up, down)
+        out[client] = {
+            "up": stream(c["up"]), "down": stream(c["down"]),
+            "first_up": c["first_up"], "first_down": c["first_down"],
+            "up_first": c["up_first"], "down_first": c["down_first"],
+        }
     return out
+
+
+def conn(up, down, first_up=1, first_down=2, up_first=None, down_first=None):
+    """A connection record as `tcp_prefixes` makes them (selftests)."""
+    return {
+        "up": up, "down": down,
+        "first_up": first_up if up else None,
+        "first_down": first_down if down else None,
+        "up_first": up_first if up_first is not None else len(up),
+        "down_first": down_first if down_first is not None else len(down),
+    }
 
 
 def check_tcpstart(prefixes, min_conns):
     """None if the starts of the connections look random, else why not."""
-    ups = [u[:64] for u, d in prefixes.values() if len(u) >= 64]
+    ups = [c["up"][:64] for c in prefixes.values() if len(c["up"]) >= 64]
     if len(ups) < min_conns:
         return "only %d connections with 64 bytes from the client, wanted %d" % (len(ups), min_conns)
     for off in range(64):
@@ -191,10 +223,35 @@ def check_tcpstart(prefixes, min_conns):
         if all(32 <= b < 127 for b in p[:16]):
             return "a connection starts with printable text"
     # the server speaks only after the client has: nothing from the server
-    # on a connection whose client never got to 64 bytes
-    for client, (u, d) in prefixes.items():
-        if d and len(u) < 24:
-            return "the server sent %d bytes to %s:%d before its first frame" % (len(d), client[0], client[1])
+    # before the client's first data segment, and nothing at all on a
+    # connection whose client sent no data
+    for client, c in prefixes.items():
+        if c["first_down"] is None:
+            continue
+        if c["first_up"] is None:
+            return "the server sent %d bytes to %s:%d and the client sent nothing" % (
+                len(c["down"]), client[0], client[1])
+        if c["first_down"] < c["first_up"]:
+            return "the server sent a segment to %s:%d before the client's first segment" % client
+    return None
+
+
+def check_tcpsegments(prefixes, min_conns):
+    """None if no connection opens with a bare 24-byte segment in either
+    direction and the first-segment sizes vary, else why not."""
+    both = {k: c for k, c in prefixes.items() if c["up_first"] and c["down_first"]}
+    if len(both) < min_conns:
+        return "only %d connections carried data both ways, wanted %d" % (len(both), min_conns)
+    for client, c in both.items():
+        for side, name in (("up_first", "client"), ("down_first", "server")):
+            if c[side] <= 24:
+                return "the %s's first segment to/from %s:%d is %d bytes (the bare nonce)" % (
+                    name, client[0], client[1], c[side])
+    for side, name in (("up_first", "client"), ("down_first", "server")):
+        sizes = {c[side] for c in both.values()}
+        if len(sizes) < min(10, len(both)):
+            return "the %s's first segments take only %d distinct sizes over %d connections: %s" % (
+                name, len(sizes), len(both), sorted(sizes))
     return None
 
 
@@ -268,20 +325,44 @@ def selftest():
     print("selftest: bucket check ok")
     # the TCP stream start check passes on random starts and catches a fixed
     # prefix (a TLS record header, a magic number) and a talkative server
-    rnd_conns = {("1.2.3.%d" % i, 40000 + i): (os.urandom(200), os.urandom(100)) for i in range(20)}
+    rnd_conns = {("1.2.3.%d" % i, 40000 + i): conn(os.urandom(200), os.urandom(100))
+                 for i in range(20)}
     if check_tcpstart(rnd_conns, 10):
         sys.exit("selftest: random stream starts were rejected: " + check_tcpstart(rnd_conns, 10))
-    tls = {k: (b"\x16\x03\x01" + os.urandom(197), d) for k, (u, d) in rnd_conns.items()}
+    tls = {k: conn(b"\x16\x03\x01" + os.urandom(197), c["down"]) for k, c in rnd_conns.items()}
     if not check_tcpstart(tls, 10):
         sys.exit("selftest: stream starts with a TLS header passed")
-    fixed = {k: (u[:7] + b"MESHD\x01\x00" + u[14:], d) for k, (u, d) in rnd_conns.items()}
+    fixed = {k: conn(c["up"][:7] + b"MESHD\x01\x00" + c["up"][14:], c["down"])
+             for k, c in rnd_conns.items()}
     if not check_tcpstart(fixed, 10):
         sys.exit("selftest: stream starts with a fixed magic passed")
     talk = dict(rnd_conns)
-    talk[("9.9.9.9", 1)] = (b"abc", b"hello")
+    talk[("9.9.9.9", 1)] = conn(b"", b"hello")
     if not check_tcpstart(talk, 10):
-        sys.exit("selftest: a server that spoke first passed")
+        sys.exit("selftest: a server that spoke to a silent client passed")
+    # ordering: a server whose first segment precedes the client's first
+    # segment (it spoke after the nonce but before the first frame)
+    early = dict(rnd_conns)
+    early[("9.9.9.9", 2)] = conn(os.urandom(200), os.urandom(100), first_up=50, first_down=40)
+    if not check_tcpstart(early, 10):
+        sys.exit("selftest: a server that spoke before the client's first segment passed")
     print("selftest: tcp start check ok")
+    # segment sizes: varying first segments pass; the bare nonce in either
+    # direction, or one fixed size, fails
+    varied = {("1.2.3.%d" % i, 40000 + i): conn(os.urandom(600), os.urandom(600),
+                                                 up_first=500 + 13 * i, down_first=600 + 7 * i)
+              for i in range(20)}
+    if check_tcpsegments(varied, 20):
+        sys.exit("selftest: varied first segments were rejected: " + check_tcpsegments(varied, 20))
+    for side in ("up_first", "down_first"):
+        lone = {k: dict(c) for k, c in varied.items()}
+        lone[("1.2.3.0", 40000)][side] = 24
+        if not check_tcpsegments(lone, 20):
+            sys.exit("selftest: a lone 24-byte first segment (%s) passed" % side)
+        fixed_sz = {k: dict(c, **{side: 540}) for k, c in varied.items()}
+        if not check_tcpsegments(fixed_sz, 20):
+            sys.exit("selftest: a fixed first-segment size (%s) passed" % side)
+    print("selftest: tcp segment check ok")
 
 
 def main():
@@ -294,6 +375,20 @@ def main():
         if why:
             sys.exit(why)
         print("%d connections: the first 64 bytes of each look random" % len(pre))
+        return
+    if mode == "tcpsegments":
+        pre = tcp_prefixes(path, port)
+        why = check_tcpsegments(pre, int(sys.argv[4]))
+        if why:
+            sys.exit(why)
+        both = [c for c in pre.values() if c["up_first"] and c["down_first"]]
+        print("%d connections: first segments %d..%d bytes up (%d sizes), %d..%d down (%d sizes), "
+              "none a bare 24-byte nonce" % (
+                  len(both),
+                  min(c["up_first"] for c in both), max(c["up_first"] for c in both),
+                  len({c["up_first"] for c in both}),
+                  min(c["down_first"] for c in both), max(c["down_first"] for c in both),
+                  len({c["down_first"] for c in both})))
         return
     pkts = list(datagrams(path, port))
     if mode == "count":

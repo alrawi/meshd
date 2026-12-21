@@ -3213,6 +3213,7 @@ fn start_tcp_client(
     bound_if: Option<u32>,
 ) -> Option<TcpClient> {
     let keys = sh.clone();
+    let covers = sh.clone();
     let key = move || keys.upgrade().map(|s| s.obfs.newest_stream_key());
     let on_event = move |ev: ClientEvent| {
         let Some(sh) = sh.upgrade() else {
@@ -3242,6 +3243,7 @@ fn start_tcp_client(
     match TcpClient::start(timing, key, on_event) {
         Ok(c) => {
             c.set_socket_opts(fwmark, bound_if);
+            c.set_cover(move || covers.upgrade().and_then(|s| s.obfs.cover_datagram()));
             Some(c)
         }
         Err(e) => {

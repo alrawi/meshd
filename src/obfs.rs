@@ -859,6 +859,18 @@ impl Obfs {
         Some(out)
     }
 
+    /// A cover datagram for the first flight of a TCP connection: validly
+    /// sealed, padded into the handshake length range (random per datagram),
+    /// and carrying a one-byte packet of a type nothing uses (0xFE), which the receiver opens
+    /// and ignores.
+    pub fn cover_datagram(&self) -> Option<Vec<u8>> {
+        self.seal(
+            PacketKind::Handshake,
+            &[0xFE],
+            PadPolicy::Auto { pad_data: 0 },
+        )
+    }
+
     /// Unwrap a datagram: the tag is checked first and in constant time,
     /// against the current key and then, within its grace, the previous one;
     /// a datagram that passes neither yields `None` and nothing else about

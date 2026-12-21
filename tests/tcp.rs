@@ -177,6 +177,74 @@ fn a_frames(tap: &TcpTap, key: &meshd::obfs::StreamKey, skip: usize) -> Vec<usiz
     out
 }
 
+/// A TCP segment is what a passive observer sees, whatever the stream
+/// looks like once reassembled. Every connection used to open with the
+/// 24-byte nonce alone in both directions (nonce, then the first frame in a
+/// second write, with `TCP_NODELAY`): a size-only fingerprint. The nonce now
+/// goes out in the same write as the first frame, and the sizes of the first
+/// flights vary. The tap reads each direction with one `read` per segment
+/// burst, so its chunk sizes are the segment sizes.
+#[test]
+fn no_connection_opens_with_a_lone_nonce_segment_and_first_flights_vary() {
+    let mesh = Mesh::with_tcp();
+    let tap = TcpTap::start(mesh.tcp_addr());
+    let mut t = fast_timing();
+    t.tcp_client.backoff_min = Duration::from_millis(20);
+    t.tcp_client.backoff_max = Duration::from_millis(100);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(t),
+            transport: Some(TransportMode::Tcp),
+            lighthouse_tcp: Some(tap.addr.to_string()),
+            ..NodeCfg::default()
+        },
+    );
+    let complete = |tap: &TcpTap| {
+        tap.chunks()
+            .into_iter()
+            .filter(|(u, d)| !u.is_empty() && !d.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let end = Instant::now() + Duration::from_secs(90);
+    while complete(&tap).len() < 24 && Instant::now() < end {
+        wait_until("a is up", WAIT, || up(&a));
+        thread::sleep(Duration::from_millis(150));
+        tap.drop_connections();
+        thread::sleep(Duration::from_millis(100));
+    }
+    let conns = complete(&tap);
+    assert!(conns.len() >= 20, "only {} connections", conns.len());
+    let mut up_sizes = std::collections::HashSet::new();
+    let mut down_sizes = std::collections::HashSet::new();
+    for (i, (u, d)) in conns.iter().enumerate() {
+        assert!(
+            u[0].1 > 24,
+            "connection {i}: client opened with {} bytes",
+            u[0].1
+        );
+        assert!(
+            d[0].1 > 24,
+            "connection {i}: server opened with {} bytes",
+            d[0].1
+        );
+        assert!(
+            u[0].0 <= d[0].0,
+            "connection {i}: the server spoke before the client's first flight"
+        );
+        up_sizes.insert(u[0].1);
+        down_sizes.insert(d[0].1);
+    }
+    assert!(up_sizes.len() >= 10, "client first flights: {up_sizes:?}");
+    assert!(
+        down_sizes.len() >= 10,
+        "server first flights: {down_sizes:?}"
+    );
+    // the cover frame behind each client's first frame is opened and ignored,
+    // not a protocol violation
+    assert_eq!(mesh.lh().stats().tcp_violations, 0);
+}
+
 #[test]
 fn auto_falls_back_to_tcp_when_udp_is_dropped_and_comes_back() {
     let mesh = Mesh::with_tcp();

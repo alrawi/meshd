@@ -1263,8 +1263,8 @@ eventually "E reaches the web target through the exit node" 60 sees e 198.51.100
 ok "E's connmark table covers the TCP connection" bash -c "ip netns exec $P-e nft list table ip meshd-mark-mesh0 | grep -q 'l4proto tcp'"
 ok "E is still connected to the lighthouse over tcp" status_has e '^lighthouse: .* up (tcp)'
 
-info "phase 5d: meshd rekey over TCP (three connections more for the capture)"
-for i in 1 2 3; do
+info "phase 5d: meshd rekey over TCP (22 connections more for the capture)"
+for i in $(seq 1 22); do
   nsx e "$MESHD" rekey --transport tcp --dir "$WORK/nodes/e" - <<<"$("$MESHD" lighthouse join-string --dir "$WORK/lh")" >"$LOG/rekey-e$i.log" 2>&1
   ok "meshd rekey --transport tcp #$i reached the lighthouse ($(tail -n1 "$LOG/rekey-e$i.log" | cut -c1-60))" grep -Eq "already has mesh secret|Installed mesh secret" "$LOG/rekey-e$i.log"
 done
@@ -1288,8 +1288,10 @@ stop_node e
 
 for ns in e a inet; do kill -TERM "${UDPBACK[$ns]}" 2>/dev/null; wait "${UDPBACK[$ns]}" 2>/dev/null; done
 kill -TERM "$TCP_TCPDUMP" 2>/dev/null; wait "$TCP_TCPDUMP" 2>/dev/null
-python3 "$PCHECK" "$TCP_PCAP" 443 tcpstart 5 2>&1 | sed 's/^/  pcap_check: /'
-ok "at least 5 TCP connections were captured and the first 64 bytes of each look random (no fixed byte, no TLS header, no text), and the server never spoke first" python3 "$PCHECK" "$TCP_PCAP" 443 tcpstart 5
+python3 "$PCHECK" "$TCP_PCAP" 443 tcpstart 20 2>&1 | sed 's/^/  pcap_check: /'
+ok "at least 20 TCP connections were captured and the first 64 bytes of each look random (no fixed byte, no TLS header, no text), and the server never sent a segment before the client's first" python3 "$PCHECK" "$TCP_PCAP" 443 tcpstart 20
+python3 "$PCHECK" "$TCP_PCAP" 443 tcpsegments 20 2>&1 | sed 's/^/  pcap_check: /'
+ok "in at least 20 TCP connections the first data segment of each direction is never the bare 24-byte nonce, and the first-segment sizes vary (10+ distinct values each way)" python3 "$PCHECK" "$TCP_PCAP" 443 tcpsegments 20
 ip netns del "$P-e"; ip netns del "$P-nat3"
 [ "${STOP_AFTER:-}" = 5d ] && { echo "stopping after phase 5d (STOP_AFTER=5d)"; exit 0; }   # for development
 

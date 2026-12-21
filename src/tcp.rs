@@ -798,8 +798,9 @@ fn serve(inner: &Arc<Inner>, mut stream: TcpStream, peer: SocketAddrV4) {
         stream: wstream,
     });
     lock(&inner.conns).insert(id, conn.clone());
-    // the writer starts the server's half of the stream: its nonce, then
-    // whatever the lighthouse queues. Nothing was sent before this point.
+    // the writer starts the server's half of the stream: its nonce goes out
+    // with the first frame the lighthouse queues. Nothing was sent before
+    // this point.
     let writer = {
         let (inner, conn) = (inner.clone(), conn.clone());
         let key = authed.key.clone();
@@ -929,26 +930,23 @@ fn write_loop(inner: &Arc<Inner>, conn: &Arc<Conn>, key: &StreamKey) {
     let mut nonce = [0u8; NONCE_LEN];
     rand::thread_rng().fill(&mut nonce[..]);
     let mut frames = FrameWriter::new(LenMask::new(key, Dir::ServerToClient, &nonce));
-    let mut out: Vec<u8> = nonce.to_vec();
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
     loop {
-        if !out.is_empty() {
-            if let Err(e) = stream.write_all(&out) {
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) {
-                    inner.stats.write_stalls.fetch_add(1, Ordering::Relaxed);
-                }
-                conn.shut();
-                return;
-            }
-            out.clear();
-        }
         let Some(batch) = conn.q.take_batch(Duration::from_millis(250)) else {
             return;
         };
         if inner.stop.load(Ordering::Relaxed) || conn.closed.load(Ordering::Relaxed) {
             return;
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        if first {
+            // the server's nonce goes out with its first reply frame, in
+            // one write: never as a segment of its own
+            out.extend_from_slice(&nonce);
+            first = false;
         }
         for d in batch {
             if frames.encode(&d, &mut out).is_err() {
@@ -957,6 +955,17 @@ fn write_loop(inner: &Arc<Inner>, conn: &Arc<Conn>, key: &StreamKey) {
             }
             inner.stats.frames_out.fetch_add(1, Ordering::Relaxed);
         }
+        if let Err(e) = stream.write_all(&out) {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                inner.stats.write_stalls.fetch_add(1, Ordering::Relaxed);
+            }
+            conn.shut();
+            return;
+        }
+        out.clear();
     }
 }
 

@@ -234,6 +234,8 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                 let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(ev);
             },
         )?;
+        let cover_obfs = obfs.clone();
+        c.set_cover(move || cover_obfs.cover_datagram());
         match target {
             Ok(SocketAddr::V4(a)) => c.set_target(Some(a)),
             Ok(_) => {}

@@ -1068,6 +1068,7 @@ pub struct TcpTap {
     conns: Arc<Mutex<Vec<Arc<Mutex<TapConn>>>>>,
     stall: Arc<std::sync::atomic::AtomicBool>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    socks: Arc<Mutex<Vec<std::net::TcpStream>>>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -1078,6 +1079,13 @@ pub struct TapConn {
     pub up: Vec<u8>,
     /// Target to client.
     pub down: Vec<u8>,
+    /// What each `read` of the proxy returned, per direction, with the time
+    /// it did: a peer with `TCP_NODELAY` makes one segment per write, so
+    /// these are the segment sizes an observer on the wire sees (as long as
+    /// the proxy keeps up, which loopback makes all but certain for the
+    /// first flight of a connection).
+    pub up_chunks: Vec<(Instant, usize)>,
+    pub down_chunks: Vec<(Instant, usize)>,
 }
 
 impl TcpTap {
@@ -1096,10 +1104,12 @@ impl TcpTap {
             conns: conns.clone(),
             stall: stall.clone(),
             stop: stop.clone(),
+            socks: Arc::default(),
             threads: Mutex::new(Vec::new()),
         };
         let accept = {
             let (conns, stall, stop) = (conns.clone(), stall.clone(), stop.clone());
+            let socks = tap.socks.clone();
             std::thread::spawn(move || {
                 let mut workers = Vec::new();
                 while !stop.load(Relaxed) {
@@ -1121,6 +1131,7 @@ impl TcpTap {
                         TcpStream::from(sock)
                     };
                     client.set_nonblocking(false).unwrap();
+                    socks.lock().unwrap().push(client.try_clone().unwrap());
                     let log = Arc::new(Mutex::new(TapConn::default()));
                     conns.lock().unwrap().push(log.clone());
                     for up in [true, false] {
@@ -1146,8 +1157,10 @@ impl TcpTap {
                                             let mut l = log.lock().unwrap();
                                             if up {
                                                 l.up.extend_from_slice(&buf[..n]);
+                                                l.up_chunks.push((Instant::now(), n));
                                             } else {
                                                 l.down.extend_from_slice(&buf[..n]);
+                                                l.down_chunks.push((Instant::now(), n));
                                             }
                                         }
                                         if to.write_all(&buf[..n]).is_err() {
@@ -1181,6 +1194,26 @@ impl TcpTap {
     pub fn set_stalled(&self, stalled: bool) {
         self.stall
             .store(stalled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Close every proxied connection now (both ends see a reset or EOF).
+    pub fn drop_connections(&self) {
+        for s in self.socks.lock().unwrap().drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The chunks (see [`TapConn`]) of each connection, oldest first.
+    pub fn chunks(&self) -> Vec<(Vec<(Instant, usize)>, Vec<(Instant, usize)>)> {
+        self.conns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let c = c.lock().unwrap();
+                (c.up_chunks.clone(), c.down_chunks.clone())
+            })
+            .collect()
     }
 
     /// A copy of what each connection carried so far, oldest first.

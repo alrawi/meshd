@@ -7,6 +7,12 @@
 //! authenticates, and accepts only a fresh HS1 or enrollment request as
 //! that frame). The server's nonce and frames come back afterwards.
 //!
+//! Nothing is written until there is a first frame: the nonce goes out in
+//! the same write (one buffer, one `write_all`, so one segment with
+//! `TCP_NODELAY`) as the first frame and a cover frame of random length
+//! (see [`TcpClient::set_cover`]). A 24-byte segment on its own, in either
+//! direction, would be a size-only signature of the protocol.
+//!
 //! Threads: one manager thread connects, reads and reconnects (with a
 //! jittered backoff), and one writer thread per connection drains a bounded
 //! [`SendQueue`] (the oldest DATA goes first when it is full), so that a
@@ -106,7 +112,12 @@ struct Inner {
     stats: ClientStats,
     key: Box<dyn Fn() -> Option<StreamKey> + Send + Sync>,
     on_event: Box<dyn Fn(ClientEvent) + Send + Sync>,
+    cover: Mutex<Option<Cover>>,
 }
+
+/// Makes a sealed datagram that carries nothing (see
+/// [`TcpClient::set_cover`]).
+pub type Cover = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -140,6 +151,7 @@ impl TcpClient {
             stats: ClientStats::default(),
             key: Box::new(key),
             on_event: Box::new(on_event),
+            cover: Mutex::new(None),
         });
         let t = {
             let inner = inner.clone();
@@ -168,6 +180,18 @@ impl TcpClient {
         }
         drop(st);
         self.inner.cv.notify_all();
+    }
+
+    /// How to make a cover datagram: a validly sealed datagram of random
+    /// length whose packet the lighthouse cannot parse and ignores. The
+    /// first write of each connection carries one behind the first frame, so
+    /// the size of the first flight is not just the size of the HS1.
+    pub fn set_cover(&self, cover: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static) {
+        *self
+            .inner
+            .cover
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(cover));
     }
 
     /// Where to connect. A change drops the current connection.
@@ -467,30 +491,52 @@ fn write_loop(
     nonce: &[u8; NONCE_LEN],
     dead: &AtomicBool,
 ) {
+    let fail = |stream: &TcpStream| {
+        dead.store(true, Ordering::Relaxed);
+        let _ = stream.shutdown(Shutdown::Both);
+    };
     let mut frames = FrameWriter::new(LenMask::new(key, Dir::ClientToServer, nonce));
-    let mut out: Vec<u8> = nonce.to_vec();
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
     loop {
-        if !out.is_empty() {
-            if stream.write_all(&out).is_err() {
-                dead.store(true, Ordering::Relaxed);
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-            out.clear();
-        }
         let Some(batch) = q.take_batch(POLL) else {
             return;
         };
         if inner.stop.load(Ordering::Relaxed) || dead.load(Ordering::Relaxed) {
             return;
         }
+        if batch.is_empty() {
+            continue;
+        }
+        if first {
+            // the nonce never travels alone: it leads the first frames
+            out.extend_from_slice(nonce);
+        }
         for d in batch {
             if frames.encode(&d, &mut out).is_err() {
-                dead.store(true, Ordering::Relaxed);
-                let _ = stream.shutdown(Shutdown::Both);
+                fail(&stream);
                 return;
             }
             inner.stats.frames_out.fetch_add(1, Ordering::Relaxed);
         }
+        if first {
+            first = false;
+            let cover = inner
+                .cover
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(d) = cover.and_then(|c| c()) {
+                if frames.encode(&d, &mut out).is_err() {
+                    fail(&stream);
+                    return;
+                }
+            }
+        }
+        if stream.write_all(&out).is_err() {
+            fail(&stream);
+            return;
+        }
+        out.clear();
     }
 }
