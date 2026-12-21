@@ -37,6 +37,35 @@ machine does not need a Rust toolchain. Pick the archive for the machine:
 The Linux builds are statically linked (musl), so they run on any distribution.
 `uname -m` tells you the architecture (`x86_64`, `aarch64`/`arm64`).
 
+### The quick way: the install script
+
+One line detects the OS and CPU, downloads the matching archive of the latest
+release, verifies its SHA-256 checksum and installs `meshd` to
+`/usr/local/bin` (it asks for `sudo` only if it cannot write there):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
+```
+
+Useful variations:
+
+```sh
+# a specific release (every machine of a mesh must run the same one)
+curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --version vX.Y.Z
+# also keep the unpacked archive here, for the service files in packaging/
+curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --keep
+# another directory
+curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --dir ~/.local/bin
+```
+
+`wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`
+works where there is no `curl`. If you would rather read a script before
+running it, download it first (`curl -fsSLO .../install.sh`, then
+`sh install.sh`); it is under 200 lines. Upgrading is the same line again,
+lighthouse first, then `sudo systemctl restart` the service.
+
+### By hand
+
 The repository is public, so the archives download with plain `curl`; no
 GitHub account, sign-in or `gh` tool is needed. Set the release tag (the latest
 one on <https://github.com/alrawi/meshd/releases>) and the target from the
