@@ -14,6 +14,11 @@
 //!   (marked) save it in the conntrack entry, and incoming UDP packets for
 //!   the socket's port restore it from there, before the routing decision.
 //!
+//! The TCP connection to the lighthouse (the TCP fallback) is marked the same
+//! way, and its replies need the same help; the rules for it match the mark
+//! itself (`fwmark` belongs to meshd's sockets alone), not a port, since the
+//! connection's local port is an ephemeral one.
+//!
 //! The rules are in an nft table `ip meshd-mark-<interface>` (priority
 //! `mangle`, like wg-quick's) or, without nft, in iptables' `mangle` table
 //! (`CONNMARK --save-mark` / `--restore-mark`) tagged `meshd:<interface>`.
@@ -47,10 +52,12 @@ pub fn nft_mark_script(mesh_if: &str, port: u16, fwmark: u32) -> String {
          \tchain premangle {{\n\
          \t\ttype filter hook prerouting priority mangle; policy accept;\n\
          \t\tudp dport {port} meta mark set ct mark\n\
+         \t\tmeta l4proto tcp ct mark {fwmark:#x} meta mark set ct mark\n\
          \t}}\n\
          \tchain postmangle {{\n\
          \t\ttype filter hook postrouting priority mangle; policy accept;\n\
          \t\tudp sport {port} meta mark {fwmark:#x} ct mark set meta mark\n\
+         \t\tmeta l4proto tcp meta mark {fwmark:#x} ct mark set meta mark\n\
          \t}}\n\
          }}\n"
     )
@@ -68,11 +75,18 @@ pub fn nft_mark_list_cmd(mesh_if: &str) -> Cmd {
 /// is printed in different notations by different nft versions, so it is not
 /// compared.)
 pub fn nft_mark_intact(listing: &str, port: u16) -> bool {
+    let sets_ct = |l: &str| l.contains("ct mark set meta mark") || l.contains("ct mark set mark");
     listing.contains(&format!("udp dport {port} meta mark set ct mark"))
         && listing.lines().any(|l| {
-            l.contains(&format!("udp sport {port} "))
-                && (l.contains("ct mark set meta mark") || l.contains("ct mark set mark"))
+            l.contains(&format!("udp sport {port} ")) && sets_ct(l)
         })
+        // the TCP connection's rules
+        && listing
+            .lines()
+            .any(|l| l.contains("tcp") && l.contains("ct mark") && l.contains("meta mark set ct mark"))
+        && listing
+            .lines()
+            .any(|l| l.contains("tcp") && l.contains("meta mark") && sets_ct(l))
 }
 
 /// The iptables fallback (the `mangle` table), both inserted at the top.
@@ -91,6 +105,21 @@ pub fn iptables_mark_rules(mesh_if: &str, port: u16, fwmark: u32) -> Vec<IptRule
     post.extend(s(&["-m", "comment", "--comment"]));
     post.push(tag);
     post.extend(s(&["-j", "CONNMARK", "--save-mark"]));
+    // the TCP connection (matched by the mark, see the module comment)
+    let tcp_pre = s(&["-p", "tcp", "-m", "connmark", "--mark"])
+        .into_iter()
+        .chain([format!("{fwmark:#x}")])
+        .chain(s(&["-m", "comment", "--comment"]))
+        .chain([ipt_tag(mesh_if)])
+        .chain(s(&["-j", "CONNMARK", "--restore-mark"]))
+        .collect();
+    let tcp_post = s(&["-p", "tcp", "-m", "mark", "--mark"])
+        .into_iter()
+        .chain([format!("{fwmark:#x}")])
+        .chain(s(&["-m", "comment", "--comment"]))
+        .chain([ipt_tag(mesh_if)])
+        .chain(s(&["-j", "CONNMARK", "--save-mark"]))
+        .collect();
     vec![
         IptRule {
             table: Some("mangle"),
@@ -103,6 +132,18 @@ pub fn iptables_mark_rules(mesh_if: &str, port: u16, fwmark: u32) -> Vec<IptRule
             chain: "POSTROUTING",
             pos: Some(1),
             spec: post,
+        },
+        IptRule {
+            table: Some("mangle"),
+            chain: "PREROUTING",
+            pos: Some(1),
+            spec: tcp_pre,
+        },
+        IptRule {
+            table: Some("mangle"),
+            chain: "POSTROUTING",
+            pos: Some(1),
+            spec: tcp_post,
         },
     ]
 }
@@ -395,10 +436,12 @@ mod tests {
              \tchain premangle {\n\
              \t\ttype filter hook prerouting priority mangle; policy accept;\n\
              \t\tudp dport 41000 meta mark set ct mark\n\
+             \t\tmeta l4proto tcp ct mark 0xca6c meta mark set ct mark\n\
              \t}\n\
              \tchain postmangle {\n\
              \t\ttype filter hook postrouting priority mangle; policy accept;\n\
              \t\tudp sport 41000 meta mark 0xca6c ct mark set meta mark\n\
+             \t\tmeta l4proto tcp meta mark 0xca6c ct mark set meta mark\n\
              \t}\n\
              }\n"
         );
@@ -412,6 +455,14 @@ mod tests {
             "iptables -w 5 -t mangle -I POSTROUTING 1 -p udp --sport 41000 -m mark --mark 0xca6c -m comment --comment meshd:mesh0 -j CONNMARK --save-mark"
         );
         assert_eq!(
+            iptables_cmd("-I", &r[2]).to_string(),
+            "iptables -w 5 -t mangle -I PREROUTING 1 -p tcp -m connmark --mark 0xca6c -m comment --comment meshd:mesh0 -j CONNMARK --restore-mark"
+        );
+        assert_eq!(
+            iptables_cmd("-I", &r[3]).to_string(),
+            "iptables -w 5 -t mangle -I POSTROUTING 1 -p tcp -m mark --mark 0xca6c -m comment --comment meshd:mesh0 -j CONNMARK --save-mark"
+        );
+        assert_eq!(
             iptables_cmd("-C", &r[0]).to_string(),
             "iptables -w 5 -t mangle -C PREROUTING -p udp --dport 41000 -m comment --comment meshd:mesh0 -j CONNMARK --restore-mark"
         );
@@ -421,11 +472,23 @@ mod tests {
 
     #[test]
     fn the_listing_check_wants_both_rules_for_this_port() {
-        let ok = "table ip meshd-mark-mesh0 {\n chain premangle {\n  type filter hook prerouting priority mangle; policy accept;\n  udp dport 41000 meta mark set ct mark\n }\n chain postmangle {\n  type filter hook postrouting priority mangle; policy accept;\n  udp sport 41000 meta mark 0xca6c ct mark set meta mark\n }\n}\n";
+        let ok = "table ip meshd-mark-mesh0 {\n chain premangle {\n  type filter hook prerouting priority mangle; policy accept;\n  udp dport 41000 meta mark set ct mark\n  meta l4proto tcp ct mark 0xca6c meta mark set ct mark\n }\n chain postmangle {\n  type filter hook postrouting priority mangle; policy accept;\n  udp sport 41000 meta mark 0xca6c ct mark set meta mark\n  meta l4proto tcp meta mark 0xca6c ct mark set meta mark\n }\n}\n";
         assert!(nft_mark_intact(ok, 41000));
         assert!(nft_mark_intact(&ok.replace("0xca6c", "0x0000ca6c"), 41000));
         assert!(!nft_mark_intact(ok, 41001));
         assert!(!nft_mark_intact("table ip meshd-mark-mesh0 {\n}\n", 41000));
+        // a table of an older meshd (UDP rules only) is not intact: it is
+        // installed again
+        let old = ok.replace(
+            "  meta l4proto tcp ct mark 0xca6c meta mark set ct mark\n",
+            "",
+        );
+        assert!(!nft_mark_intact(&old, 41000));
+        let old = ok.replace(
+            "  meta l4proto tcp meta mark 0xca6c ct mark set meta mark\n",
+            "",
+        );
+        assert!(!nft_mark_intact(&old, 41000));
     }
 
     #[test]
