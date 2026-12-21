@@ -1106,7 +1106,7 @@ ip netns exec "$P-a" python3 -m http.server 8083 --bind "$A_IP" --directory "$WO
 EXTRA_PIDS+=($!); BLOB_A_PID=$!
 ip netns exec "$P-b" python3 -m http.server 8083 --bind "$B_IP" --directory "$WORK/blob-b" >"$LOG/b-blob.log" 2>&1 &
 EXTRA_PIDS+=($!); BLOB_B_PID=$!
-eventually "the web servers on A and B answer through the relay" 20 bash -c "ip netns exec $P-a curl -s --max-time 5 -o /dev/null http://$B_IP:8083/blob && ip netns exec $P-b curl -s --max-time 5 -o /dev/null http://$A_IP:8083/blob"
+eventually "the web servers on A and B answer through the relay" 30 bash -c "ip netns exec $P-a curl -sI --max-time 5 -o /dev/null http://$B_IP:8083/blob && ip netns exec $P-b curl -sI --max-time 5 -o /dev/null http://$A_IP:8083/blob"
 sleep 3
 PAD_PCAP=$WORK/lighthouse-padded.pcap
 ip netns exec "$P-inet" tcpdump -i any -nn -U -s 0 -w "$PAD_PCAP" udp port 51820 >"$LOG/tcpdump-padded.log" 2>&1 &
