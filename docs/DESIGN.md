@@ -584,7 +584,12 @@ Two rules bound it:
   default) gets unpadded replies: a small request, a small reply. Handshake
   replies are not bound (they keep the common 501..=756 range: an HS1 is
   already padded into it by every honest sender), nor is the 0..=63 random
-  padding of control messages when `pad_data` is off.
+  padding of control messages when `pad_data` is off. One consequence: a reply
+  whose own unpadded length is longer than its request (a PEER for a node
+  whose certificate lists many routes, answering a REGISTER of 128 bytes in
+  bucket mode) is sent as it is, so in bucket mode it need not be a multiple of
+  the bucket; in constant-size mode the request is the constant size and
+  nothing is longer.
 - *Relayed DATA gets the lighthouse's own padding only from a budget.* What
   the sender put in `pad` is mirrored as it is. Padding the lighthouse adds on
   top comes out of a per-sending-node token bucket of **256 KiB burst, refilled
