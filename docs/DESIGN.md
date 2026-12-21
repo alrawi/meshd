@@ -834,11 +834,31 @@ defaults to the lighthouse host on port 443 (a join string may carry
 `?tcp=PORT` or `?tcp=host:port`; the suffix is only emitted when the
 lighthouse has TCP enabled, and a 0.3 parser rejects it loudly).
 
-- `auto` starts on UDP. If there is no lighthouse session after about **10 s**
-  the TCP connection is opened and the node registers over it.
-- While on TCP it re-probes UDP about every **5 min** (jittered): three
-  PINGs in the lighthouse session over UDP; if an answer arrives the node
-  returns to UDP and the TCP connection is closed. Otherwise it stays on TCP.
+- `auto` starts on UDP. With no lighthouse session for **10 s** the TCP
+  connection is opened *in addition* (UDP stays in play: make before break)
+  and the handshake goes out on both; the first path that authenticates
+  becomes the active one. The 10 s are counted from the start of the node,
+  and again from the moment a session was lost; a session is lost after
+  `lighthouse_dead_after` (35 s) of silence, so when UDP stops working under
+  a node that had it, TCP is in use after about **45 s**, not 10.
+- While on TCP it re-probes UDP about every **5 min** (jittered): three PINGs
+  in the lighthouse session over UDP. **A reply does not move the node.** UDP
+  has to prove itself first: the node keeps probing (one PING every 2 s) and
+  switches only after **at least 3 authenticated replies spread over at
+  least 10 s**, the last of them recent. TCP is the active path, and the
+  connection stays up, until then; only when UDP is confirmed is the TCP
+  connection closed (make before break in both directions: a re-probe never
+  costs an outage). A round that goes silent for 6 s fails and changes
+  nothing; the next round comes at **twice the interval** (10 min, 20 min,
+  ... capped at **1 h**, jittered), and a network change (the node's local
+  addresses changed) resets the interval and probes again after 3 s. A
+  re-probe over UDP also makes the lighthouse see the node's UDP address
+  as its latest path, so a few relayed packets can go to a UDP path that is
+  being tested and be lost; the node's REGISTER over TCP one second after
+  each probe puts the lighthouse's idea right again. This is what keeps a
+  network that lets a few unknown UDP packets through and then throttles
+  them (stateful DPI) from costing a failed return, a 45 s outage and
+  another fallback every re-probe.
 - `udp` never opens TCP; `tcp` never sends UDP to the lighthouse.
 - `meshd status` shows `lighthouse: ADDR up (tcp)` or `(udp)`.
 - `join` and `rekey` take `--transport` with the same meaning (`auto` tries

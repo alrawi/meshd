@@ -129,6 +129,16 @@ pub struct Timing {
     pub tcp_fallback_after: Duration,
     /// While on TCP: probe UDP again about this often (jittered).
     pub tcp_reprobe_every: Duration,
+    /// ... and, after returns to UDP that failed, at most this seldom (the
+    /// interval doubles).
+    pub tcp_reprobe_cap: Duration,
+    /// How UDP proves itself before the node goes back to it (see
+    /// [`AutoTiming`]): replies, over this long, probed this often, a round
+    /// failing after this much silence.
+    pub udp_confirm_replies: u32,
+    pub udp_confirm_window: Duration,
+    pub udp_confirm_gap: Duration,
+    pub udp_confirm_silence: Duration,
     /// The TCP connection's own timers.
     pub tcp_client: ClientTiming,
 }
@@ -168,6 +178,11 @@ impl Default for Timing {
             secrets_file_check: Duration::from_secs(2),
             tcp_fallback_after: Duration::from_secs(10),
             tcp_reprobe_every: Duration::from_secs(300),
+            tcp_reprobe_cap: Duration::from_secs(3600),
+            udp_confirm_replies: 3,
+            udp_confirm_window: Duration::from_secs(10),
+            udp_confirm_gap: Duration::from_secs(2),
+            udp_confirm_silence: Duration::from_secs(6),
             tcp_client: ClientTiming::default(),
         }
     }
@@ -1018,6 +1033,11 @@ impl Engine {
                 AutoTiming {
                     fallback_after: timing.tcp_fallback_after,
                     reprobe_every: timing.tcp_reprobe_every,
+                    reprobe_cap: timing.tcp_reprobe_cap,
+                    confirm_replies: timing.udp_confirm_replies,
+                    confirm_window: timing.udp_confirm_window,
+                    confirm_gap: timing.udp_confirm_gap,
+                    confirm_silence: timing.udp_confirm_silence,
                 },
                 now,
             ),
@@ -1104,6 +1124,11 @@ impl Engine {
     /// `d` with this engine's jitter.
     fn jit(&mut self, d: Duration) -> Duration {
         self.jitter.apply(d)
+    }
+
+    /// A random factor around 1, this engine's jitter.
+    fn jitter_factor(&mut self) -> f64 {
+        self.jit(Duration::from_secs(1)).as_secs_f64()
     }
 
     /// Send a PING with a fresh nonce on session `idx`. One going straight to
@@ -1372,11 +1397,11 @@ impl Engine {
     /// answer on UDP moves the node back to it; and if UDP does not
     /// answer, the next REGISTER over TCP puts the lighthouse's idea of
     /// our path right again.
-    fn probe_udp(&mut self, now: Instant, out: &mut Out) {
+    fn probe_udp(&mut self, now: Instant, pings: u32, out: &mut Out) {
         let (Some(idx), Some(addr)) = (self.lh.sess, self.lh.addr) else {
             return;
         };
-        for _ in 0..3 {
+        for _ in 0..pings {
             if let Some(w) = self.seal_wire(idx, &Message::Ping(rand::random())) {
                 out.udp.push((addr, w, PacketKind::Control));
             }
@@ -1975,8 +2000,8 @@ impl Engine {
             NetPath::LhTcp => Transport::Tcp,
             _ => Transport::Udp,
         };
-        let reprobe = self.jit(self.timing.tcp_reprobe_every);
-        self.ctl.heard(t, now, reprobe);
+        let jf = self.jitter_factor();
+        self.ctl.heard(t, now, jf);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2069,6 +2094,10 @@ impl Engine {
         }
         eps.truncate(MAX_ENDPOINTS);
         let moved = eps != self.local_endpoints;
+        if moved {
+            // what was learned about UDP on the old network is void
+            self.ctl.network_changed(now);
+        }
         self.local_endpoints = eps;
         if self.policy.local_subnets != subnets {
             self.policy.local_subnets = subnets;
@@ -2647,9 +2676,10 @@ impl Engine {
             }
         }
         if self.lh.sess.is_some() {
-            let next = self.jit(self.timing.tcp_reprobe_every);
-            if self.ctl.probe_udp_due(now, next) {
-                self.probe_udp(now, out);
+            let jf = self.jitter_factor();
+            let pings = self.ctl.probe_udp_due(now, jf);
+            if pings > 0 {
+                self.probe_udp(now, pings, out);
             }
         }
         // With a known address the handshake does not wait for the resolver

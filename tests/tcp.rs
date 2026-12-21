@@ -41,6 +41,10 @@ fn quick_auto() -> NodeCfg {
     let mut t = fast_timing();
     t.tcp_fallback_after = Duration::from_millis(800);
     t.tcp_reprobe_every = Duration::from_millis(1500);
+    t.tcp_reprobe_cap = Duration::from_secs(6);
+    t.udp_confirm_window = Duration::from_millis(1200);
+    t.udp_confirm_gap = Duration::from_millis(300);
+    t.udp_confirm_silence = Duration::from_millis(1200);
     t.tcp_client.backoff_min = Duration::from_millis(100);
     t.tcp_client.backoff_max = Duration::from_millis(400);
     NodeCfg {
@@ -279,6 +283,159 @@ fn auto_falls_back_to_tcp_when_udp_is_dropped_and_comes_back() {
         via(&a) == Some(Transport::Tcp) && up(&a)
     });
     exchange(&a, &b, 21);
+}
+
+/// One round of the traffic test: a packet each way, a wait of 100 ms in
+/// all, and the books kept.
+#[allow(clippy::too_many_arguments)]
+fn traffic(
+    a: &TestNode,
+    b: &TestNode,
+    tag: &mut u32,
+    sent: &mut u32,
+    got_ab: &mut u32,
+    got_ba: &mut u32,
+    worst_gap: &mut Duration,
+    last_ok: &mut Instant,
+) {
+    assert_eq!(via(a), Some(Transport::Tcp), "the node left tcp");
+    *tag += 2;
+    let p = packet(a.ip(), b.ip(), *tag);
+    let q = packet(b.ip(), a.ip(), *tag + 1);
+    a.os.inject(&p);
+    b.os.inject(&q);
+    *sent += 1;
+    let (mut ab, mut ba) = (false, false);
+    let end = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < end && !(ab && ba) {
+        ab |=
+            b.os.recv_timeout(Duration::from_millis(10))
+                .is_some_and(|g| g == p);
+        ba |=
+            a.os.recv_timeout(Duration::from_millis(10))
+                .is_some_and(|g| g == q);
+    }
+    thread::sleep(end.saturating_duration_since(Instant::now()));
+    *got_ab += u32::from(ab);
+    *got_ba += u32::from(ba);
+    if ab && ba {
+        *last_ok = Instant::now();
+    }
+    *worst_gap = (*worst_gap).max(last_ok.elapsed());
+}
+
+/// Unknown UDP that passes for a moment and is then throttled (stateful
+/// DPI on a hotel or campus network): the node used to see one answer to a
+/// re-probe, switch to UDP and close its working TCP connection, and then
+/// sit through the lighthouse timeout and the fallback delay. Now UDP has to
+/// keep answering for a confirmation window first, and until it has, the TCP
+/// connection is never touched.
+#[test]
+fn a_udp_path_that_passes_a_few_packets_and_drops_costs_a_tcp_node_no_outage() {
+    let mesh = Mesh::with_tcp();
+    let tap = Tap::start(mesh.lh_addr);
+    tap.set_blocked(true);
+    let mut cfg = quick_auto();
+    cfg.lighthouse_host = Some(tap.addr.to_string());
+    let a = mesh.node("a", cfg);
+    let b = mesh.node("b", NodeCfg::default());
+    wait_until("a to fall back to tcp", WAIT, || {
+        via(&a) == Some(Transport::Tcp) && up(&a)
+    });
+    mesh.wait_peers(&[&a, &b]);
+    exchange(&a, &b, 1);
+    let accepted = mesh.lh().stats().tcp_accepted;
+
+    // traffic in both directions all the while, one packet each way every
+    // 100 ms. UDP is let through until the node's probe has been answered
+    // (a few packets, less than the 1.2 s the node wants), then dropped for
+    // 1.5 s, five times
+    let mut tag = 1000u32;
+    let (mut sent, mut got_ab, mut got_ba) = (0u32, 0u32, 0u32);
+    let mut worst_gap = Duration::ZERO;
+    let mut last_ok = Instant::now();
+    let mut answered_rounds = 0;
+    for _round in 0..5 {
+        let mut phase = Some((tap.down().len(), Instant::now()));
+        let blocked_until;
+        loop {
+            // the open phase ends when two datagrams came back (or after 8 s);
+            // the blocked phase lasts 1.5 s
+            match phase {
+                Some((seen, since)) => {
+                    tap.set_blocked(false);
+                    let replies = tap.down().len() - seen;
+                    if replies >= 2 && since.elapsed() >= Duration::from_millis(100) {
+                        answered_rounds += 1;
+                        phase = None;
+                    } else if since.elapsed() >= Duration::from_secs(8) {
+                        phase = None;
+                    }
+                    if phase.is_none() {
+                        tap.set_blocked(true);
+                    }
+                }
+                None => {
+                    blocked_until = Instant::now() + Duration::from_millis(1500);
+                    break;
+                }
+            }
+            traffic(
+                &a,
+                &b,
+                &mut tag,
+                &mut sent,
+                &mut got_ab,
+                &mut got_ba,
+                &mut worst_gap,
+                &mut last_ok,
+            );
+        }
+        while Instant::now() < blocked_until {
+            traffic(
+                &a,
+                &b,
+                &mut tag,
+                &mut sent,
+                &mut got_ab,
+                &mut got_ba,
+                &mut worst_gap,
+                &mut last_ok,
+            );
+        }
+    }
+    assert!(
+        answered_rounds >= 3,
+        "UDP answered in only {answered_rounds} rounds"
+    );
+    // the connection was never closed, and the node never left it
+    let st = mesh.lh().stats();
+    assert_eq!(
+        st.tcp_accepted, accepted,
+        "a new TCP connection was made: {st:?}"
+    );
+    assert_eq!(st.tcp_connections, 1);
+    assert_eq!(via(&a), Some(Transport::Tcp));
+    eprintln!(
+        "sent {sent} each way; delivered a->b {got_ab}, b->a {got_ba}; worst gap {worst_gap:?}"
+    );
+    assert!(got_ab * 10 >= sent * 9, "a->b: {got_ab} of {sent}");
+    assert!(got_ba * 10 >= sent * 8, "b->a: {got_ba} of {sent}");
+    assert!(
+        worst_gap < Duration::from_millis(1500),
+        "an outage of {worst_gap:?}"
+    );
+
+    // UDP that really works is adopted after the confirmation window, and
+    // the stream is let go only then
+    tap.set_blocked(false);
+    wait_until("a to move back to udp", Duration::from_secs(30), || {
+        via(&a) == Some(Transport::Udp)
+    });
+    wait_until("the stream to close", WAIT, || {
+        mesh.lh().stats().tcp_connections == 0
+    });
+    exchange(&a, &b, 5000);
 }
 
 #[test]

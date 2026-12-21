@@ -1246,7 +1246,7 @@ sed -i "s|^runtime_dir = .*|runtime_dir = \"$WORK/run/e\"|; s|^refresh_secs = .*
 
 NS[e]=e
 declare -A UDPBACK
-start_node e --tcp-fallback-secs 3 --tcp-reprobe-secs 20
+start_node e --tcp-fallback-secs 3 --tcp-reprobe-secs 20 --tcp-reprobe-cap-secs 30
 eventually "E is connected to the lighthouse" 60 lh_up e
 eventually "E's status says the lighthouse is reached over tcp" 30 status_has e '^lighthouse: .* up (tcp)'
 eventually "E pings A through the relay" 60 has_ping e "$A_IP"
@@ -1257,7 +1257,7 @@ ok "E reaches the host on C's LAN through the subnet route" has_ping e "$LAN_HOS
 
 info "phase 5d: E uses C as its exit node, over TCP"
 stop_node e
-start_node e --exit-node c --tcp-fallback-secs 3 --tcp-reprobe-secs 20
+start_node e --exit-node c --tcp-fallback-secs 3 --tcp-reprobe-secs 20 --tcp-reprobe-cap-secs 30
 eventually "E is connected to the lighthouse (exit mode)" 60 lh_up e
 eventually "E reaches the web target through the exit node" 60 sees e 198.51.100.10
 ok "E's connmark table covers the TCP connection" bash -c "ip netns exec $P-e nft list table ip meshd-mark-mesh0 | grep -q 'l4proto tcp'"

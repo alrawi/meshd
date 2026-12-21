@@ -195,6 +195,10 @@ enum Command {
         /// Seconds between UDP probes while on TCP (testing)
         #[arg(long, hide = true, value_name = "SECONDS")]
         tcp_reprobe_secs: Option<u64>,
+        /// Longest interval between UDP probes after failed returns to UDP
+        /// (testing)
+        #[arg(long, hide = true, value_name = "SECONDS")]
+        tcp_reprobe_cap_secs: Option<u64>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -609,11 +613,13 @@ fn run(cli: Cli) -> Result<()> {
             relay_only,
             tcp_fallback_secs,
             tcp_reprobe_secs,
+            tcp_reprobe_cap_secs,
             dir,
         } => {
             meshd::platform::set_tcp_timing(
                 tcp_fallback_secs.map(|s| Duration::from_secs(s.max(1))),
                 tcp_reprobe_secs.map(|s| Duration::from_secs(s.max(1))),
+                tcp_reprobe_cap_secs.map(|s| Duration::from_secs(s.max(1))),
             );
             meshd::platform::run_up(&dir.dir, exit_node, relay_only)
         }

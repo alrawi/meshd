@@ -213,7 +213,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
         mode,
         AutoTiming {
             fallback_after: opts.tcp_fallback_after,
-            reprobe_every: Duration::from_secs(300),
+            ..AutoTiming::default()
         },
         Instant::now(),
     );
@@ -345,7 +345,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                     continue;
                 };
                 heard = true;
-                ctl.heard(via, Instant::now(), Duration::from_secs(300));
+                ctl.heard(via, Instant::now(), 1.0);
                 match Packet::decode(&opened.packet) {
                     Ok(Packet::EnrollPending) => {
                         pending_this_poll = true;

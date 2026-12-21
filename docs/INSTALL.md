@@ -735,7 +735,11 @@ packets: sent 1042 received 977 dropped 0
   and in the provider's firewall (`sudo ss -ulnp | grep 51820` on the VPS), and
   that outgoing UDP is not blocked where you are. The log says what it tried.
   With `transport = "auto"` (the default) a node whose UDP gets no answer
-  tries TCP after about 10 s; `up (tcp)` in the status line means it did. Force
+  tries TCP after about 10 s (about 45 s when UDP stops working under a node
+  that was connected: the lighthouse has to go quiet first); `up (tcp)` in the
+  status line means it did. It tries UDP again every 5 minutes and goes back
+  only once UDP has answered steadily for 10 s, so a network that lets a few
+  packets through does not make it flap. Force
   it with `transport = "tcp"` in `config.toml` or `meshd join --transport tcp`;
   `lighthouse_tcp = "host:port"` sets the address (default: the lighthouse host,
   port 443). The lighthouse needs `--listen-tcp` and its TCP port open.
