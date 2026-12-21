@@ -246,7 +246,7 @@ FAKE_JOIN=noreply; export FAKE_JOIN
 printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"
 run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
 a_out "the lighthouse is not answering on 127.0.0.1:$P" "one clear cause"
-a_out "sudo sh install.sh" "points at the lighthouse wizard"
+a_out "sudo meshd-setup" "points at the lighthouse wizard"
 a_out "show status" "and the option"
 a_out "inbound UDP $P" "and the cloud firewall"
 a_out "meshd 0.3.0" "prints this machine's version"
@@ -405,7 +405,7 @@ new_test "no terminal and no flags: installs the binary only"
 run_installer
 a_rc 0 "exit 0"
 a_file "$T/bin/meshd" "binary installed"
-a_out "curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh" "prints how to finish the setup"
+a_out "sudo $T/bin/meshd-setup" "prints how to finish the setup"
 a_nofile "$T/lh" "no lighthouse state"
 a_nofile "$T/node" "no node state"
 a_nolog "systemctl" "no service tools touched"
@@ -744,6 +744,54 @@ a_rc 1 "exit 1"
 a_out "FAILED" "end state"
 a_noout "an OLD run" "errors of an earlier run are not blamed"
 stop_bg "$LH_PID"
+fi
+
+if want B4; then
+lh_args() { echo "--binary $SHIM --packaging $PKG --role lighthouse --endpoint 203.0.113.5:$P --yes"; }
+new_test "B4: no hint mentions 'sh install.sh' (there is no such file after curl | sh)"
+grep -v '^[[:space:]]*#' "$SCRIPT" > "$T/code"
+a_nogrep 'sh install\.sh' "$T/code" "the script never tells anyone to run sh install.sh"
+
+new_test "B4: piped: meshd-setup is downloaded (main, as the tag has no wizard) and used in hints"
+start_release_server
+printf '#!/bin/sh\necho the old installer\n' > "$T/old.sh"
+serve_raw v0.3.0 "$T/old.sh"; serve_raw main "$SCRIPT"
+# shellcheck disable=SC2046
+run_piped $(lh_args)
+a_rc 0 "exit 0"
+a_file "$T/bin/meshd-setup" "helper installed"
+if cmp -s "$SCRIPT" "$T/bin/meshd-setup"; then pass "it is the whole script"; else fail "helper differs"; fi
+[ -x "$T/bin/meshd-setup" ] && pass "executable" || fail "not executable"
+a_out "sudo $T/bin/meshd-setup" "hints use it"
+a_out "any time to check status, approve a computer, repair or uninstall" "announced"
+a_out "sudo $T/bin/meshd-setup --uninstall" "undo hint uses it"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$T/bin/meshd-setup" --uninstall >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "meshd-setup --uninstall works (and finds its own directory)"
+a_nofile "$T/bin/meshd-setup" "it removes itself"
+a_nofile "$T/bin/meshd" "and the program"
+
+new_test "B4: piped: the installed release's tag is preferred when it has the wizard"
+start_release_server
+{ head -n 1 "$SCRIPT"; echo "# tagged copy"; tail -n +2 "$SCRIPT"; } > "$T/tag.sh"
+serve_raw v0.3.0 "$T/tag.sh"; serve_raw main "$SCRIPT"
+# shellcheck disable=SC2046
+run_piped $(lh_args)
+a_grep '^# tagged copy' "$T/bin/meshd-setup" "from the tag"
+
+new_test "B4: a truncated download or a planted ./sh is never installed; curl hints then"
+start_release_server
+head -n 300 "$SCRIPT" > "$T/cut.sh"; serve_raw main "$T/cut.sh"
+mkdir -p "$T/cwd"; { cat "$SCRIPT"; } > "$T/cwd/sh"; echo '# planted' >> "$T/cwd/sh"
+# shellcheck disable=SC2046
+run_piped $(lh_args)
+a_rc 0 "exit 0"
+a_nofile "$T/bin/meshd-setup" "nothing installed"
+a_out "curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh" "the one-liner is printed"
+a_out "sh -s -- --uninstall" "and its uninstall form"
+
+new_test "B4: run from a file: that file is copied"
+run_installer --role binary --yes
+if cmp -s "$SCRIPT" "$T/bin/meshd-setup"; then pass "copied"; else fail "not copied"; fi
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

@@ -48,8 +48,9 @@ new_test() { # name
   MESHD_TUN_DEV="$T/tun"; : > "$MESHD_TUN_DEV"
   MESHD_MODULES_DIR="$T/modules-load.d"; MESHD_PROC="$T/proc"; MESHD_DOCKERENV="$T/dockerenv"
   MESHD_LOG_FILE="$T/meshd.log"; mkdir -p "$T/proc/1" "$T/proc/sys/kernel"
+  MESHD_RAW_BASE="http://127.0.0.1:1/raw"; export MESHD_RAW_BASE
   export MESHD_TUN_DEV MESHD_MODULES_DIR MESHD_PROC MESHD_DOCKERENV MESHD_LOG_FILE
-  unset FAKE_VIRT FAKE_RUN FAKE_JOIN FAKE_SUDO_CLOUD FAKE_SUDO_DENY FAKE_UID FAKE_UNAME_S FAKE_UNAME_M FAKE_DNS_FAIL FAKE_NTP FAKE_SKEW FAKE_SRC FAKE_HOSTNAME FAKE_PUBLIC_IP NO_COLOR
+  unset MESHD_BASE_URL FAKE_VIRT FAKE_RUN FAKE_JOIN FAKE_SUDO_CLOUD FAKE_SUDO_DENY FAKE_UID FAKE_UNAME_S FAKE_UNAME_M FAKE_DNS_FAIL FAKE_NTP FAKE_SKEW FAKE_SRC FAKE_HOSTNAME FAKE_PUBLIC_IP NO_COLOR
   LANG=C.UTF-8; export LANG
   next_port
   BGPIDS_T=""
@@ -117,4 +118,23 @@ run_installer_for() { # secs args...
   sleep "$rf_s"
   /bin/kill -TERM -- "-$rf_pid" 2>/dev/null || kill -TERM "$rf_pid" 2>/dev/null
   wait "$rf_pid" 2>/dev/null; RC=$?
+}
+
+# a local release server; files go under $T/srv (see fake_release.py)
+start_release_server() {
+  mkdir -p "$T/srv"
+  python3 -I "$HERE/fake_release.py" "$T/srv" "$T/srv.port" >/dev/null 2>&1 &
+  BGPIDS="$BGPIDS $!"
+  sr_n=0
+  while [ ! -f "$T/srv.port" ] && [ "$sr_n" -lt 50 ]; do sleep 0.1; sr_n=$((sr_n + 1)); done
+  SRV="http://127.0.0.1:$(cat "$T/srv.port")"
+  MESHD_BASE_URL="$SRV"; MESHD_RAW_BASE="$SRV/raw"; export MESHD_BASE_URL MESHD_RAW_BASE
+}
+serve_raw() { mkdir -p "$T/srv/raw/$1"; cp "$2" "$T/srv/raw/$1/install.sh"; } # ref file
+# the script piped into sh, from directory $T/cwd
+run_piped() {
+  RC=0; mkdir -p "$T/cwd"
+  # shellcheck disable=SC2016
+  (cd "$T/cwd" && env PATH="$FAKE_BIN:$BASEPATH" sh -c 'cat "$1" | { shift; sh -s -- "$@"; }' sh "$SCRIPT" --dir "$T/bin" "$@") \
+    >"$T/out" 2>&1 </dev/null || RC=$?
 }

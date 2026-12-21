@@ -1,6 +1,10 @@
 #!/bin/sh
 # fake curl: the public-IP lookup and the Date header; anything else is refused
 echo "curl $*" >> "${FAKE_LOG:-/dev/null}"
+# a local test server is reached for real
+case "$*" in
+  *http://127.0.0.1:*) PATH=$(printf '%s' "$PATH" | sed "s|^$FAKE_BIN:||"); exec curl "$@" ;;
+esac
 case "$*" in
   *ipify*) echo "${FAKE_PUBLIC_IP:-203.0.113.9}" ;;
   *google*) d=$(( $(date +%s) + ${FAKE_SKEW:-0} )); h=$(date -u -d "@$d" '+%a, %d %b %Y %H:%M:%S GMT' 2>/dev/null || date -u -r "$d" '+%a, %d %b %Y %H:%M:%S GMT'); printf 'HTTP/2 200\r\ndate: %s\r\n\r\n' "$h" ;;

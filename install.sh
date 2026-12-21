@@ -11,6 +11,9 @@
 # friends, it is scriptable (see --help).
 #
 # Every machine of one mesh must run the same release.
+#
+# meshd-setup: the guided installer. A copy of this script is installed beside
+# the program under that name. (That line is how a copy is recognised.)
 
 # shellcheck disable=SC2317,SC2329
 # (functions called through trap and poll look unreachable to shellcheck)
@@ -19,6 +22,8 @@ set -eu
 REPO="alrawi/meshd"
 BASE_URL="${MESHD_BASE_URL:-https://github.com/$REPO}"
 RAW_URL="https://raw.githubusercontent.com/$REPO/main/install.sh"
+RAW_BASE="${MESHD_RAW_BASE:-https://raw.githubusercontent.com/$REPO}"
+SELF_MARK='^# meshd-setup: the guided installer'
 
 VERSION="${MESHD_VERSION:-}"
 INSTALL_DIR="${MESHD_INSTALL_DIR:-/usr/local/bin}"
@@ -73,7 +78,12 @@ CHANGED=0
 REPLY=""
 MENU=""
 CHOICE=""
-SETUP_CMD="curl -fsSL $RAW_URL | sh"
+# How the hints tell the user to run this again. Never "sh install.sh": whoever
+# used the one-liner has no such file.
+CURL_CMD="curl -fsSL $RAW_URL | sh"
+SETUP_CMD="$CURL_CMD"
+UNINSTALL_CMD="$CURL_CMD -s -- --uninstall"
+HELPER=""
 # how it ended, printed in the last box: running | stopped | failed
 SETUP_STARTED=0
 END_STATE=""
@@ -113,7 +123,7 @@ die() {
   [ -z "${2:-}" ] || END_NEXT="$2"
   if [ -n "$DONE" ]; then
     printf '\nAlready done before this failed:\n%s' "$DONE" >&2
-    printf 'To undo it: sh install.sh --uninstall   (your keys and certificates are kept)\n' >&2
+    printf 'To undo it: %s   (your keys and certificates are kept)\n' "$UNINSTALL_CMD" >&2
   fi
   exit 1
 }
@@ -127,6 +137,7 @@ final_box() {
     stopped) box "${C_B}${C_Y}SET UP BUT NOT RUNNING${C_0}" "$END_WHAT" "" "Start it with:" "  $END_NEXT" ;;
     failed) box "${C_B}${C_R}FAILED $BADM${C_0}" "$END_WHAT" "" "Do this next:" "  $END_NEXT" ;;
   esac
+  [ -z "$HELPER" ] || say "Run '$SETUP_CMD' any time to check status, approve a computer, repair or uninstall."
   END_STATE=""
 }
 
@@ -147,8 +158,8 @@ meshd installer: installs the program, then walks you through setting it up.
   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 
 Run it on the always-on server first (choose "lighthouse"), then on each of
-your computers (choose "node"). Run it again any time for status, approving a
-computer, repair or uninstall.
+your computers (choose "node"). Afterwards "sudo meshd-setup" is this same
+program: status, approving a computer, repair, uninstall.
 
 Scripting (no questions are asked when every answer is given):
   --role lighthouse|node|binary   what this machine is   [MESHD_ROLE]
@@ -541,15 +552,62 @@ installed_version() {
   "$MESHD" --version 2>/dev/null | awk 'NR==1{print $2}'
 }
 
-install_bin() { # SRC
+install_bin() { # SRC [NAME]: atomic, so that a running copy is not overwritten
   ib_dir="$INSTALL_DIR"
+  ib_dst="$ib_dir/${2:-meshd}"
   if [ -d "$ib_dir" ] && [ -w "$ib_dir" ]; then
-    install -m 0755 "$1" "$ib_dir/meshd"
+    install -m 0755 "$1" "$ib_dst.new.$$" && mv -f "$ib_dst.new.$$" "$ib_dst"
   else
     ensure_root
     [ -d "$ib_dir" ] || priv mkdir -p "$ib_dir"
-    priv install -m 0755 "$1" "$ib_dir/meshd"
+    priv install -m 0755 "$1" "$ib_dst.new.$$" && priv mv -f "$ib_dst.new.$$" "$ib_dst"
   fi
+}
+
+# --- meshd-setup: a local copy of this script ----------------------------------------
+# Is $0 a file holding this script? Piped into a shell, $0 is the shell's name,
+# and a file of that name in the current directory must not be taken for us.
+self_file() {
+  case "${0##*/}" in ''|sh|dash|bash|ash|ksh|zsh|busybox|-*) return 1 ;; esac
+  [ -f "$0" ] && [ -r "$0" ] && grep -q "$SELF_MARK" "$0" 2>/dev/null
+}
+whole_script() { # FILE: this script, complete
+  [ "$(head -n 1 "$1")" = '#!/bin/sh' ] && grep -q "$SELF_MARK" "$1" &&
+    [ "$(tail -n 1 "$1")" = 'main "$@"' ] && sh -n "$1" 2>/dev/null
+}
+# Piped in, there is nothing to copy: download it again, from the installed
+# release's tag if that release has this wizard, else from main.
+download_self() { # OUT
+  ds_v=$(installed_version || true)
+  for ds_ref in ${ds_v:+"v$ds_v"} main; do
+    if fetch "$RAW_BASE/$ds_ref/install.sh" "$1" 2>/dev/null && whole_script "$1"; then return 0; fi
+  done
+  return 1
+}
+can_write_dir() {
+  { [ -d "$INSTALL_DIR" ] && [ -w "$INSTALL_DIR" ]; } || [ "$MY_UID" = 0 ] ||
+    [ "$ROOT_OK" = 1 ] || [ "$INTERACTIVE" = 1 ] || sudo -n true 2>/dev/null
+}
+use_helper() {
+  HELPER="$INSTALL_DIR/meshd-setup"
+  # sudo finds it by name only in the usual directories
+  case "$INSTALL_DIR" in
+    /usr/local/bin|/usr/bin|/usr/sbin|/usr/local/sbin) SETUP_CMD="sudo meshd-setup" ;;
+    *) SETUP_CMD="sudo $HELPER" ;;
+  esac
+  UNINSTALL_CMD="$SETUP_CMD --uninstall"
+}
+install_helper() {
+  ih_dst="$INSTALL_DIR/meshd-setup"
+  ih_src=""
+  if self_file; then ih_src="$0"
+  elif download_self "$tmp/meshd-setup"; then ih_src="$tmp/meshd-setup"
+  fi
+  if [ -n "$ih_src" ] && ! cmp -s "$ih_src" "$ih_dst"; then
+    if can_write_dir && install_bin "$ih_src" meshd-setup; then did "installed $ih_dst"; fi
+  fi
+  if [ -x "$ih_dst" ]; then use_helper
+  else note "  (could not install meshd-setup; to run this again use:  $CURL_CMD)"; fi
 }
 
 BIN_CHANGED_FROM=""
@@ -586,7 +644,6 @@ step_binary() {
     ok "installed $("$MESHD" --version) to $MESHD"
   fi
   did "installed $MESHD"
-  undo_hint "remove the program: sh install.sh --uninstall"
   case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
     *) say "  note: $INSTALL_DIR is not on your PATH" ;;
@@ -1125,7 +1182,7 @@ lh_service_step() { # port
   if [ "$CHANGED" = 1 ]; then
     ok "wrote $lu_dest"
     did "wrote $lu_dest"
-    undo_hint "stop and remove the service: sh install.sh --uninstall"
+    undo_hint "stop and remove the service: $UNINSTALL_CMD"
   else
     ok "the service file is already up to date"
   fi
@@ -1137,7 +1194,7 @@ lh_service_step() { # port
 }
 
 lh_finish() {
-  check_hint "sh install.sh      (choose 'show status': it explains what it sees)"
+  check_hint "$SETUP_CMD      (choose 'show status': it explains what it sees)"
   check_hint "systemctl status $LH_UNIT"
   if [ "$INTERACTIVE" = 1 ]; then
     say ""
@@ -1148,9 +1205,9 @@ lh_finish() {
     say "Show the join string with:  sudo $MESHD lighthouse join-string --dir $STATE_DIR"
   fi
   say ""
-  say "${C_B}Next:${C_0} on each computer run the same installer and choose 'node';"
-  say "then come back here, run it again and choose 'approve a computer'."
-  say "  curl -fsSL $RAW_URL | sh"
+  say "${C_B}Next:${C_0} on each computer run this and choose 'node':"
+  say "  $CURL_CMD"
+  say "then come back here, run  $SETUP_CMD  and choose 'approve a computer'."
   [ "$END_STATE" != failed ] || LH_RC=1
 }
 LH_RC=0
@@ -1184,15 +1241,15 @@ lh_status() {
     if [ -n "$ls_drops" ]; then
       # shellcheck disable=SC2086
       set -- $ls_drops
-      [ "$1" = 0 ] || { bad "$1 datagrams had no valid tag: a computer is using an old or wrong join string"; say "      fix: on that computer run the installer again with the current join string"; ls_bad=1; }
-      [ "$2" = 0 ] || { bad "$2 datagrams came from another meshd version: a computer runs a different release"; say "      fix: run the installer again on every machine (same release; lighthouse first)"; ls_bad=1; }
+      [ "$1" = 0 ] || { bad "$1 datagrams had no valid tag: a computer is using an old or wrong join string"; say "      fix: run 'sudo meshd-setup' on that computer and choose 'use a new join string'"; ls_bad=1; }
+      [ "$2" = 0 ] || { bad "$2 datagrams came from another meshd version: a computer runs a different release"; say "      fix: run 'sudo meshd-setup' on every machine and upgrade (lighthouse first)"; ls_bad=1; }
       [ "$3" = 0 ] || { bad "$3 datagrams were stale: a computer's clock is wrong"; say "      fix: on that computer: sudo timedatectl set-ntp true  (macOS: sudo sntp -sS time.apple.com)"; ls_bad=1; }
     fi
   fi
   ls_pend=$(pending_lines)
   if [ -n "$ls_pend" ]; then
     bad "computers waiting for approval:"; printf '%s\n' "$ls_pend" | sed 's/^/        /'
-    say "      fix: run this installer and choose 'approve a computer'"
+    say "      fix: run  $SETUP_CMD  and choose 'approve a computer'"
   else ok "nobody is waiting for approval"; fi
   say "  issued certificates:"
   priv "$MESHD" list --dir "$STATE_DIR" 2>/dev/null | sed 's/^/      /' || true
@@ -1206,8 +1263,9 @@ lh_approve() {
   lh_exists || { say "This machine is not a lighthouse."; return 0; }
   ap_list=$(pending_lines)
   if [ -z "$ap_list" ]; then
-    say "Nobody is waiting. On the new computer, run the installer, choose 'node' and"
+    say "Nobody is waiting. On the new computer run the line below, choose 'node' and"
     say "paste the join string; it appears here within a few seconds."
+    say "  $CURL_CMD"
     return 0
   fi
   MENU=""
@@ -1267,7 +1325,7 @@ read_join_string() {
     IFS= read -r JOIN_STRING < "$JOIN_FILE" || true
   elif [ "$INTERACTIVE" = 1 ]; then
     say "Paste the join string from your lighthouse. It stays hidden while you type."
-    note "  (On the lighthouse: run this installer and choose 'show the join string'.)"
+    note "  (On the lighthouse: run 'sudo meshd-setup' and choose 'show the join string'.)"
     while :; do
       ask_secret "Join string:"
       if valid_join "$REPLY"; then JOIN_STRING="$REPLY"; REPLY=""; break; fi
@@ -1305,13 +1363,13 @@ diagnose_no_reply() { # host port
   if ! dns_ok "$dg_host"; then
     bad "this computer cannot look up '$dg_host'"
     say "      fix: check the name is right (and has an address record), or that this"
-    say "      computer has internet access. Then run the installer again."
+    say "      computer has internet access. Then run:  $SETUP_CMD"
     return 0
   fi
   if [ "$OS" = Linux ] && have timedatectl && [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = no ]; then
     bad "this computer's clock is not synchronised"
     say "      The lighthouse ignores machines whose clock is off by more than 2 minutes."
-    say "      fix: sudo timedatectl set-ntp true     then run the installer again"
+    say "      fix: sudo timedatectl set-ntp true     then run:  $SETUP_CMD"
     return 0
   fi
   if [ "$INTERACTIVE" = 1 ] && have curl && ask_yn "Compare this computer's clock with a web server (www.google.com)? That contacts a third party." n; then
@@ -1321,8 +1379,8 @@ diagnose_no_reply() { # host port
         if [ "$dg_skew" -lt 0 ]; then dg_dir="behind"; else dg_dir="ahead"; fi
         bad "this computer's clock is off by about $dg_abs seconds ($dg_dir the web server)"
         say "      The lighthouse ignores machines whose clock is off by more than 2 minutes."
-        if [ "$OS" = Darwin ]; then say "      fix: sudo sntp -sS time.apple.com     then run the installer again"
-        else say "      fix: sudo timedatectl set-ntp true     then run the installer again"; fi
+        if [ "$OS" = Darwin ]; then say "      fix: sudo sntp -sS time.apple.com     then run:  $SETUP_CMD"
+        else say "      fix: sudo timedatectl set-ntp true     then run:  $SETUP_CMD"; fi
         return 0
       fi
       ok "the clock is fine (off by $dg_skew s)"
@@ -1331,7 +1389,8 @@ diagnose_no_reply() { # host port
     fi
   fi
   bad "the lighthouse is not answering on $dg_host:$dg_port"
-  say "      On the lighthouse run:  sudo sh install.sh   and choose 'show status'."
+  say "      On the lighthouse run:  sudo meshd-setup   and choose 'show status'."
+  say "      (no meshd-setup there? run:  $CURL_CMD )"
   say "      Make sure the hosting provider's firewall allows inbound UDP $dg_port."
   say "      This computer runs meshd $("$MESHD" --version 2>/dev/null | awk 'NR==1{print $2}'); the lighthouse must run the same"
   say "      (check with:  meshd --version   there). I keep trying; this continues by itself."
@@ -1351,8 +1410,8 @@ join_watcher() { # log name host port
             "" \
             "    ${C_B}sudo meshd approve $2 --code $jw_code${C_0}" \
             "" \
-            "or run this installer there and choose 'approve a computer'."
-        say "waiting for approval$WAITM (Ctrl-C to stop; running the installer again resumes)"
+            "or run 'sudo meshd-setup' there and choose 'approve a computer'."
+        say "waiting for approval$WAITM (Ctrl-C to stop; running  $SETUP_CMD  again resumes)"
         jw_shown=1
       fi
     elif [ "$jw_diag" = 0 ] && grep -q 'no reply from the lighthouse' "$1" 2>/dev/null; then
@@ -1413,7 +1472,7 @@ do_node() {
     if [ "$nd_rc" != 0 ]; then
       say ""
       grep -v '^Verification code:' "$nd_log" | sed 's/^/  /' >&2
-      die "joining did not finish (the request may need approval, or the lighthouse did not answer). Nothing was installed except the program. Run the installer again to resume."
+      die "joining did not finish (the request may need approval, or the lighthouse did not answer). Nothing was installed except the program." "run this again to resume:  $SETUP_CMD"
     fi
     ok "$(grep '^Approved' "$nd_log" | head -n 1)"
     did "joined the mesh as $NAME (keys and certificate in $NODE_DIR)"
@@ -1455,7 +1514,7 @@ node_service_step() {
       did "loaded $MAC_LABEL into launchd"
     fi
     priv launchctl enable "system/$MAC_LABEL" || die "launchctl enable failed"
-    undo_hint "stop and remove it: sh install.sh --uninstall"
+    undo_hint "stop and remove it: $UNINSTALL_CMD"
   else
     make_node_unit "$tmp/meshd.service"
     ns_dest="$UNIT_DIR/$NODE_UNIT.service"
@@ -1468,7 +1527,7 @@ node_service_step() {
     priv systemctl enable --now "$NODE_UNIT" || die "could not start the service" "sudo journalctl -u $NODE_UNIT -e"
     if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then priv systemctl restart "$NODE_UNIT" || die "could not restart the service" "sudo journalctl -u $NODE_UNIT -e"; fi
     [ "$CHANGED" = 0 ] || did "enabled and started $NODE_UNIT"
-    undo_hint "stop and remove it: sh install.sh --uninstall"
+    undo_hint "stop and remove it: $UNINSTALL_CMD"
   fi
 }
 ND_SERVICE=0
@@ -1570,6 +1629,8 @@ do_uninstall() {
   case "$INSTALL_DIR_RESOLVED" in /*) ;; *) INSTALL_DIR_RESOLVED="$(pwd)/$INSTALL_DIR_RESOLVED" ;; esac
   un_bin="$INSTALL_DIR_RESOLVED/meshd"
   if [ -e "$un_bin" ]; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
+  un_helper="$INSTALL_DIR_RESOLVED/meshd-setup"
+  if [ -e "$un_helper" ]; then priv rm -f "$un_helper"; ok "removed $un_helper"; un_any=1; fi
   for un_d in "$STATE_DIR" "$NODE_DIR"; do
     [ -d "$un_d" ] || { priv test -d "$un_d" 2>/dev/null || continue; }
     un_any=1
@@ -1681,8 +1742,7 @@ run_action() {
 finish_binary_only() {
   say ""
   say "meshd is installed. To finish setting up, run this in a terminal:"
-  say "  curl -fsSL $RAW_URL | sh"
-  say "  (or:  sh install.sh   if you saved the script)"
+  say "  $SETUP_CMD"
 }
 
 restart_after_upgrade() {
@@ -1703,6 +1763,9 @@ restart_after_upgrade() {
 
 # --- main --------------------------------------------------------------------------------------------------
 main() {
+  if [ "${0##*/}" = meshd-setup ] && [ -z "${MESHD_INSTALL_DIR:-}" ]; then
+    INSTALL_DIR=$(cd "$(dirname "$0")" && pwd)
+  fi
   parse_args "$@"
   setup_ui
   detect_platform
@@ -1739,6 +1802,7 @@ main() {
   say "${C_B}meshd installer${C_0}"
   SETUP_STARTED=1
   step_binary
+  install_helper
   restart_after_upgrade
 
   if [ -z "$ROLE" ]; then
