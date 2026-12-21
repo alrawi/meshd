@@ -52,10 +52,13 @@ Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
 macOS (Apple Silicon and Intel), each with a `.sha256` file. The repository is
 private, so download with `gh` (or from the Releases page in a browser):
 
+(`vX.Y.Z` stands for a release tag: use the latest one from the Releases page or
+`gh release list --repo alrawi/meshd`.)
+
 ```sh
-gh release download v0.1.0 --repo alrawi/meshd --pattern '*aarch64-apple-darwin*'
+gh release download vX.Y.Z --repo alrawi/meshd --pattern '*aarch64-apple-darwin*'
 shasum -a 256 -c meshd-*.tar.gz.sha256       # Linux: sha256sum -c
-tar xzf meshd-*.tar.gz && cd meshd-v0.1.0-*/
+tar xzf meshd-*.tar.gz && cd meshd-vX.Y.Z-*/
 sudo install -m 0755 meshd /usr/local/bin/meshd
 ```
 
@@ -117,7 +120,7 @@ lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
 --pad-data 256` instead (or give `--pad-data 256` to `lighthouse run`).
 
 `init` prints a join string,
-`meshd://vps.example.com:51820/<CA key>/<mesh secret>` (again with `meshd
+`meshd://vps.example.com:51820/<CA key>/<mesh secret>[/<epoch>]` (again with `meshd
 lighthouse join-string`). **It is a secret**: the mesh secret makes every
 datagram look like random bytes and makes meshd ignore anyone without it, so a
 port scan of the lighthouse, or a replay of recorded traffic, gets no answer
@@ -134,7 +137,7 @@ meshd join - --name studio     # paste the join string on stdin (not as an argum
 # Waiting for approval. On the lighthouse ...
 ```
 
-`join` stores the mesh secret in `mesh.secret` (mode 0600, not in
+`join` stores the mesh secret in `mesh.secrets` (mode 0600, not in
 `config.toml`) and creates `node.key` (mode 0600; an existing key is reused, so
 joining again to renew keeps it), then repeats its request every 3 s for up to
 an hour and prints the verification code. On the VPS compare it with
@@ -150,6 +153,16 @@ from the join string, then writes `node.cert` and `config.toml` into the node
 directory (default `/etc/meshd`). To cut a machine off: `meshd revoke studio`
 on the VPS. The lighthouse reloads the list within seconds, drops the node and
 sends the list to everyone.
+
+**Rotating the mesh secret** (a leaked join string, a machine that left): `meshd
+lighthouse rotate-secret [--grace 7d]` on the VPS makes a new secret and keeps
+the old one accepted for the grace period; running nodes get the new one from
+the lighthouse by themselves (no restart, no re-enrollment) and `meshd status`
+shows the epoch. A machine that was offline for the whole grace needs `meshd
+rekey` with the new join string (`meshd lighthouse join-string`); its key and
+certificate stay. `meshd revoke NAME --rotate-secret` revokes and rotates in one
+step. See docs/INSTALL.md, "Rotating the mesh secret", and docs/DESIGN.md,
+"Secret rotation".
 
 Bring the machine onto the mesh (as root; Ctrl-C or SIGTERM undoes everything):
 

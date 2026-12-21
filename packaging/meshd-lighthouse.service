@@ -23,15 +23,17 @@ TimeoutStopSec=15
 # The daemon runs as root, but it is boxed in so that it cannot read the CA
 # private key (only `meshd approve` and `meshd revoke`, run by hand, do):
 # the key file is hidden from the service by the kernel, not by file modes.
-# The daemon does need the mesh secret (mesh.secret, mode 0600, root): it is
-# what makes the port answer nobody who is not a member. It is read-only here
-# like the rest of the state directory and is not the CA key.
+# The daemon does need the mesh secrets (mesh.secrets, mode 0600, root): they
+# are what makes the port answer nobody who is not a member. They are not the
+# CA key. The daemon also rewrites that one file (atomically, under ca.lock)
+# to erase the previous secret when a rotation's grace period ends.
 NoNewPrivileges=yes
 ProtectSystem=strict
-# The daemon writes only enrollment requests (pending/, including the temporary
-# files it renames into place there) and takes ca.lock; everything else under
-# /var/lib/meshd is read-only for it.
-ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock
+# The daemon writes enrollment requests (pending/, including the temporary
+# files it renames into place there), takes ca.lock and, once a rotation's grace
+# period is over, replaces mesh.secrets (the atomic write needs the directory).
+# ca.key stays invisible to it (InaccessiblePaths below).
+ReadWritePaths=/var/lib/meshd
 InaccessiblePaths=-/var/lib/meshd/ca.key
 CapabilityBoundingSet=
 PrivateTmp=yes
