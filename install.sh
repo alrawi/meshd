@@ -833,7 +833,7 @@ do_lighthouse() {
     priv "$MESHD" lighthouse init --network "$NETWORK" --endpoint "$EP_SHOW" --dir "$STATE_DIR" >/dev/null || die "creating the lighthouse failed (see the message above); nothing else was changed"
     ok "created the mesh $NETWORK (keys in $STATE_DIR)"
     did "created the certificate authority and keys in $STATE_DIR"
-    check_hint "back up $STATE_DIR (ca.key and secrets/) somewhere safe"
+    note "  Keep a backup of $STATE_DIR (ca.key and secrets/) somewhere safe."
   fi
   lh_service_step "$PORT"
   if [ "$HAVE_SYSTEMD" = 1 ] && [ "$LH_SERVICE" = yes ]; then
@@ -1167,7 +1167,7 @@ do_node() {
       grep -v '^Verification code:' "$nd_log" | sed 's/^/  /' >&2
       die "joining did not finish (the request may need approval, or the lighthouse did not answer). Nothing was installed except the program. Run the installer again to resume."
     fi
-    ok "approved: $(grep '^Approved' "$nd_log" | head -n 1)"
+    ok "$(grep '^Approved' "$nd_log" | head -n 1)"
     did "joined the mesh as $NAME (keys and certificate in $NODE_DIR)"
   fi
   node_service_step
