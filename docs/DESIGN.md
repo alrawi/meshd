@@ -44,7 +44,8 @@ Targets: macOS (arm64, x86_64) and Ubuntu Linux (x86_64, arm64). Language: Rust.
 3. **Existing X.509 PKI.** Owner has none; heavier parser. Rejected.
 
 Transport alternatives: true raw IP sockets (do not cross NAT) and TCP (poor
-hole punching) were rejected in favour of UDP.
+hole punching) were rejected in favour of UDP; TCP returned as a fallback to
+the lighthouse only (see "TCP fallback").
 
 ## Trust model
 
@@ -168,6 +169,11 @@ is the packet type.
   from the lighthouse" hint, which now also asks whether both run the same
   release. Old and new nodes cannot talk to each other at all, not even
   directly; nodes of one release keep working with each other.
+  meshd 0.4.0 (TCP fallback) **keeps version 4**: no UDP message changed and
+  the only addition is the key label `meshd-obfs-v4 k_stream` used by the TCP
+  stream, so 0.3.0 nodes and a 0.4.0 lighthouse (and the reverse) work with
+  each other over UDP. A 0.3 node cannot use TCP, and a 0.3 lighthouse
+  cannot serve it.
   Upgrading is replacing the binary everywhere, lighthouse first; keys,
   certificates and the mesh secret are unchanged (a bare 0.2 `mesh.secret` is
   read as epoch 1 and moved to `secrets/mesh.secrets` by the tools), so
@@ -333,7 +339,9 @@ What it does not do:
 
 - It does not defeat a censor that blocks all UDP it cannot identify: random-
   looking traffic is itself a signal to such a network. Unidentifiable UDP
-  being blocked is outside the design; a TCP/443 fallback is future work.
+  being blocked is outside the design; the optional TCP fallback (see "TCP
+  fallback") helps where TCP/443 passes, but its stream is as random as the
+  datagrams and does not look like TLS (TLS mimicry is future work).
 - It is not the security of the mesh. Authentication and confidentiality are
   still the Noise handshake and the CA's certificates; the layer adds no
   trust. A holder of the mesh secret (a leaked join string, any member) can
@@ -680,6 +688,145 @@ obfs::tests::seal_and_open_cost -- --nocapture` reprints it.)
   `join` poll interval (`Timing.jitter`, seedable in tests), so a periodic
   heartbeat is not a fingerprint either. There is no separate keepalive
   timer: PING and REGISTER are the keepalives.
+
+## TCP fallback
+
+UDP stays the primary transport. Some networks (hotel, campus, corporate)
+drop all UDP they cannot identify, or all UDP outright. For those, a node can
+carry **the same sealed datagrams** (see "Obfuscation") over one TCP
+connection to the lighthouse, by default port 443. Nothing else about the
+protocol changes: Noise handshakes, REGISTER, RELAY, PING and DATA are the
+same messages, so the **wire version stays 4** (only a new key label,
+`"meshd-obfs-v4 k_stream"`, was added to the key ring). A 0.3.0 node keeps
+working over UDP against a 0.4.0 lighthouse.
+
+### Scope and threat model
+
+- Node to lighthouse only. A node on TCP reaches its peers through the
+  lighthouse's RELAY; there is no node-to-node TCP and no TCP hole punching.
+  A TCP node is never advertised as a UDP endpoint to anyone.
+- The adversary is a passive or lightly active network that lets TCP/443
+  through but drops UDP. The stream must not carry a fixed header, a
+  recognisable length field or a constant first byte, and the server must not
+  answer a stranger.
+- Out of scope: a censor that classifies by entropy, or that probes port 443
+  and expects a TLS server. **An open TCP port that answers nothing and
+  carries a high-entropy stream is distinguishable from real HTTPS** by an
+  active prober (no TLS ServerHello comes back) or by an entropy classifier.
+  This is a "simple obfuscated stream" and no more; TLS mimicry is recorded
+  under Future work.
+
+### Framing
+
+```
+client -> server:  nonce_c[24]  frame frame frame ...
+server -> client:  nonce_s[24]  frame frame frame ...      (only after the
+                                                            first frame is accepted)
+frame = masked_len[2]  datagram[len]
+```
+
+- `datagram` is exactly the UDP payload: `nonce[24] | masked | tag[8]`,
+  at most 1472 bytes. The datagram is already uniformly random.
+- `masked_len` is the u16 big-endian length XORed with the next two bytes of
+  an XChaCha20 keystream. The keystream key is BLAKE2s-MAC(`k_stream`,
+  `"meshd-stream c2s"` or `"meshd-stream s2c"`) and its nonce is the nonce
+  the sender opened the stream with, so a length is not visible and the two
+  directions use different streams. Frames consume the keystream in order;
+  a stream ends after 2^32 frames (the node reconnects).
+- `k_stream` derives from the mesh secret like the other obfuscation keys
+  and rotates with it. The server tries the current and the previous
+  secret's stream key, the same grace as for datagrams.
+- A length of 0 or above 1472 is a violation. Padding (`pad_data`) applies to
+  the datagram as on UDP, so frame sizes hide packet sizes the same way.
+
+### Who speaks first, and probe resistance
+
+The client speaks first: nonce, then a first frame that must be an HS1 or an
+enrollment request, each already protected by the timestamp window and replay
+cache of the datagram layer. A replayed first frame is rejected like any
+replayed HS1. The server sends **nothing** (not even its nonce) until that
+first frame authenticates.
+
+On any violation (bad length, bad tag, wrong first message, replayed first
+frame, a second HS1 flood) the server sends nothing and does not reset. It
+keeps reading and discarding until a randomized deadline, then closes: 5-15 s
+after accept for a connection that never authenticated (the deadline is fixed
+at accept, so a violation does not shorten it, and trickling bytes does not
+extend it), and a fresh random 5-15 s after a violation on an authenticated
+connection. A prober therefore sees an open port that stays silent for a
+random time and then closes, whatever it sends. Random bytes, a TLS
+ClientHello and an HTTP request are tested to get zero bytes back.
+
+Limits (`TcpLimits`): unauthenticated connections 256 in all and 8 per source
+IP; authenticated 1024 and 32 per IP; 2 per node (a newer connection closes
+the oldest); idle authenticated connections close after 90 s (nodes send
+something every 5-10 s); a write that stalls 15 s ends the connection.
+Connections above a cap are closed at accept, before any thread is made.
+Known consequence: a flood of 256 unauthenticated connections from many
+addresses can keep a *new* node from connecting over TCP until the deadlines
+pass (existing nodes and UDP are unaffected, and a test asserts that).
+
+### Threading model
+
+Blocking `std` sockets and threads only. On the lighthouse: one thread
+reading UDP, one accept thread per TCP listener, one reader thread per TCP
+connection (256 KiB stack) and one writer thread per *authenticated*
+connection. Every reader pushes events into the one packet-processing thread
+(`meshd-lighthouse`), so protocol state stays single-threaded; replies leave
+through `TcpHub::send`, which never blocks the packet thread. The number of
+threads is bounded by the caps above. Sources are tracked as
+`PathId { addr, conn }` (conn 0 is UDP); revoking or removing a node closes
+its connections. On the node: one manager thread (connect with backoff and
+jitter 1-60 s, nodelay, keepalive) and one writer thread.
+
+The TCP socket must bypass the tunnel like the UDP one: `SO_MARK` with the
+fwmark on Linux (the nft and iptables connmark rules cover TCP replies, see
+"Platform layer"), `IP_BOUND_IF` on macOS. Each reconnect starts a fresh
+lighthouse handshake; the HS1 is the first frame.
+
+### Auto transport
+
+`transport = "auto"` (default), `"udp"` or `"tcp"`; `lighthouse_tcp`
+defaults to the lighthouse host on port 443 (a join string may carry
+`?tcp=PORT` or `?tcp=host:port`; the suffix is only emitted when the
+lighthouse has TCP enabled, and a 0.3 parser rejects it loudly).
+
+- `auto` starts on UDP. If there is no lighthouse session after about **10 s**
+  the TCP connection is opened and the node registers over it.
+- While on TCP it re-probes UDP about every **5 min** (jittered): three
+  PINGs in the lighthouse session over UDP; if an answer arrives the node
+  returns to UDP and the TCP connection is closed. Otherwise it stays on TCP.
+- `udp` never opens TCP; `tcp` never sends UDP to the lighthouse.
+- `meshd status` shows `lighthouse: ADDR up (tcp)` or `(udp)`.
+- `join` and `rekey` take `--transport` with the same meaning (`auto` tries
+  UDP, then TCP after the same delay).
+
+### Performance and TCP-over-TCP
+
+Tunnelling TCP inside TCP can melt down: when the outer link loses packets,
+the outer stream retransmits and stalls, the inner flows time out and
+retransmit too, and old data piles up. The mitigation is a **bounded send
+queue per connection (64 KiB)** that drops the oldest DATA datagram first
+(control messages are kept), so inner TCP sees loss instead of unbounded
+delay and slows down, and the lighthouse never blocks on a slow reader. The
+kernel's send buffer can hold megabytes before the queue starts dropping;
+`TcpLimits.send_buffer` (default: the kernel's) caps it for deployments that
+prefer earlier drops, at the cost of throughput on long fast paths.
+Expect lower and burstier throughput than UDP; that is why UDP is primary.
+Everything between two TCP nodes goes through the lighthouse's relay.
+
+Known limits: on Linux a change of the default route does not by itself make
+the TCP socket rebind (it reconnects when it breaks); the lighthouse counts
+queue drops and TCP connections in its `SIGUSR1` report.
+
+### Tests
+
+Integration tests (`tests/tcp.rs`) cover relay between TCP and UDP nodes,
+auto fallback and return, join and online rekey over TCP, rotation, revocation,
+the connection caps, probe silence, stalled readers, and statistics of the
+stream (chi-square over 240 first-64-byte prefixes and over more than a
+megabyte in each direction). The netns e2e has a phase where a node behind a
+router that drops all UDP joins and operates over TCP, and checks the capture.
 
 ## Secret rotation
 
@@ -1517,11 +1664,15 @@ meshd lighthouse join-string                       (print the join string again)
 
 ## Future work
 
-- **TCP/443 fallback transport.** The obfuscation layer makes meshd traffic
-  unidentifiable, which does not help on a network that blocks all UDP it
-  cannot identify, or all UDP. A TCP (port 443) transport between a node and
-  the lighthouse, carrying the same wrapped datagrams with a length prefix,
-  would. It is not part of this stage: meshd is UDP only for now.
+- **TLS mimicry for the TCP fallback.** The TCP fallback of this release is
+  a plain obfuscated stream: an active prober or entropy classifier can tell
+  it from HTTPS (see "TCP fallback"). A stronger form would terminate real
+  TLS 1.3 on the lighthouse (rustls, a certificate for a real domain) and
+  carry the same frames inside, with a REALITY-style rule: a client that
+  proves knowledge of the mesh secret inside the ClientHello (session id or a
+  key share) gets the meshd stream, and everyone else is transparently
+  proxied to a real website. It needs a TLS dependency and a decoy site and
+  is not implemented.
 - **Cookie exchange** (stateless, before the lighthouse or a node does any
   Diffie-Hellman for an HS1), against spoofing secret-holders; see Open
   questions.
