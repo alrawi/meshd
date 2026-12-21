@@ -138,7 +138,8 @@ trap 'cleanup; exit 130' INT TERM
 
 say "meshd $VERSION for $target"
 say "downloading $url"
-fetch "$url" "$tmp/$name.tar.gz" || die "download failed: $url (does release $VERSION exist and include $target?)"
+fetch "$url" "$tmp/$name.tar.gz" || die "could not download $url
+If release $VERSION was published in the last few minutes, its binaries are still being built: wait about five minutes and run this again. Otherwise check $BASE_URL/releases/tag/$VERSION."
 fetch "$url.sha256" "$tmp/$name.tar.gz.sha256" || die "download failed: $url.sha256"
 
 want=$(awk 'NR==1{print $1}' "$tmp/$name.tar.gz.sha256")
