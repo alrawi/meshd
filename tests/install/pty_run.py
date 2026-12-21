@@ -5,7 +5,7 @@ usage: pty_run.py TRANSCRIPT SCRIPTFILE -- command [args...]
 
 SCRIPTFILE has one step per line: EXPECT<TAB>ACTION. EXPECT is a substring to
 wait for in the output (searched after the previous match); ACTION is the text
-to send (a newline is appended), or one of the words %CTRL-C%, %WAIT%.
+to send (a newline is appended), or one of the words %CTRL-C%, %HUP%, %WAIT%.
 Lines starting with # are ignored. The transcript (ANSI stripped, CRs removed)
 is written to TRANSCRIPT. Exit status: the child's, 124 on a timeout, 125 when
 a prompt never appeared (the transcript says which), 126 when the terminal was
@@ -63,7 +63,9 @@ def main():
         if missing is not None:
             break
         time.sleep(0.15)
-        if act == "%CTRL-C%":
+        if act == "%HUP%":
+            os.kill(pid, signal.SIGHUP)
+        elif act == "%CTRL-C%":
             os.write(fd, b"\x03")
         elif act == "%WAIT%":
             pass

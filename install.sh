@@ -1054,7 +1054,10 @@ ask_endpoint_host() { # sets EP_HOST
   while :; do
     ask_line "Public address of this server (an IP, or a name like vps.example.com):" "$ep_def"
     if valid_host "$REPLY"; then EP_HOST="$REPLY"; return 0; fi
-    say "  that is not an IP address or a host name"
+    case "$REPLY" in
+      *:*:*) say "  meshd needs an IPv4 address (or a name that has one); IPv6 is not supported" ;;
+      *) say "  that is not an IP address or a host name" ;;
+    esac
   done
 }
 
@@ -1062,6 +1065,9 @@ lh_questions() {
   EP_HOST=""
   # --endpoint HOST[:PORT]
   if [ -n "$ENDPOINT" ]; then
+    case "$ENDPOINT" in
+      *:*:*) die "--endpoint: meshd needs an IPv4 address or a host name; IPv6 is not supported" ;;
+    esac
     case "$ENDPOINT" in
       *:*) EP_HOST="${ENDPOINT%:*}"; ep_p="${ENDPOINT##*:}"
            [ -z "$PORT" ] || [ "$PORT" = "$ep_p" ] || die "--endpoint and --port disagree ($ep_p vs $PORT)"
@@ -1106,6 +1112,15 @@ firewall_kind() {
   fi
 }
 
+# No ufw or firewalld, but rules that drop incoming packets: say so (we do not
+# edit hand-made rule sets).
+plain_firewall_note() { # port
+  if priv nft list ruleset 2>/dev/null | grep -Eq 'hook input .*policy drop' ||
+    priv iptables -S INPUT 2>/dev/null | grep -Eq '^-P INPUT DROP|-j (DROP|REJECT)'; then
+    say "  note: this server filters incoming traffic with its own nftables/iptables rules."
+    say "  Make sure they allow UDP $1, for example:  sudo iptables -I INPUT -p udp --dport $1 -j ACCEPT"
+  fi
+}
 firewall_step() {
   fs_port="$1"
   firewall_kind
@@ -1122,8 +1137,8 @@ firewall_step() {
       if priv firewall-cmd --query-port="$fs_port/udp" 2>/dev/null | grep -q '^yes'; then
         ok "the firewall (firewalld) already allows UDP $fs_port"; return 0
       fi
-      fs_cmd="sudo firewall-cmd --permanent --add-port=$fs_port/udp && sudo firewall-cmd --reload" ;;
-    *) return 0 ;;
+      fs_cmd="sudo firewall-cmd --add-port=$fs_port/udp && sudo firewall-cmd --permanent --add-port=$fs_port/udp" ;;
+    *) plain_firewall_note "$fs_port"; return 0 ;;
   esac
   case "$OPEN_FW" in
     yes) fs_go=1 ;;
@@ -1134,14 +1149,15 @@ firewall_step() {
     if [ "$FW" = ufw ]; then
       priv ufw allow "$fs_port/udp" >/dev/null || die "the firewall command failed: ufw allow $fs_port/udp"
     else
+      # now and at boot, without --reload, which drops other runtime-only rules
+      priv firewall-cmd --add-port="$fs_port/udp" >/dev/null || die "the firewall command failed: $fs_cmd"
       priv firewall-cmd --permanent --add-port="$fs_port/udp" >/dev/null || die "the firewall command failed: $fs_cmd"
-      priv firewall-cmd --reload >/dev/null || die "the firewall command failed: firewall-cmd --reload"
     fi
     ok "opened UDP $fs_port in the firewall ($FW)"
     did "opened UDP $fs_port in $FW"
     case "$FW" in
       ufw) undo_hint "close the port: sudo ufw delete allow $fs_port/udp" ;;
-      *) undo_hint "close the port: sudo firewall-cmd --permanent --remove-port=$fs_port/udp && sudo firewall-cmd --reload" ;;
+      *) undo_hint "close the port: sudo firewall-cmd --remove-port=$fs_port/udp && sudo firewall-cmd --permanent --remove-port=$fs_port/udp" ;;
     esac
   else
     say "  not opened. When you are ready:  $fs_cmd"
@@ -1298,6 +1314,7 @@ do_lighthouse() {
       say "Answer a few questions. Enter accepts the answer in [brackets]."
       say ""
     fi
+    check_unit_paths "$STATE_DIR"  # before the CA is created there
     lh_questions
     EP_SHOW="$EP_HOST:$PORT"
     if [ "$INTERACTIVE" = 1 ]; then
@@ -1660,6 +1677,7 @@ do_node() {
     if [ "$ACTION" = rekey ] || join_given; then do_rekey; fi
   else
     nd_js_host=""
+    check_unit_paths "$NODE_DIR"  # before keys are created there
     if [ "$INTERACTIVE" = 1 ]; then say "Answer a few questions. Enter accepts the answer in [brackets]."; say ""; fi
     read_join_string
     nd_js_host=${JOIN_STRING#meshd://}; nd_js_host=${nd_js_host%%/*}
@@ -1821,6 +1839,25 @@ node_active() {
 }
 
 # --- uninstall ------------------------------------------------------------------------------------
+# May uninstall offer to `rm -rf` this? Only a directory that holds meshd's own
+# keys, and never a system or home directory, however its path is written.
+# Sets DEL_DIR to the canonical path.
+canonical_dir() {
+  # shellcheck disable=SC2016
+  priv sh -c 'cd "$1" 2>/dev/null && pwd -P' sh "$1" 2>/dev/null
+}
+DEL_DIR=""
+deletable_state() {
+  DEL_DIR=$(canonical_dir "$1") || return 1
+  case "$DEL_DIR" in /*/?*) ;; *) return 1 ;; esac
+  case "$DEL_DIR" in
+    /|//*|/etc|/usr|/var|/var/lib|/home|/root|/opt|/private/etc|/private/var|/private/var/lib|/usr/local) return 1 ;;
+  esac
+  ds_home=$( (cd "${HOME:-/}" 2>/dev/null && pwd -P) || true)
+  [ "$DEL_DIR" != "$ds_home" ] || return 1
+  state_file "$DEL_DIR/ca.pub" || state_file "$DEL_DIR/node.key" || state_file "$DEL_DIR/node.cert"
+}
+
 do_uninstall() {
   head1 "Uninstall meshd"
   ensure_root
@@ -1828,6 +1865,9 @@ do_uninstall() {
     ask_yn "Stop meshd and remove it from this machine? (keys are kept)" n || { say "Nothing was changed."; return 0; }
   fi
   un_any=0
+  un_port=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
+  if [ -z "$un_port" ] && lh_exists; then un_port=$(mesh_toml_value endpoint); un_port=${un_port##*:}; fi
+  valid_port "$un_port" || un_port=51820
   if [ "$OS" = Darwin ]; then
     un_p="$UNIT_DIR/$MAC_LABEL.plist"
     if [ -f "$un_p" ] || mac_loaded; then
@@ -1858,20 +1898,20 @@ do_uninstall() {
     un_any=1
     say "  kept $un_d (keys and certificates)"
     if [ "$INTERACTIVE" = 1 ]; then
-      case "$un_d" in
-        /|/etc|/var|/var/lib|/usr|/home|/root|"") ;;
-        *)
-          note "  To delete it for good, type its path. Without the keys this machine cannot"
-          note "  rejoin or approve anyone. Press Enter to keep it."
-          ask_line "Type $un_d to delete it:" ""
-          if [ "$REPLY" = "$un_d" ]; then priv rm -rf "$un_d"; ok "deleted $un_d"; else say "  kept $un_d"; fi ;;
-      esac
+      if deletable_state "$un_d"; then
+        note "  To delete it for good, type its path. Without the keys this machine cannot"
+        note "  rejoin or approve anyone. Press Enter to keep it."
+        ask_line "Type $un_d to delete it:" ""
+        if [ "$REPLY" = "$un_d" ]; then priv rm -rf "$DEL_DIR"; ok "deleted $un_d"; else say "  kept $un_d"; fi
+      else
+        say "  (not offering to delete it: it does not look like a directory that only meshd uses)"
+      fi
     fi
   done
   [ "$un_any" = 1 ] || say "Nothing to uninstall: meshd is not installed here."
   say ""
   say "If you opened a firewall port for the lighthouse, close it yourself, for example:"
-  say "  sudo ufw delete allow 51820/udp"
+  say "  sudo ufw delete allow $un_port/udp"
   say "Delete the state later with:  sudo rm -rf $STATE_DIR $NODE_DIR"
 }
 
@@ -2052,6 +2092,7 @@ main() {
   tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install)
   trap on_exit EXIT
   trap 'exit 130' INT TERM
+  trap 'exit 129' HUP
 
   if [ "$YES" != 1 ] && tty_usable; then
     INTERACTIVE=1

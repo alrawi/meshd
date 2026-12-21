@@ -116,7 +116,8 @@ new_test "firewall: firewalld"
 touch "$T/fake/firewalld"
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
 a_log "firewall-cmd --permanent --add-port=$P/udp" "adds the port"
-a_log "firewall-cmd --reload" "reloads"
+a_log "firewall-cmd --add-port=$P/udp" "and at runtime"
+a_nolog "firewall-cmd --reload" "no reload (it drops runtime rules)"
 
 new_test "firewall: a stopped firewalld is left alone"
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
@@ -1182,6 +1183,44 @@ head -c 100 "$T/good.tgz" > "$a"
 run_dl --role binary --yes
 a_rc 1 "truncated archive: fails"; a_out "could not unpack" "says so"
 a_nofile "$T/bin/meshd" "nothing was installed in any of these"
+fi
+
+if want NIT; then
+new_test "NIT: uninstall never offers to delete system, home or unrelated directories"
+run_installer --role binary --yes
+mkdir -p "$T/notmeshd" "$T/myhome"; echo x > "$T/myhome/ca.pub"
+for d in /etc/ // /opt "$T/notmeshd"; do
+  [ -d "$d" ] || continue
+  printf 'y\n\n' > "$T/ans"
+  MESHD_STATE_DIR="$d"; export MESHD_STATE_DIR
+  run_answers "$T/ans" --uninstall
+  a_out "not offering to delete" "refused: $d"
+done
+MESHD_STATE_DIR="$T/myhome/"; export MESHD_STATE_DIR
+printf 'y\n\n' > "$T/ans"; HOME_SAVED=$HOME; HOME="$T/myhome"; export HOME
+run_answers "$T/ans" --uninstall; HOME=$HOME_SAVED
+a_out "not offering to delete" "refused: \$HOME, however written"
+new_test "NIT: a state path unfit for a service file is refused before anything is created there"
+MESHD_STATE_DIR="$T/with space"; export MESHD_STATE_DIR
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"; a_nofile "$T/with space" "no CA created"
+new_test "NIT: IPv6 is refused with the reason"
+run_installer --role lighthouse --endpoint "2001:db8::1" --yes
+a_rc 1 "exit 1"; a_out "IPv6 is not supported" "says why"
+new_test "NIT: plain iptables rules are pointed out"
+echo '-A INPUT -j REJECT --reject-with icmp-host-prohibited' > "$T/fake/iptables"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_out "nftables/iptables rules" "noted"; a_out "--dport $P -j ACCEPT" "with a command"
+new_test "NIT: the uninstall hint names the real port"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+run_installer --uninstall
+a_out "sudo ufw delete allow $P/udp" "not 51820"
+new_test "NIT: SIGHUP at the hidden prompt restores the terminal"
+node_setup
+printf 'What is this machine?\t2\nJoin string:\t%%HUP%%\n' > "$T/script"
+run_pty "$T/script"
+a_rc 129 "exit 129 and echo back on (126 otherwise)"
+stop_bg "$LH_PID"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
