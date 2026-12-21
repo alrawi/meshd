@@ -65,6 +65,12 @@ CHANGED=0
 REPLY=""
 MENU=""
 CHOICE=""
+SETUP_CMD="curl -fsSL $RAW_URL | sh"
+# how it ended, printed in the last box: running | stopped | failed
+SETUP_STARTED=0
+END_STATE=""
+END_WHAT=""
+END_NEXT=""
 
 # --- output ---------------------------------------------------------------------
 C_B=""; C_G=""; C_R=""; C_Y=""; C_D=""; C_0=""
@@ -93,13 +99,27 @@ check_hint() { CHECK_HINTS="${CHECK_HINTS}  $1
 undo_hint() { UNDO_HINTS="${UNDO_HINTS}  $1
 "; }
 
+# die MESSAGE [THE ONE NEXT ACTION]
 die() {
-  printf '%sinstall.sh:%s %s\n' "$C_R" "$C_0" "$*" >&2
+  printf '%sinstall.sh:%s %s\n' "$C_R" "$C_0" "$1" >&2
+  [ -z "${2:-}" ] || END_NEXT="$2"
   if [ -n "$DONE" ]; then
     printf '\nAlready done before this failed:\n%s' "$DONE" >&2
     printf 'To undo it: sh install.sh --uninstall   (your keys and certificates are kept)\n' >&2
   fi
   exit 1
+}
+
+end_state() { END_STATE="$1"; END_WHAT="$2"; END_NEXT="$3"; }
+
+# The last thing printed: one of three states, never anything in between.
+final_box() {
+  case "$END_STATE" in
+    running) box "${C_B}${C_G}RUNNING $OKM${C_0}" "$END_WHAT" ;;
+    stopped) box "${C_B}${C_Y}SET UP BUT NOT RUNNING${C_0}" "$END_WHAT" "" "Start it with:" "  $END_NEXT" ;;
+    failed) box "${C_B}${C_R}FAILED $BADM${C_0}" "$END_WHAT" "" "Do this next:" "  $END_NEXT" ;;
+  esac
+  END_STATE=""
 }
 
 # A box for things the user must not miss.
@@ -355,6 +375,20 @@ poll() {
     [ "$po_n" -gt 0 ] || return 1
     sleep "$POLL_SLEEP"
   done
+}
+
+# EXIT trap: whatever stopped a setup half way, it ends in the FAILED box.
+on_exit() {
+  oe_rc=$?
+  cleanup
+  case "$oe_rc" in 0|129|130|143) return 0 ;; esac
+  [ "$SETUP_STARTED" = 1 ] || return 0
+  if [ -z "$END_STATE" ]; then
+    END_STATE=failed
+    END_WHAT="Setup did not finish; the reason is above."
+    [ -n "$END_NEXT" ] || END_NEXT="fix that, then run:  $SETUP_CMD"
+  fi
+  final_box
 }
 
 cleanup() {
@@ -772,6 +806,7 @@ self_test_probe() { # JOIN_STRING in $1
 
 lh_verify() { # port
   lv_port="$1"; lv_fail=0
+  LH_NEXT="sudo journalctl -u $LH_UNIT -e"
   head1 "Checking that it works"
   if poll 12 svc_active "$LH_UNIT"; then ok "the service is running ($LH_UNIT)"
   else bad "the service is not running"; check_hint "see why: journalctl -u $LH_UNIT -e"; lv_fail=1; fi
@@ -847,19 +882,24 @@ do_lighthouse() {
     note "  Keep a backup of $STATE_DIR (ca.key and secrets/) somewhere safe."
   fi
   lh_service_step "$PORT"
-  if [ "$HAVE_SYSTEMD" = 1 ] && [ "$LH_SERVICE" = yes ]; then
+  # a service that is already running counts, whatever was asked for now
+  if [ "$HAVE_SYSTEMD" = 1 ] && { [ "$LH_SERVICE" = yes ] || svc_active "$LH_UNIT"; }; then
     firewall_step "$PORT"
-    if lh_verify "$PORT"; then LH_OK=1; else LH_OK=0; fi
-    cloud_firewall_box "$PORT"
+    if lh_verify "$PORT"; then
+      end_state running "The lighthouse is ready at $EP_SHOW." ""
+    else
+      end_state failed "The lighthouse is set up but does not work: see $BADM above." "$LH_NEXT"
+    fi
   else
-    cloud_firewall_box "$PORT"
-    LH_OK=1
+    end_state stopped "The lighthouse keys exist, but nothing is running." \
+      "sudo $MESHD lighthouse run --dir $STATE_DIR --listen 0.0.0.0:$PORT"
   fi
+  cloud_firewall_box "$PORT"
   lh_finish
 }
 
 LH_SERVICE=no
-LH_OK=1
+LH_NEXT=""
 lh_service_step() { # port
   LH_SERVICE=no
   if [ "$HAVE_SYSTEMD" != 1 ]; then
@@ -896,12 +936,6 @@ lh_service_step() { # port
 }
 
 lh_finish() {
-  say ""
-  if [ "$LH_OK" = 1 ]; then
-    say "${C_B}${C_G}The lighthouse is ready.${C_0}"
-  else
-    say "${C_B}${C_R}The lighthouse is set up but something above needs attention.${C_0}"
-  fi
   check_hint "sh install.sh      (choose 'show status': it explains what it sees)"
   check_hint "systemctl status $LH_UNIT"
   if [ "$INTERACTIVE" = 1 ]; then
@@ -916,7 +950,7 @@ lh_finish() {
   say "${C_B}Next:${C_0} on each computer run the same installer and choose 'node';"
   say "then come back here, run it again and choose 'approve a computer'."
   say "  curl -fsSL $RAW_URL | sh"
-  [ "$LH_OK" = 1 ] || LH_RC=1
+  [ "$END_STATE" != failed ] || LH_RC=1
 }
 LH_RC=0
 
@@ -1246,6 +1280,8 @@ iface_has_ip() {
 node_verify() {
   head1 "Checking that it works"
   nv_fail=0
+  if [ "$OS" = Darwin ]; then ND_NEXT="sudo tail -n 40 /var/log/meshd.log"
+  else ND_NEXT="sudo journalctl -u $NODE_UNIT -e"; fi
   if [ "$OS" = Darwin ]; then
     if poll 12 mac_running; then ok "the launchd service is running ($MAC_LABEL)"
     else bad "the service is not running"; say "      fix: tail /var/log/meshd.log"; nv_fail=1; fi
@@ -1267,15 +1303,26 @@ node_verify() {
 
 node_finish() {
   say ""
-  ND_OK=1
-  if [ "$ND_SERVICE" = 1 ]; then
-    node_verify || ND_OK=0
+  nf_dir=""
+  [ "$NODE_DIR" = /etc/meshd ] || nf_dir=" --dir $NODE_DIR"
+  check_hint "sudo $MESHD status$nf_dir"
+  # a service that is already running counts, whatever was asked for now
+  if [ "$ND_SERVICE" = 1 ] || node_active; then
+    if node_verify; then
+      end_state running "This computer is on the mesh${ND_IP:+ at $ND_IP}." ""
+    else
+      end_state failed "This computer joined the mesh, but meshd does not work yet: see $BADM above." "$ND_NEXT"
+      ND_RC=1
+    fi
+  else
+    end_state stopped "This computer joined the mesh, but meshd is not running." "sudo $MESHD up$nf_dir"
   fi
-  check_hint "sudo meshd status"
-  if [ "$ND_OK" = 1 ]; then say "${C_B}${C_G}This computer is on the mesh.${C_0}"
-  else say "${C_B}${C_R}This computer joined, but something above needs attention.${C_0}"; ND_RC=1; fi
 }
-ND_OK=1
+ND_NEXT=""
+node_active() {
+  if [ "$OS" = Darwin ]; then mac_running
+  else [ "$HAVE_SYSTEMD" = 1 ] && svc_active "$NODE_UNIT"; fi
+}
 
 # --- uninstall ------------------------------------------------------------------------------------
 do_uninstall() {
@@ -1452,8 +1499,8 @@ main() {
   fi
 
   tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install)
-  trap cleanup EXIT
-  trap 'cleanup; exit 130' INT TERM
+  trap on_exit EXIT
+  trap 'exit 130' INT TERM
 
   if [ "$YES" != 1 ] && tty_usable; then
     INTERACTIVE=1
@@ -1471,6 +1518,7 @@ main() {
   fi
 
   say "${C_B}meshd installer${C_0}"
+  SETUP_STARTED=1
   step_binary
   restart_after_upgrade
 
@@ -1487,6 +1535,7 @@ main() {
   fi
   run_action
   print_summary
+  final_box
   case "$ACTION" in
     lighthouse|repair) exit "$LH_RC" ;;
     node|noderepair) exit "$ND_RC" ;;

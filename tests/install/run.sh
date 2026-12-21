@@ -262,6 +262,7 @@ a_out "not answering on 127.0.0.1:$P" "diagnosis printed while waiting"
 a_out "Approved: slow is" "then approval is picked up"
 a_file "$T/units/meshd.service" "and the service is installed"
 a_out "This computer is on the mesh" "and verified"
+a_out "RUNNING" "final box"
 
 new_test "diagnosis: the real binary's no-reply message triggers it"
 # a join string for a lighthouse that is not running
@@ -623,6 +624,45 @@ run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
 a_rc 1 "a user without sudo rights: fails"
 a_out "sudo did not work" "and says why"
 a_nofile "$T/lh" "nothing created"
+fi
+
+if want B2; then
+new_test "B2: lighthouse with --service no is 'not running', never 'ready'"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --service no --yes
+a_rc 0 "exit 0"
+a_out "SET UP BUT NOT RUNNING" "end state"
+a_out "Start it with:" "with the command"
+a_out "sudo $T/bin/meshd lighthouse run --dir $T/lh --listen 0.0.0.0:$P" "the one command"
+a_noout "ready" "never says ready"
+a_noout "RUNNING $(printf '\342\234\224')" "not reported as running"
+
+new_test "B2: no systemd -> not running"
+if [ -d /run/systemd/system ]; then pass "(host has systemd; skipped)"; else
+MESHD_TEST_SYSTEMD=""; export MESHD_TEST_SYSTEMD
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "exit 0"; a_out "SET UP BUT NOT RUNNING" "lighthouse"; a_noout "ready" "not 'ready'"
+fi
+
+new_test "B2: node with --service no is 'not running', never 'on the mesh'"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_rc 0 "exit 0"
+a_out "SET UP BUT NOT RUNNING" "end state"
+a_out "sudo $T/bin/meshd up --dir $T/node" "the one command"
+a_noout "is on the mesh" "never says it is on the mesh"
+stop_bg "$LH_PID"
+
+new_test "B2: a failed check ends in FAILED with one next action; so does an early error"
+touch "$T/fake/fail-start"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"
+a_out "FAILED" "end state"
+a_out "Do this next:" "next action"
+a_noout "ready" "never says ready"
+rm -rf "$T/lh"
+run_installer --role node --join-string-file "$T/nonexistent" --yes
+a_rc 1 "exit 1"
+a_out "FAILED" "a die() ends in FAILED too"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
