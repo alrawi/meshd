@@ -15,6 +15,7 @@ use meshd::device::{mem_pair, MemOs};
 use meshd::lighthouse::{self, LighthouseHandle, LighthouseOpts};
 use meshd::node::{ExitInfo, Hooks, Node, NodeHandle, NodeOpts, RouteEntry, Timing};
 use meshd::obfs::{kind_of_message, Obfs, PacketKind, PadPolicy};
+use meshd::pad::PadData;
 use meshd::session::{generate_static_keypair, Initiator, Session, TrustAnchor};
 use meshd::wire::{Message, Packet};
 
@@ -199,12 +200,24 @@ pub fn start_lighthouse_with(
     timing: lighthouse::Timing,
     allow_loopback: bool,
 ) -> LighthouseHandle {
+    start_lighthouse_padded(ca_dir, port, timing, allow_loopback, None)
+}
+
+/// Like [`start_lighthouse_with`], with the lighthouse's `--pad-data`.
+pub fn start_lighthouse_padded(
+    ca_dir: &Path,
+    port: u16,
+    timing: lighthouse::Timing,
+    allow_loopback: bool,
+    pad_data: Option<PadData>,
+) -> LighthouseHandle {
     let mut o = LighthouseOpts::new(
         ca_dir.to_path_buf(),
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
     );
     o.timing = timing;
     o.allow_loopback_endpoints = allow_loopback;
+    o.pad_data = pad_data;
     lighthouse::start(o).unwrap()
 }
 
@@ -217,6 +230,7 @@ pub struct Mesh {
     lh: Option<LighthouseHandle>,
     strict: bool,
     lh_timing: lighthouse::Timing,
+    lh_pad: Option<PadData>,
 }
 
 #[derive(Default)]
@@ -243,7 +257,7 @@ pub struct NodeCfg {
     /// A mesh secret other than the mesh's (a node that cannot talk to it).
     pub secret: Option<[u8; 32]>,
     /// `pad_data` of the node's configuration.
-    pub pad_data: Option<meshd::pad::PadData>,
+    pub pad_data: Option<PadData>,
 }
 
 impl NodeCfg {
@@ -303,18 +317,23 @@ impl Mesh {
 
     /// A mesh whose lighthouse runs with `timing`.
     pub fn with_lighthouse_timing(timing: lighthouse::Timing) -> Mesh {
-        Mesh::build(false, timing)
+        Mesh::build(false, timing, None)
+    }
+
+    /// A mesh whose lighthouse runs with `timing` and `--pad-data pad`.
+    pub fn with_lighthouse_pad(timing: lighthouse::Timing, pad: Option<PadData>) -> Mesh {
+        Mesh::build(false, timing, pad)
     }
 
     fn with(strict: bool) -> Mesh {
-        Mesh::build(strict, fast_lh_timing())
+        Mesh::build(strict, fast_lh_timing(), None)
     }
 
-    fn build(strict: bool, lh_timing: lighthouse::Timing) -> Mesh {
+    fn build(strict: bool, lh_timing: lighthouse::Timing, lh_pad: Option<PadData>) -> Mesh {
         let tmp = TempDir::new();
         let ca_dir = tmp.join("lh");
         let ca_pub = init_ca(&ca_dir);
-        let lh = start_lighthouse_with(&ca_dir, 0, lh_timing.clone(), !strict);
+        let lh = start_lighthouse_padded(&ca_dir, 0, lh_timing.clone(), !strict, lh_pad);
         let lh_addr = lh.local_addr();
         let secret = secret_of(&ca_dir);
         Mesh {
@@ -326,6 +345,7 @@ impl Mesh {
             lh: Some(lh),
             strict,
             lh_timing,
+            lh_pad,
         }
     }
 
@@ -340,11 +360,12 @@ impl Mesh {
     /// Start the lighthouse again on the port it had.
     pub fn start_lighthouse_again(&mut self) {
         assert!(self.lh.is_none());
-        self.lh = Some(start_lighthouse_with(
+        self.lh = Some(start_lighthouse_padded(
             &self.ca_dir,
             self.lh_addr.port(),
             self.lh_timing.clone(),
             !self.strict,
+            self.lh_pad,
         ));
     }
 
@@ -428,6 +449,24 @@ pub fn packet(src: Ipv4Addr, dst: Ipv4Addr, tag: u32) -> Vec<u8> {
     p[16..20].copy_from_slice(&dst.octets());
     for (i, b) in p[20..].iter_mut().enumerate() {
         *b = (tag as u8).wrapping_add(i as u8) ^ (tag >> 8) as u8;
+    }
+    p[20..24].copy_from_slice(&tag.to_be_bytes());
+    p
+}
+
+/// An IPv4 packet of exactly `total` bytes (at least 24); `tag` makes the
+/// payload unique.
+pub fn sized_packet(src: Ipv4Addr, dst: Ipv4Addr, total: usize, tag: u32) -> Vec<u8> {
+    assert!(total >= 24);
+    let mut p = vec![0u8; total];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    for (i, b) in p[20..].iter_mut().enumerate() {
+        *b = (tag as u8).wrapping_add(i as u8) ^ (tag >> 8) as u8 ^ (i >> 3) as u8;
     }
     p[20..24].copy_from_slice(&tag.to_be_bytes());
     p
