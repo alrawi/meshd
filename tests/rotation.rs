@@ -613,3 +613,142 @@ fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
     );
     assert_eq!(mesh.lh().stats().secrets_sent, 1, "only b was sent it");
 }
+
+// ---------------------------------------------------------------------------
+// `meshd rekey` trusts nothing in the join string but the CA key and the
+// secret; the epoch comes from the lighthouse (review S1)
+
+/// A node directory as `meshd join` leaves it (no daemon running): config,
+/// certificate, key and the given secret set. `lh` is the lighthouse the
+/// config names and `ca_pub` the CA it trusts.
+fn enrolled_dir(
+    mesh: &Mesh,
+    dir: &std::path::Path,
+    name: &str,
+    set: &SecretSet,
+) -> meshd::cert::Cert {
+    let (cert, key) = issue(&mesh.ca_dir, name, &[], false);
+    fs::create_dir_all(dir).unwrap();
+    meshd::config::Config::new(&mesh.lh_addr.to_string(), &mesh.ca_pub)
+        .save(&config::config_path(dir))
+        .unwrap();
+    config::write_node_cert(dir, &cert).unwrap();
+    config::create_node_key(dir, &key).unwrap();
+    config::write_secrets(dir, set).unwrap();
+    cert
+}
+
+fn string_for(mesh: &Mesh, secret: &[u8; 32], epoch: u32) -> String {
+    ca::make_join_string_at(&mesh.lh_addr.to_string(), &mesh.ca_pub, secret, epoch)
+}
+
+#[test]
+fn rekey_does_not_take_the_epoch_of_a_join_string_on_trust() {
+    let mesh = Mesh::new();
+    let d = TempDir::new();
+    let dir = d.join("n");
+    enrolled_dir(&mesh, &dir, "n", &SecretSet::initial(mesh.secret));
+    let before = fs::read_to_string(secrets::path(&dir)).unwrap();
+
+    // right CA, a secret that is not the lighthouse's, an epoch that would
+    // pin the node above every future rotation: nobody answers under that
+    // secret, so nothing is installed
+    let forged = string_for(&mesh, &[7u8; 32], u32::MAX);
+    let e = enroll::rekey_online(&dir, &forged, Duration::from_secs(3))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no answer"), "{e}");
+    assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);
+    // and without the lighthouse's say-so the jump is capped
+    let e = enroll::rekey_offline(&dir, &forged).unwrap_err().to_string();
+    assert!(e.contains("epoch"), "{e}");
+    assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);
+}
+
+#[test]
+fn an_online_rekey_installs_the_lighthouses_epoch_not_the_strings() {
+    let mesh = Mesh::new();
+    rotate(&mesh, 600); // the lighthouse is on epoch 2
+    let cur = secrets_of(&mesh.ca_dir);
+    let d = TempDir::new();
+
+    // the real secret with an epoch written by hand: the node ends on the
+    // lighthouse's epoch
+    let dir = d.join("n");
+    enrolled_dir(&mesh, &dir, "n", &SecretSet::initial(mesh.secret));
+    let edited = string_for(&mesh, cur.current(), 45);
+    let (outcome, _) = enroll::rekey_online(&dir, &edited, WAIT).unwrap();
+    assert_eq!(
+        outcome,
+        enroll::RekeyOutcome::Installed {
+            from_epoch: 1,
+            to_epoch: 2
+        }
+    );
+    assert_eq!(config::load_secrets(&dir).unwrap().epoch(), 2);
+    assert_eq!(config::load_secrets(&dir).unwrap().current(), cur.current());
+
+    // a node whose stored epoch is ABOVE the lighthouse's (a wrong file; or
+    // a lighthouse restored from an older backup) is brought back by an
+    // online rekey: it replaces the file whatever its epoch
+    let dir2 = d.join("m");
+    let high = SecretSet::from_parts(45, *cur.current(), None).unwrap();
+    enrolled_dir(&mesh, &dir2, "m", &high);
+    let ok = string_for(&mesh, cur.current(), cur.epoch());
+    let (outcome, note) = enroll::rekey_online(&dir2, &ok, WAIT).unwrap();
+    assert_eq!(
+        outcome,
+        enroll::RekeyOutcome::Installed {
+            from_epoch: 45,
+            to_epoch: 2
+        }
+    );
+    assert!(note.unwrap().contains("above the lighthouse"));
+    assert_eq!(config::load_secrets(&dir2).unwrap().epoch(), 2);
+    // the offline path would have refused to go back down
+    assert!(enroll::rekey_offline(&dir2, &string_for(&mesh, cur.current(), 3)).is_ok());
+}
+
+#[test]
+fn a_node_ahead_of_the_lighthouse_is_counted_and_logged() {
+    let mesh = Mesh::new();
+    let ahead = SecretSet::from_parts(9, mesh.secret, None).unwrap();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            secrets: Some(ahead),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("a up", WAIT, || {
+        a.status().lighthouse == LighthouseState::Up
+    });
+    wait_until("the lighthouse noticed", WAIT, || {
+        mesh.lh().stats().registers_ahead > 0
+    });
+    // and it was sent nothing: it is not behind
+    assert_eq!(mesh.lh().stats().secrets_sent, 0);
+    assert_eq!(epoch_of(&a), 9);
+}
+
+#[test]
+fn rekey_against_a_lighthouse_of_another_ca_installs_nothing() {
+    let mesh = Mesh::new();
+    let other = Mesh::new(); // another CA, another secret, another lighthouse
+    let d = TempDir::new();
+    let dir = d.join("n");
+    enrolled_dir(&mesh, &dir, "n", &SecretSet::initial(mesh.secret));
+    let before = fs::read_to_string(secrets::path(&dir)).unwrap();
+    // the string names the other lighthouse and its secret, but this mesh's
+    // CA: that lighthouse cannot prove a certificate from our CA
+    let s = ca::make_join_string_at(
+        &other.lh_addr.to_string(),
+        &mesh.ca_pub,
+        &other.secret,
+        2,
+    );
+    let e = enroll::rekey_online(&dir, &s, Duration::from_secs(3)).unwrap_err();
+    assert!(!e.to_string().is_empty());
+    assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);
+    assert_eq!(other.lh().stats().secrets_sent, 0);
+}

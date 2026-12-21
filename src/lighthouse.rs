@@ -207,6 +207,10 @@ struct Counters {
     secrets_sent: AtomicU64,
     /// Rotations picked up from `mesh.secrets` while running.
     rotations: AtomicU64,
+    /// REGISTERs from a node that claims a secret epoch above this
+    /// lighthouse's (a wrong file on the node, or a restored-from-backup
+    /// lighthouse).
+    registers_ahead: AtomicU64,
     /// The epoch of the current secret, and the end of the previous one's
     /// grace (0: none).
     secret_epoch: AtomicU32,
@@ -338,6 +342,8 @@ pub struct Stats {
     /// SECRET messages sent, and rotations picked up while running.
     pub secrets_sent: u64,
     pub rotations: u64,
+    /// REGISTERs that claimed a secret epoch above the lighthouse's.
+    pub registers_ahead: u64,
     /// Half-open handshakes held now.
     pub half_open: usize,
     /// Source addresses tracked by the rate limiters now.
@@ -398,6 +404,7 @@ impl LighthouseHandle {
             obfs_previous_key: self.drops.previous_key(),
             secrets_sent: get(&c.secrets_sent),
             rotations: get(&c.rotations),
+            registers_ahead: get(&c.registers_ahead),
             half_open: c.half_open.load(Ordering::Relaxed),
             limiter_entries: c.limiter_entries.load(Ordering::Relaxed),
         }
@@ -1260,6 +1267,7 @@ impl Core {
         rec.epoch = Some(node_epoch);
         let name = rec.cert.name.clone();
         if node_epoch > self.secrets.epoch() {
+            bump(&self.ctr.registers_ahead);
             self.log_node_ahead(now, ip, &name, node_epoch);
         }
         // Other nodes hear about a change by a push (below, or from
