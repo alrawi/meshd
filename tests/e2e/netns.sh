@@ -1245,6 +1245,7 @@ mkdir -p "$WORK/run/e"
 sed -i "s|^runtime_dir = .*|runtime_dir = \"$WORK/run/e\"|; s|^refresh_secs = .*|refresh_secs = 5|" "$WORK/nodes/e/config.toml"
 
 NS[e]=e
+declare -A UDPBACK
 start_node e --tcp-fallback-secs 3 --tcp-reprobe-secs 20
 eventually "E is connected to the lighthouse" 60 lh_up e
 eventually "E's status says the lighthouse is reached over tcp" 30 status_has e '^lighthouse: .* up (tcp)'
@@ -1269,16 +1270,23 @@ for i in 1 2 3; do
 done
 
 info "phase 5d: UDP works again: E moves back to it by itself"
+for ns in e a inet; do   # packet sizes and times, for a failure below
+  ip netns exec "$P-$ns" tcpdump -i any -nn -tt -U -s 0 -w "$WORK/udp-back-$ns.pcap" udp >/dev/null 2>&1 &
+  EXTRA_PIDS+=($!); UDPBACK[$ns]=$!
+done
 nsx nat3 nft delete table ip udpblock
 eventually "E's status shows the lighthouse over udp again (UDP probe within the re-probe window)" 90 status_has e '^lighthouse: .* up (udp)'
 eventually "E still pings A (a fresh session: direct tries first, then the relay)" 90 has_ping e "$A_IP"
 if ! has_ping e "$A_IP"; then   # diagnostics for a failure
   echo "---- E status"; cat "$WORK/run/e/status" 2>/dev/null
-  echo "---- E log"; tail -40 "$LOG/e.log" 2>/dev/null; echo "---- lighthouse log"; tail -15 "$LOG/lighthouse.log" 2>/dev/null
-  echo "---- ping"; nsx e ping -c2 -W2 "$A_IP" 2>&1 | tail -4
+  echo "---- A status"; cat "$WORK/run/a/status" 2>/dev/null
+  echo "---- lighthouse counters"; kill -USR1 "${PID[lighthouse]}"; sleep 1; tail -n 45 "$LOG/lighthouse.log"
+  echo "---- E log"; tail -20 "$LOG/e.log" 2>/dev/null; echo "---- A log"; tail -20 "$LOG/a.log" 2>/dev/null
+  echo "---- ping"; nsx e ping -c3 -W2 "$A_IP" 2>&1 | tail -4
 fi
 stop_node e
 
+for ns in e a inet; do kill -TERM "${UDPBACK[$ns]}" 2>/dev/null; wait "${UDPBACK[$ns]}" 2>/dev/null; done
 kill -TERM "$TCP_TCPDUMP" 2>/dev/null; wait "$TCP_TCPDUMP" 2>/dev/null
 python3 "$PCHECK" "$TCP_PCAP" 443 tcpstart 5 2>&1 | sed 's/^/  pcap_check: /'
 ok "at least 5 TCP connections were captured and the first 64 bytes of each look random (no fixed byte, no TLS header, no text), and the server never spoke first" python3 "$PCHECK" "$TCP_PCAP" 443 tcpstart 5

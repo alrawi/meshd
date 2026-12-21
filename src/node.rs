@@ -904,6 +904,7 @@ struct Engine {
     notified_endpoints: Vec<Ipv4Addr>,
     events: Option<Sender<HookEvent>>,
     ctr: Counters,
+    last_refusal_log: Option<Instant>,
     allow_loopback: bool,
     jitter: Jitter,
     /// Drops of the obfuscation layer, counted by the socket thread.
@@ -1043,6 +1044,7 @@ impl Engine {
             notified_endpoints: Vec::new(),
             events,
             ctr: Counters::default(),
+            last_refusal_log: None,
             allow_loopback,
             jitter: Jitter::new(timing.jitter, timing.jitter_seed),
             drops,
@@ -1200,6 +1202,9 @@ impl Engine {
     ) -> bool {
         if inner.len() > MAX_RELAY_INNER {
             return false;
+        }
+        if kind == PacketKind::Handshake {
+            crate::errln!("DBG relay out to {dst} first={:?} len={}", inner.first(), inner.len());
         }
         let (pad, kind) = if kind == PacketKind::Handshake {
             (0, kind)
@@ -1385,6 +1390,7 @@ impl Engine {
 
     fn on_wire(&mut self, now: Instant, path: NetPath, buf: &[u8], out: &mut Out) {
         let Ok(pkt) = Packet::decode(buf) else {
+            crate::errln!("DBG undecodable {path:?} len={}", buf.len());
             return;
         };
         match pkt {
@@ -1730,6 +1736,25 @@ impl Engine {
         self.start_handshake(Target::Peer(ip), now, out);
     }
 
+    /// Say (at most once every 30 s) that a handshake we started was refused
+    /// and why: otherwise a peer that never comes up is silent.
+    fn log_refusal(
+        &mut self,
+        now: Instant,
+        target: Target,
+        path: NetPath,
+        why: &dyn std::fmt::Debug,
+    ) {
+        if self
+            .last_refusal_log
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(30))
+        {
+            return;
+        }
+        self.last_refusal_log = Some(now);
+        crate::errln!("meshd: handshake with {target:?} refused ({path:?}): {why:?}");
+    }
+
     fn on_init_failed(&mut self, target: Target, now: Instant) {
         let retry = self.jit(self.timing.handshake_retry);
         match target {
@@ -1758,6 +1783,7 @@ impl Engine {
         out: &mut Out,
     ) {
         let Some(pi) = self.inits.get(&init_idx) else {
+            crate::errln!("DBG hs2 for unknown init {init_idx} via {path:?}");
             return;
         };
         let target = pi.target;
@@ -1771,6 +1797,7 @@ impl Engine {
             (Target::Peer(ip), NetPath::Relay(src)) => src == ip,
         };
         if !allowed {
+            crate::errln!("DBG hs2 not allowed {target:?} via {path:?}");
             return;
         }
         let Some(PendingInit {
@@ -1796,7 +1823,8 @@ impl Engine {
         };
         let accepted = match res {
             Ok(a) => a,
-            Err(ReadFailure::Unchanged(init, _)) => {
+            Err(ReadFailure::Unchanged(init, e)) => {
+                crate::errln!("DBG hs2 unchanged {target:?} via {path:?}: {e:?}");
                 // Garbage, or a forged copy: not an answer to our HS1. The
                 // handshake and everything queued behind it carry on.
                 self.inits.insert(
@@ -1814,8 +1842,9 @@ impl Engine {
                 );
                 return;
             }
-            Err(ReadFailure::Rejected(_)) => {
+            Err(ReadFailure::Rejected(e)) => {
                 self.ctr.handshakes_rejected += 1;
+                self.log_refusal(now, target, path, &e);
                 // An authentic answer from the wrong party over UDP (a
                 // stale NAT mapping now owned by another node, say) says
                 // nothing about the peer we want, whose own HS2 may still
@@ -1837,6 +1866,12 @@ impl Engine {
         };
         if matches!(target, Target::Peer(_)) && !self.adopt_peer_cert(&ident, now) {
             self.ctr.handshakes_rejected += 1;
+            self.log_refusal(
+                now,
+                target,
+                path,
+                &"certificate not adopted (older serial or too many peers)",
+            );
             self.on_init_failed(target, now);
             return;
         }
@@ -2013,6 +2048,7 @@ impl Engine {
             Message::Relay { ip, inner, .. } => {
                 // Only the lighthouse relays, and only once: anything it
                 // relays is processed like a UDP packet from that peer.
+                crate::errln!("DBG relay from {ip} first={:?} len={}", inner.first(), inner.len());
                 self.on_wire(now, NetPath::Relay(ip), &inner, out);
             }
             _ => {}
