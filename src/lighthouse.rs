@@ -23,7 +23,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,8 @@ enum Event {
         epoch: u32,
     },
     TcpClosed(u64),
+    /// The TCP listener was bound after all (it could not be at start).
+    TcpUp(TcpHub),
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +220,15 @@ pub struct LighthouseOpts {
     /// not learned a rotation yet. The test clears the flag when it is done
     /// looking (no clock involved).
     pub hold_secret_for_test: Option<Arc<AtomicBool>>,
+    /// Test-only (not read from any file or flag): while the flag is set,
+    /// the packet thread takes nothing from its input queue, so that a test
+    /// can fill the queue and see who gets in.
+    pub pause_for_test: Option<Arc<AtomicBool>>,
+    /// How often a TCP listener that could not be bound is tried again.
+    pub tcp_bind_retry: Duration,
+    /// How many TCP datagrams may wait for the packet thread at once; the
+    /// rest of the input queue is for UDP.
+    pub tcp_queue: usize,
 }
 
 impl LighthouseOpts {
@@ -232,6 +243,9 @@ impl LighthouseOpts {
             pad_data: None,
             panic_worker_for_test: false,
             hold_secret_for_test: None,
+            pause_for_test: None,
+            tcp_bind_retry: Duration::from_secs(30),
+            tcp_queue: TCP_EVENT_QUEUE,
         }
     }
 }
@@ -276,6 +290,9 @@ struct Counters {
     /// replaced by a newer one over the per-node cap.
     tcp_closed_revoked: AtomicU64,
     tcp_closed_over_cap: AtomicU64,
+    /// TCP datagrams refused because TCP's share of the input queue was
+    /// full.
+    tcp_queue_full: AtomicU64,
     /// Gauges, refreshed every housekeeping tick.
     half_open: AtomicUsize,
     limiter_entries: AtomicUsize,
@@ -296,7 +313,8 @@ impl Stats {
              \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}, relayed without the lighthouse's own padding (budget used up) {}\n\
              \x20 obfuscation drops: {} without a valid tag, {} from another meshd wire version, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
              \x20 packets too large for one datagram, not sent: {}; datagrams dropped for a full input queue: {}\n\
-             \x20 tcp: {} connections ({} not yet authenticated); accepted {}, refused over a cap {}, authenticated {}, ended without authenticating {}, violations {}, queue drops {} data / {} control, write stalls {}, idle closed {}, closed unbound at the deadline {}, enrollment connections expired {}, closed for a retired stream key {}, closed for revocation {}, over the per-node cap {}\n\
+             {}\
+             \x20 tcp: {} connections ({} not yet authenticated); accepted {}, refused over a cap {}, authenticated {}, ended without authenticating {}, violations {}, queue drops {} data / {} control, write stalls {}, idle closed {}, closed unbound at the deadline {}, enrollment connections expired {}, closed for a retired stream key {}, closed for revocation {}, over the per-node cap {}, datagrams refused for TCP's share of the input queue {}\n\
              \x20 mesh secret: epoch {}{}; {} of {} online nodes on the current epoch; {} datagrams accepted under the previous secret; {} SECRET messages sent, {} rotations picked up",
             self.nodes_online,
             self.half_open,
@@ -321,6 +339,12 @@ impl Stats {
             self.obfs_replay_full,
             self.oversize,
             self.rx_queue_full,
+            match &self.tcp_error {
+                Some(e) => format!(
+                    "\x20 tcp: NOT LISTENING: {e} (UDP is unaffected; the bind is retried)\n"
+                ),
+                None => String::new(),
+            },
             self.tcp_connections,
             self.tcp_unauthenticated,
             self.tcp_accepted,
@@ -337,6 +361,7 @@ impl Stats {
             self.tcp_stale_key_closed,
             self.tcp_closed_revoked,
             self.tcp_closed_over_cap,
+            self.tcp_queue_full,
             self.secret_epoch,
             match self.secret_previous_until {
                 Some(t) => format!(
@@ -446,16 +471,49 @@ pub struct Stats {
     pub tcp_unbound_closed: u64,
     pub tcp_enroll_expired: u64,
     pub tcp_stale_key_closed: u64,
+    /// Why the TCP listener is not up although it should be (the bind
+    /// failed; it is retried).
+    pub tcp_error: Option<String>,
     /// Connections closed because their node was revoked (or timed out), and
     /// because a node opened more than its share.
     pub tcp_closed_revoked: u64,
     pub tcp_closed_over_cap: u64,
+    pub tcp_queue_full: u64,
+}
+
+/// The TCP hub, once there is one: the packet thread and the enrollment
+/// worker send through it, and it can appear after start (a TCP bind that
+/// failed is retried).
+#[derive(Clone, Default)]
+struct HubCell(Arc<Mutex<Option<TcpHub>>>);
+
+impl HubCell {
+    fn get(&self) -> Option<TcpHub> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, hub: TcpHub) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(hub);
+    }
+}
+
+/// The TCP listener of a running lighthouse: the server, once bound, and why
+/// it is not while it is not.
+#[derive(Default)]
+struct TcpSide {
+    server: Mutex<Option<TcpServer>>,
+    error: Mutex<Option<String>>,
+    /// The thread that retries a failed bind.
+    retry: Mutex<Option<JoinHandle<()>>>,
 }
 
 pub struct LighthouseHandle {
     addr: SocketAddr,
-    tcp: Option<TcpServer>,
-    tcp_hub: Option<TcpHub>,
+    tcp: Arc<TcpSide>,
+    hub: HubCell,
     pad: PadData,
     counters: Arc<Counters>,
     drops: Arc<Drops>,
@@ -471,6 +529,9 @@ impl LighthouseHandle {
     /// The TCP addresses the lighthouse listens on (empty: no TCP).
     pub fn tcp_addrs(&self) -> Vec<SocketAddr> {
         self.tcp
+            .server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|t| t.local_addrs().to_vec())
             .unwrap_or_default()
@@ -522,13 +583,22 @@ impl LighthouseHandle {
             rx_queue_full: get(&c.rx_queue_full),
             tcp_closed_revoked: get(&c.tcp_closed_revoked),
             tcp_closed_over_cap: get(&c.tcp_closed_over_cap),
+            tcp_queue_full: get(&c.tcp_queue_full),
             ..self.tcp_stats()
         }
     }
 
     fn tcp_stats(&self) -> Stats {
-        let mut s = Stats::default();
-        if let Some(h) = &self.tcp_hub {
+        let mut s = Stats {
+            tcp_error: self
+                .tcp
+                .error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            ..Stats::default()
+        };
+        if let Some(h) = &self.hub.get() {
             let t = h.stats();
             let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
             s.tcp_connections = h.connections();
@@ -579,8 +649,23 @@ impl LighthouseHandle {
 
     fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = &self.tcp {
+        if let Some(t) = self
+            .tcp
+            .server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
             t.shutdown();
+        }
+        let retry = self
+            .tcp
+            .retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(t) = retry {
+            let _ = t.join();
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -673,7 +758,7 @@ use crate::fsutil::{file_key, FileKey};
 struct Core {
     sock: Arc<UdpSocket>,
     /// The TCP side, if any listens: how to send on, and close, connections.
-    tcp: Option<TcpHub>,
+    tcp: HubCell,
     /// Which node each TCP connection belongs to (set when a packet of the
     /// node's session arrives on it), for the per-node cap and for closing
     /// a revoked node's connections.
@@ -822,44 +907,130 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     // the packet thread's input: datagrams that already opened, from the UDP
     // reader and from the TCP connections' readers
     let (ev_tx, ev_rx) = sync_channel::<Event>(EVENT_QUEUE);
-    let tcp = if opts.listen_tcp.is_empty() {
-        None
-    } else {
-        let (etx, ectr) = (ev_tx.clone(), ctr.clone());
-        Some(TcpServer::start(
-            &opts.listen_tcp,
-            obfs.clone(),
-            drops.clone(),
-            opts.tcp.clone(),
-            move |ev| match ev {
-                TcpEvent::Datagram {
-                    conn,
-                    peer,
-                    packet,
-                    datagram_len,
-                    epoch,
-                    previous: _,
-                } => {
-                    let e = Event::Datagram {
-                        path: PathId::tcp(peer, conn),
+    let hub = HubCell::default();
+    let tcp_side = Arc::new(TcpSide::default());
+    let tcp_queued = Arc::new(AtomicUsize::new(0));
+    let start_tcp = {
+        let (etx, ctr, obfs, drops) = (ev_tx.clone(), ctr.clone(), obfs.clone(), drops.clone());
+        let (listen, limits, quota) = (opts.listen_tcp.clone(), opts.tcp.clone(), opts.tcp_queue);
+        let queued = tcp_queued.clone();
+        move || {
+            let (etx2, ctr2, queued2) = (etx.clone(), ctr.clone(), queued.clone());
+            TcpServer::start(
+                &listen,
+                obfs.clone(),
+                drops.clone(),
+                limits.clone(),
+                move |ev| match ev {
+                    TcpEvent::Datagram {
+                        conn,
+                        peer,
                         packet,
                         datagram_len,
                         epoch,
-                    };
-                    // a TCP peer that out-runs the packet thread loses
-                    // datagrams like a UDP one does
-                    if etx.try_send(e).is_err() {
-                        bump(&ectr.rx_queue_full);
+                        previous: _,
+                    } => {
+                        // TCP datagrams have a quota of the input queue of
+                        // their own: whoever floods a connection with
+                        // valid datagrams loses its own, and takes no
+                        // place from the UDP nodes
+                        if queued2.fetch_add(1, Ordering::Relaxed) >= quota {
+                            queued2.fetch_sub(1, Ordering::Relaxed);
+                            bump(&ctr2.tcp_queue_full);
+                            return;
+                        }
+                        let e = Event::Datagram {
+                            path: PathId::tcp(peer, conn),
+                            packet,
+                            datagram_len,
+                            epoch,
+                        };
+                        if etx2.try_send(e).is_err() {
+                            queued2.fetch_sub(1, Ordering::Relaxed);
+                            bump(&ctr2.tcp_queue_full);
+                        }
                     }
-                }
-                TcpEvent::Closed { conn } => {
-                    // never lost: it says nothing can be sent there any more
-                    let _ = etx.send(Event::TcpClosed(conn));
-                }
-            },
-        )?)
+                    TcpEvent::Closed { conn } => {
+                        // never lost: it says nothing can be sent there any more
+                        let _ = etx2.send(Event::TcpClosed(conn));
+                    }
+                },
+            )
+        }
     };
-    let tcp_hub = tcp.as_ref().map(TcpServer::hub);
+    if !opts.listen_tcp.is_empty() {
+        match start_tcp() {
+            Ok(server) => {
+                hub.set(server.hub());
+                *tcp_side
+                    .server
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(server);
+            }
+            Err(e) => {
+                // The TCP fallback is an addition: a lighthouse that cannot
+                // bind its port (no CAP_NET_BIND_SERVICE, the port taken)
+                // goes on serving UDP, says so loudly, and tries again.
+                crate::errln!(
+                    "meshd: lighthouse: ERROR: the TCP fallback is NOT available: {e}. UDP is \
+                     served as usual; the TCP bind is retried every {:?}",
+                    opts.tcp_bind_retry
+                );
+                *tcp_side
+                    .error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+            }
+        }
+    }
+    let failed = tcp_side
+        .error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    if failed {
+        let (side, stop2, etx, hub2) = (tcp_side.clone(), stop.clone(), ev_tx.clone(), hub.clone());
+        let every = opts.tcp_bind_retry.max(Duration::from_millis(50));
+        let handle = thread::Builder::new()
+                .name("meshd-tcp-bind".into())
+                .spawn(move || {
+                    let mut last = Instant::now();
+                    while !stop2.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(50).min(every));
+                        if last.elapsed() < every {
+                            continue;
+                        }
+                        last = Instant::now();
+                        match start_tcp() {
+                            Ok(server) if stop2.load(Ordering::Relaxed) => {
+                                server.shutdown();
+                                return;
+                            }
+                            Ok(server) => {
+                                let h = server.hub();
+                                crate::errln!(
+                                    "meshd: lighthouse: the TCP fallback is available now: listening on {:?}",
+                                    server.local_addrs()
+                                );
+                                *side.server.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(server);
+                                *side.error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                                hub2.set(h.clone());
+                                let _ = etx.send(Event::TcpUp(h));
+                                return;
+                            }
+                            Err(e) => {
+                                *side.error.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(e.to_string());
+                            }
+                        }
+                    }
+                })?;
+        *tcp_side
+            .retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+    }
     let now = Instant::now();
     let t = &opts.timing;
     let (cert_ip, cert_prefix) = (cert.ip, cert.prefix);
@@ -867,7 +1038,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     ctr.previous_until
         .store(secrets.previous_not_after().unwrap_or(0), Ordering::Relaxed);
     let core = Core {
-        tcp: tcp_hub.clone(),
+        tcp: hub.clone(),
         conn_nodes: HashMap::new(),
         per_node_conns: opts.tcp.per_node.max(1),
         secrets_key: file_key(&secrets::path(&dir)),
@@ -918,14 +1089,15 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let worker_sock = sock.try_clone()?;
     let worker_ctr = ctr.clone();
     let worker_obfs = obfs.clone();
-    let worker_tcp = tcp_hub.clone();
+    let worker_tcp = hub.clone();
     let worker = thread::Builder::new()
         .name("meshd-enroll".into())
         .spawn(move || enroll_worker(rx, worker_sock, worker_tcp, worker_obfs, dir, worker_ctr))?;
     let stop2 = stop.clone();
+    let pause = opts.pause_for_test.clone();
     let main = thread::Builder::new()
         .name("meshd-lighthouse".into())
-        .spawn(move || run(core, ev_rx, stop2))?;
+        .spawn(move || run(core, ev_rx, stop2, tcp_queued, pause))?;
     let (reader_obfs, reader_drops, reader_stop, reader_ctr) =
         (obfs.clone(), drops.clone(), stop.clone(), ctr.clone());
     let reader = thread::Builder::new()
@@ -942,8 +1114,8 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         })?;
     Ok(LighthouseHandle {
         addr,
-        tcp,
-        tcp_hub,
+        tcp: tcp_side,
+        hub,
         pad,
         counters: ctr,
         drops,
@@ -955,6 +1127,12 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
 /// Datagrams waiting for the packet thread (one per UDP datagram or TCP
 /// frame that opened); when it is full, more are dropped and counted.
 const EVENT_QUEUE: usize = 4096;
+
+/// How many of those places TCP datagrams may hold at once. A holder of the
+/// mesh secret can stream valid datagrams over a few connections as fast as
+/// the reader threads can open them; with their own quota they cannot fill
+/// the queue the UDP nodes share.
+const TCP_EVENT_QUEUE: usize = 1024;
 
 /// Reads the UDP socket. The tag is checked here, before anything else
 /// looks at the datagram: a stranger's packet reaches no limiter, no table
@@ -1005,18 +1183,34 @@ fn udp_reader(
     }
 }
 
-fn run(mut core: Core, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
+fn run(
+    mut core: Core,
+    rx: Receiver<Event>,
+    stop: Arc<AtomicBool>,
+    tcp_queued: Arc<AtomicUsize>,
+    pause: Option<Arc<AtomicBool>>,
+) {
     assert!(!core.panic_worker, "test-only worker panic");
     let mut next_housekeeping = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if pause.as_ref().is_some_and(|p| p.load(Ordering::SeqCst)) {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         match rx.recv_timeout(core.timing.tick) {
             Ok(Event::Datagram {
                 path,
                 packet,
                 datagram_len,
                 epoch,
-            }) => core.handle(Instant::now(), path, &packet, datagram_len, epoch),
+            }) => {
+                if path.is_tcp() {
+                    tcp_queued.fetch_sub(1, Ordering::Relaxed);
+                }
+                core.handle(Instant::now(), path, &packet, datagram_len, epoch);
+            }
             Ok(Event::TcpClosed(conn)) => core.on_tcp_closed(conn),
+            Ok(Event::TcpUp(hub)) => core.tcp.set(hub),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -1034,7 +1228,7 @@ fn run(mut core: Core, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
 fn enroll_worker(
     rx: Receiver<EnrollJob>,
     sock: UdpSocket,
-    tcp: Option<TcpHub>,
+    tcp: HubCell,
     obfs: Arc<Obfs>,
     dir: PathBuf,
     ctr: Arc<Counters>,
@@ -1067,7 +1261,7 @@ fn enroll_worker(
                 now_ts(),
             )
         }) {
-            transmit(&sock, tcp.as_ref(), job.src, datagram, false);
+            transmit(&sock, tcp.get().as_ref(), job.src, datagram, false);
         }
     }
 }
@@ -1132,7 +1326,7 @@ impl Core {
         if let Some(datagram) = self.obfs.seal_under(epoch, kind, packet, pad, now_ts()) {
             transmit(
                 &self.sock,
-                self.tcp.as_ref(),
+                self.tcp.get().as_ref(),
                 to,
                 datagram,
                 kind == PacketKind::Data,
@@ -1156,7 +1350,7 @@ impl Core {
         }
         // From here the connection counts as authenticated (an authenticated
         // cap may refuse it: it is closed then) and has no deadline.
-        if let Some(h) = &self.tcp {
+        if let Some(h) = self.tcp.get() {
             if !h.bind(src.conn, Bind::Node) {
                 return;
             }
@@ -1175,7 +1369,7 @@ impl Core {
         let excess = mine.len() - self.per_node_conns;
         for c in mine.into_iter().filter(|c| *c != src.conn).take(excess) {
             self.conn_nodes.remove(&c);
-            if let Some(h) = &self.tcp {
+            if let Some(h) = self.tcp.get() {
                 h.close(c);
                 bump(&self.ctr.tcp_closed_over_cap);
             }
@@ -1193,7 +1387,7 @@ impl Core {
             .collect();
         for c in conns {
             self.conn_nodes.remove(&c);
-            if let Some(h) = &self.tcp {
+            if let Some(h) = self.tcp.get() {
                 h.close(c);
                 bump(&self.ctr.tcp_closed_revoked);
             }
@@ -1258,7 +1452,7 @@ impl Core {
                 bump(&self.ctr.enroll_accepted);
                 // an accepted exchange makes the connection an enrollment
                 // client's: authenticated, but with a bounded life
-                if let (true, Some(h)) = (src.is_tcp(), &self.tcp) {
+                if let (true, Some(h)) = (src.is_tcp(), self.tcp.get()) {
                     h.bind(src.conn, Bind::Enroll);
                 }
             }
@@ -1888,7 +2082,7 @@ impl Core {
     /// Close the TCP connections whose stream keys derive from a secret
     /// that is no longer current or in grace.
     fn close_stale_streams(&self) {
-        if let Some(h) = &self.tcp {
+        if let Some(h) = self.tcp.get() {
             let n = h.close_stale_keys();
             if n > 0 {
                 crate::errln!(

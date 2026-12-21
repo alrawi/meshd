@@ -106,7 +106,9 @@ pub struct MeshConfig {
     pub listen_tcp: Vec<String>,
     /// The TCP port nodes should use, if it is not the port of the first
     /// `listen_tcp` entry (a firewall or port mapping in between). It is
-    /// what the join string carries (`?tcp=PORT`).
+    /// what the join string carries (`?tcp=PORT`). On its own (no
+    /// `listen_tcp`) it also says where the lighthouse listens:
+    /// `0.0.0.0:<port>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_port: Option<u16>,
 }
@@ -121,6 +123,22 @@ impl MeshConfig {
                 .and_then(|a| a.parse::<SocketAddrV4>().ok())
                 .map(|a| a.port())
         })
+    }
+
+    /// Where `lighthouse run` listens for TCP when `--listen-tcp` is not
+    /// given: the `listen_tcp` entries, else, when only `tcp_port` is set
+    /// (the file says TCP is offered), `0.0.0.0:<tcp_port>`; nothing when
+    /// the file does not offer TCP at all. What the join string advertises
+    /// and what the daemon listens on are then the same thing by default.
+    pub fn listen_tcp_default(&self) -> Result<Vec<SocketAddrV4>> {
+        let listed = self.listen_tcp_addrs()?;
+        if !listed.is_empty() {
+            return Ok(listed);
+        }
+        Ok(self
+            .tcp_port
+            .map(|p| vec![SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, p)])
+            .unwrap_or_default())
     }
 
     /// `listen_tcp` as addresses.
@@ -445,6 +463,12 @@ pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
 /// `ca.pub` ([`verified_ca_pub`]); a secret in a legacy place is moved first
 /// ([`migrate_secrets`]).
 pub fn join_string(dir: &Path) -> Result<String> {
+    join_string_with(dir, true)
+}
+
+/// [`join_string`], with or without the `?tcp=` suffix (a 0.3 node rejects a
+/// join string that has one).
+pub fn join_string_with(dir: &Path, with_tcp: bool) -> Result<String> {
     let _lock = lock_ca(dir)?;
     secrets::migrate(dir)?;
     let ca_pub = verified_ca_pub(dir)?;
@@ -455,7 +479,10 @@ pub fn join_string(dir: &Path) -> Result<String> {
         &ca_pub,
         set.current(),
         set.epoch(),
-        mesh.advertised_tcp().map(|p| p.to_string()).as_deref(),
+        mesh.advertised_tcp()
+            .filter(|_| with_tcp)
+            .map(|p| p.to_string())
+            .as_deref(),
     ))
 }
 
@@ -1541,6 +1568,29 @@ mod tests {
         assert_eq!(m.advertised_tcp(), Some(8443));
         m.listen_tcp = vec!["nonsense".into()];
         assert!(m.listen_tcp_addrs().is_err());
+    }
+
+    /// What the file offers is what `lighthouse run` listens on by default.
+    #[test]
+    fn the_default_listen_addresses_follow_what_mesh_toml_offers() {
+        let mut m = MeshConfig {
+            network: "10.9.0.0/24".into(),
+            endpoint: "1.2.3.4:99".into(),
+            pad_data: None,
+            listen_tcp: vec![],
+            tcp_port: None,
+        };
+        assert!(m.listen_tcp_default().unwrap().is_empty());
+        m.tcp_port = Some(443);
+        assert_eq!(
+            m.listen_tcp_default().unwrap(),
+            vec!["0.0.0.0:443".parse::<SocketAddrV4>().unwrap()]
+        );
+        m.listen_tcp = vec!["10.0.0.1:8443".into()];
+        assert_eq!(
+            m.listen_tcp_default().unwrap(),
+            vec!["10.0.0.1:8443".parse::<SocketAddrV4>().unwrap()]
+        );
     }
 
     #[test]

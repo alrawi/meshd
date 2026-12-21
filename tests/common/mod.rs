@@ -415,6 +415,22 @@ impl Mesh {
         m
     }
 
+    /// A mesh whose lighthouse is configured for TCP, with its options
+    /// edited by `edit` (listen addresses, bind retry, queue quota, ...).
+    /// `tcp` is not read from the listener: the caller knows the address.
+    pub fn with_tcp_opts(edit: impl FnOnce(&mut LighthouseOpts)) -> Mesh {
+        let mut m = Mesh::build_opts(
+            false,
+            fast_lh_timing(),
+            None,
+            None,
+            Some(meshd::tcp::TcpLimits::default()),
+            edit,
+        );
+        m.tcp = m.lh().tcp_addrs().first().map(|a| a.port());
+        m
+    }
+
     /// Where the lighthouse listens for TCP.
     pub fn tcp_addr(&self) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::LOCALHOST, self.tcp.expect("no TCP listener")))
@@ -459,6 +475,17 @@ impl Mesh {
         lh_hold: Option<Arc<AtomicBool>>,
         tcp: Option<meshd::tcp::TcpLimits>,
     ) -> Mesh {
+        Mesh::build_opts(strict, lh_timing, lh_pad, lh_hold, tcp, |_| {})
+    }
+
+    fn build_opts(
+        strict: bool,
+        lh_timing: lighthouse::Timing,
+        lh_pad: Option<PadData>,
+        lh_hold: Option<Arc<AtomicBool>>,
+        tcp: Option<meshd::tcp::TcpLimits>,
+        edit: impl FnOnce(&mut LighthouseOpts),
+    ) -> Mesh {
         let tmp = TempDir::new();
         let ca_dir = tmp.join("lh");
         let ca_pub = init_ca(&ca_dir);
@@ -474,6 +501,7 @@ impl Mesh {
             o.listen_tcp = vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)];
             o.tcp = l;
         }
+        edit(&mut o);
         let lh = lighthouse::start(o).unwrap();
         let lh_addr = lh.local_addr();
         let secret = secret_of(&ca_dir);

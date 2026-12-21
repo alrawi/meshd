@@ -1349,3 +1349,112 @@ fn the_stream_has_no_structure_a_passive_observer_without_the_secret_can_see() {
 
 #[allow(dead_code)]
 fn unused(_: Timing) {}
+
+// ------------------------------------------------- bind failure, queue quota
+
+/// A TCP bind failure (a port in use, a missing capability) is no reason to
+/// stop serving UDP: the error is reported, UDP nodes work, the bind is
+/// retried and the fallback comes up when it succeeds.
+#[test]
+fn a_tcp_bind_failure_does_not_take_udp_down_and_the_bind_is_retried() {
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+    let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = blocker.local_addr().unwrap().port();
+    let mesh = Mesh::with_tcp_opts(|o| {
+        o.listen_tcp = vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)];
+        o.tcp_bind_retry = Duration::from_millis(200);
+    });
+    let st = mesh.lh().stats();
+    let err = st.tcp_error.clone().expect("the bind error is reported");
+    assert!(err.contains("TCP"), "{err}");
+    assert!(mesh.lh().tcp_addrs().is_empty());
+    assert!(
+        mesh.lh().stats().report().contains("NOT LISTENING"),
+        "{}",
+        mesh.lh().stats().report()
+    );
+
+    // UDP works as usual
+    let a = mesh.node("a", NodeCfg::default());
+    let b = mesh.node("b", NodeCfg::default());
+    wait_until("a, b up", WAIT, || up(&a) && up(&b));
+    exchange(&a, &b, 1);
+
+    // the port comes free: the retry binds and the error goes away
+    drop(blocker);
+    wait_until("the bind to succeed", WAIT, || {
+        !mesh.lh().tcp_addrs().is_empty() && mesh.lh().stats().tcp_error.is_none()
+    });
+    let addr = mesh.lh().tcp_addrs()[0];
+    let c = mesh.node(
+        "c",
+        NodeCfg {
+            lighthouse_tcp: Some(addr.to_string()),
+            ..NodeCfg::tcp()
+        },
+    );
+    wait_until("c up over tcp", WAIT, || {
+        up(&c) && via(&c) == Some(Transport::Tcp)
+    });
+    exchange(&a, &c, 10);
+}
+
+/// Datagrams from TCP connections have a share of the lighthouse's input of
+/// their own: a connection flooding valid frames fills that, and takes no
+/// place from the UDP nodes.
+#[test]
+fn a_flood_on_a_tcp_connection_cannot_fill_the_queue_of_the_udp_nodes() {
+    use meshd::stream::{Dir, FrameWriter, LenMask};
+    use rand::RngCore;
+    let pause = Arc::new(AtomicBool::new(false));
+    let p2 = pause.clone();
+    let mesh = Mesh::with_tcp_opts(move |o| {
+        o.pause_for_test = Some(p2);
+        o.tcp_queue = 16;
+    });
+    let a = mesh.node("a", NodeCfg::default());
+    wait_until("a up", WAIT, || up(&a));
+
+    // the packet thread stops; one TCP connection sends 2000 frames
+    pause.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(100));
+    let obfs = meshd::obfs::Obfs::with_secrets(&secrets_of(&mesh.ca_dir));
+    let mut nonce = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let mut w = FrameWriter::new(LenMask::new(
+        &obfs.newest_stream_key(),
+        Dir::ClientToServer,
+        &nonce,
+    ));
+    let mut out = nonce.to_vec();
+    // a first frame that opens like an HS1, then cover frames
+    let hs1 = meshd::wire::Packet::Hs1 {
+        init_idx: rand::random::<u32>() | 1,
+        msg: fresh_msg1(),
+    }
+    .encode()
+    .unwrap();
+    let first = seal_as(&obfs, meshd::obfs::PacketKind::Handshake, &hs1).unwrap();
+    w.encode(&first, &mut out).unwrap();
+    for _ in 0..2000 {
+        w.encode(&obfs.cover_datagram().unwrap(), &mut out).unwrap();
+    }
+    let mut s = connect_from([127, 0, 0, 1], mesh.tcp_addr(), &out);
+
+    // the UDP nodes talk meanwhile (their registers, pings and so on)
+    wait_until("the quota to refuse frames", WAIT, || {
+        mesh.lh().stats().tcp_queue_full > 0
+    });
+    let _ = s.flush();
+    thread::sleep(Duration::from_millis(500));
+    let st = mesh.lh().stats();
+    assert!(st.tcp_queue_full > 0, "{st:?}");
+    assert_eq!(st.rx_queue_full, 0, "{st:?}");
+
+    // and once the thread runs again, the node is served
+    pause.store(false, Ordering::SeqCst);
+    let b = mesh.node("b", NodeCfg::default());
+    wait_until("b up", WAIT, || up(&b));
+    exchange(&a, &b, 20);
+    drop(s);
+}

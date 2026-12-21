@@ -233,6 +233,10 @@ enum LighthouseCommand {
     },
     /// Print the join string again (it is a secret: see INSTALL.md)
     JoinString {
+        /// Leave out the `?tcp=` suffix, for a 0.3 node (which rejects a
+        /// join string that has one and so cannot use the TCP fallback)
+        #[arg(long)]
+        no_tcp: bool,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -262,11 +266,17 @@ enum LighthouseCommand {
         /// mesh.toml
         #[arg(long, value_name = "N|mtu", value_parser = parse_pad_arg)]
         pad_data: Option<PadData>,
-        /// TCP address to listen on for the TCP fallback (repeatable; off
-        /// unless given here or as `listen_tcp` in mesh.toml). Port 443
-        /// needs CAP_NET_BIND_SERVICE
+        /// TCP address to listen on for the TCP fallback (repeatable).
+        /// Default: what mesh.toml offers (`listen_tcp`, else `tcp_port` on
+        /// 0.0.0.0, which `init --tcp-port` writes); nothing if it offers
+        /// none. Port 443 needs root or CAP_NET_BIND_SERVICE; if the bind
+        /// fails the lighthouse keeps serving UDP and retries
         #[arg(long, value_name = "ADDR:PORT")]
         listen_tcp: Vec<SocketAddrV4>,
+        /// Do not listen for TCP, whatever mesh.toml offers (join strings
+        /// still advertise it: see `join-string --no-tcp`)
+        #[arg(long, conflicts_with = "listen_tcp")]
+        no_tcp: bool,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -395,8 +405,8 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 Ok(())
             }
-            LighthouseCommand::JoinString { dir } => {
-                outln!("{}", ca::join_string(&dir.dir)?);
+            LighthouseCommand::JoinString { no_tcp, dir } => {
+                outln!("{}", ca::join_string_with(&dir.dir, !no_tcp)?);
                 Ok(())
             }
             LighthouseCommand::RotateSecret { rotation, dir } => {
@@ -419,12 +429,21 @@ fn run(cli: Cli) -> Result<()> {
                 listen,
                 pad_data,
                 listen_tcp,
+                no_tcp,
                 dir,
             } => {
                 let mut opts = LighthouseOpts::new(dir.dir.clone(), listen);
                 opts.pad_data = pad_data;
-                opts.listen_tcp = if listen_tcp.is_empty() {
-                    ca::load_mesh(&dir.dir)?.listen_tcp_addrs()?
+                if no_tcp && ca::load_mesh(&dir.dir)?.advertised_tcp().is_some() {
+                    errln!(
+                        "meshd: note: --no-tcp: this mesh's join strings still advertise TCP \
+                         (`meshd lighthouse join-string --no-tcp` prints one without)"
+                    );
+                }
+                opts.listen_tcp = if no_tcp {
+                    Vec::new()
+                } else if listen_tcp.is_empty() {
+                    ca::load_mesh(&dir.dir)?.listen_tcp_default()?
                 } else {
                     listen_tcp
                 };

@@ -700,6 +700,18 @@ same messages, so the **wire version stays 4** (only a new key label,
 `"meshd-obfs-v4 k_stream"`, was added to the key ring). A 0.3.0 node keeps
 working over UDP against a 0.4.0 lighthouse.
 
+**Configuration.** The lighthouse listens on TCP when `mesh.toml` offers it
+(`tcp_port`, or `listen_tcp` as written by `lighthouse init --tcp-port`), on
+`0.0.0.0:<tcp_port>` or the `listen_tcp` addresses; `--listen-tcp` overrides
+that, `--no-tcp` disables it. What the join string advertises and what the
+daemon listens on are therefore the same unless an operator says otherwise.
+The TCP listener is an addition, not a dependency: if it cannot bind (a
+missing `CAP_NET_BIND_SERVICE`, a port in use) the lighthouse logs an error
+naming the cause, keeps serving UDP, retries the bind periodically and shows
+`tcp: NOT LISTENING` in the SIGUSR1 statistics. Datagrams that come from TCP
+connections have a bounded share of the lighthouse's input queue of their
+own, so a connection that floods valid frames cannot crowd out UDP nodes.
+
 ### Scope and threat model
 
 - Node to lighthouse only. A node on TCP reaches its peers through the
@@ -744,8 +756,14 @@ connections (`pcap_check.py tcpsegments`).
 - `masked_len` is the u16 big-endian length XORed with the next two bytes of
   an XChaCha20 keystream. The keystream key is BLAKE2s-MAC(`k_stream`,
   `"meshd-stream c2s"` or `"meshd-stream s2c"`) and its nonce is the nonce
-  the sender opened the stream with, so a length is not visible and the two
-  directions use different streams. Frames consume the keystream in order;
+  the sender opened the stream with, so the length field is not readable in
+  the byte stream, and the two directions use different streams. This hides
+  the field, not the length: where a frame ends is still inferable from TCP
+  segment sizes and timing (a small frame is usually one small segment, a
+  burst of full-size ones is bulk data), and the lengths themselves are
+  those of the datagrams. What hides them is `pad_data`, which rounds each
+  datagram up; the mask only keeps the length prefix from being a fixed
+  pattern in the stream. Frames consume the keystream in order;
   a stream ends after 2^32 frames (the node reconnects).
 - `k_stream` derives from the mesh secret like the other obfuscation keys
   and rotates with it. The server tries the current and the previous
