@@ -9,6 +9,7 @@ in [DESIGN.md](DESIGN.md); this page is the practical part.
 The commands below that need root say `sudo`. Examples use the mesh network
 `10.77.0.0/24` and a lighthouse at `vps.example.com`; change them to yours.
 
+- [Install from a prebuilt binary](#install-from-a-prebuilt-binary)
 - [Build](#build)
 - [Set up the lighthouse (the VPS)](#set-up-the-lighthouse-the-vps)
 - [Enroll a machine on Ubuntu](#enroll-a-machine-on-ubuntu)
