@@ -100,7 +100,10 @@ Everything below runs as root on the VPS.
    ```
 
    State goes to `/var/lib/meshd` (`ca.key`, the CA's private key, and
-   `mesh.secrets`, the mesh secret, are mode 0600). The command prints a **join
+   `secrets/mesh.secrets`, the mesh secret, are mode 0600; `secrets/` is 0700).
+   **Back up `secrets/mesh.secrets` together with `ca.key`**: restoring an
+   older copy of the directory after a rotation puts the lighthouse on a secret
+   that the nodes no longer use. The command prints a **join
    string**, `meshd://vps.example.com:51820/<CA key>/<mesh secret>`; print it
    again any time with `sudo meshd lighthouse join-string`. Every new machine
    needs it.
@@ -171,8 +174,13 @@ Everything below runs as root on the VPS.
 
 2. Run the daemon as a service. The unit hides `ca.key` from the daemon (the
    key is only read by `meshd approve` and `meshd revoke`, which you run by
-   hand) and lets it write only `pending/` and `ca.lock`, so a bug in the
-   lighthouse cannot leak or change the key or the issued certificates:
+   hand) and lets it write only `pending/`, `ca.lock` and `secrets/` (the
+   rest of `/var/lib/meshd` is read-only to it), so a bug in the lighthouse
+   cannot leak or change the key, the revocation list or the issued
+   certificates. The unit also runs `meshd lighthouse migrate` before each
+   start (as root, outside the sandbox): it moves the mesh secret of an older
+   meshd (`mesh.secret` or `mesh.secrets` in the top directory) into
+   `secrets/`, which is the only place the daemon reads:
 
    ```sh
    sudo install -m 0644 packaging/meshd-lighthouse.service /etc/systemd/system/
@@ -217,7 +225,7 @@ an hour); avoid it on a shared machine.
 
 `--name` is the machine's name on the mesh: 1 to 32 characters of `a-z`, `0-9`
 and `-`. `join` creates the machine's private key in `/etc/meshd` (mode 0700,
-key 0600) and keeps the mesh secret from the join string in `mesh.secrets` there
+key 0600) and keeps the mesh secret from the join string in `secrets/mesh.secrets` there
 (mode 0600; it is not in `config.toml`), prints a **verification code** such as `1A2B-3C4D-5E6F-7A8B`, and
 asks the lighthouse every few seconds, for up to an hour. Leave it running and
 [approve it on the VPS](#approving-a-machine). When approved it writes
@@ -563,8 +571,12 @@ sudo systemctl restart meshd               # on each Ubuntu node (macOS: launchc
 ```
 
 Nothing else changes: keys, certificates, the mesh secret, the join string and
-`config.toml` are the same (a 0.2 `mesh.secret` is read as epoch 1 and becomes
-`mesh.secrets` at the first rotation), so **nobody re-enrolls**. Going from 0.2
+`config.toml` are the same (a 0.2 `mesh.secret` is read as epoch 1 and moved to `secrets/mesh.secrets` by
+`meshd lighthouse migrate`, which the new unit runs at each start, or by `meshd up`
+on a node), so **nobody re-enrolls**. If you wrote your own lighthouse unit,
+copy `ReadWritePaths=` and the `ExecStartPre=` line from the new one (or run
+`sudo meshd lighthouse migrate` once and give the unit write access to
+`secrets/`). Going from 0.2
 to 0.3 changes the wire version (the secret rotation messages), so 0.2 and 0.3
 machines cannot talk to each other at all; replace the binary everywhere in one
 sitting, lighthouse first. Nodes reconnect on their
@@ -598,35 +610,76 @@ need `rekey`). The running lighthouse notices within a second; nodes that are
 online get the new secret from it within seconds, inside their authenticated
 session, and keep working with each other throughout (a handshake lost in the
 instant of the switch recovers by itself). `meshd lighthouse join-string` prints
-the current string. While a grace period runs, a second `rotate-secret` is
-refused; `--force` rotates anyway and drops the older secret (nodes that never
-got the secret in between must then be rekeyed).
+the current string (the CA key in it is derived from `ca.key`; if `ca.pub` is
+not the same key the command stops and says so). While a grace period runs, a
+second `rotate-secret` is refused; `--force` rotates anyway and drops the older
+secret (nodes that never got the secret in between must then be rekeyed).
+
+Each node is sent its copy after a small random delay, so a rotation shows on
+the wire as a short burst of one datagram per online node. An observer of the
+port can tell that a rotation happened, and roughly how many nodes were online.
+If that matters, rotate at a busy moment; there is no way to hide it.
+
+**`--grace 0` has a price.** The old secret stops working at once (after a
+two-second bridge for the copies in flight), so a node that is offline then, or
+loses all three copies the lighthouse sends (at 0 s, 1 s and 3 s), cannot reach
+the lighthouse again until `meshd rekey` is run on it with the new join string.
+The command prints a warning that says so, and says whether it found the
+lighthouse daemon running: if none is running (or the daemon is from before
+0.3, which cannot be told), nobody is sent anything and **every** node needs
+`meshd rekey`. There is no confirmation flag; read the output.
 
 `meshd status` on a node shows `mesh secret: epoch N` and, during the grace,
 `previous secret accepted until <time>`. `kill -USR1` on the lighthouse prints
-its epoch and how many online nodes are on it. If a node still reports an old
-epoch, it has not reached the lighthouse since the rotation.
+its epoch, how many online nodes are on it, and how many REGISTERs claimed an
+epoch above its own (a node with a wrong `mesh.secrets`, or a lighthouse restored
+from an old backup: it also logs which node, once per ten minutes). If a node
+still reports an old epoch, it has not reached the lighthouse since the
+rotation.
 
 **A machine that was off for the whole grace period** holds a secret nobody
 accepts, so it is silent and logs "no reply from the lighthouse". Give it the
 new join string, without a new enrollment, key or certificate:
 
 ```sh
-meshd rekey - <<< 'meshd://...'          # or --join-string-file FILE; --dir for a non-default directory
+sudo meshd rekey --join-string-file FILE     # or:  meshd rekey - <<< 'meshd://...'   (--dir for a non-default directory)
 ```
 
-It refuses a string for another mesh (use `join` there) or one that is not
-newer. A running `meshd up` takes the change up within seconds. (`meshd join`
-on an enrolled directory with a newer string tells you to use `rekey`.)
+Keep the string off the command line (`meshd rekey 'meshd://...'`) on a shared
+machine: every user can read it in `ps`. `rekey` does not trust the string's
+epoch: it contacts the lighthouse (30 s, `--timeout SECONDS`), handshakes with
+the machine's own key and certificate, and installs the secret and epoch the
+lighthouse sends. If the lighthouse does not answer, nothing is changed and the
+error says what to check (the string must be the current one, the clock within
+two minutes, the address and the firewall). It also repairs a machine whose
+stored epoch is *above* the lighthouse's: the file is replaced. It refuses a
+string for another mesh (use `join` there). A running `meshd up` takes the change
+up within seconds (one that was already at the higher epoch needs a restart).
+
+`meshd rekey --offline` installs the string's secret without asking anyone, for
+a lighthouse that cannot be reached. It says that nothing verified the string,
+accepts only an epoch above the machine's and at most 16 above it, and a wrong
+string leaves the machine cut off: run `rekey` again, without `--offline`, when
+the lighthouse can be reached. (`meshd join` on an enrolled directory with a
+newer string tells you to use `rekey`.)
 
 **Revoking a machine and rotating in one step:**
 `meshd revoke NAME --rotate-secret [--grace D]`. Revocation alone already stops
-the machine from completing a handshake; rotation additionally removes its
-ability to produce datagrams the lighthouse or the nodes will even look at, once
-the grace is over, and it is never sent the new secret. Use `--grace 0` to do it
-immediately, accepting that nodes that are offline at that moment need `rekey`.
+the machine from completing a handshake and cuts it off from the mesh: `meshd
+revoke NAME` is enough for that, and it never rotates. Rotation additionally
+removes its ability to produce datagrams the lighthouse or the nodes will even
+look at, once the grace is over (and the lighthouse answers nothing it sends
+after that), and it is never sent the new secret. During the grace it is cut off
+by the revocation alone. Use `--grace 0` to do it immediately, with the
+price described above.
 
-The previous secret is erased from memory and from `mesh.secrets` on the
+`meshd revoke` signs a new revocation list that holds every serial of the
+previous one. If `crl` is missing or older than `crl.version` says it should be
+(a restored backup, a deleted file), it refuses and tells you to restore the
+list; `--accept-missing-crl` goes ahead from `revoked/` and `crl.version` alone
+(use it only when the list is really lost).
+
+The previous secret is erased from memory and from `secrets/mesh.secrets` on the
 lighthouse and on every node when the grace ends (and at the next start).
 
 ## Troubleshooting
