@@ -31,14 +31,24 @@ curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 ```
 
 (`wget -qO- … | sh` works where there is no `curl`. To read the script first:
-`curl -fsSLO …/install.sh`, then `sh install.sh`.) The script detects the OS and
+download it, read it, and run the downloaded file with `sh`.) The script detects the OS and
 CPU, downloads the matching archive of the latest release, verifies its SHA-256
 checksum, installs `meshd` to `/usr/local/bin`, and then sets the machine up.
 It reads your answers from the terminal, so the pipe does not matter; every
-question has a default in `[brackets]` that Enter accepts. Run it again at any
-time: it notices what is already there ("this machine is already a
-lighthouse") and offers a menu instead of starting over. **It never overwrites
-an existing CA, key or certificate.**
+question except "what is this machine?" on an unclear machine has a default in
+`[brackets]` that Enter accepts (a private address suggests *node*, a public one
+*lighthouse*). It also installs **`meshd-setup`**, a copy of itself, beside the
+program: run `sudo meshd-setup` at any time. It notices what is already there
+and offers a menu instead of starting over. **It never overwrites an existing
+CA, key or certificate**, and it never upgrades or restarts a set-up machine
+unasked: when a newer release exists it asks `upgrade this machine now? [y/N]`
+(upgrade the lighthouse first, then every computer).
+
+Every setup ends in one of three boxes: **`RUNNING ✔`** (the service stayed up
+for longer than its restart interval and the checks passed; exit 0), **`SET UP
+BUT NOT RUNNING`** (no service was wanted or possible; it prints the one command
+that starts it; exit 0) or **`FAILED ✘`** (it prints the one thing to do next;
+exit 1).
 
 ### Order
 
@@ -58,16 +68,17 @@ an existing CA, key or certificate.**
    **join string** (a secret) and tells you the next step.
 2. **On each computer** (Ubuntu or macOS): run it, choose *a node*. Paste the join
    string (hidden while typed), accept the name (the host name, lowercased and
-   reduced to `a-z`, `0-9`, `-`). It runs `meshd join`, shows the verification
-   code in a box with the single line to run on the lighthouse
-   (`sudo meshd approve NAME --code CODE`) and waits, visibly. If the lighthouse
+   reduced to `a-z`, `0-9`, `-`). It first checks for a TUN device (see
+   [Containers and TUN](#containers-and-tun)). It runs `meshd join`, shows the
+   verification code and, once the lighthouse has the request, the single line
+   to run there (`sudo meshd approve NAME --code CODE`), and waits, visibly. If the lighthouse
    does not answer within about 15 s it looks for the cause and prints the most
    likely one with its fix: the name does not resolve, this computer's clock is
    off (checked with `timedatectl`, or against a web server's `Date:` header
    only if you agree), or the lighthouse is not answering (what to look at on
    the lighthouse, the cloud firewall, the versions to compare). It keeps
    waiting meanwhile and continues by itself when the reply comes.
-3. **On the lighthouse:** run it again, choose *approve a computer*: it lists
+3. **On the lighthouse:** run `sudo meshd-setup`, choose *approve a computer*: it lists
    what is waiting with name, code and source address; you compare the code with
    the one on the new computer's screen and answer y/N. (Or paste the
    `meshd approve` line.)
@@ -76,11 +87,42 @@ an existing CA, key or certificate.**
    verifies: service running, `meshd status` shows `lighthouse: … up` (waits up
    to ~20 s), the mesh address is on the interface. It prints the peers.
 
-The lighthouse menu also has *show status* (service, port, last log lines, the
-lighthouse's own counters read with `SIGUSR1`, and a plain-words verdict: "a
-computer is using an old or wrong join string", "a computer's clock is wrong",
-"a computer runs a different release", and who is waiting for approval),
-*show the join string*, *check / repair the service* and *uninstall*.
+The lighthouse menu also has *show status* (service, port, last log lines,
+who is waiting for approval, and the lighthouse's counters of ignored
+datagrams, which are information only: any internet scan adds to them), *show
+the join string*, *check / repair the service*, *also join this machine as a
+node* and *uninstall* (which asks first; *Quit* is `0`). The node menu has
+*status*, *check / repair*, *use a new join string* (after the mesh secret was
+rotated: it runs `meshd rekey`; key and certificate stay) and *uninstall*.
+`--join-string-file` on a machine that has already joined does the same, or
+fails; it is never ignored.
+
+When a service does not stay up, the wizard prints the last lines of its log
+(`journalctl`, or `/var/log/meshd.log` on a Mac) and, when it recognises them,
+the cause: no TUN device, not root, port in use, broken configuration, expired
+or revoked certificate, no reply from the lighthouse.
+
+**Repair and upgrade keep your changes to the service file where they can.**
+Options you added to `ExecStart` (`--pad-data 256`, `--relay-only`) and a
+changed `--listen` address are carried over. Anything else that differs from
+the shipped file is shown as a diff, you are asked, and the old file is kept as
+`<file>.bak-<date>` (with `--yes` it is replaced and the backup's path
+printed). Drop-ins made with `systemctl edit` are never touched.
+
+### Containers and TUN
+
+A node creates a network interface through `/dev/net/tun` (a lighthouse does
+not). The wizard checks for it before anything else; if it is missing it tries
+`modprobe tun` and, if that helps, makes it permanent in
+`/etc/modules-load.d/meshd.conf`. Otherwise it stops with `FAILED` and installs
+no service. The host of a container has to grant the device:
+
+| Where | What to do on the host |
+| --- | --- |
+| LXC / Proxmox | in `/etc/pve/lxc/<id>.conf`: `lxc.cgroup2.devices.allow = c 10:200 rwm` and `lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file`; restart the container |
+| Docker / Podman | create the container with `--device /dev/net/tun --cap-add NET_ADMIN` |
+| OpenVZ | switch on TUN/TAP in the hosting control panel |
+| Windows | WSL1 is not supported; use WSL2 |
 
 ### Options
 
@@ -95,7 +137,7 @@ pass options after `sh -s --`.
 | `--port PORT` | lighthouse: UDP port (default 51820) |
 | `--network CIDR` | lighthouse: the mesh network (default `10.77.0.0/24`, prefix 8 to 30) |
 | `--name NAME` | node: name on the mesh (`a-z`, `0-9`, `-`, up to 32) |
-| `--join-string-file PATH` | node: file holding the join string |
+| `--join-string-file PATH` | node: file holding the join string (not readable by others: `chmod 600`); on a joined node, the new one for `rekey` |
 | `--join-string -` | node: read the join string from stdin (not with `curl \| sh`, where stdin is the script: use the file) |
 | `--service yes\|no` | install, enable and start the service (default yes) |
 | `--open-firewall yes\|no` | lighthouse: open the port in an active `ufw`/`firewalld` (default: ask; `no` when not asking) |
@@ -123,16 +165,21 @@ you to re-run as root when there is none).
 | lighthouse service (Linux) | `/etc/systemd/system/meshd-lighthouse.service`, the shipped unit with only `ExecStart` path/port and state dir adapted; hardening unchanged |
 | node service (Linux) | `/etc/systemd/system/meshd.service` |
 | node service (macOS) | `/Library/LaunchDaemons/com.meshd.plist` (root:wheel 0644), loaded with `launchctl bootstrap` |
-| firewall | only if you agree: `ufw allow PORT/udp` or `firewall-cmd --permanent --add-port=PORT/udp` and `--reload` |
+| the wizard itself | `meshd-setup` beside the program (`/usr/local/bin/meshd-setup`) |
+| TUN module at boot | `/etc/modules-load.d/meshd.conf`, only if it had to load `tun` |
+| firewall | only if you agree: `ufw allow PORT/udp`, or `firewall-cmd --add-port=PORT/udp` now and `--permanent` (no reload). Hand-written nftables/iptables rules are pointed out, not edited |
 
 Unit files are written atomically, mode 0644, owned by root. Environment
 overrides for tests: `MESHD_STATE_DIR`, `MESHD_NODE_DIR`, `MESHD_UNIT_DIR`.
 
 ### Undo
 
-`sh install.sh --uninstall` (or the menu) stops and disables the services,
-removes the unit files and the binary. The state directories are **kept**; the
-interactive uninstall deletes one only if you type its path. A firewall rule the
+`sudo meshd-setup --uninstall` (or the menu), or without it
+`curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --uninstall`,
+asks, then stops and disables the services and removes the unit files,
+`meshd`, `meshd-setup` and the modules-load file. The state directories are
+**kept**; the interactive uninstall deletes one only if it holds meshd's keys,
+is not a system or home directory, and you type its path. A firewall rule the
 wizard added is not removed automatically: `sudo ufw delete allow PORT/udp`.
 To delete everything: `sudo rm -rf /var/lib/meshd /etc/meshd`.
 
@@ -932,7 +979,7 @@ restart meshd): that is the point of the option.
 
 - `meshd up must run as root`: use `sudo`.
 - `cannot open /dev/net/tun`: load the module (`sudo modprobe tun`), or, in a
-  container, give it `--device /dev/net/tun --cap-add NET_ADMIN`.
+  container, have the host grant the device ([Containers and TUN](#containers-and-tun)).
 - `cannot create interface mesh0 ... already exists`: another meshd is running
   (or a previous one is stuck); `systemctl status meshd`.
 - `this node's certificate is not usable`: expired, revoked or issued to
