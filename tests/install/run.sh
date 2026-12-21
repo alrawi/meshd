@@ -908,6 +908,25 @@ a_out "Nothing was changed" "Enter declines"
 a_nofile "$T/lh" "no lighthouse created"
 fi
 
+if want S6; then
+for rule in "PORT/udp                  ALLOW OUT   Anywhere" \
+  "PORT/udp                  ALLOW       10.0.0.5" \
+  "PORT/udp                  DENY        Anywhere                   # was ALLOW" \
+  "1PORT/udp                 ALLOW       Anywhere"; do
+  new_test "S6: ufw rule that does not open the port: $rule"
+  touch "$T/fake/ufw-active"; printf '%s\n' "$rule" | sed "s/PORT/$P/" > "$T/fake/ufw-rules"
+  run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+  a_noout "already allows" "not 'already allowed'"
+  a_log "ufw allow $P/udp" "opens it"
+done
+for rule in "PORT/udp                  ALLOW       Anywhere" "PORT                       ALLOW IN    Anywhere                   # meshd"; do
+  new_test "S6: ufw rule that does: $rule"
+  touch "$T/fake/ufw-active"; printf '%s\n' "$rule" | sed "s/PORT/$P/" > "$T/fake/ufw-rules"
+  run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+  a_out "already allows UDP $P" "recognised"
+done
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

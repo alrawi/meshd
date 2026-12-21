@@ -988,7 +988,10 @@ firewall_step() {
   firewall_kind
   case "$FW" in
     ufw)
-      if priv ufw status 2>/dev/null | grep -Eq "(^|[^0-9])$fs_port/udp.*ALLOW"; then
+      # only an inbound ALLOW from anywhere counts (not ALLOW OUT, one source,
+      # or a comment that mentions ALLOW)
+      if priv env LC_ALL=C ufw status 2>/dev/null |
+        grep -Eq "^$fs_port(/udp)? +ALLOW( IN)? +Anywhere( *$| +#)"; then
         ok "the firewall (ufw) already allows UDP $fs_port"; return 0
       fi
       fs_cmd="sudo ufw allow $fs_port/udp" ;;
