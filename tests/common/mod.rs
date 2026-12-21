@@ -5,6 +5,7 @@
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -245,7 +246,7 @@ pub struct Mesh {
     strict: bool,
     lh_timing: lighthouse::Timing,
     lh_pad: Option<PadData>,
-    lh_hold: Option<Duration>,
+    lh_hold: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Default)]
@@ -343,10 +344,10 @@ impl Mesh {
         Mesh::build(false, timing, pad)
     }
 
-    /// A mesh whose lighthouse does not send SECRET messages for `hold`
-    /// after each (re)start: a node can be looked at before it has learned
-    /// of a rotation.
-    pub fn with_secret_hold(hold: Duration) -> Mesh {
+    /// A mesh whose lighthouse does not send SECRET messages while `hold`
+    /// is set: a node can be looked at before it has learned of a rotation,
+    /// and the test lets go when it chooses.
+    pub fn with_secret_hold(hold: Arc<AtomicBool>) -> Mesh {
         Mesh::build_held(false, fast_lh_timing(), None, Some(hold))
     }
 
@@ -364,7 +365,7 @@ impl Mesh {
         timing: lighthouse::Timing,
         loopback: bool,
         pad: Option<PadData>,
-        hold: Option<Duration>,
+        hold: Option<Arc<AtomicBool>>,
     ) -> LighthouseOpts {
         let mut o = LighthouseOpts::new(
             ca_dir.to_path_buf(),
@@ -381,7 +382,7 @@ impl Mesh {
         strict: bool,
         lh_timing: lighthouse::Timing,
         lh_pad: Option<PadData>,
-        lh_hold: Option<Duration>,
+        lh_hold: Option<Arc<AtomicBool>>,
     ) -> Mesh {
         let tmp = TempDir::new();
         let ca_dir = tmp.join("lh");
@@ -392,7 +393,7 @@ impl Mesh {
             lh_timing.clone(),
             !strict,
             lh_pad,
-            lh_hold,
+            lh_hold.clone(),
         ))
         .unwrap();
         let lh_addr = lh.local_addr();
@@ -429,7 +430,7 @@ impl Mesh {
                 self.lh_timing.clone(),
                 !self.strict,
                 self.lh_pad,
-                self.lh_hold,
+                self.lh_hold.clone(),
             ))
             .unwrap(),
         );

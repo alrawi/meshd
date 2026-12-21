@@ -5,6 +5,8 @@
 mod common;
 
 use std::fs;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -12,7 +14,7 @@ use meshd::cert::{now_unix, Kind};
 use meshd::node::{LighthouseState, PathState};
 use meshd::secrets::SecretSet;
 use meshd::wire::{Message, SecretBytes};
-use meshd::{ca, config, enroll, secrets};
+use meshd::{ca, config, enroll, lighthouse, secrets};
 
 /// Two nodes online and peered; the lighthouse has both.
 fn online_pair(mesh: &Mesh) -> (TestNode, TestNode) {
@@ -55,14 +57,13 @@ fn online_nodes_pick_up_a_rotation_without_a_restart() {
     let before = mesh.lh().stats();
     assert_eq!(before.secret_epoch, 1);
 
-    let t0 = Instant::now();
     let new = rotate(&mesh, 600);
     assert_eq!(new.epoch(), 2);
     wait_until("both nodes on epoch 2", WAIT, || {
         epoch_of(&a) == 2 && epoch_of(&b) == 2
     });
-    // within a few REGISTER intervals, not a restart
-    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    // (no restart: the nodes were never stopped; the wait above is bounded
+    // by WAIT, not by a hand-picked stopwatch)
 
     let st = a.status();
     let until = st.secret_previous_until.expect("grace is shown");
@@ -135,7 +136,8 @@ fn traffic_between_nodes_continues_across_a_rotation() {
 #[test]
 fn a_node_enrolled_after_a_rotation_reaches_one_that_only_has_the_old_secret() {
     // the lighthouse sits on SECRET messages for a while: `a` stays on epoch 1
-    let mesh = Mesh::with_secret_hold(Duration::from_secs(6));
+    let hold = Arc::new(AtomicBool::new(true));
+    let mesh = Mesh::with_secret_hold(hold.clone());
     let a = mesh.node("a", NodeCfg::default());
     wait_until("a up", WAIT, || {
         a.status().lighthouse == LighthouseState::Up
@@ -156,10 +158,10 @@ fn a_node_enrolled_after_a_rotation_reaches_one_that_only_has_the_old_secret() {
     mesh.wait_peers(&[&a, &c]);
     // `a` still speaks the old secret: c cannot read its datagrams, so the
     // two talk through the lighthouse, which reads both
-    let t0 = Instant::now();
     assert_eq!(epoch_of(&a), 1);
     exchange(&a, &c, 1);
-    assert_eq!(epoch_of(&a), 1, "the hold did not hold; slow machine?");
+    // the hold is a flag the test owns: nothing here depends on the clock
+    assert_eq!(epoch_of(&a), 1, "a learned the secret while it was held");
     assert_ne!(a.peer_path("c"), Some(PathState::Direct));
     let s = mesh.lh().stats();
     assert!(s.obfs_previous_key > 0, "{s:?}");
@@ -167,8 +169,8 @@ fn a_node_enrolled_after_a_rotation_reaches_one_that_only_has_the_old_secret() {
 
     // once the lighthouse lets go of the secret, `a` refreshes and the
     // two find each other directly
+    hold.store(false, std::sync::atomic::Ordering::SeqCst);
     wait_until("a refreshed", Duration::from_secs(20), || epoch_of(&a) == 2);
-    assert!(t0.elapsed() < Duration::from_secs(20));
     wait_until("direct path", Duration::from_secs(20), || {
         a.peer_path("c") == Some(PathState::Direct)
     });
@@ -469,7 +471,14 @@ fn a_second_rotation_inside_the_grace_needs_force() {
 
 #[test]
 fn a_revoked_node_never_gets_the_new_secret() {
-    let mesh = Mesh::new();
+    // the periodic CRL reload is an hour away: the only thing that can make
+    // the lighthouse see the revocation before it distributes the new secret
+    // is the reload a rotation forces (the old 100 ms timer made this pass
+    // by luck)
+    let mesh = Mesh::with_lighthouse_timing(lighthouse::Timing {
+        crl_check: Duration::from_secs(3600),
+        ..fast_lh_timing()
+    });
     let (a, b) = online_pair(&mesh);
     let (xcert, xkey) = issue(&mesh.ca_dir, "x", &[], false);
     let old = mesh.secret;
@@ -560,7 +569,8 @@ fn a_node_with_an_expired_previous_secret_erases_it_at_start() {
 #[test]
 fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
     let mesh = Mesh::new();
-    // a certificate with a few seconds left
+    // a certificate with enough time left for a slow machine to bring both
+    // nodes up; the test then waits for the clock, not for a guess
     let kp = meshd::session::generate_static_keypair().unwrap();
     ca::write_pending(
         &mesh.ca_dir,
@@ -576,16 +586,23 @@ fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
             days: 1,
             ..ca::ApproveOpts::default()
         },
-        now_unix() - 86_400 + 4,
+        now_unix() - 86_400 + 15,
     )
     .unwrap();
+    let not_after = cert.not_after;
     let a = mesh.node_with("old", cert, kp.private, &mesh.ca_pub, NodeCfg::default());
     let b = mesh.node("b", NodeCfg::default());
     wait_until("both up", WAIT, || {
         a.status().lighthouse == LighthouseState::Up && b.status().lighthouse == LighthouseState::Up
     });
+    assert!(
+        now_unix() < not_after,
+        "the machine was too slow for this test: the certificate expired before the node was up"
+    );
     // let it expire, and rotate afterwards
-    std::thread::sleep(Duration::from_secs(5));
+    wait_until("certificate expired", Duration::from_secs(30), || {
+        now_unix() > not_after
+    });
     rotate(&mesh, 600);
     wait_until("b on epoch 2", WAIT, || epoch_of(&b) == 2);
     std::thread::sleep(Duration::from_secs(1));

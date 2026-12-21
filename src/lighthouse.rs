@@ -163,10 +163,11 @@ pub struct LighthouseOpts {
     /// flag): panic the socket thread as soon as it starts, to exercise the
     /// daemon's reaction to a dead worker.
     pub panic_worker_for_test: bool,
-    /// Test-only (not read from any file or flag): do not send SECRET
-    /// messages until this long after the start, so that a test can look at
-    /// a node that has not learned a rotation yet.
-    pub hold_secret_for_test: Option<Duration>,
+    /// Test-only (not read from any file or flag): while the flag is set, do
+    /// not send SECRET messages, so that a test can look at a node that has
+    /// not learned a rotation yet. The test clears the flag when it is done
+    /// looking (no clock involved).
+    pub hold_secret_for_test: Option<Arc<AtomicBool>>,
 }
 
 impl LighthouseOpts {
@@ -542,8 +543,8 @@ struct Core {
     /// An expired previous secret must still be removed from the file (the
     /// CA lock was busy).
     scrub_pending: bool,
-    /// Do not send SECRET before this (test-only).
-    hold_secret_until: Option<Instant>,
+    /// Do not send SECRET while set (test-only).
+    hold_secret: Option<Arc<AtomicBool>>,
     /// SECRET messages of the last rotation that are still to go out, and
     /// when the short bridge of a `--grace 0` rotation ends.
     secret_pushes: Vec<SecretPush>,
@@ -675,7 +676,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         // an expired previous secret left in the file by an earlier run goes
         // now (or as soon as the CA lock is free)
         scrub_pending: true,
-        hold_secret_until: opts.hold_secret_for_test.map(|d| now + d),
+        hold_secret: opts.hold_secret_for_test.clone(),
         secret_pushes: Vec::new(),
         bridge_ends: None,
         ahead_logged: HashMap::new(),
@@ -1338,7 +1339,7 @@ impl Core {
     /// has not proved a certificate does not exist here at all (sessions
     /// are only created after the certificate verified at HS3).
     fn secret_message_for(&self, ip: Ipv4Addr, idx: u32) -> Option<Message> {
-        if self.hold_secret_until.is_some_and(|t| Instant::now() < t) {
+        if self.hold_secret.as_ref().is_some_and(|h| h.load(Ordering::SeqCst)) {
             return None;
         }
         let s = self.sessions.get(&idx)?;
