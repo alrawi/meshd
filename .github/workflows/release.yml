@@ -171,7 +171,8 @@ jobs:
 
           \`SHA256SUMS\` lists the checksum of every archive.
 
-          Install this release with the script (detects the machine, verifies the checksum):
+          Install and set up with the wizard (detects the machine, verifies the checksum,
+          then asks what the machine is and sets it up; run it on the server first, then on each computer):
 
           \`\`\`sh
           curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --version $TAG

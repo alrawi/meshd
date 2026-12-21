@@ -1,0 +1,7 @@
+#!/bin/sh
+echo "ip $*" >> "${FAKE_LOG:-/dev/null}"
+case "$*" in
+  *"route get"*) echo "1.1.1.1 via 10.0.0.1 dev eth0 src ${FAKE_SRC:-10.0.0.5} uid 0" ;;
+  *addr*) [ -f "$FAKE_STATE/ifaddrs" ] && cat "$FAKE_STATE/ifaddrs"; exit 0 ;;
+esac
+exit 0

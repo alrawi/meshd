@@ -1,0 +1,5 @@
+#!/bin/sh
+# loads "tun": creates the fake device when the test says loading works
+echo "modprobe $*" >> "${FAKE_LOG:-/dev/null}"
+[ -f "$FAKE_STATE/modprobe-works" ] && { : > "$MESHD_TUN_DEV"; exit 0; }
+exit 1

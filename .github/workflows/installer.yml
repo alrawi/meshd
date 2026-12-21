@@ -1,0 +1,329 @@
+name: installer
+
+# install.sh is a setup wizard: it writes service files, starts services and
+# changes the firewall, so it is tested three ways:
+#   1. fake systemctl/launchctl/ufw/... and the real binary (fast, both OSes)
+#   2. real systemd, real sudo, a real lighthouse and node on one Ubuntu runner
+#   3. a real launchd daemon on a macOS runner
+on:
+  pull_request:
+    paths:
+      - install.sh
+      - tests/install/**
+      - packaging/**
+      - .github/workflows/installer.yml
+  push:
+    branches: [main]
+    paths:
+      - install.sh
+      - tests/install/**
+      - packaging/**
+      - .github/workflows/installer.yml
+
+permissions:
+  contents: read
+
+env:
+  MESHD_TEST_RELEASE: v0.3.0
+
+# `bash -eo pipefail`: the installer's exit status must survive `| tee`.
+# (And `! cmd` never fails a step: write `if cmd; then exit 1; fi`.)
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fake-tools:
+    name: shellcheck and fake-tool tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      # This repository uses the SHA-256 object format, which actions/checkout@v4
+      # cannot fetch (it initialises a SHA-1 repository), so check out by hand.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - name: Install shellcheck (macOS)
+        if: runner.os == 'macOS'
+        run: brew install shellcheck
+      - name: shellcheck
+        run: shellcheck -s sh install.sh tests/install/run.sh tests/install/lib.sh tests/install/fakes/*
+      - name: A failing check does fail a step here (controls)
+        run: |
+          if (set -eo pipefail; false | tee /dev/null); then echo "pipefail is off"; exit 1; fi
+      - name: Download the released binary the tests drive
+        run: |
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) target=x86_64-unknown-linux-musl ;;
+            Darwin-arm64) target=aarch64-apple-darwin ;;
+            *) echo "unexpected runner"; exit 1 ;;
+          esac
+          name="meshd-$MESHD_TEST_RELEASE-$target"
+          mkdir -p "$RUNNER_TEMP/rel"
+          curl -fsSL -o "$RUNNER_TEMP/rel/$name.tar.gz" "https://github.com/${{ github.repository }}/releases/download/$MESHD_TEST_RELEASE/$name.tar.gz"
+          tar -xzf "$RUNNER_TEMP/rel/$name.tar.gz" -C "$RUNNER_TEMP/rel"
+          echo "MESHD_REAL=$RUNNER_TEMP/rel/$name/meshd" >> "$GITHUB_ENV"
+      - name: Fake-tool test suite
+        run: sh tests/install/run.sh
+
+  real-linux:
+    name: real systemd, real sudo (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - name: Download the release the installer is exercised with
+        run: |
+          name="meshd-$MESHD_TEST_RELEASE-x86_64-unknown-linux-musl"
+          mkdir -p "$RUNNER_TEMP/rel"
+          curl -fsSL -o "$RUNNER_TEMP/rel/$name.tar.gz" "https://github.com/${{ github.repository }}/releases/download/$MESHD_TEST_RELEASE/$name.tar.gz"
+          tar -xzf "$RUNNER_TEMP/rel/$name.tar.gz" -C "$RUNNER_TEMP/rel"
+          echo "REL=$RUNNER_TEMP/rel/$name" >> "$GITHUB_ENV"
+      - name: A sudo user with NOPASSWD and no password (like a cloud image's)
+        run: |
+          set -eu
+          sudo useradd -m -s /bin/bash -G sudo cloud   # no password set: locked
+          echo 'cloud ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/90-cloud > /dev/null
+          sudo chmod 440 /etc/sudoers.d/90-cloud
+          dir=$(mktemp -d /tmp/cloud.XXXXXX)
+          cp -R install.sh "$REL/meshd" "$REL/packaging" "$dir/"
+          chmod -R a+rX "$dir"
+          # controls: what broke the old wizard, and what it uses now
+          if sudo -u cloud sudo -n -v 2>/dev/null; then echo "this user would not show the bug"; exit 1; fi
+          sudo -u cloud sudo -n true
+          sudo -u cloud -H sh -c "cd /tmp && sh $dir/install.sh --binary $dir/meshd --packaging $dir/packaging \
+            --role lighthouse --endpoint 127.0.0.1:51820 --yes" | tee cloud.out
+          grep -q 'RUNNING' cloud.out
+          systemctl is-active meshd-lighthouse
+          sh install.sh --uninstall
+          sudo rm -rf /var/lib/meshd /etc/sudoers.d/90-cloud
+          sudo userdel -r cloud
+      - name: The one-liner (piped) installs meshd-setup, and it works
+        run: |
+          set -eu
+          srv=$(mktemp -d); mkdir -p "$srv/raw/main"; cp install.sh "$srv/raw/main/"
+          python3 -I tests/install/fake_release.py "$srv" "$srv.port" > /dev/null 2>&1 &
+          for i in $(seq 1 50); do [ -f "$srv.port" ] && break; sleep 0.1; done
+          cat install.sh | MESHD_RAW_BASE="http://127.0.0.1:$(cat "$srv.port")/raw" \
+            sh -s -- --binary "$REL/meshd" --packaging "$REL/packaging" --role binary --yes | tee piped.out
+          cmp install.sh /usr/local/bin/meshd-setup
+          # (this runner's /usr/local/bin is user-writable, so no sudo and no root owner)
+          [ "$(stat -c %a /usr/local/bin/meshd-setup)" = 755 ]
+          grep -q 'sudo meshd-setup' piped.out
+          sudo meshd-setup --uninstall
+          [ ! -e /usr/local/bin/meshd-setup ]
+          [ ! -e /usr/local/bin/meshd ]
+      - name: Lighthouse, as root-through-sudo, non-interactive
+        run: |
+          set -eu
+          # This runner is not root: the installer must use sudo, and say so.
+          sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" \
+            --role lighthouse --endpoint 127.0.0.1:51820 --yes | tee lighthouse.out
+          grep -q 'I will run those steps with sudo' lighthouse.out
+          systemctl is-active meshd-lighthouse
+          ss -uln | grep -E '[:.]51820[[:space:]]'
+          systemctl is-enabled meshd-lighthouse
+          # the unit is the shipped one, byte for byte (default paths)
+          diff "$REL/packaging/meshd-lighthouse.service" /etc/systemd/system/meshd-lighthouse.service
+          [ "$(stat -c '%a %U' /etc/systemd/system/meshd-lighthouse.service)" = "644 root" ]
+          sudo test -f /var/lib/meshd/ca.key
+          grep -q 'was answered by the lighthouse' lighthouse.out
+          sudo meshd pending | grep -q 'No pending'
+      - name: No TUN device (stand-in path through the test hook; tun is left alone)
+        run: |
+          set -eu
+          sudo meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join0.txt"
+          chmod 600 "$RUNNER_TEMP/join0.txt"
+          rc=0
+          MESHD_TUN_DEV=/nonexistent/net/tun sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" \
+            --role node --join-string-file "$RUNNER_TEMP/join0.txt" --name ci-notun --yes > notun.out 2>&1 || rc=$?
+          cat notun.out
+          [ "$rc" = 1 ]
+          grep -q 'FAILED' notun.out
+          [ ! -e /etc/systemd/system/meshd.service ]
+          sudo meshd pending | grep -q 'No pending'
+      - name: Show status on the live lighthouse (menu driven on a pseudo-terminal)
+        run: |
+          set -eu
+          printf 'What next?\t2\nVerdict\t%%WAIT%%\n' > status.script
+          python3 -I tests/install/pty_run.py status.txt status.script -- \
+            sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging"
+          cat status.txt
+          grep -q 'Verdict: healthy' status.txt
+      - name: Node on the same runner, joining the live lighthouse
+        run: |
+          set -eu
+          sudo meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join.txt"
+          chmod 600 "$RUNNER_TEMP/join.txt"
+          # approve whatever shows up, as an administrator would
+          ( for i in $(seq 1 90); do
+              sudo meshd pending 2>/dev/null | sed -n 's/^\([a-z0-9-]*\) *code \([0-9A-F-]*\).*/\1 \2/p' | while read -r n c; do
+                case "$n" in meshd-selftest) continue ;; esac
+                sudo meshd approve "$n" --code "$c" >/dev/null 2>&1 && echo "approved $n"
+              done
+              sleep 1
+            done ) &
+          sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" \
+            --role node --join-string-file "$RUNNER_TEMP/join.txt" --name ci-node --yes | tee node.out
+          systemctl is-active meshd
+          grep -q 'connected to the lighthouse' node.out
+          grep -q 'is on the network interface' node.out
+          ip -4 addr show mesh0
+          sudo meshd status --dir /etc/meshd
+          grep -q 'RUNNING' node.out
+          if grep -F "$(cat "$RUNNER_TEMP/join.txt")" node.out; then echo "join string printed"; exit 1; fi
+      - name: Re-running changes nothing
+        run: |
+          set -eu
+          before=$(sudo sh -c 'find /var/lib/meshd /etc/meshd /etc/systemd/system/meshd.service /etc/systemd/system/meshd-lighthouse.service -type f | sort | xargs sha256sum')
+          sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" --role lighthouse --endpoint 127.0.0.1:51820 --yes
+          sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" \
+            --role node --join-string-file "$RUNNER_TEMP/join.txt" --name ci-node --yes
+          after=$(sudo sh -c 'find /var/lib/meshd /etc/meshd /etc/systemd/system/meshd.service /etc/systemd/system/meshd-lighthouse.service -type f | sort | xargs sha256sum')
+          [ "$before" = "$after" ]
+          systemctl is-active meshd meshd-lighthouse
+      - name: A service that cannot open TUN, or has a broken config, is not "running"
+        run: |
+          set -eu
+          run_node() {
+            rc=0
+            sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" --role node --yes > "$1" 2>&1 || rc=$?
+            cat "$1"
+          }
+          # PrivateDevices hides /dev/net/tun from the service only
+          sudo mkdir -p /etc/systemd/system/meshd.service.d
+          printf '[Service]\nPrivateDevices=yes\n' | sudo tee /etc/systemd/system/meshd.service.d/no-tun.conf > /dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl restart meshd || true
+          run_node notun-unit.out
+          [ "$rc" = 1 ]
+          grep -q 'does not stay running' notun-unit.out
+          grep -q 'cause: meshd cannot create its network interface' notun-unit.out
+          if grep -q 'is on the mesh' notun-unit.out; then exit 1; fi
+          sudo rm -r /etc/systemd/system/meshd.service.d
+          # a unit that exits at once: broken config
+          sudo cp /etc/meshd/config.toml "$RUNNER_TEMP/config.bak"
+          echo 'no_such_setting = 1' | sudo tee -a /etc/meshd/config.toml > /dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl restart meshd || true
+          run_node badconfig.out
+          [ "$rc" = 1 ]
+          grep -q 'does not stay running' badconfig.out
+          grep -q 'configuration file is broken' badconfig.out
+          sudo cp "$RUNNER_TEMP/config.bak" /etc/meshd/config.toml
+          sudo systemctl restart meshd
+          run_node fixed.out
+          [ "$rc" = 0 ]
+          grep -q 'is on the mesh' fixed.out
+      - name: A rotated secret is taken with rekey
+        run: |
+          set -eu
+          # A running node is sent the new secret by itself, within seconds. Stop
+          # it, so that it is the installer's rekey that brings the new epoch.
+          sudo systemctl stop meshd
+          sudo meshd lighthouse rotate-secret | tee rotate.out
+          grep -q 'now epoch 2' rotate.out
+          sleep 3   # the running lighthouse reloads the file
+          sudo meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join.txt"
+          sh install.sh --binary "$REL/meshd" --packaging "$REL/packaging" --role node \
+            --join-string-file "$RUNNER_TEMP/join.txt" --yes | tee rekey.out
+          grep -q 'Installed mesh secret epoch 2 (was epoch 1)' rekey.out
+          grep -q 'is on the mesh' rekey.out
+          systemctl is-active meshd
+          sudo meshd status | tee status.out
+          grep -q 'mesh secret: epoch 2' status.out
+      - name: Uninstall keeps the state
+        run: |
+          set -eu
+          sh install.sh --uninstall --dir /usr/local/bin
+          if systemctl is-active meshd; then exit 1; fi
+          if systemctl is-active meshd-lighthouse; then exit 1; fi
+          [ ! -e /etc/systemd/system/meshd.service ]
+          [ ! -e /etc/systemd/system/meshd-lighthouse.service ]
+          [ ! -e /usr/local/bin/meshd ]
+          sudo test -f /var/lib/meshd/ca.key
+          sudo test -f /etc/meshd/node.cert
+          if ip link show mesh0; then exit 1; fi
+      - name: Logs on failure
+        if: failure()
+        run: |
+          sudo journalctl -u meshd-lighthouse -u meshd -n 60 --no-pager || true
+          ls -l /etc/systemd/system | grep meshd || true
+
+  real-macos:
+    name: real launchd (macos)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - name: Download the release the installer is exercised with
+        run: |
+          name="meshd-$MESHD_TEST_RELEASE-aarch64-apple-darwin"
+          mkdir -p "$RUNNER_TEMP/rel"
+          curl -fsSL -o "$RUNNER_TEMP/rel/$name.tar.gz" "https://github.com/${{ github.repository }}/releases/download/$MESHD_TEST_RELEASE/$name.tar.gz"
+          tar -xzf "$RUNNER_TEMP/rel/$name.tar.gz" -C "$RUNNER_TEMP/rel"
+          echo "REL=$RUNNER_TEMP/rel/$name" >> "$GITHUB_ENV"
+          echo "MESHD_REAL=$RUNNER_TEMP/rel/$name/meshd" >> "$GITHUB_ENV"
+      - name: A real lighthouse (a daemon in the background) to join
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/lh"
+          "$MESHD_REAL" lighthouse init --network 10.77.0.0/24 --endpoint 127.0.0.1:51820 --dir "$RUNNER_TEMP/lh" >/dev/null
+          "$MESHD_REAL" lighthouse join-string --dir "$RUNNER_TEMP/lh" | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join.txt"
+          chmod 600 "$RUNNER_TEMP/join.txt"
+          nohup "$MESHD_REAL" lighthouse run --dir "$RUNNER_TEMP/lh" --listen 127.0.0.1:51820 > "$RUNNER_TEMP/lh.log" 2>&1 &
+          nohup sh -c 'for i in $(seq 1 120); do "$0" pending --dir "$1" 2>/dev/null | sed -n "s/^\([a-z0-9-]*\) *code \([0-9A-F-]*\).*/\1 \2/p" | while read -r n c; do "$0" approve "$n" --code "$c" --dir "$1" >/dev/null 2>&1; done; sleep 1; done' "$MESHD_REAL" "$RUNNER_TEMP/lh" > "$RUNNER_TEMP/approver.log" 2>&1 &
+          sleep 2
+      - name: Node path (join, launchd daemon, verification)
+        run: |
+          set -eu
+          sh install.sh --binary "$MESHD_REAL" --packaging "$REL/packaging" --dir /usr/local/bin \
+            --role node --join-string-file "$RUNNER_TEMP/join.txt" --name ci-mac --yes | tee node.out
+          sudo launchctl print system/com.meshd | head -20
+          [ "$(stat -f '%Su:%Sg %Lp' /Library/LaunchDaemons/com.meshd.plist)" = "root:wheel 644" ]
+          grep -q 'the launchd service is running' node.out
+          # What a hosted runner may not allow (utun, routes) is reported by the
+          # wizard itself; show it, and assert only what launchd guarantees.
+          cat node.out
+          sudo "$MESHD_REAL" status --dir /etc/meshd || true
+      - name: Re-run is idempotent, uninstall keeps the keys
+        run: |
+          set -eu
+          sh install.sh --binary "$MESHD_REAL" --packaging "$REL/packaging" --dir /usr/local/bin \
+            --role node --join-string-file "$RUNNER_TEMP/join.txt" --name ci-mac --yes
+          # a changed launchd file while the daemon is loaded: bootout, wait, bootstrap
+          echo '<!-- changed -->' | sudo tee -a /Library/LaunchDaemons/com.meshd.plist > /dev/null
+          sh install.sh --binary "$MESHD_REAL" --packaging "$REL/packaging" --dir /usr/local/bin \
+            --role node --yes | tee reload.out
+          grep -q 'your old file is saved as' reload.out
+          grep -q 'RUNNING' reload.out
+          sh install.sh --uninstall --dir /usr/local/bin
+          if sudo launchctl print system/com.meshd > /dev/null; then exit 1; fi
+          [ ! -e /Library/LaunchDaemons/com.meshd.plist ]
+          sudo test -f /etc/meshd/node.cert
+      - name: Daemon log on failure
+        if: failure()
+        run: sudo tail -n 60 /var/log/meshd.log || true

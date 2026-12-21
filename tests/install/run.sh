@@ -1,0 +1,1246 @@
+#!/bin/sh
+# shellcheck disable=SC2034,SC2154,SC2329,SC2317,SC2015,SC2086,SC2143,SC2153,SC1091
+# Test suite for install.sh. Fake systemctl/launchctl/ufw/sudo/... are put
+# first on PATH; the meshd binary is real (MESHD_REAL), so init, join, pending
+# and approve are the genuine article and a real lighthouse daemon runs on
+# loopback. Run:  MESHD_REAL=/path/to/meshd sh tests/install/run.sh [pattern]
+set -u
+. "$(dirname "$0")/lib.sh"
+ONLY="${1:-}"
+want() { [ -z "$ONLY" ] || case "$1" in *"$ONLY"*) return 0 ;; *) return 1 ;; esac; }
+
+# ---------------------------------------------------------------- lighthouse
+if want lighthouse; then
+new_test "lighthouse: flags only, real daemon, everything verified"
+FAKE_RUN=1; MESHD_PROBE_TRIES=40; export FAKE_RUN MESHD_PROBE_TRIES
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "exit 0"
+a_file "$T/lh/ca.pub" "CA created"
+a_file "$T/units/meshd-lighthouse.service" "unit installed"
+a_grep "^ExecStart=$T/bin/meshd lighthouse run --dir $T/lh --listen 0.0.0.0:$P\$" "$T/units/meshd-lighthouse.service" "ExecStart adapted"
+a_grep "^InaccessiblePaths=-$T/lh/ca.key\$" "$T/units/meshd-lighthouse.service" "ca.key still hidden from the daemon"
+a_grep "^ReadWritePaths=$T/lh/pending $T/lh/ca.lock $T/lh/secrets\$" "$T/units/meshd-lighthouse.service" "ReadWritePaths adapted"
+a_grep '^ProtectSystem=strict$' "$T/units/meshd-lighthouse.service" "ProtectSystem=strict kept"
+a_grep '^CapabilityBoundingSet=$' "$T/units/meshd-lighthouse.service" "CapabilityBoundingSet kept"
+a_log "systemctl daemon-reload" "daemon-reload"
+a_log "systemctl enable --now meshd-lighthouse" "enable --now"
+a_out "the service is running" "reports service active"
+a_out "is open on this server" "reports port bound"
+a_out "no errors in the log" "reports a clean log"
+a_out "was answered by the lighthouse" "self-test through the advertised address succeeded"
+a_out "must allow inbound UDP $P" "cloud firewall reminder"
+a_noout "meshd://" "join string not printed without asking"
+a_noout "FAIL" "no failures"
+[ "$(stat -c %a "$T/units/meshd-lighthouse.service" 2>/dev/null || stat -f %Lp "$T/units/meshd-lighthouse.service")" = 644 ] && pass "unit mode 0644" || fail "unit mode 0644"
+"$REAL_MESHD" pending --dir "$T/lh" > "$T/pending.txt"
+a_grep 'No pending' "$T/pending.txt" "the self-test request was denied again"
+systemctl_pid=$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null); stop_bg "${systemctl_pid:-0}"
+
+new_test "lighthouse: re-run with the same answers changes nothing"
+FAKE_RUN=1; MESHD_PROBE_TRIES=40; export FAKE_RUN MESHD_PROBE_TRIES
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "first run"
+tree_sum "$T/lh" "$T/units" > "$T/sum1"
+: > "$FAKE_LOG"
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "second run exit 0"
+tree_sum "$T/lh" "$T/units" > "$T/sum2"
+if cmp -s "$T/sum1" "$T/sum2"; then pass "state and unit files byte-identical"; else fail "files changed" "$(diff "$T/sum1" "$T/sum2")"; fi
+a_out "already a lighthouse" "says so"
+a_out "already installed" "binary: already installed"
+a_out "already up to date" "unit: already up to date"
+a_nolog "systemctl restart" "no needless restart"
+stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
+
+new_test "lighthouse: an existing CA is never overwritten"
+"$REAL_MESHD" lighthouse init --network 10.55.0.0/24 --endpoint 127.0.0.1:$P --dir "$T/lh" >/dev/null
+tree_sum "$T/lh" > "$T/sum1"
+run_installer --role lighthouse --endpoint "198.51.100.9:7777" --network 10.99.0.0/24 --service no --yes
+a_rc 0 "exit 0"
+tree_sum "$T/lh" > "$T/sum2"
+if cmp -s "$T/sum1" "$T/sum2"; then pass "ca.key, secrets, mesh.toml untouched"; else fail "state changed" "$(diff "$T/sum1" "$T/sum2")"; fi
+a_out "already a lighthouse" "says so"
+a_noout "initialised" "no init"
+
+new_test "lighthouse: service not running -> failure is shown with a hint"
+touch "$T/fake/fail-start"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"
+a_out "the service is not running" "says what failed"
+a_out "journalctl -u meshd-lighthouse -e" "gives the fix"
+a_grep '✘' "$T/out" "prints the failure mark"
+
+new_test "lighthouse: port not bound -> failure is shown with a hint"
+touch "$T/fake/fail-bind"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"
+a_out "nothing is listening on UDP $P" "says what failed"
+a_out "ss -ulnp" "gives the fix"
+
+new_test "lighthouse: errors in the log are shown"
+echo "meshd: error: something broke" > "$T/fake/journal"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"
+a_out "the log shows errors" "says so"
+a_out "something broke" "quotes the line"
+
+new_test "lighthouse: self-test with nothing answering is inconclusive, not fatal"
+MESHD_PROBE_TRIES=8; export MESHD_PROBE_TRIES
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "exit 0"
+a_out "got no answer" "explains the probe failed"
+a_out "does not prove a fault" "and that it is not necessarily a fault"
+fi
+
+# ---------------------------------------------------------------- firewall
+if want firewall; then
+new_test "firewall: ufw, --open-firewall yes"
+touch "$T/fake/ufw-active"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+a_rc 0 "exit 0"
+a_log "ufw allow $P/udp" "opens the port"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+a_out "already allows UDP $P" "second run: already open"
+
+new_test "firewall: ufw, --open-firewall no and unspecified with --yes"
+touch "$T/fake/ufw-active"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall no --yes
+a_nolog "ufw allow" "no => untouched"
+a_out "sudo ufw allow $P/udp" "prints the command to run later"
+rm -f "$T/fake/ufw-rules"; : > "$FAKE_LOG"
+rm -rf "$T/lh"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_nolog "ufw allow" "not asked => not changed"
+
+new_test "firewall: firewalld"
+touch "$T/fake/firewalld"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+a_log "firewall-cmd --permanent --add-port=$P/udp" "adds the port"
+a_log "firewall-cmd --add-port=$P/udp" "and at runtime"
+a_nolog "firewall-cmd --reload" "no reload (it drops runtime rules)"
+
+new_test "firewall: a stopped firewalld is left alone"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+a_nolog "firewall-cmd --permanent" "not touched"
+a_noout "firewalld" "not mentioned"
+fi
+
+# ---------------------------------------------------------------- node
+canned_status() { # port
+  cat > "$FAKE_STATE/status.txt" <<EOS
+updated: 1797639297
+node: nodea 10.77.0.2/24
+lighthouse: 127.0.0.1:$1 up, heard 2s ago
+exit node: none
+peers: 1
+  laptop    10.77.0.3   direct   198.51.100.6:48552  seen 4s ago   routes -
+packets: sent 10 received 9 dropped 0
+EOS
+  echo "2: mesh0    inet 10.77.0.2/24 scope global mesh0" > "$FAKE_STATE/ifaddrs"
+  echo "	inet 10.77.0.2 netmask 0xffffff00" > "$FAKE_STATE/ifconfig"
+}
+node_setup() { # real lighthouse + approver + join string file
+  mkdir -p "$T/lhd"; start_lighthouse "$T/lhd" "$P"; start_approver "$T/lhd"
+  JS=$(join_string "$T/lhd"); printf '%s\n' "$JS" > "$T/join.txt"; chmod 600 "$T/join.txt"
+  canned_status "$P"
+}
+leak_check() { # the join string must be nowhere a process list or a log can see it
+  if [ -n "$(grep -F "$JS" "$T/out" "$FAKE_LOG" "$T/ps.txt" "$T/units"/* 2>/dev/null)" ]; then fail "$1: join string leaked" "$(grep -lF "$JS" "$T/out" "$FAKE_LOG" "$T/ps.txt" "$T/units"/* 2>/dev/null)"; else pass "$1: join string absent from output, tool logs, unit files and ps"; fi
+}
+
+if want node; then
+new_test "node: real join + real approval, service, verification, no secret leaks"
+node_setup
+printf 'x\n' > "$T/sentinel"; sh -c 'sleep 3; :' SENTINEL-ARGV-CHECK &
+snapshot_ps "$T/ps.txt" & PSP=$!
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+sleep 0.5; kill $PSP 2>/dev/null; wait $PSP 2>/dev/null
+a_rc 0 "exit 0"
+a_file "$T/node/node.cert" "certificate issued by the real lighthouse"
+a_grep "^ExecStart=$T/bin/meshd up --dir $T/node\$" "$T/units/meshd.service" "node unit runs meshd up with the node dir"
+a_log "systemctl enable --now meshd" "enable --now"
+a_out "Verification code:" "shows the verification code"
+a_out "sudo meshd approve nodea --code " "prints the single approve line"
+a_out "connected to the lighthouse" "verified: lighthouse up"
+a_out "mesh address 10.77.0.2 is on the network interface" "verified: IP on interface"
+a_out "laptop" "peers listed"
+a_grep 'SENTINEL-ARGV-CHECK' "$T/ps.txt" "(control) the ps sampler does see argv"
+leak_check "node"
+"$REAL_MESHD" list --dir "$T/lhd" > "$T/list.txt"; a_grep '^nodea ' "$T/list.txt" "lighthouse lists nodea"
+stop_bg "$LH_PID"
+
+new_test "node: re-run is a no-op"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 0 "first run"
+tree_sum "$T/node" "$T/units" > "$T/sum1"; : > "$FAKE_LOG"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 0 "second run exit 0"
+tree_sum "$T/node" "$T/units" > "$T/sum2"
+if cmp -s "$T/sum1" "$T/sum2"; then pass "keys, certificate, unit unchanged"; else fail "changed" "$(diff "$T/sum1" "$T/sum2")"; fi
+a_out "already joined the mesh" "says so"
+a_nolog "meshd join" "does not join again"
+a_nolog "systemctl restart" "no restart"
+
+new_test "node: verification failure shows the cross and the fix"
+node_setup; rm -f "$T/fake/status.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_grep '✘' "$T/out" "prints the cross"
+a_out "not connected to the lighthouse yet" "says what failed"
+a_out "sudo $T/bin/meshd status" "says how to look closer"
+
+new_test "node: --join-string - reads stdin; wrong arguments refused"
+node_setup
+run_installer_in "$T/join.txt" --role node --join-string - --name nodea --yes
+a_rc 0 "stdin join string works"
+a_file "$T/node/node.cert" "joined"
+run_installer --role node --join-string "meshd://x" --name nodea --yes
+a_rc 1 "a join string on the command line is refused"
+a_out "ps and shell history" "with the reason"
+
+new_test "node: no systemd -> no service, tells how to run it"
+node_setup; MESHD_TEST_SYSTEMD=""; export MESHD_TEST_SYSTEMD
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+if [ -d /run/systemd/system ]; then pass "(host has systemd; skipped)"; else
+a_rc 0 "exit 0"; a_out "systemd is not running here" "explains"; a_nofile "$T/units/meshd.service" "no unit written"; fi
+fi
+
+# ---------------------------------------------------------------- diagnosis
+if want diagnos; then
+new_test "diagnosis: DNS failure is named"
+FAKE_JOIN=noreply; FAKE_DNS_FAIL=nonexistent.invalid; export FAKE_JOIN FAKE_DNS_FAIL
+printf 'meshd://nonexistent.invalid:51820/AAAAAAAA/BBBBBBBB\n' > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_out "cannot look up 'nonexistent.invalid'" "names DNS as the cause"
+a_noout "not answering on" "and only that cause"
+a_out "Contacting the lighthouse" "still waiting"
+
+new_test "diagnosis: unsynchronised clock is named"
+FAKE_JOIN=noreply; FAKE_NTP=no; export FAKE_JOIN FAKE_NTP
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_out "clock is not synchronised" "names the clock"
+a_out "sudo timedatectl set-ntp true" "gives the fix"
+a_out "not answering on" "S10: and still checks the lighthouse"
+a_nolog "set-ntp" "not changed without being asked"
+
+new_test "diagnosis: web clock check (asked first) finds a 5 minute skew"
+FAKE_JOIN=noreply; FAKE_SKEW=300; export FAKE_JOIN FAKE_SKEW
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+printf 'y\ny\n' > "$T/ans"
+run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea --service no
+a_out "contacts a third party" "asks before contacting a third party"
+a_grep "off by about 3[0-9][0-9] seconds \\(behind" "$T/out" "reports the skew"
+a_noout "not answering on" "only that cause"
+a_log "curl -fsSI" "contacted the web server only after consent"
+
+new_test "diagnosis: consent refused -> no third party is contacted"
+FAKE_JOIN=noreply; export FAKE_JOIN
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+printf 'y\nn\n' > "$T/ans"
+run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea --service no
+a_nolog "curl" "no request to a third party"
+a_out "not answering on 127.0.0.1:$P" "falls back to the lighthouse hint"
+
+new_test "diagnosis: nothing found -> the lighthouse is blamed, with the exact next steps"
+FAKE_JOIN=noreply; export FAKE_JOIN
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_out "the lighthouse is not answering on 127.0.0.1:$P" "one clear cause"
+a_out "sudo meshd-setup" "points at the lighthouse wizard"
+a_out "show status" "and the option"
+a_out "inbound UDP $P" "and the cloud firewall"
+a_out "meshd 0.3.0" "prints this machine's version"
+a_noout "clock" "no unrelated causes"
+
+new_test "diagnosis: a reply arriving later continues automatically"
+FAKE_JOIN=slow; export FAKE_JOIN
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+canned_status "$P"
+run_installer --role node --join-string-file "$T/join.txt" --name slow --yes
+a_rc 0 "exit 0"
+a_out "not answering on 127.0.0.1:$P" "diagnosis printed while waiting"
+a_out "Approved: slow is" "then approval is picked up"
+a_file "$T/units/meshd.service" "and the service is installed"
+a_out "This computer is on the mesh" "and verified"
+a_out "RUNNING" "final box"
+
+new_test "diagnosis: the real binary's no-reply message triggers it"
+# a join string for a lighthouse that is not running
+"$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$P" --dir "$T/dead" >/dev/null
+join_string "$T/dead" > "$T/join.txt"; chmod 600 "$T/join.txt"
+sed -i.bak "s/:$P\//:$((P + 1))\//" "$T/join.txt" 2>/dev/null; rm -f "$T/join.txt.bak"
+FAKE_NTP=yes; export FAKE_NTP
+run_installer_for 24 --binary "$REAL_MESHD" --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_out "No reply yet from the lighthouse" "diagnosis started"
+a_out "not answering on 127.0.0.1:$((P + 1))" "names the dead address"
+fi
+
+# ---------------------------------------------------------------- menu actions
+lh_ready() { # a lighthouse state dir that is "running" in the fakes
+  "$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "203.0.113.5:$P" --dir "$T/lh" >/dev/null
+  touch "$T/fake/active.meshd-lighthouse"
+  echo "UNCONN 0 0 0.0.0.0:$P 0.0.0.0:*" > "$T/fake/bound"
+}
+if want status; then
+new_test "status: verdict explains each kind of problem"
+lh_ready
+cat > "$T/fake/stats" <<EOS
+meshd: lighthouse statistics
+  nodes online 2, half-open 0, limiter entries 1
+  obfuscation drops: 3 without a valid tag, 1 from another meshd wire version, 5 stale (clock more than 2 min off or an old recording), 0 replayed, 0 refused (replay cache full)
+EOS
+echo 2 > "$T/ans"
+run_answers "$T/ans"
+a_rc 0 "exit 0"
+a_out "the service is running" "service state"
+a_out "UDP port $P is open on this server" "port state"
+a_out "computers online now: 2" "online count from SIGUSR1 counters"
+a_out "3 datagrams without a valid tag (usually internet scans" "wrong tags are information"
+a_out "1 datagrams from another meshd version" "other release"
+a_out "5 stale datagrams" "stale"
+a_out "Verdict: healthy" "S1: counters do not make a healthy lighthouse unhealthy"
+a_noout "needs attention" "no red verdict"
+a_log "systemctl kill -s USR1 meshd-lighthouse" "asked the daemon for its counters"
+a_out "last log lines" "log lines"
+
+new_test "status: healthy lighthouse"
+lh_ready
+cat > "$T/fake/stats" <<EOS
+  nodes online 1, half-open 0, limiter entries 1
+  obfuscation drops: 0 without a valid tag, 0 from another meshd wire version, 0 stale (clock more than 2 min off), 0 replayed
+EOS
+echo 2 > "$T/ans"
+run_answers "$T/ans"
+a_out "Verdict: healthy" "healthy verdict"
+a_noout "needs attention" "no complaints"
+
+new_test "status: a stopped service is called out with the fix"
+lh_ready; rm -f "$T/fake/active.meshd-lighthouse" "$T/fake/bound"
+echo 2 > "$T/ans"
+run_answers "$T/ans"
+a_out "the service is not running" "says so"
+a_out "nothing listens on UDP $P" "port too"
+a_out "needs attention" "verdict"
+fi
+
+if want approve; then
+new_test "approve: shows name, code and source; needs one y/N"
+mkdir -p "$T/lhd"; start_lighthouse "$T/lhd" "$P"
+MESHD_STATE_DIR="$T/lhd"; export MESHD_STATE_DIR
+JS=$(join_string "$T/lhd")
+( printf '%s\n' "$JS" | "$REAL_MESHD" join - --name laptop --dir "$T/nx" >"$T/join.log" 2>&1 & echo $! > "$T/jpid" )
+BGPIDS="$BGPIDS $(cat "$T/jpid")"
+sleep 3
+CODE=$(sed -n 's/^Verification code: *//p' "$T/join.log")
+printf '1\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "name:    laptop" "name"
+a_out "code:    $CODE" "code"
+a_out "from:    127.0.0.1:" "source address"
+a_out "Approve laptop?" "single y/N question"
+a_out "Not approved" "n declines"
+"$REAL_MESHD" pending --dir "$T/lhd" > "$T/p.txt"; a_grep '^laptop ' "$T/p.txt" "still pending after n"
+printf '1\ny\n' > "$T/ans"
+run_answers "$T/ans"
+a_rc 0 "exit 0"
+a_out "approved laptop" "y approves"
+"$REAL_MESHD" list --dir "$T/lhd" > "$T/l.txt"; a_grep '^laptop ' "$T/l.txt" "certificate issued"
+sleep 6; a_file "$T/nx/node.cert" "the waiting node received its certificate by itself"
+printf '1\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "Nobody is waiting" "empty list explained"
+stop_bg "$LH_PID"
+fi
+
+if want joinstring; then
+new_test "menu: show the join string on request"
+lh_ready
+JS=$(join_string "$T/lh")
+echo 3 > "$T/ans"
+run_answers "$T/ans"
+a_out "$JS" "prints it when asked"
+new_test "lighthouse wizard: join string offered, shown only on yes"
+FAKE_RUN=""; export FAKE_RUN
+printf '\n127.0.0.1\n\n\n\ny\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_noout "meshd://" "answering n keeps it hidden"
+a_out "sudo $T/bin/meshd lighthouse join-string" "prints the command to show it later"
+fi
+
+# ---------------------------------------------------------------- uninstall
+if want uninstall; then
+new_test "uninstall: removes services and binary, keeps state"
+FAKE_RUN=1; export FAKE_RUN
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+sum_before=$(tree_sum "$T/lh" | cut -d' ' -f1 | sha256sum)
+run_installer --uninstall
+a_rc 0 "exit 0"
+a_nofile "$T/units/meshd-lighthouse.service" "unit removed"
+a_nofile "$T/bin/meshd" "binary removed"
+a_log "systemctl disable --now meshd-lighthouse" "service stopped and disabled"
+a_file "$T/lh/ca.key" "CA key kept"
+[ "$(tree_sum "$T/lh" | cut -d' ' -f1 | sha256sum)" = "$sum_before" ] && pass "state untouched" || fail "state changed"
+a_out "kept $T/lh" "says it kept the state"
+run_installer --uninstall
+a_rc 0 "second uninstall exit 0"
+a_out "kept $T/lh" "still reports the kept state"
+
+new_test "uninstall: state is deleted only when its path is typed"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --service no --yes
+printf 'y\nnope\n' > "$T/ans"
+run_answers "$T/ans" --uninstall
+a_file "$T/lh/ca.key" "wrong text: kept"
+printf 'y\n%s\n' "$T/lh" > "$T/ans"
+run_answers "$T/ans" --uninstall
+a_nofile "$T/lh" "exact path typed: deleted"
+
+new_test "uninstall: nothing installed"
+run_installer --uninstall
+a_rc 0 "exit 0"
+a_out "Nothing to uninstall" "says so"
+fi
+
+# ---------------------------------------------------------------- misc
+if want misc; then
+new_test "no terminal and no flags: installs the binary only"
+run_installer
+a_rc 0 "exit 0"
+a_file "$T/bin/meshd" "binary installed"
+a_out "sudo $T/bin/meshd-setup" "prints how to finish the setup"
+a_nofile "$T/lh" "no lighthouse state"
+a_nofile "$T/node" "no node state"
+a_nolog "systemctl" "no service tools touched"
+a_nolog "sudo" "no sudo"
+
+new_test "--role binary"
+run_installer --role binary --yes
+a_rc 0 "exit 0"; a_file "$T/bin/meshd" "binary installed"; a_nolog "systemctl" "nothing else"
+
+new_test "--yes with a missing answer names the flag"
+run_installer --yes
+a_rc 1 "no role: fails"; a_out "--role" "names --role"
+run_installer --role lighthouse --yes
+a_rc 1 "lighthouse without endpoint: fails"; a_out "--endpoint" "names --endpoint"
+a_nofile "$T/lh" "nothing created"
+run_installer --role node --yes
+a_rc 1 "node without join string: fails"; a_out "--join-string-file" "names the flag"
+run_installer --role node --join-string-file "$T/nonexistent" --yes
+a_rc 1 "missing file: fails"
+
+new_test "invalid answers are refused before anything happens"
+for args in "--port 70000" "--port 0" "--port 80a" "--network 10.0.0.0/33" "--network 10.0.0.0/7" "--network 300.1.1.0/24" "--name Bad_Name" "--name a--b-$(printf 'x%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33)" "--endpoint a/b" "--endpoint 1.2.3:51820" "--role admin" "--service maybe"; do
+  # shellcheck disable=SC2086
+  run_installer --role lighthouse --endpoint 203.0.113.5 --yes $args
+  if [ "$RC" = 1 ] && [ ! -e "$T/lh" ]; then pass "rejected: $(printf '%s' "$args" | cut -c1-30)"; else fail "not rejected: $args (rc $RC)" "$(tail -n 5 "$T/out")"; fi
+done
+
+new_test "interactive: bad answers are asked again; Enter takes the defaults"
+printf '1\n\nbad host!\n999.1.1.1\n127.0.0.1\n99999\nabc\n\n10.0.0.0/40\nnot-a-net\n\nmaybe\n\n\nn\nn\n' > "$T/ans"
+# 1 menu; (private source -> lookup question) Enter=n; address x3 (two bad); port x3 (two bad, then default); network (two bad, then default); Continue? maybe -> again, Enter; service Enter; join string n
+printf '1\n\nbad host!\n999.1.1.1\n127.0.0.1\n99999\nabc\n\n10.0.0.0/40\nnot-a-net\n\nmaybe\n\n\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "[51820]" "port default shown"
+a_out "[10.77.0.0/24]" "network default shown"
+a_out "that is not an IP address or a host name" "bad address re-asked"
+a_out "a port is a number from 1 to 65535" "bad port re-asked"
+a_out "write it like 10.77.0.0/24" "bad network re-asked"
+a_out "please answer y or n" "bad yes/no re-asked"
+a_file "$T/lh/ca.pub" "ended with a working lighthouse using the defaults"
+a_grep 'network = "10.77.0.0/24"' "$T/lh/mesh.toml" "default network used"
+a_grep 'endpoint = "127.0.0.1:51820"' "$T/lh/mesh.toml" "default port used"
+
+new_test "public IP lookup only with consent"
+FAKE_SRC=10.0.0.5; export FAKE_SRC
+printf '1\nn\n203.0.113.77\n\n\n\n\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_nolog "ipify" "no consent: no third-party request"
+a_grep 'endpoint = "203.0.113.77:51820"' "$T/lh/mesh.toml" "typed address used"
+rm -rf "$T/lh" "$T/fake/bound"; : > "$FAKE_LOG"
+printf '1\ny\n\n\n\n\n\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_log "ipify" "consent: lookup done"
+a_out "[203.0.113.9]" "found address proposed as the default"
+a_grep 'endpoint = "203.0.113.9:51820"' "$T/lh/mesh.toml" "Enter accepted it"
+rm -rf "$T/lh" "$T/fake/bound"; : > "$FAKE_LOG"
+FAKE_SRC=198.51.100.20; export FAKE_SRC
+printf '1\n\n\n\n\n\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "looks public: 198.51.100.20" "a public source address is proposed without any lookup"
+a_nolog "ipify" "and no third-party request"
+
+new_test "sudo is used, and announced, when not root"
+FAKE_UID=1000; FAKE_RUN=1; MESHD_PROBE_TRIES=40; export FAKE_UID FAKE_RUN MESHD_PROBE_TRIES
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "exit 0"
+a_out "I will run those steps with sudo" "explains before using sudo"
+a_log "sudo -n true" "asks for sudo up front"
+a_log "sudo $T/bin/meshd lighthouse init" "init runs through sudo"
+a_log "sudo systemctl enable --now meshd-lighthouse" "service control through sudo"
+stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
+
+new_test "--help"
+run_installer --help
+a_rc 0 "exit 0"; a_out "--role lighthouse|node|binary" "lists the flags"; a_out "--uninstall" "lists uninstall"
+
+new_test "colours only on a terminal and without NO_COLOR"
+run_installer --role binary --yes
+a_nogrep "$(printf '\033')" "$T/out" "no escape codes when not a terminal"
+fi
+
+# ---------------------------------------------------------------- macOS
+if want macos; then
+new_test "macOS: lighthouse is refused with an explanation"
+FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
+run_installer --role lighthouse --endpoint 203.0.113.5 --yes
+a_rc 1 "exit 1"
+a_out "needs an always-on Linux server" "explains"
+a_nofile "$T/lh" "nothing created"
+
+new_test "macOS: node path with launchd, idempotent"
+FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+a_rc 0 "exit 0"
+a_file "$T/units/com.meshd.plist" "plist written"
+a_grep "<string>$T/bin/meshd</string>" "$T/units/com.meshd.plist" "plist points at the installed binary"
+a_grep "<string>--dir</string>" "$T/units/com.meshd.plist" "plist passes the node dir"
+a_grep "<string>$T/node</string>" "$T/units/com.meshd.plist" "with the right path"
+a_grep '<key>KeepAlive</key>' "$T/units/com.meshd.plist" "rest of the plist intact"
+a_log "launchctl bootstrap system $T/units/com.meshd.plist" "bootstrap"
+a_log "launchctl enable system/com.meshd" "enable"
+a_nolog "systemctl" "no systemd on a Mac"
+a_out "the launchd service is running" "verified"
+a_out "connected to the lighthouse" "verified: lighthouse up"
+a_out "mesh address 10.77.0.2 is on the network interface" "verified: address on interface"
+leak_check "macOS node" 2>/dev/null
+: > "$FAKE_LOG"
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+a_rc 0 "second run exit 0"
+a_nolog "launchctl bootstrap" "already loaded: not bootstrapped again"
+run_installer --uninstall
+a_log "launchctl bootout system/com.meshd" "uninstall boots it out"
+a_nofile "$T/units/com.meshd.plist" "plist removed"
+a_file "$T/node/node.key" "node key kept"
+stop_bg "$LH_PID"
+fi
+
+# ---------------------------------------------------------------- real terminal
+if want pty; then
+new_test "pty: lighthouse wizard end to end with bare Enter"
+touch "$T/fake/ufw-active"; FAKE_SRC=10.0.0.5; export FAKE_SRC
+cat > "$T/script" <<'EOS'
+What is this machine?	1
+Look it up with a web service	
+Public address of this server	bad host!
+not an IP address or a host name	%WAIT%
+Public address of this server	203.0.113.5
+UDP port:	
+Mesh network	
+Continue?	
+Run the lighthouse as a service	
+Open UDP	
+Show the join string now?	
+Next:	%WAIT%
+EOS
+run_pty "$T/script"
+a_rc 0 "exit 0"
+a_out "[10.77.0.0/24]" "network default in brackets"
+a_out "meshd://" "join string shown after Enter"
+a_out "must allow inbound UDP 51820" "cloud firewall box"
+a_log "ufw allow 51820/udp" "firewall opened on Enter"
+a_out "What was done:" "summary: what was done"
+a_out "How to check:" "summary: how to check"
+a_out "How to undo:" "summary: how to undo"
+cp "$T/out" "$WORK/transcript-lighthouse.txt"
+
+new_test "pty: node wizard, hidden input, bare Enter for the rest"
+node_setup
+FAKE_HOSTNAME="Studio-Mac.local"; export FAKE_HOSTNAME
+cat > "$T/script" <<EOS
+What is this machine?	2
+Join string:	not-a-join-string
+does not look like a join string	%WAIT%
+Join string:	$JS
+Name for this computer	
+Continue?	
+Approved:	%WAIT%
+Start meshd now and at every boot?	
+This computer is on the mesh	%WAIT%
+EOS
+snapshot_ps "$T/ps.txt" & PSP=$!
+run_pty "$T/script"
+kill $PSP 2>/dev/null; wait $PSP 2>/dev/null
+a_rc 0 "exit 0 and the terminal's echo is back on"
+a_out "[studio-mac]" "default name from the host name"
+a_out "does not look like a join string" "bad input re-asked"
+a_out "sudo meshd approve studio-mac --code" "approve line"
+a_out "waiting for approval" "visible waiting"
+leak_check "pty node (typed text is not echoed)"
+a_file "$T/node/node.cert" "joined"
+cp "$T/out" "$WORK/transcript-node.txt"
+
+new_test "pty: curl | sh (the script on stdin) is still interactive"
+FAKE_SRC=198.51.100.20; export FAKE_SRC
+cat > "$T/script" <<'EOS'
+What is this machine?	
+Public address of this server	
+UDP port:	
+Mesh network	
+Continue?	
+Run the lighthouse as a service	
+Show the join string now?	n
+Next:	%WAIT%
+EOS
+RC=0
+# shellcheck disable=SC2016
+env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY=/dev/tty python3 -I "$HERE/pty_run.py" "$T/out" "$T/script" -- \
+  sh -c 'cat "$1" | sh -s -- --binary "$2" --packaging "$3" --dir "$4"' sh "$SCRIPT" "$SHIM" "$PKG" "$T/bin" || RC=$?
+a_rc 0 "exit 0"
+a_file "$T/lh/ca.pub" "answers typed at the terminal reached the piped script"
+a_file "$T/units/meshd-lighthouse.service" "service installed"
+a_out "The lighthouse is ready" "ran to the end"
+
+new_test "pty: Ctrl-C at the hidden prompt restores the terminal"
+node_setup
+cat > "$T/script" <<'EOS'
+What is this machine?	2
+Join string:	%CTRL-C%
+EOS
+run_pty "$T/script"
+if [ "$RC" = 130 ]; then pass "exit 130 and echo restored (pty_run returns 126 otherwise)"; else fail "exit $RC" "$(tail -n 8 "$T/out")"; fi
+a_nofile "$T/node" "nothing created"
+fi
+
+# ---------------------------------------------------------------- review findings
+if want B1; then
+new_test "B1: a sudo user with NOPASSWD and no password (cloud image) is not locked out"
+FAKE_UID=1000; FAKE_SUDO_CLOUD=1; export FAKE_UID FAKE_SUDO_CLOUD
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "exit 0"
+a_file "$T/lh/ca.pub" "the lighthouse was created"
+a_nolog "sudo -v" "sudo -v is not used"
+rm -rf "$T/lh"
+FAKE_SUDO_DENY=1; export FAKE_SUDO_DENY
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "a user without sudo rights: fails"
+a_out "sudo did not work" "and says why"
+a_nofile "$T/lh" "nothing created"
+fi
+
+if want B2; then
+new_test "B2: lighthouse with --service no is 'not running', never 'ready'"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --service no --yes
+a_rc 0 "exit 0"
+a_out "SET UP BUT NOT RUNNING" "end state"
+a_out "Start it with:" "with the command"
+a_out "sudo $T/bin/meshd lighthouse run --dir $T/lh --listen 0.0.0.0:$P" "the one command"
+a_noout "ready" "never says ready"
+a_noout "RUNNING $(printf '\342\234\224')" "not reported as running"
+
+new_test "B2: no systemd -> not running"
+if [ -d /run/systemd/system ]; then pass "(host has systemd; skipped)"; else
+MESHD_TEST_SYSTEMD=""; export MESHD_TEST_SYSTEMD
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "exit 0"; a_out "SET UP BUT NOT RUNNING" "lighthouse"; a_noout "ready" "not 'ready'"
+fi
+
+new_test "B2: node with --service no is 'not running', never 'on the mesh'"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_rc 0 "exit 0"
+a_out "SET UP BUT NOT RUNNING" "end state"
+a_out "sudo $T/bin/meshd up --dir $T/node" "the one command"
+a_noout "is on the mesh" "never says it is on the mesh"
+stop_bg "$LH_PID"
+
+new_test "B2: a failed check ends in FAILED with one next action; so does an early error"
+touch "$T/fake/fail-start"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"
+a_out "FAILED" "end state"
+a_out "Do this next:" "next action"
+a_noout "ready" "never says ready"
+[ "$(grep -c 'FAILED' "$T/out")" = 1 ] && pass "one final box only" || fail "boxes" "$(cat "$T/out")"
+rm -rf "$T/lh"
+run_installer --role node --join-string-file "$T/nonexistent" --yes
+a_rc 1 "exit 1"
+a_out "FAILED" "a die() ends in FAILED too"
+fi
+
+if want B3; then
+no_tun() { rm -f "$T/tun"; printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"; }
+no_tun_run() { run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes; }
+new_test "B3: no TUN device in an LXC container: explained, FAILED, no service, nothing joined"
+no_tun; FAKE_VIRT=lxc; export FAKE_VIRT
+no_tun_run
+a_rc 1 "exit 1"
+a_out "LXC container without a TUN device" "explains"
+a_out "lxc.cgroup2.devices.allow = c 10:200 rwm" "first host setting"
+a_out "lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file" "second host setting"
+a_out "FAILED" "end state"
+a_nofile "$T/units/meshd.service" "no unit installed"
+a_nolog "meshd join" "no join request"
+a_log "modprobe tun" "tried to load the module first"
+
+new_test "B3: Docker, OpenVZ, WSL1 and a plain machine each get their own explanation"
+no_tun; FAKE_VIRT=docker; export FAKE_VIRT; no_tun_run
+a_out "--device /dev/net/tun --cap-add NET_ADMIN" "docker"
+a_noout "lxc." "and only that one"
+FAKE_VIRT=openvz; no_tun_run; a_out "OpenVZ" "openvz"
+FAKE_VIRT=wsl; echo '4.4.0-19041-Microsoft' > "$T/proc/sys/kernel/osrelease"; no_tun_run; a_out "Use WSL2" "wsl1"
+rm -f "$T/proc/sys/kernel/osrelease"; FAKE_VIRT=none
+printf 'HOME=/\000container=lxc\000' > "$T/proc/1/environ"; no_tun_run; a_out "LXC container" "found in /proc/1/environ"
+rm -f "$T/proc/1/environ"; no_tun_run; a_out "cannot be loaded" "no container: kernel/provider advice"
+
+new_test "B3: a loadable module is loaded and persisted without a question"
+node_setup; rm -f "$T/tun"; touch "$T/fake/modprobe-works"
+no_tun_run
+a_rc 0 "exit 0"
+a_out "loaded the 'tun' kernel module" "told the user"
+a_grep '^tun$' "$T/modules-load.d/meshd.conf" "persisted"
+run_installer --uninstall
+a_nofile "$T/modules-load.d/meshd.conf" "uninstall removes it"
+stop_bg "$LH_PID"
+
+new_test "B3: a unit that exits after starting is not 'running'; the TUN cause is named"
+node_setup; touch "$T/fake/flap"
+echo "meshd: error: i/o error: cannot open /dev/net/tun (is meshd running as root, and is the tun module loaded?): No such file or directory (os error 2)" > "$T/fake/journal"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_out "does not stay running" "says so"
+a_noout "is running and stays up" "no success line"
+a_out "cannot open /dev/net/tun" "prints the log line"
+a_out "cause: meshd cannot create its network interface (TUN)" "translated"
+a_out "FAILED" "end state"
+a_noout "is on the mesh" "no false success"
+stop_bg "$LH_PID"
+
+new_test "B3: a unit that systemd keeps restarting is caught by its restart counter"
+node_setup; echo 0 > "$T/fake/restarting"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_out "does not stay running" "says so"
+stop_bg "$LH_PID"
+
+new_test "B3: 'systemctl start' itself failing still leads to the log and the cause"
+node_setup; touch "$T/fake/start-errors"
+echo "meshd: error: /etc/meshd/config.toml: TOML parse error at line 9" > "$T/fake/journal"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_out "a configuration file is broken" "diagnosed, not just 'could not start'"
+stop_bg "$LH_PID"
+
+new_test "B3: causes are recognised"
+"$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "203.0.113.5:$P" --dir "$T/lh" >/dev/null
+touch "$T/fake/flap"
+for pair in "Address already in use (os error 98)|another program already uses the port" \
+  "x/mesh.toml: TOML parse error at line 1|a configuration file is broken" \
+  "certificate has expired|certificate has expired. On" \
+  "cannot open secrets: Permission denied (os error 13)|it has to run as root" \
+  "no reply from the lighthouse: check|cause: the lighthouse does not answer"; do
+  rm -f "$T/fake"/active.* "$T/fake"/seen.*
+  echo "meshd: error: ${pair%%|*}" > "$T/fake/journal"
+  run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  a_out "${pair#*|}" "cause for: ${pair%%|*}"
+done
+
+new_test "B3: macOS: the same checks read /var/log/meshd.log, new lines only"
+FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
+node_setup
+echo "meshd: error: certificate has expired (an OLD run)" > "$T/meshd.log"
+rm -f "$T/fake/status.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+a_rc 1 "exit 1"
+a_out "FAILED" "end state"
+a_noout "an OLD run" "errors of an earlier run are not blamed"
+stop_bg "$LH_PID"
+fi
+
+if want B4; then
+lh_args() { echo "--binary $SHIM --packaging $PKG --role lighthouse --endpoint 203.0.113.5:$P --yes"; }
+new_test "B4: no hint mentions 'sh install.sh' (there is no such file after curl | sh)"
+grep -v '^[[:space:]]*#' "$SCRIPT" > "$T/code"
+a_nogrep 'sh install\.sh' "$T/code" "the script never tells anyone to run sh install.sh"
+
+new_test "B4: piped: meshd-setup is downloaded (main, as the tag has no wizard) and used in hints"
+start_release_server
+printf '#!/bin/sh\necho the old installer\n' > "$T/old.sh"
+serve_raw v0.3.0 "$T/old.sh"; serve_raw main "$SCRIPT"
+# shellcheck disable=SC2046
+run_piped $(lh_args)
+a_rc 0 "exit 0"
+a_file "$T/bin/meshd-setup" "helper installed"
+if cmp -s "$SCRIPT" "$T/bin/meshd-setup"; then pass "it is the whole script"; else fail "helper differs"; fi
+[ -x "$T/bin/meshd-setup" ] && pass "executable" || fail "not executable"
+a_out "sudo $T/bin/meshd-setup" "hints use it"
+a_out "any time to check status, approve a computer, repair or uninstall" "announced"
+a_out "sudo $T/bin/meshd-setup --uninstall" "undo hint uses it"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$T/bin/meshd-setup" --uninstall >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "meshd-setup --uninstall works (and finds its own directory)"
+a_nofile "$T/bin/meshd-setup" "it removes itself"
+a_nofile "$T/bin/meshd" "and the program"
+
+new_test "B4: piped with only the raw files on a plain-http test server"
+start_release_server; serve_raw main "$SCRIPT"; unset MESHD_BASE_URL
+# shellcheck disable=SC2046
+run_piped $(lh_args)
+a_file "$T/bin/meshd-setup" "downloaded"
+
+new_test "B4: piped: the installed release's tag is preferred when it has the wizard"
+start_release_server
+{ head -n 1 "$SCRIPT"; echo "# tagged copy"; tail -n +2 "$SCRIPT"; } > "$T/tag.sh"
+serve_raw v0.3.0 "$T/tag.sh"; serve_raw main "$SCRIPT"
+# shellcheck disable=SC2046
+run_piped $(lh_args)
+a_grep '^# tagged copy' "$T/bin/meshd-setup" "from the tag"
+
+new_test "B4: a truncated download or a planted ./sh is never installed; curl hints then"
+start_release_server
+head -n 300 "$SCRIPT" > "$T/cut.sh"; serve_raw main "$T/cut.sh"
+mkdir -p "$T/cwd"; { cat "$SCRIPT"; } > "$T/cwd/sh"; echo '# planted' >> "$T/cwd/sh"
+# shellcheck disable=SC2046
+run_piped $(lh_args)
+a_rc 0 "exit 0"
+a_nofile "$T/bin/meshd-setup" "nothing installed"
+a_out "curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh" "the one-liner is printed"
+a_out "sh -s -- --uninstall" "and its uninstall form"
+
+new_test "B4: run from a file: that file is copied"
+run_installer --role binary --yes
+if cmp -s "$SCRIPT" "$T/bin/meshd-setup"; then pass "copied"; else fail "not copied"; fi
+fi
+
+if want B5; then
+joined_node() { # a real lighthouse and a node that has joined it
+  node_setup
+  run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+  a_rc 0 "joined"
+}
+rotate() { # -> new join string in $T/new.txt
+  "$REAL_MESHD" lighthouse rotate-secret --force --dir "$T/lhd" >"$T/rot.log" 2>&1
+  join_string "$T/lhd" > "$T/new.txt"; chmod 600 "$T/new.txt"; sleep 2
+}
+new_test "B5: menu: 'use a new join string' runs rekey (hidden prompt, stdin)"
+joined_node; rotate
+NEWJS=$(cat "$T/new.txt")
+cat > "$T/script" <<EOS
+What next?	3
+Join string:	$NEWJS
+RUNNING	%WAIT%
+EOS
+: > "$FAKE_LOG"; snapshot_ps "$T/ps.txt" & PSP=$!
+run_pty "$T/script"
+kill $PSP 2>/dev/null; wait $PSP 2>/dev/null
+a_rc 0 "exit 0"
+a_out "Use a new join string (after the mesh secret was rotated)" "menu entry"
+a_out "Installed mesh secret epoch" "the real rekey installed the new secret"
+a_log "meshd rekey - --dir $T/node" "string passed on stdin"
+JS=$NEWJS; leak_check "menu rekey"
+
+new_test "B5: --join-string-file on an enrolled node rekeys, or fails loudly"
+joined_node; rotate
+run_installer --role node --join-string-file "$T/new.txt" --yes
+a_rc 0 "role node: exit 0"
+a_out "Installed mesh secret epoch" "rekeyed"
+rotate
+run_installer_in "$T/new.txt" --join-string - --yes
+a_rc 0 "no role, no terminal: exit 0"
+a_out "Installed mesh secret epoch" "rekeyed"
+"$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$((P + 2000))" --dir "$T/other" >/dev/null
+join_string "$T/other" > "$T/other.txt"; chmod 600 "$T/other.txt"
+run_installer --role node --join-string-file "$T/other.txt" --yes
+a_rc 1 "another mesh's string: exit 1"
+a_out "another mesh" "the reason"
+a_out "FAILED" "end state"
+a_noout "is on the mesh" "no success line"
+run_installer --role binary --join-string-file "$T/new.txt" --yes
+a_rc 1 "a join string with --role binary is refused, not ignored"
+stop_bg "$LH_PID"
+
+new_test "B5: a join string without --role on a fresh machine is not dropped silently"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --join-string-file "$T/join.txt"
+a_rc 1 "exit 1"
+a_out "--role node" "says how"
+fi
+
+if want S1; then
+new_test "S1: one stray datagram to a real lighthouse leaves the verdict healthy"
+FAKE_RUN=1; MESHD_PROBE_TRIES=40; export FAKE_RUN MESHD_PROBE_TRIES
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+python3 -I -c 'import socket,sys; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x"*40, ("127.0.0.1", int(sys.argv[1])))' "$P"
+sleep 1; : > "$T/fake/journal"; echo 2 > "$T/ans"; MESHD_POLL_SLEEP=1; export MESHD_POLL_SLEEP
+run_answers "$T/ans"
+a_out "1 datagrams without a valid tag" "the packet is counted"
+a_out "Verdict: healthy" "and the verdict is healthy"
+stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
+fi
+
+if want S4; then
+new_test "S4: uninstall asks first (default no); Quit is 0, not next to Uninstall"
+lh_ready; run_installer --role binary --yes
+printf '\n' > "$T/ans"
+run_answers "$T/ans" --uninstall
+a_rc 0 "exit 0"
+a_out "Stop meshd and remove it from this machine?" "asks"
+a_out "Nothing was changed" "Enter keeps everything"
+a_file "$T/bin/meshd" "binary kept"
+printf '0\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "0) Quit" "Quit is number 0"
+a_rc 0 "0 quits"
+a_file "$T/bin/meshd" "and removes nothing"
+fi
+
+if want S5; then
+new_test "S5: private address: node is the default"
+FAKE_SRC=192.168.1.20; export FAKE_SRC
+printf '\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "What is this machine? [2]" "default node"
+a_noout "Public address" "Enter did not start a lighthouse"
+a_nofile "$T/lh" "nothing created"
+new_test "S5: public address: lighthouse; join string supplied: node"
+FAKE_SRC=198.51.100.20; export FAKE_SRC
+printf '0\n' > "$T/ans"; run_answers "$T/ans"
+a_out "What is this machine? [1]" "public: lighthouse"
+printf 'meshd://127.0.0.1:1/AAAAAAAA/BBBBBBBB\n' > "$T/join.txt"; chmod 600 "$T/join.txt"
+printf '0\n' > "$T/ans"; run_answers "$T/ans" --join-string-file "$T/join.txt"
+a_out "What is this machine? [2]" "join string: node"
+new_test "S5: unknown address: no default, a number must be typed"
+FAKE_SRC=none; export FAKE_SRC
+printf '\n0\n' > "$T/ans"; run_answers "$T/ans"
+a_out "please type a number" "Enter is not an answer"
+a_noout "What is this machine? [" "no default shown"
+new_test "S5: a lighthouse offers to join as a node; a node offers lighthouse only with a confirmation"
+lh_ready
+printf '0\n' > "$T/ans"; run_answers "$T/ans"
+a_out "Also join this machine to the mesh as a node" "offered on a lighthouse"
+rm -rf "$T/lh" "$T/fake/active.meshd-lighthouse"; mkdir -p "$T/node"; echo cert > "$T/node/node.cert"
+printf '4\n\n' > "$T/ans"; run_answers "$T/ans"
+a_out "Also make this machine the lighthouse" "offered on a node"
+a_out "Nothing was changed" "Enter declines"
+a_nofile "$T/lh" "no lighthouse created"
+fi
+
+if want S6; then
+for rule in "PORT/udp                  ALLOW OUT   Anywhere" \
+  "PORT/udp                  ALLOW       10.0.0.5" \
+  "PORT/udp                  DENY        Anywhere                   # was ALLOW" \
+  "1PORT/udp                 ALLOW       Anywhere"; do
+  new_test "S6: ufw rule that does not open the port: $rule"
+  touch "$T/fake/ufw-active"; printf '%s\n' "$rule" | sed "s/PORT/$P/" > "$T/fake/ufw-rules"
+  run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+  a_noout "already allows" "not 'already allowed'"
+  a_log "ufw allow $P/udp" "opens it"
+done
+for rule in "PORT/udp                  ALLOW       Anywhere" "PORT                       ALLOW IN    Anywhere                   # meshd"; do
+  new_test "S6: ufw rule that does: $rule"
+  touch "$T/fake/ufw-active"; printf '%s\n' "$rule" | sed "s/PORT/$P/" > "$T/fake/ufw-rules"
+  run_installer --role lighthouse --endpoint "203.0.113.5:$P" --open-firewall yes --yes
+  a_out "already allows UDP $P" "recognised"
+done
+fi
+
+if want S7; then
+new_test "S7: errors of an earlier run do not fail a successful repair"
+echo "meshd: error: cannot bind: Address already in use (os error 98)" > "$T/fake/journal"
+echo "meshd: lighthouse listening" > "$T/fake/journal.inv"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "exit 0"
+a_out "no errors in the log" "only this run is read"
+a_log "_SYSTEMD_INVOCATION_ID=0123abcd" "filtered by the current invocation"
+fi
+
+if want S8; then
+foreign_port() { echo "UNCONN 0 0 0.0.0.0:$P 0.0.0.0:* users:((\"wireguard\",pid=42,fd=3))" > "$T/fake/bound"; }
+new_test "S8: a taken port is reported before init, with its owner; nothing is created"
+foreign_port
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"
+a_out "UDP port $P is already in use by wireguard (pid 42)" "says by what"
+a_nofile "$T/lh/ca.pub" "no CA created"
+new_test "S8: interactively another port is asked for"
+foreign_port
+printf 'n\n203.0.113.5\n%s\n%s\n\n\nn\nn\n' "$P" "$((P + 1))" > "$T/ans"
+FAKE_SRC=10.0.0.5; export FAKE_SRC
+run_answers "$T/ans" --role lighthouse --service no
+a_out "Another UDP port:" "asks"
+a_grep "endpoint = \"203.0.113.5:$((P + 1))\"" "$T/lh/mesh.toml" "the free port is used"
+new_test "S8: repair of a lighthouse whose port another program holds is not 'open'"
+lh_ready; rm -f "$T/fake/active.meshd-lighthouse"; touch "$T/fake/fail-start"; foreign_port
+run_installer --role lighthouse --yes
+a_rc 1 "exit 1"
+a_out "UDP port $P is in use by another program: wireguard" "named"
+a_noout "is open on this server" "not reported as open"
+fi
+if want S9; then
+new_test "S9: without ss, /proc/net/udp is read"
+touch "$T/fake/no-ss"; mkdir -p "$T/proc/net"
+printf '  sl  local_address rem_address\n   0: 00000000:%04X 00000000:0000 07\n' "$P" > "$T/udp.full"
+printf '  sl  local_address rem_address\n' > "$T/proc/net/udp"
+# the port appears once the fake service is started
+cp "$T/udp.full" "$T/proc/net/udp"; lh_ready
+run_installer --role lighthouse --yes
+a_rc 0 "exit 0"
+a_out "UDP port $P is open on this server" "found in /proc"
+new_test "S9: neither ss nor /proc: 'could not check', not 'nothing is listening'"
+touch "$T/fake/no-ss"; lh_ready
+run_installer --role lighthouse --yes
+a_rc 0 "exit 0"
+a_out "could not check what listens on UDP $P" "says so"
+a_noout "nothing is listening" "no false claim"
+new_test "S9: an unreadable journal is not 'no errors'"
+touch "$T/fake/journal-unreadable"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_out "could not read the log" "says so"
+a_noout "no errors in the log" "no false claim"
+fi
+
+if want S10; then
+new_test "S10: unsynchronised clock: offers to fix it, then checks the lighthouse too"
+FAKE_JOIN=noreply; FAKE_NTP=no; export FAKE_JOIN FAKE_NTP
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+printf 'y\ny\nn\n' > "$T/ans"
+run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea --service no
+a_log "timedatectl set-ntp true" "turned on after yes"
+a_out "not answering on 127.0.0.1:$P" "the lighthouse check still runs"
+fi
+
+if want S11; then
+new_test "S11: no approve line while the lighthouse has not got the request"
+FAKE_JOIN=noreply; export FAKE_JOIN
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_out "AAAA-BBBB-CCCC-DDDD" "the code is shown"
+a_noout "meshd approve nodea" "but no line to paste"
+new_test "S11: the approve line comes after 'The lighthouse has your request'"
+FAKE_JOIN=slow; export FAKE_JOIN; canned_status "$P"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name slow --yes
+a_out "sudo meshd approve slow --code AAAA-BBBB-CCCC-DDDD" "shown once pending"
+a_grep "The lighthouse has your request. On the LIGHTHOUSE" "$T/out" "and says so"
+fi
+
+if want S12; then
+new_test "S12: a state directory closed to other users is still a lighthouse"
+if [ "$(command id -u)" = 0 ]; then
+  pass "(needs a non-root test run; skipped as root)"
+else
+  lh_ready; chmod 000 "$T/lh"
+  # fake sudo cannot gain rights: open the directory for the commands it runs
+  cat > "$T/bin/sudo" <<EOS
+#!/bin/sh
+echo "sudo \$*" >> "$FAKE_LOG"
+while [ \$# -gt 0 ]; do case "\$1" in -v) exit 0 ;; -*) shift ;; *) break ;; esac; done
+chmod 700 "$T/lh"; "\$@"; rc=\$?; chmod 000 "$T/lh"; exit \$rc
+EOS
+  chmod 755 "$T/bin/sudo"; echo 0 > "$T/ans"
+  FAKE_UID=1000; export FAKE_UID
+  RC=0; env PATH="$T/bin:$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+  a_out "this machine is already a lighthouse" "recognised"
+  a_noout "What is this machine?" "no offer of a new setup"
+  chmod 700 "$T/lh"
+fi
+new_test "S12: an unreadable mesh.toml stops, instead of assuming port 51820"
+lh_ready; : > "$T/lh/mesh.toml"
+run_installer --role lighthouse --yes
+a_rc 1 "exit 1"
+a_out "cannot read the lighthouse's address" "says why"
+a_nofile "$T/units/meshd-lighthouse.service" "no unit written"
+fi
+
+if want S13; then
+new_test "S13: a join string file others can read is refused, with the fix"
+printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 644 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_out "chmod 600 $T/join.txt" "the fix"
+a_nolog "meshd join" "not used"
+fi
+
+if want S14; then
+new_test "S14: exported JOIN_STRING/REPLY in the caller do not leak the secret to children"
+node_setup
+FAKE_DUMP_ENV=1; export FAKE_DUMP_ENV
+JOIN_STRING=foo REPLY=foo sj_js=foo lv_js=foo; export JOIN_STRING REPLY sj_js lv_js
+printf '2\n%s\nnodea\n\n\n' "$JS" > "$T/ans"
+run_answers "$T/ans"
+unset JOIN_STRING REPLY sj_js lv_js
+a_file "$T/node/node.cert" "joined"
+a_file "$T/fake/environ" "(control) child environments were recorded"
+if grep -qF "$JS" "$T/fake/environ"; then fail "join string in a child's environment"; else pass "no child environment holds the join string"; fi
+stop_bg "$LH_PID"
+fi
+
+if want S15; then
+new_test "S15: launchd: wait for bootout, enable before bootstrap, retry once"
+FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+a_rc 0 "installed"
+echo '<!-- edited -->' >> "$T/units/com.meshd.plist"
+echo 5 > "$T/fake/slow-bootout"; touch "$T/fake/bootstrap-fails-once"; : > "$FAKE_LOG"
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+a_rc 0 "exit 0"
+a_file "$T/fake/loaded" "the daemon ends up loaded"
+if [ "$(grep -c "^launchctl bootstrap" "$FAKE_LOG")" = 2 ]; then pass "bootstrap retried once"; else fail "bootstrap calls" "$(cat "$FAKE_LOG")"; fi
+echo 5 > "$T/fake/slow-bootout"
+run_installer --uninstall
+a_rc 0 "uninstall"
+a_nofile "$T/fake/loaded" "uninstall returns only once the daemon is gone"
+if [ "$(grep -n 'launchctl enable' "$FAKE_LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'launchctl bootstrap' "$FAKE_LOG" | head -n 1 | cut -d: -f1)" ]; then pass "enable before bootstrap"; else fail "order" "$(cat "$FAKE_LOG")"; fi
+stop_bg "$LH_PID"
+fi
+
+if want S3; then
+new_test "S3: repair keeps added flags, shows the diff and leaves a backup"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp "s/^ExecStart=.*lighthouse run.*/& --pad-data 256/; s/^RestartSec=5/RestartSec=9/" "$u"; rm -f "$u.tmp"
+run_installer --role lighthouse --yes
+a_rc 0 "exit 0"
+a_grep "^ExecStart=$T/bin/meshd lighthouse run --dir $T/lh --listen 0.0.0.0:$P --pad-data 256\$" "$u" "--pad-data kept"
+a_grep "^RestartSec=5" "$u" "the rest is the shipped unit again"
+a_out "-RestartSec=9" "diff shown"
+a_out "your old file is saved as $u.bak-" "backup path printed"
+if grep -q '^RestartSec=9' "$u".bak-*; then pass "backup holds the old file"; else fail "no backup"; fi
+new_test "S3: a changed listen port is kept, and it is the one that is checked"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp "s/--listen 0.0.0.0:$P/--listen 0.0.0.0:$((P + 7))/" "$u"; rm -f "$u.tmp"; rm -f "$T/fake/active.meshd-lighthouse"
+run_installer --role lighthouse --yes
+a_grep "listen 0.0.0.0:$((P + 7))\$" "$u" "kept"
+a_out "UDP port $((P + 7)) is open" "checked"
+new_test "S3: answering n keeps the user's file"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+u="$T/units/meshd-lighthouse.service"; echo '# mine' >> "$u"
+printf 'y\nn\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_out "Replace it?" "asked"
+a_grep '^# mine' "$u" "kept"
+new_test "S3: launchd arguments the user added are kept too"
+FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name studio --yes
+f="$T/units/com.meshd.plist"
+awk '{ print } /<string>up<\/string>/ { print "        <string>--relay-only</string>" }' "$f" > "$f.n" && mv "$f.n" "$f"
+run_installer --role node --yes
+a_grep '<string>--relay-only</string>' "$f" "kept"
+a_grep "<string>$T/node</string>" "$f" "--dir still there"
+stop_bg "$LH_PID"
+fi
+
+if want S2; then
+setup_old() { # a lighthouse set up with v0.3.0, then v0.3.1 is published
+  start_release_server; make_release v0.3.0; make_release v0.3.1; serve_raw main "$SCRIPT"
+  echo v0.3.0 > "$T/srv/latest"
+  run_dl --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  a_rc 0 "set up with v0.3.0"
+  echo v0.3.1 > "$T/srv/latest"; : > "$FAKE_LOG"
+}
+new_test "S2: opening the menu does not upgrade or restart anything by itself"
+setup_old
+printf '\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_out "A newer release, v0.3.1, is available" "tells"
+a_out "upgrade the LIGHTHOUSE first" "reminder"
+a_out "Upgrade this machine now? [y/N]" "asks, default no"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.0' "$T/v" "binary untouched"
+a_nolog "systemctl restart" "nothing restarted"
+run_dl --role lighthouse --yes
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.0' "$T/v" "scripted --role run does not upgrade either"
+a_out "To upgrade:" "but says how"
+new_test "S2: answering y upgrades, refreshes the unit, restarts and verifies"
+setup_old
+printf 'y\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "upgraded"
+a_log "systemctl restart meshd-lighthouse" "restarted"
+a_out "is running the new version" "verified"
+new_test "S2: an upgrade whose service does not stay up ends FAILED"
+setup_old; touch "$T/fake/flap"; rm -f "$T/fake"/seen.*
+printf 'y\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 1 "exit 1"
+a_out "does not stay running after the upgrade" "says so"
+new_test "S2: the menu works when GitHub cannot be reached"
+setup_old
+MESHD_BASE_URL="http://127.0.0.1:1"; export MESHD_BASE_URL
+printf '0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_out "What would you like to do?" "menu shown"
+fi
+
+if want S17; then
+new_test "S17: download: latest redirect, checksum, extraction"
+start_release_server; make_release v0.3.1; echo v0.3.1 > "$T/srv/latest"
+run_dl --role binary --yes
+a_rc 0 "exit 0"
+a_out "checksum ok" "verified"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "the latest release is installed"
+a_grep '^HEAD /releases/latest' "$T/srv/requests.log" "found through the redirect"
+new_test "S17: download: no release, missing asset, bad checksum, truncated archive: nothing installed"
+start_release_server
+run_dl --role binary --yes
+a_rc 1 "no release: fails"; a_out "no published release" "says so"
+echo v0.3.2 > "$T/srv/latest"; run_dl --role binary --yes
+a_rc 1 "missing asset: fails"; a_out "could not download" "says so"
+make_release v0.3.1; echo v0.3.1 > "$T/srv/latest"
+a="$T/srv/dl/v0.3.1/meshd-v0.3.1-x86_64-unknown-linux-musl.tar.gz"
+cp "$a" "$T/good.tgz"; echo extra >> "$a"
+run_dl --role binary --yes
+a_rc 1 "bad checksum: fails"; a_out "checksum mismatch" "says so"
+head -c 100 "$T/good.tgz" > "$a"
+(cd "$T/srv/dl/v0.3.1" && sha256sum "${a##*/}" 2>/dev/null || shasum -a 256 "${a##*/}") > "$a.sha256"
+run_dl --role binary --yes
+a_rc 1 "truncated archive: fails"; a_out "could not unpack" "says so"
+a_nofile "$T/bin/meshd" "nothing was installed in any of these"
+fi
+
+if want NIT; then
+new_test "NIT: uninstall never offers to delete system, home or unrelated directories"
+run_installer --role binary --yes
+mkdir -p "$T/notmeshd" "$T/myhome"; echo x > "$T/myhome/ca.pub"
+for d in /etc/ // /opt "$T/notmeshd"; do
+  [ -d "$d" ] || continue
+  printf 'y\n\n' > "$T/ans"
+  MESHD_STATE_DIR="$d"; export MESHD_STATE_DIR
+  run_answers "$T/ans" --uninstall
+  a_out "not offering to delete" "refused: $d"
+done
+MESHD_STATE_DIR="$T/myhome/"; export MESHD_STATE_DIR
+printf 'y\n\n' > "$T/ans"; HOME_SAVED=$HOME; HOME="$T/myhome"; export HOME
+run_answers "$T/ans" --uninstall; HOME=$HOME_SAVED
+a_out "not offering to delete" "refused: \$HOME, however written"
+new_test "NIT: a state path unfit for a service file is refused before anything is created there"
+MESHD_STATE_DIR="$T/with space"; export MESHD_STATE_DIR
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 1 "exit 1"; a_nofile "$T/with space" "no CA created"
+new_test "NIT: IPv6 is refused with the reason"
+run_installer --role lighthouse --endpoint "2001:db8::1" --yes
+a_rc 1 "exit 1"; a_out "IPv6 is not supported" "says why"
+new_test "NIT: plain iptables rules are pointed out"
+echo '-A INPUT -j REJECT --reject-with icmp-host-prohibited' > "$T/fake/iptables"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_out "nftables/iptables rules" "noted"; a_out "--dport $P -j ACCEPT" "with a command"
+new_test "NIT: the uninstall hint names the real port"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+run_installer --uninstall
+a_out "sudo ufw delete allow $P/udp" "not 51820"
+new_test "NIT: SIGHUP at the hidden prompt restores the terminal"
+node_setup
+printf 'What is this machine?\t2\nJoin string:\t%%HUP%%\n' > "$T/script"
+run_pty "$T/script"
+a_rc 129 "exit 129 and echo back on (126 otherwise)"
+stop_bg "$LH_PID"
+fi
+
+printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
+[ "$FAIL" = 0 ]

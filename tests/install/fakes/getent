@@ -1,0 +1,4 @@
+#!/bin/sh
+echo "getent $*" >> "${FAKE_LOG:-/dev/null}"
+if [ "${FAKE_DNS_FAIL:-}" = "$2" ]; then exit 2; fi
+echo "192.0.2.77 $2"

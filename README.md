@@ -46,23 +46,115 @@ real address, while an exit node is in use (meshd warns; see
 available the client fails open and says so (`exit_strict = true` blocks IPv4
 instead, on Linux).
 
-## Install from a prebuilt binary
+## Install and set up (the wizard)
 
-Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
-macOS (Apple Silicon and Intel), each with a `.sha256` file. The quickest way
-is the install script, which detects the OS and CPU, downloads the matching
-archive of the latest release, verifies its checksum and installs `meshd` to
-`/usr/local/bin` (asking for `sudo` if it needs it):
+One line, on every machine, installs meshd **and sets it up**: it asks what the
+machine is, installs and starts the service, and checks that it works.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 ```
 
-A specific release: `... | sh -s -- --version vX.Y.Z`. Other options
-(`--dir`, `--keep`) are in `install.sh --help`. Run the same line on every
-machine: they must all be on the same release.
+(Without `curl`: `wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`.)
+It detects the OS and CPU, downloads the matching release, verifies its
+SHA-256 checksum, and then walks you through the rest. Questions are read from
+the terminal even though the script is piped; Enter accepts the answer in
+`[brackets]`.
 
-Or by hand. The repository is public, so plain `curl` works, with no GitHub
+1. On your always-on server (Ubuntu with a public address), run it first and
+   choose **the lighthouse**. At the end it can show the join string
+   (`meshd://…`, a secret).
+2. On each of your computers (Ubuntu or macOS), run it and choose **a node**.
+   Paste the join string (it stays hidden), accept the name. It prints a
+   verification code and, once the lighthouse has the request, one line to
+   paste there.
+3. On the lighthouse run `sudo meshd-setup` and choose **approve a computer**
+   (or paste that line). The node finishes by itself, starts the service and
+   checks that it is connected.
+
+**`sudo meshd-setup`** is the installer itself, kept beside the program: run it
+any time for status, approving a computer, a new join string, repair, upgrade
+or uninstall. Every setup ends in one of three boxes:
+
+| Box | Meaning | Exit status |
+| --- | --- | --- |
+| `RUNNING ✔` | the service stayed up and the checks passed | 0 |
+| `SET UP BUT NOT RUNNING` | you chose no service (or there is no systemd); it prints the one command that starts it | 0 |
+| `FAILED ✘` | it does not work; it prints the one thing to do next | 1 |
+
+The lighthouse (abridged):
+
+```text
+What is this machine? [1]
+Public address of this server (an IP, or a name like vps.example.com): [203.0.113.5]
+UDP port: [51820]
+Mesh network (the private addresses your computers will get): [10.77.0.0/24]
+Continue? [Y/n]
+  ✔ created the mesh 10.77.0.0/24 (keys in /var/lib/meshd)
+Run the lighthouse as a service (starts now and at every boot)? [Y/n]
+  ✔ wrote /etc/systemd/system/meshd-lighthouse.service
+The firewall on this server (ufw) is on. Open UDP 51820 with: sudo ufw allow 51820/udp ? [Y/n]
+Checking that it works
+  ✔ the service is running and stays up (meshd-lighthouse)
+  ✔ UDP port 51820 is open on this server
+  ✔ no errors in the log
+  | your hosting provider's firewall (security group / cloud firewall)
+  | must allow inbound UDP 51820 from anywhere. ...
+Show the join string now? [Y/n]
+  | RUNNING ✔
+  | The lighthouse is ready at 203.0.113.5:51820.
+```
+
+A node (abridged):
+
+```text
+What is this machine? [2]
+Join string:                      (what you paste is not shown)
+Name for this computer (a-z, 0-9, -): [studio]
+Continue? [Y/n]
+Contacting the lighthouse… (this computer's code is 0367-B22A-2162-6985)
+  | The lighthouse has your request. On the LIGHTHOUSE, run this one
+  | line (compare the code first):
+  |     sudo meshd approve studio --code 0367-B22A-2162-6985
+  ✔ Approved: studio is 10.77.0.2 on the mesh
+Start meshd now and at every boot? [Y/n]
+  ✔ the service is running and stays up (meshd)
+  ✔ connected to the lighthouse
+  ✔ mesh address 10.77.0.2 is on the network interface
+  | RUNNING ✔
+  | This computer is on the mesh at 10.77.0.2.
+```
+
+A node needs a TUN device. Containers (LXC/Proxmox, Docker, OpenVZ, WSL1) often
+have none; the wizard says so, with the setting the host needs, and stops.
+See [Containers and TUN](docs/INSTALL.md#containers-and-tun).
+
+Scripting, no questions (`--yes` never asks; flags can also be set as
+`MESHD_ROLE`, `MESHD_ENDPOINT`, … environment variables):
+
+```sh
+# lighthouse
+curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sudo sh -s -- \
+  --role lighthouse --endpoint vps.example.com --yes
+# node (the join string in a file only you can read: chmod 600)
+curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sudo sh -s -- \
+  --role node --join-string-file "$PWD/join.txt" --name studio --yes
+# remove services and the program (keys and certificates are kept)
+sudo meshd-setup --uninstall
+```
+
+`sudo meshd-setup --help` lists every option; the full reference, what the wizard
+changes on the machine, and the manual steps it automates are in
+[docs/INSTALL.md](docs/INSTALL.md#the-quick-way-the-wizard).
+
+## Install by hand
+
+Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
+macOS (Apple Silicon and Intel), each with a `.sha256` file. To install only the
+program with the script, add `--role binary`; a specific release is
+`... | sh -s -- --version vX.Y.Z`. Every machine must run the same release.
+
+The repository is public, so plain `curl` works, with no GitHub
 account or tools needed:
 
 ```sh
@@ -80,7 +172,7 @@ Releases: <https://github.com/alrawi/meshd/releases>.
 
 The service files are in `packaging/` inside the archive. Which asset fits which
 machine, and the macOS note for downloads made in a browser, are in
-[docs/INSTALL.md](docs/INSTALL.md#install-from-a-prebuilt-binary). Maintainers:
+[docs/INSTALL.md](docs/INSTALL.md#install-from-a-prebuilt-binary-by-hand). Maintainers:
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
 **The lighthouse and every node must run the same release.** The wire format
