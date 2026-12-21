@@ -30,7 +30,11 @@
 # host, a foreign rule at one of meshd's priorities; 3 exit node unavailable
 # (fail open, exit_strict); 3b the lighthouse given by name with DNS off the
 # LAN (exit_strict, remembered address, both sessions lost); 4 iptables
-# fallback (and its re-assertion); 5 relay only and a hard NAT; 5c the
+# fallback (and its re-assertion); 5 relay only and a hard NAT; 5d the TCP
+# fallback (E behind a router that drops all UDP: join, up, pings through the
+# relay, the subnet route, the exit node, rekey, and the move back to UDP when
+# the block is lifted; a capture of TCP 443 that must show no structure; probes
+# that must get no byte back); 5c the
 # lighthouse padding what it relays (--pad-data 256: pings and TCP through the
 # relay, only multiples of 256 on the wire in both directions); 6 crashes and
 # kills (kill -9 of an exit client and of a router, ip_forward restored, a
@@ -49,7 +53,7 @@
 #
 # Prints PASS/FAIL per assertion; exits non-zero if any failed. Everything is
 # cleaned up on exit; KEEP=1 keeps the working directory (state and logs).
-# STOP_AFTER=<phase> ends the run after that phase (2, 2b, 2c, 2d, 3, 3b),
+# STOP_AFTER=<phase> ends the run after that phase (2, 2b, 2c, 2d, 3, 3b, 5d),
 # for development.
 
 # No pipefail: the assertions are pipelines ending in `grep -q`, which exits at
@@ -153,7 +157,7 @@ cleanup() {
   if [ -f "$WORK/hang.pids" ]; then
     while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$WORK/hang.pids"
   fi
-  for ns in inet nat1 nat2 a b c lan; do ip netns del "$P-$ns" 2>/dev/null; done
+  for ns in inet nat1 nat2 a b c lan e nat3; do ip netns del "$P-$ns" 2>/dev/null; done
   rm -rf "/etc/netns/$P-a"
   [ "$NETNS_ETC_NEW" = 1 ] && rmdir /etc/netns 2>/dev/null
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
@@ -282,7 +286,7 @@ ok "without an exit node the web target sees A as NAT1's address" sees a 198.51.
 # lighthouse and enrollment
 # ---------------------------------------------------------------------------
 info "starting the lighthouse and enrolling a, b, c"
-"$MESHD" lighthouse init --dir "$WORK/lh" --network "$MESH_NET" --endpoint "$LH_IP:51820" >"$WORK/init.out" 2>&1
+"$MESHD" lighthouse init --dir "$WORK/lh" --network "$MESH_NET" --endpoint "$LH_IP:51820" --tcp-port 443 >"$WORK/init.out" 2>&1
 JOIN=$(grep -o 'meshd://[^ ]*' "$WORK/init.out" | head -1)
 if [ -z "$JOIN" ]; then cat "$WORK/init.out"; fail "lighthouse init printed a join string"; exit 1; fi
 pass "lighthouse init printed a join string"
@@ -290,6 +294,8 @@ pass "lighthouse init printed a join string"
 ip netns exec "$P-inet" "$MESHD" lighthouse run --dir "$WORK/lh" --listen "$LH_IP:51820" >"$LOG/lighthouse.log" 2>&1 &
 PID[lighthouse]=$!
 eventually "the lighthouse is listening" 10 grep -q "listening on" "$LOG/lighthouse.log"
+ok "the join string carries the TCP port (init --tcp-port 443)" bash -c "echo '$JOIN' | grep -q '?tcp=443\$'"
+eventually "the lighthouse listens on TCP too (listen_tcp from mesh.toml)" 10 grep -q "(TCP fallback)" "$LOG/lighthouse.log"
 
 # Everything the lighthouse's port carries from here on is recorded, to show
 # that it looks like random bytes (checked after phase 1) and that a scan of
@@ -413,7 +419,7 @@ lh_up() {
 }
 status_of() { nsx "${NS[$1]:-$1}" "$MESHD" status --dir "$WORK/nodes/$1" 2>/dev/null; }
 peer_path() { status_of "$1" | awk -v p="$2" '$1 == p { print $3 }'; }
-peer_addr() { case $1 in a) echo "$A_IP";; b) echo "$B_IP";; c) echo "$C_IP";; d) echo "$D_IP";; esac; }
+peer_addr() { case $1 in a) echo "$A_IP";; b) echo "$B_IP";; c) echo "$C_IP";; d) echo "$D_IP";; e) echo "$E_IP";; esac; }
 # paths are made on demand: send something first, then look
 direct_to() { ping_from "$1" "$(peer_addr "$2")" >/dev/null 2>&1; is_path "$1" "$2" direct; }
 is_path() { [ "$(peer_path "$1" "$2")" = "$3" ]; }
@@ -1154,6 +1160,132 @@ ok "without --pad-data the nodes pad nothing: status says off (not set anywhere)
 eventually "A and B are direct again after the padded phase" 60 direct_to a b
 
 # ---------------------------------------------------------------------------
+# phase 5d: the TCP fallback. E sits behind a router that drops ALL UDP, so
+# the lighthouse's UDP port is out of reach; its only way in is TCP 443.
+# ---------------------------------------------------------------------------
+# E joins (UDP first, then TCP, from the same join string), comes up, shows
+# the lighthouse as reached over tcp, pings A and B (relayed: there is no
+# direct path), reaches C's subnet and, as a client of the exit node, the web
+# target. Then the UDP block is lifted and E moves back to UDP by itself. A
+# capture of the lighthouse's TCP port shows that no connection starts with
+# anything a classifier could key on, and a probe without the secret gets no
+# reply.
+info "phase 5d: TCP fallback: E behind a router that drops all UDP"
+for ns in nat3 e; do
+  ip netns del "$P-$ns" 2>/dev/null
+  ip netns add "$P-$ns" || { echo "cannot create namespace $ns" >&2; exit 2; }
+  ip -n "$P-$ns" link set lo up
+  nsx "$ns" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward; echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter'
+done
+link inet i-n3 198.51.100.13/30 nat3 n3-i 198.51.100.14/30
+link nat3 n3-e 10.3.0.1/24 e e-n3 10.3.0.2/24
+nsx nat3 sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+ip -n "$P-nat3" route add default via 198.51.100.13
+ip -n "$P-e" route add default via 10.3.0.1
+nsx nat3 nft -f - <<NFT
+table ip nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat;
+    oifname "n3-i" masquerade
+  }
+}
+table ip udpblock {
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    meta l4proto udp drop
+  }
+}
+NFT
+ip -n "$P-e" route show >"$WORK/routes.e.before"
+ip -n "$P-e" -4 rule show >"$WORK/rules.e.before"
+tcp_open() { nsx e bash -c "exec 3<>/dev/tcp/$LH_IP/443"; }
+ok "E reaches the lighthouse's TCP port" tcp_open
+ok "E cannot reach the lighthouse over UDP (the router drops it)" bash -c "! ip netns exec $P-e python3 -c \"
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2)
+s.connect(('$LH_IP', 51820))
+s.send(b'x' * 100)
+s.recv(10)
+\" 2>/dev/null"
+
+# a client without the mesh secret is never answered (before the capture
+# starts: its own bytes would be judged by the check below)
+cat >"$WORK/probe.py" <<'PY'
+import os, socket, sys, time
+s = socket.create_connection((sys.argv[1], 443), timeout=5)
+s.send(os.urandom(300) if sys.argv[2] == "random" else b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + os.urandom(250))
+s.settimeout(4)
+try:
+    data = s.recv(100)
+except socket.timeout:
+    sys.exit(0)          # silence: what we want
+sys.exit(1 if data else 0)
+PY
+ok "a probe with random bytes gets no byte back" nsx e python3 "$WORK/probe.py" "$LH_IP" random
+ok "a probe with a TLS ClientHello gets no byte back" nsx e python3 "$WORK/probe.py" "$LH_IP" tls
+
+TCP_PCAP=$WORK/lighthouse-tcp.pcap
+ip netns exec "$P-inet" tcpdump -i any -nn -U -s 0 -w "$TCP_PCAP" tcp port 443 >"$LOG/tcpdump-tcp.log" 2>&1 &
+TCP_TCPDUMP=$!
+EXTRA_PIDS+=($TCP_TCPDUMP)
+eventually "tcpdump is capturing the TCP port" 10 grep -q "listening on" "$LOG/tcpdump-tcp.log"
+
+JOIN_E=$("$MESHD" lighthouse join-string --dir "$WORK/lh")
+ip netns exec "$P-e" "$MESHD" join "$JOIN_E" --name e --dir "$WORK/nodes/e" --poll-ms 500 >"$LOG/join-e.log" 2>&1 &
+JOINPID[e]=$!
+eventually "E's request reaches the lighthouse (over TCP: UDP is dropped)" 90 has_pending e
+code=$(pending_code e)
+"$MESHD" approve e --code "$code" --dir "$WORK/lh" >"$LOG/approve-e.log" 2>&1
+ok "approve e succeeded" test $? -eq 0
+if wait "${JOINPID[e]}"; then pass "join of e completed over TCP"; else fail "join of e failed"; fi
+E_IP=$(mesh_ip e)
+ok "E's config.toml names the lighthouse's TCP endpoint (from the join string)" grep -q "^lighthouse_tcp = \"$LH_IP:443\"" "$WORK/nodes/e/config.toml"
+mkdir -p "$WORK/run/e"
+sed -i "s|^runtime_dir = .*|runtime_dir = \"$WORK/run/e\"|; s|^refresh_secs = .*|refresh_secs = 5|" "$WORK/nodes/e/config.toml"
+
+NS[e]=e
+start_node e --tcp-fallback-secs 3 --tcp-reprobe-secs 20
+eventually "E is connected to the lighthouse" 60 lh_up e
+eventually "E's status says the lighthouse is reached over tcp" 30 status_has e '^lighthouse: .* up (tcp)'
+eventually "E pings A through the relay" 60 has_ping e "$A_IP"
+eventually "E pings B through the relay" 60 has_ping e "$B_IP"
+eventually "A pings E" 40 has_ping a "$E_IP"
+eventually "E's path to A is relayed (no UDP gets through its router)" 30 is_path e a relayed
+ok "E reaches the host on C's LAN through the subnet route" has_ping e "$LAN_HOST"
+
+info "phase 5d: E uses C as its exit node, over TCP"
+stop_node e
+start_node e --exit-node c --tcp-fallback-secs 3 --tcp-reprobe-secs 20
+eventually "E is connected to the lighthouse (exit mode)" 60 lh_up e
+eventually "E reaches the web target through the exit node" 60 sees e 198.51.100.10
+ok "E's connmark table covers the TCP connection" bash -c "ip netns exec $P-e nft list table ip meshd-mark-mesh0 | grep -q 'l4proto tcp'"
+ok "E is still connected to the lighthouse over tcp" status_has e '^lighthouse: .* up (tcp)'
+
+info "phase 5d: meshd rekey over TCP (three connections more for the capture)"
+for i in 1 2 3; do
+  nsx e "$MESHD" rekey --transport tcp --dir "$WORK/nodes/e" - <<<"$("$MESHD" lighthouse join-string --dir "$WORK/lh")" >"$LOG/rekey-e$i.log" 2>&1
+  ok "meshd rekey --transport tcp #$i reached the lighthouse ($(tail -n1 "$LOG/rekey-e$i.log" | cut -c1-60))" grep -Eq "already has mesh secret|Installed mesh secret" "$LOG/rekey-e$i.log"
+done
+
+info "phase 5d: UDP works again: E moves back to it by itself"
+nsx nat3 nft delete table ip udpblock
+eventually "E's status shows the lighthouse over udp again (UDP probe within the re-probe window)" 90 status_has e '^lighthouse: .* up (udp)'
+eventually "E still pings A" 30 has_ping e "$A_IP"
+if ! has_ping e "$A_IP"; then   # diagnostics for a failure
+  echo "---- E status"; cat "$WORK/run/e/status" 2>/dev/null
+  echo "---- E log"; tail -40 "$LOG/e.log" 2>/dev/null; echo "---- lighthouse log"; tail -15 "$LOG/lighthouse.log" 2>/dev/null
+  echo "---- ping"; nsx e ping -c2 -W2 "$A_IP" 2>&1 | tail -4
+fi
+stop_node e
+
+kill -TERM "$TCP_TCPDUMP" 2>/dev/null; wait "$TCP_TCPDUMP" 2>/dev/null
+python3 "$PCHECK" "$TCP_PCAP" 443 tcpstart 5 2>&1 | sed 's/^/  pcap_check: /'
+ok "at least 5 TCP connections were captured and the first 64 bytes of each look random (no fixed byte, no TLS header, no text), and the server never spoke first" python3 "$PCHECK" "$TCP_PCAP" 443 tcpstart 5
+ip netns del "$P-e"; ip netns del "$P-nat3"
+[ "${STOP_AFTER:-}" = 5d ] && { echo "stopping after phase 5d (STOP_AFTER=5d)"; exit 0; }   # for development
+
+# ---------------------------------------------------------------------------
 # phase 6: crashes, kills and other things that go wrong
 # ---------------------------------------------------------------------------
 info "phase 6: kill -9 of an exit client"
@@ -1353,7 +1485,7 @@ EXTRA_PIDS+=($ROT_PING)
 sleep 3
 "$MESHD" lighthouse rotate-secret --grace 12s --dir "$WORK/lh" >"$LOG/rotate1.log" 2>&1
 ok "rotate-secret --grace 12s succeeded" test $? -eq 0
-ok "... and printed the new join string with an epoch" grep -Eq 'meshd://[^ ]*/2$' "$LOG/rotate1.log"
+ok "... and printed the new join string with an epoch" grep -Eq 'meshd://[^ ]*/2(\?tcp=443)?$' "$LOG/rotate1.log"
 "$MESHD" lighthouse rotate-secret --dir "$WORK/lh" >"$LOG/rotate-refused.log" 2>&1
 ok "a second rotation inside the grace is refused without --force" test $? -ne 0
 ok "... and says how to force it" grep -q -- '--force' "$LOG/rotate-refused.log"
@@ -1418,7 +1550,7 @@ eventually "A pings D (the victim is a working node)" 40 has_ping a "$D_IP"
 
 "$MESHD" revoke d --rotate-secret --grace 30s --dir "$WORK/lh" >"$LOG/revoke-rotate.log" 2>&1
 ok "revoke d --rotate-secret --grace 30s succeeded" test $? -eq 0
-ok "... and printed the new join string (epoch 3)" grep -Eq 'meshd://[^ ]*/3$' "$LOG/revoke-rotate.log"
+ok "... and printed the new join string (epoch 3)" grep -Eq 'meshd://[^ ]*/3(\?tcp=443)?$' "$LOG/revoke-rotate.log"
 eventually_fails "DURING the grace, A can no longer ping D (cut off by the revocation: the old secret still works)" 25 has_ping a "$D_IP"
 for n in a c; do
   eventually "$n is on epoch 3" 15 status_has "$n" '^mesh secret: epoch 3$'
@@ -1453,11 +1585,11 @@ info "phase 7b: A is down while the secret rotates twice; it cannot come back un
 stop_node a
 CERT_SUM=$(sha256sum "$WORK/nodes/a/node.cert" "$WORK/nodes/a/node.key" | awk '{print $1}' | tr -d '\n')
 "$MESHD" lighthouse rotate-secret --grace 1h --dir "$WORK/lh" >"$LOG/rotate2.log" 2>&1
-ok "rotate-secret --grace 1h (epoch 4)" grep -Eq 'meshd://[^ ]*/4$' "$LOG/rotate2.log"
+ok "rotate-secret --grace 1h (epoch 4)" grep -Eq 'meshd://[^ ]*/4(\?tcp=443)?$' "$LOG/rotate2.log"
 "$MESHD" lighthouse rotate-secret --grace 0 --dir "$WORK/lh" >"$LOG/rotate3-refused.log" 2>&1
 ok "rotating again inside the 1 h grace is refused" test $? -ne 0
 "$MESHD" lighthouse rotate-secret --grace 0 --force --dir "$WORK/lh" >"$LOG/rotate3.log" 2>&1
-ok "... and goes through with --force (epoch 5, no grace)" grep -Eq 'meshd://[^ ]*/5$' "$LOG/rotate3.log"
+ok "... and goes through with --force (epoch 5, no grace)" grep -Eq 'meshd://[^ ]*/5(\?tcp=443)?$' "$LOG/rotate3.log"
 # the lighthouse keeps answering the previous key for a few seconds after a
 # --grace 0 rotation (the bridge that lets the copies of the new secret reach
 # nodes that have not switched): a node that came back inside it would be
