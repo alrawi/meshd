@@ -590,7 +590,9 @@ mod tests {
     #[test]
     fn decoders_never_panic_on_garbage() {
         let mut rng = StdRng::seed_from_u64(0x6d65_7368);
-        let types: Vec<u8> = vec![1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 10, 11, 12, 13, 99];
+        let types: Vec<u8> = vec![
+            1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 10, 11, 12, 13, 14, 99,
+        ];
         for _ in 0..30_000 {
             let len = rng.gen_range(0..300);
             let mut buf: Vec<u8> = (0..len).map(|_| rng.gen()).collect();
@@ -598,6 +600,83 @@ mod tests {
                 *first = types[rng.gen_range(0..types.len())];
             }
             let _ = Packet::decode(&buf);
+            let _ = Message::decode(&buf);
+        }
+    }
+
+    #[test]
+    fn relay_padding_is_removed_byte_exactly() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let ip = Ipv4Addr::new(10, 77, 0, 9);
+        for inner_len in [1usize, 2, 29, 100, 1398] {
+            for pad in [0u16, 1, 2, 63, 64, 255, 1000, u16::MAX] {
+                let inner: Vec<u8> = (0..inner_len).map(|_| rng.gen()).collect();
+                let m = Message::Relay {
+                    ip,
+                    inner: inner.clone(),
+                    pad,
+                };
+                let enc = m.encode().unwrap();
+                assert_eq!(
+                    enc.len(),
+                    RELAY_HEADER_LEN + inner_len + usize::from(pad),
+                    "inner {inner_len} pad {pad}"
+                );
+                // everything after the packet is zero, and only the packet
+                // comes back
+                assert!(enc[RELAY_HEADER_LEN + inner_len..].iter().all(|b| *b == 0));
+                match Message::decode(&enc).unwrap() {
+                    Message::Relay {
+                        ip: i,
+                        inner: got,
+                        pad: p,
+                    } => {
+                        assert_eq!((i, p), (ip, pad));
+                        assert_eq!(got, inner, "inner {inner_len} pad {pad}");
+                    }
+                    m => panic!("{m:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_relay_padding_is_rejected() {
+        let relay = |pad: u16, rest: &[u8]| {
+            let mut b = vec![MSG_RELAY, 10, 77, 0, 2];
+            b.extend_from_slice(&pad.to_be_bytes());
+            b.extend_from_slice(rest);
+            b
+        };
+        // the baseline decodes
+        assert!(Message::decode(&relay(2, &[9, 0, 0])).is_ok());
+        // no packet (the padding is all there is), or the field claims more
+        // padding than the message has
+        assert!(Message::decode(&relay(0, &[])).is_err());
+        assert!(Message::decode(&relay(2, &[0, 0])).is_err());
+        assert!(Message::decode(&relay(3, &[9, 0, 0])).is_err());
+        assert!(Message::decode(&relay(u16::MAX, &[9, 0, 0])).is_err());
+        // padding that is not zero
+        assert!(Message::decode(&relay(2, &[9, 0, 1])).is_err());
+        assert!(Message::decode(&relay(1, &[9, 9, 7])).is_err());
+        // a header cut short, at every length
+        for n in 0..RELAY_HEADER_LEN {
+            assert!(Message::decode(&relay(0, &[1])[..n]).is_err(), "{n}");
+        }
+        // a pad_data advertisement: exact length, and a value that is a setting
+        assert!(Message::decode(&[MSG_PAD_DATA]).is_err());
+        assert!(Message::decode(&[MSG_PAD_DATA, 1]).is_err());
+        assert!(Message::decode(&[MSG_PAD_DATA, 0, 0, 0]).is_err());
+        assert!(Message::decode(&[MSG_PAD_DATA, 0, 1]).is_err());
+        assert!(Message::decode(&[MSG_PAD_DATA, 0xFF, 0xFE]).is_err());
+        assert!(Message::decode(&[MSG_PAD_DATA, 0xFF, 0xFF]).is_ok());
+        assert!(Message::decode(&[MSG_PAD_DATA, 0, 0]).is_ok());
+        // random bytes after the RELAY type never panic
+        let mut rng = StdRng::seed_from_u64(0x7061_6421);
+        for _ in 0..30_000 {
+            let len = rng.gen_range(0..60);
+            let mut buf: Vec<u8> = (0..len).map(|_| rng.gen_range(0..4)).collect();
+            buf.insert(0, MSG_RELAY);
             let _ = Message::decode(&buf);
         }
     }

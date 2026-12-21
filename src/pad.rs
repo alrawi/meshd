@@ -126,6 +126,20 @@ impl PadData {
             } as u16),
         }
     }
+
+    /// The `pad` of a RELAY message that carries `inner_len` bytes of a
+    /// packet of class `kind` to the lighthouse: what the sender adds so
+    /// that the datagram on both legs is padded as that class is. The
+    /// handshake class is padded by the obfuscation layer instead (0).
+    pub fn relay_pad(self, kind: PacketKind, inner_len: usize) -> u16 {
+        if matches!(kind, PacketKind::Handshake | PacketKind::Sized) {
+            return 0;
+        }
+        let base =
+            OVERHEAD + DATA_HEADER_LEN + crate::wire::AEAD_TAG_LEN + RELAY_HEADER_LEN + inner_len;
+        let policy = self.policy(kind, Link::Lighthouse);
+        u16::try_from(policy.amount(kind, base)).unwrap_or(0)
+    }
 }
 
 impl fmt::Display for PadData {
@@ -249,7 +263,18 @@ mod tests {
         assert_eq!("mtu".parse(), Ok(PadData::Mtu));
         assert_eq!("MTU".parse(), Ok(PadData::Mtu));
         for bad in [
-            "1", "1473", "65535", "65536", "-1", "", "abc", "off", "256b", "0x10", "2.5", "mtu2",
+            "1",
+            "1473",
+            "65535",
+            "65536",
+            "-1",
+            "",
+            "abc",
+            "off",
+            "256b",
+            "0x10",
+            "2.5",
+            "mtu2",
             "99999999999999999999",
         ] {
             assert!(bad.parse::<PadData>().is_err(), "{bad:?} must be refused");
@@ -311,14 +336,14 @@ mod tests {
         assert_eq!(mtu(), 1300);
         assert_eq!(direct_max(), 1368);
         assert_eq!(relayed_max(), 1404);
-        assert!(relayed_max() <= MAX_DATAGRAM);
+        assert!(relayed_max() <= crate::obfs::MAX_DATAGRAM);
     }
 
     #[test]
     fn the_policy_follows_the_mode_and_the_class() {
         use PacketKind::{Control, Data, Handshake};
         let hs = PadPolicy::Range {
-            floor: 499,
+            floor: 501,
             extra: 255,
         };
         for p in [PadData::Off, PadData::Bucket(64), PadData::Mtu] {
@@ -348,10 +373,7 @@ mod tests {
         let mut c = PadChoice::default();
         assert_eq!(c.effective(), (PadData::Off, PadSource::Off));
         c.advertised = Some(PadData::Bucket(256));
-        assert_eq!(
-            c.effective(),
-            (PadData::Bucket(256), PadSource::Lighthouse)
-        );
+        assert_eq!(c.effective(), (PadData::Bucket(256), PadSource::Lighthouse));
         c.local = Some(PadData::Off);
         assert_eq!(c.effective(), (PadData::Off, PadSource::Config));
         c.local = Some(PadData::Mtu);
@@ -359,5 +381,263 @@ mod tests {
         c.local = None;
         c.advertised = Some(PadData::Off);
         assert_eq!(c.effective(), (PadData::Off, PadSource::Off));
+    }
+
+    // ---- the math at the boundaries ----
+
+    use crate::obfs::{Obfs, MAX_DATAGRAM};
+    use crate::wire::{Message, Packet, AEAD_TAG_LEN};
+    use std::net::Ipv4Addr;
+
+    const MODES: [PadData; 8] = [
+        PadData::Off,
+        PadData::Bucket(2),
+        PadData::Bucket(64),
+        PadData::Bucket(100),
+        PadData::Bucket(256),
+        PadData::Bucket(1000),
+        PadData::Bucket(1472),
+        PadData::Mtu,
+    ];
+
+    /// The length of a datagram of `base` bytes without padding, after the
+    /// padding of `policy` (the real arithmetic, without sealing anything).
+    fn padded(policy: PadPolicy, kind: PacketKind, base: usize) -> usize {
+        base + policy.amount(kind, base)
+    }
+
+    #[test]
+    fn bucket_math_at_every_boundary() {
+        for n in [2usize, 3, 16, 64, 100, 256, 736, 1000, 1471, 1472] {
+            let last = (MAX_DATAGRAM / n) * n;
+            let mut sizes = vec![OVERHEAD + 1, OVERHEAD + 2, MAX_DATAGRAM - 1, MAX_DATAGRAM];
+            for k in 1..=MAX_DATAGRAM / n {
+                for d in [-1i64, 0, 1] {
+                    let b = (k * n) as i64 + d;
+                    if (OVERHEAD as i64..=MAX_DATAGRAM as i64).contains(&b) {
+                        sizes.push(b as usize);
+                    }
+                }
+            }
+            for base in sizes {
+                let want = if base > last {
+                    // past the last multiple: the cap itself
+                    MAX_DATAGRAM
+                } else {
+                    base.div_ceil(n) * n
+                };
+                let kind = PacketKind::Data;
+                let got = padded(
+                    PadData::Bucket(n as u16).policy(kind, Link::Peer),
+                    kind,
+                    base,
+                );
+                assert_eq!(got, want, "n {n} base {base}");
+                // control messages are bucketed the same way
+                let k2 = PacketKind::Control;
+                assert_eq!(
+                    padded(PadData::Bucket(n as u16).policy(k2, Link::Peer), k2, base),
+                    want,
+                    "control, n {n} base {base}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn constant_size_math_at_every_boundary() {
+        for (link, max) in [
+            (Link::Peer, direct_max()),
+            (Link::Lighthouse, relayed_max()),
+        ] {
+            for kind in [PacketKind::Data, PacketKind::Control] {
+                for base in [OVERHEAD + 1, 100, max - 1, max, max + 1, MAX_DATAGRAM] {
+                    let got = padded(PadData::Mtu.policy(kind, link), kind, base);
+                    assert_eq!(got, base.max(max), "{link:?} {kind:?} base {base}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn off_pads_control_randomly_and_data_not_at_all() {
+        let base = 100;
+        let none = padded(
+            PadData::Off.policy(PacketKind::Data, Link::Peer),
+            PacketKind::Data,
+            base,
+        );
+        assert_eq!(none, base);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..6000 {
+            let k = PacketKind::Control;
+            seen.insert(padded(PadData::Off.policy(k, Link::Peer), k, base) - base);
+        }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            (0..=63).collect::<Vec<_>>()
+        );
+        // never past the cap, however near it
+        for b in MAX_DATAGRAM - 3..=MAX_DATAGRAM {
+            for _ in 0..200 {
+                let k = PacketKind::Control;
+                assert!(padded(PadData::Off.policy(k, Link::Peer), k, b) <= MAX_DATAGRAM);
+            }
+        }
+    }
+
+    fn data_packet(plain_len: usize) -> Vec<u8> {
+        Packet::Data {
+            receiver_idx: 1,
+            counter: 1,
+            ciphertext: vec![0; plain_len + AEAD_TAG_LEN],
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// The datagram length when `inner` is relayed by a sender with `mode`
+    /// (leg to the lighthouse) and a lighthouse with `lh` (leg from it).
+    fn relayed_legs(
+        o: &Obfs,
+        mode: PadData,
+        lh: PadData,
+        kind: PacketKind,
+        inner: &[u8],
+    ) -> (usize, usize) {
+        let pad = mode.relay_pad(kind, inner.len());
+        let relay = |pad| {
+            Message::Relay {
+                ip: Ipv4Addr::new(10, 77, 0, 2),
+                inner: inner.to_vec(),
+                pad,
+            }
+            .encode()
+            .unwrap()
+        };
+        let outer = data_packet(relay(pad).len());
+        let a = o
+            .seal(
+                PacketKind::Sized,
+                &outer,
+                mode.policy(PacketKind::Sized, Link::Lighthouse),
+            )
+            .unwrap();
+        // the lighthouse repeats the amount and applies its own setting
+        let b = o
+            .seal(
+                PacketKind::Data,
+                &outer,
+                lh.policy(PacketKind::Data, Link::Lighthouse),
+            )
+            .unwrap();
+        (a.len(), b.len())
+    }
+
+    /// Every padding mode, direct and relayed, at every IP packet size that
+    /// matters: nothing goes past the 1472-byte cap, and each mode gives the
+    /// lengths it promises.
+    #[test]
+    fn the_cap_holds_in_every_mode_direct_and_relayed() {
+        use crate::routing::MAX_IP_PACKET;
+        let o = Obfs::new(&[3u8; 32]);
+        let mtu = mtu();
+        let ip_msg = |n: usize| Message::Ip(vec![0x45; n]).encode().unwrap().len();
+        let sizes = [
+            1usize,
+            20,
+            28,
+            60,
+            576,
+            1000,
+            1228,
+            1229,
+            1230,
+            mtu - 1,
+            mtu,
+            mtu + 1,
+            MAX_IP_PACKET - 1,
+            MAX_IP_PACKET,
+        ];
+        for ip_len in sizes {
+            let direct = data_packet(ip_msg(ip_len));
+            let inner = data_packet(ip_msg(ip_len));
+            for mode in MODES {
+                // straight to a peer
+                for kind in [PacketKind::Data, PacketKind::Control] {
+                    let d = o
+                        .seal(kind, &direct, mode.policy(kind, Link::Peer))
+                        .unwrap();
+                    assert!(
+                        d.len() <= MAX_DATAGRAM,
+                        "{mode:?} direct {ip_len}: {}",
+                        d.len()
+                    );
+                    check_shape(
+                        mode,
+                        d.len(),
+                        OVERHEAD + direct.len(),
+                        direct_max(),
+                        ip_len <= mtu,
+                    );
+                }
+                // through the lighthouse, with every lighthouse setting
+                for lh in MODES {
+                    let (a, b) = relayed_legs(&o, mode, lh, PacketKind::Data, &inner);
+                    assert!(
+                        a <= MAX_DATAGRAM && b <= MAX_DATAGRAM,
+                        "{mode:?}/{lh:?} {ip_len}: {a} {b}"
+                    );
+                    let natural = OVERHEAD + data_packet(RELAY_HEADER_LEN + inner.len()).len();
+                    check_shape(mode, a, natural, relayed_max(), ip_len <= mtu);
+                    // the second leg: the sender's padding is repeated and the
+                    // lighthouse's setting applies on top (it cannot take
+                    // padding away, so a constant size needs the first leg
+                    // to be no longer than it)
+                    check_shape(lh, b, a, relayed_max(), ip_len <= mtu && a <= relayed_max());
+                }
+            }
+        }
+    }
+
+    /// `len` is what `mode` promises for a datagram of `natural` bytes
+    /// unpadded, when `max` is its constant size.
+    fn check_shape(mode: PadData, len: usize, natural: usize, max: usize, fits_mtu: bool) {
+        match mode {
+            PadData::Off => assert!(len >= natural),
+            PadData::Bucket(n) => {
+                let n = usize::from(n);
+                let last = MAX_DATAGRAM / n * n;
+                assert!(
+                    len % n == 0 || len == MAX_DATAGRAM,
+                    "{mode:?}: {len} (natural {natural})"
+                );
+                assert!(len >= natural);
+                if natural > last {
+                    assert_eq!(len, MAX_DATAGRAM);
+                }
+            }
+            PadData::Mtu => {
+                if fits_mtu {
+                    assert_eq!(len, max, "constant size, natural {natural}");
+                } else {
+                    assert!(len >= natural);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_relayed_keepalive_is_padded_by_its_class_on_both_legs() {
+        // a PING inside a relayed session, lighthouse and sender not padding
+        let o = Obfs::new(&[3u8; 32]);
+        let inner = data_packet(Message::Ping(1).encode().unwrap().len());
+        let mut a_lens = std::collections::BTreeSet::new();
+        for _ in 0..4000 {
+            let (a, b) = relayed_legs(&o, PadData::Off, PadData::Off, PacketKind::Control, &inner);
+            assert_eq!(a, b, "the lighthouse repeats the sender's padding");
+            a_lens.insert(a);
+        }
+        assert_eq!(a_lens.len(), 64, "random over 0..=63 bytes of padding");
     }
 }

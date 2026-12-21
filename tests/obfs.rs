@@ -444,7 +444,7 @@ fn pad_data_rounds_what_a_node_sends_up_to_a_multiple() {
     let a = mesh.node(
         "a",
         NodeCfg {
-            pad_data: 256,
+            pad_data: Some(meshd::pad::PadData::Bucket(256)),
             ..NodeCfg::default()
         },
     );

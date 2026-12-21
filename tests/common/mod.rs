@@ -243,7 +243,7 @@ pub struct NodeCfg {
     /// A mesh secret other than the mesh's (a node that cannot talk to it).
     pub secret: Option<[u8; 32]>,
     /// `pad_data` of the node's configuration.
-    pub pad_data: u32,
+    pub pad_data: Option<meshd::pad::PadData>,
 }
 
 impl NodeCfg {

@@ -157,6 +157,7 @@ fn handshake_and_enrollment_datagrams_share_one_length_range() {
         x.send(&Message::Relay {
             ip: ycert.ip,
             inner: vec![0x01, 1, 2, 3, 4], // looks like a handshake packet
+            pad: 0,
         });
         // read as we go: the socket buffer would not hold them all
         while let Some(m) = y.recv(Duration::from_millis(20)) {

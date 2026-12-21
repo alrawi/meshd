@@ -370,7 +370,9 @@ fn run_node(
     let mut fatal: Option<String> = None;
     while !shutdown.sleep(Duration::from_millis(250)) {
         if let Some(e) = handle.fatal_error() {
-            crate::errln!("meshd: fatal: {e}; shutting down (a service manager will restart meshd)");
+            crate::errln!(
+                "meshd: fatal: {e}; shutting down (a service manager will restart meshd)"
+            );
             fatal = Some(e);
             break;
         }
@@ -393,7 +395,8 @@ fn run_node(
                 if now != local {
                     crate::errln!(
                         "meshd: network change: addresses {:?}, subnets {:?}",
-                        now.ips, now.subnets
+                        now.ips,
+                        now.subnets
                     );
                     handle.set_local(&now.ips, &now.subnets);
                     local = now;

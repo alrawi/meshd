@@ -1047,14 +1047,7 @@ impl Core {
     /// amount, and then this lighthouse's own `pad_data` applies on top.
     /// A relayed handshake packet is told apart by its type and is padded
     /// into the common handshake range instead.
-    fn on_relay(
-        &mut self,
-        now: Instant,
-        from: Ipv4Addr,
-        dst: Ipv4Addr,
-        inner: Vec<u8>,
-        pad: u16,
-    ) {
+    fn on_relay(&mut self, now: Instant, from: Ipv4Addr, dst: Ipv4Addr, inner: Vec<u8>, pad: u16) {
         let online = self
             .nodes
             .get(&dst)

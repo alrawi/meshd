@@ -226,10 +226,11 @@ fn relay_names_the_authenticated_sender_never_the_payload() {
     x.send(&Message::Relay {
         ip: cy.ip,
         inner: inner.clone(),
+        pad: 0,
     });
     let got = loop {
         match y.recv(WAIT).expect("relayed message") {
-            Message::Relay { ip, inner } => break (ip, inner),
+            Message::Relay { ip, inner, .. } => break (ip, inner),
             _ => continue, // PEER pushes
         }
     };
@@ -243,10 +244,11 @@ fn relay_names_the_authenticated_sender_never_the_payload() {
     y.send(&Message::Relay {
         ip: cx.ip,
         inner: vec![0x01, 1, 2, 3],
+        pad: 0,
     });
     let got = loop {
         match x.recv(WAIT).expect("relayed message") {
-            Message::Relay { ip, inner } => break (ip, inner),
+            Message::Relay { ip, inner, .. } => break (ip, inner),
             _ => continue,
         }
     };
@@ -273,10 +275,11 @@ fn relay_caps_size_and_refuses_unknown_or_self_destinations() {
     // The cap is what still fits one 1472-byte datagram once the relayed
     // packet is wrapped in RELAY, sealed and obfuscated (both legs).
     let cap = meshd::lighthouse::MAX_RELAY_INNER;
-    assert_eq!(cap, 1400);
+    assert_eq!(cap, 1398);
     x.send(&Message::Relay {
         ip: cy.ip,
         inner: vec![0x04; cap],
+        pad: 0,
     });
     match y.recv(WAIT) {
         Some(Message::Relay { inner, .. }) => assert_eq!(inner.len(), cap),
@@ -291,6 +294,7 @@ fn relay_caps_size_and_refuses_unknown_or_self_destinations() {
             &Message::Relay {
                 ip: cy.ip,
                 inner: vec![0x04; cap + 1],
+                pad: 0,
             }
             .encode()
             .unwrap(),
@@ -307,10 +311,12 @@ fn relay_caps_size_and_refuses_unknown_or_self_destinations() {
     x.send(&Message::Relay {
         ip: Ipv4Addr::new(10, 77, 0, 200), // nobody
         inner: vec![0x04; 40],
+        pad: 0,
     });
     x.send(&Message::Relay {
         ip: cx.ip, // itself
         inner: vec![0x04; 40],
+        pad: 0,
     });
     wait_until("two drops", WAIT, || {
         s.lh.stats().relay_dropped == dropped + 2

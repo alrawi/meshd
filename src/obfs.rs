@@ -57,7 +57,7 @@ pub const HANDSHAKE_PAD_MAX: u8 = 255;
 /// The size of the largest handshake-class datagram without padding: a
 /// relayed HS2 or HS3 carrying a certificate with the longest name and the
 /// most routes (a test builds it with the real encoders and checks this).
-pub const HANDSHAKE_FLOOR: usize = 499;
+pub const HANDSHAKE_FLOOR: usize = 501;
 /// Control messages (PING, PONG, REGISTER, PEER, CRL) get uniform random
 /// padding `0..=CONTROL_PAD_MAX`, so keepalives are not a fixed-size pair.
 pub const CONTROL_PAD_MAX: u16 = 63;
@@ -948,6 +948,7 @@ mod tests {
             let relay = Message::Relay {
                 ip: std::net::Ipv4Addr::new(10, 77, 0, 2),
                 inner,
+                pad: 0,
             }
             .encode()
             .unwrap();
@@ -955,7 +956,7 @@ mod tests {
         };
         let mtu = MTU as usize;
         assert_eq!(direct(mtu), 1368);
-        assert_eq!(relayed(mtu), 1402);
+        assert_eq!(relayed(mtu), 1404);
         assert!(relayed(mtu) <= MAX_DATAGRAM);
         // the engine carries IP packets up to MAX_IP_PACKET; the relayed worst
         // case at that size is exactly the datagram maximum
@@ -1292,6 +1293,7 @@ mod tests {
             let relay = Message::Relay {
                 ip: Ipv4Addr::new(10, 77, 0, 3),
                 inner: h.clone(),
+                pad: 0,
             }
             .encode()
             .unwrap();

@@ -41,11 +41,11 @@ use crate::hs::{
 };
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, OVERHEAD};
+use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
-use crate::wire::{DATA_HEADER_LEN, RELAY_HEADER_LEN, AEAD_TAG_LEN, Message, Packet, MAX_ENDPOINTS};
+use crate::wire::{Message, Packet, MAX_ENDPOINTS};
 
 pub use crate::routing::{ExitInfo, RouteEntry};
 
@@ -1025,16 +1025,18 @@ impl Engine {
         let (pad, kind) = if kind == PacketKind::Handshake {
             (0, kind)
         } else {
-            let base = OVERHEAD
-                + DATA_HEADER_LEN
-                + AEAD_TAG_LEN
-                + RELAY_HEADER_LEN
-                + inner.len();
-            let policy = self.pad.effective().0.policy(kind, Link::Lighthouse);
-            let pad = u16::try_from(policy.amount(kind, base)).unwrap_or(0);
+            let pad = self.pad.effective().0.relay_pad(kind, inner.len());
             (pad, PacketKind::Sized)
         };
-        self.send_lighthouse(&Message::Relay { ip: dst, inner, pad }, kind, out)
+        self.send_lighthouse(
+            &Message::Relay {
+                ip: dst,
+                inner,
+                pad,
+            },
+            kind,
+            out,
+        )
     }
 
     /// Deliver a wire packet of class `kind` along `path`.
@@ -3351,7 +3353,11 @@ mod tests {
         /// `inner` delivered to the engine as if `from` had sent it through
         /// the lighthouse.
         fn relay_to_engine(&mut self, from: Ipv4Addr, inner: Vec<u8>) -> Vec<u8> {
-            self.seal(&Message::Relay { ip: from, inner })
+            self.seal(&Message::Relay {
+                ip: from,
+                inner,
+                pad: 0,
+            })
         }
 
         /// What the engine addressed to the lighthouse.
@@ -3395,7 +3401,7 @@ mod tests {
                         ..Out::default()
                     };
                     for m in lh.read(&one) {
-                        if let Message::Relay { ip, inner } = m {
+                        if let Message::Relay { ip, inner, .. } = m {
                             v.push(Sent::Relayed(ip, Packet::decode(&inner).unwrap()));
                         }
                     }

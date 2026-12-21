@@ -1179,7 +1179,11 @@ fn relayed_hs1_flood_from_a_mesh_node_does_not_lock_a_node_out() {
     let flood = |m: &mut Raw, n: usize| {
         for _ in 0..n {
             let inner = hs1_with_index(&msg1, rand::random::<u32>() | 1);
-            m.send(&Message::Relay { ip: bip, inner });
+            m.send(&Message::Relay {
+                ip: bip,
+                inner,
+                pad: 0,
+            });
         }
     };
     flood(&mut m, 300);
