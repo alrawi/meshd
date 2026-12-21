@@ -32,7 +32,10 @@ case "$cmd" in
         esac
         exit 0 ;;
   enable) u=""; now=0; for a in "$@"; do case "$a" in --now) now=1 ;; -*) ;; *) u="$a" ;; esac; done
-          [ "$now" = 1 ] && [ ! -f "$FAKE_STATE/active.$u" ] && start_unit "$u"; exit 0 ;;
+          [ "$now" = 1 ] && [ ! -f "$FAKE_STATE/active.$u" ] && start_unit "$u"
+          # "start-errors": systemd reports the start itself as failed
+          if [ -f "$FAKE_STATE/start-errors" ]; then echo "Job for $u.service failed because the control process exited with error code." >&2; rm -f "$FAKE_STATE/active.$u"; exit 1; fi
+          exit 0 ;;
   restart|start) start_unit "$1" ;;
   disable) u=""; for a in "$@"; do case "$a" in -*) ;; *) u="$a" ;; esac; done
            rm -f "$FAKE_STATE/active.$u"; [ -f "$FAKE_STATE/pid.$u" ] && kill "$(cat "$FAKE_STATE/pid.$u")" 2>/dev/null

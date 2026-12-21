@@ -1379,8 +1379,8 @@ lh_service_step() { # port
     ok "the service file is already up to date"
   fi
   priv systemctl daemon-reload || die "systemctl daemon-reload failed"
-  priv systemctl enable --now "$LH_UNIT" || die "could not start the service" "sudo journalctl -u $LH_UNIT -e"
-  if [ "$CHANGED" = 1 ] && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || die "could not restart the service" "sudo journalctl -u $LH_UNIT -e"; fi
+  priv systemctl enable --now "$LH_UNIT" || say "  systemd reports that it did not start; checking why"
+  if [ "$CHANGED" = 1 ] && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || say "  systemd reports that it did not restart; checking why"; fi
   [ "$CHANGED" = 0 ] || did "enabled and started $LH_UNIT"
 }
 
@@ -1756,8 +1756,8 @@ node_service_step() {
     put_unit "$tmp/meshd.service" "$ns_dest" || die "could not write $ns_dest"
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the service file is already up to date"; fi
     priv systemctl daemon-reload || die "systemctl daemon-reload failed"
-    priv systemctl enable --now "$NODE_UNIT" || die "could not start the service" "sudo journalctl -u $NODE_UNIT -e"
-    if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then priv systemctl restart "$NODE_UNIT" || die "could not restart the service" "sudo journalctl -u $NODE_UNIT -e"; fi
+    priv systemctl enable --now "$NODE_UNIT" || say "  systemd reports that it did not start; checking why"
+    if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then priv systemctl restart "$NODE_UNIT" || say "  systemd reports that it did not restart; checking why"; fi
     [ "$CHANGED" = 0 ] || did "enabled and started $NODE_UNIT"
     undo_hint "stop and remove it: $UNINSTALL_CMD"
   fi

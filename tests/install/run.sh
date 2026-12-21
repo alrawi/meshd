@@ -724,6 +724,14 @@ a_rc 1 "exit 1"
 a_out "does not stay running" "says so"
 stop_bg "$LH_PID"
 
+new_test "B3: 'systemctl start' itself failing still leads to the log and the cause"
+node_setup; touch "$T/fake/start-errors"
+echo "meshd: error: /etc/meshd/config.toml: TOML parse error at line 9" > "$T/fake/journal"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 1 "exit 1"
+a_out "a configuration file is broken" "diagnosed, not just 'could not start'"
+stop_bg "$LH_PID"
+
 new_test "B3: causes are recognised"
 "$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "203.0.113.5:$P" --dir "$T/lh" >/dev/null
 touch "$T/fake/flap"
