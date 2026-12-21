@@ -113,7 +113,9 @@ if [ -z "$VERSION" ]; then
   latest=$(final_url "$BASE_URL/releases/latest") || latest=""
   case "$latest" in
     */releases/tag/*) VERSION="${latest##*/releases/tag/}" ;;
-    *) die "could not find the latest release of $REPO (none published yet?); pass --version vX.Y.Z" ;;
+    */releases|*/releases/)
+      die "$REPO has no published release yet, so there is nothing to download. Publish one on $BASE_URL/releases (see packaging/RELEASING.md), then run this again." ;;
+    *) die "could not reach $BASE_URL to find the latest release; check the network and try again" ;;
   esac
 fi
 case "$VERSION" in
