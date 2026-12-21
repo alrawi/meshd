@@ -778,3 +778,134 @@ fn lighthouse_run_names_a_peer_of_another_wire_version() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `lighthouse rotate-secret`, `join-string`, `revoke --rotate-secret` and
+/// `rekey` as an operator runs them.
+#[test]
+fn rotate_secret_and_rekey_commands() {
+    use meshd::{config, secrets};
+    let t = common::TempDir::new();
+    let d = t.join("lh");
+    let (js1, s1) = init_lighthouse(&d);
+    assert_eq!(js1.matches('/').count(), 4, "epoch 1 has no epoch part");
+
+    // rotate: a new join string with the epoch, the old secret as previous
+    let out = meshd(&["lighthouse", "rotate-secret", "--grace", "1d"], &d);
+    assert!(out.status.success(), "{}", text(&out));
+    let shown = text(&out);
+    let js2 = ca::join_string(&d).unwrap();
+    assert!(js2.ends_with("/2"), "{js2}");
+    assert!(shown.contains(&js2), "{shown}");
+    assert!(shown.contains("epoch 2"), "{shown}");
+    assert!(shown.contains("1 day"), "{shown}");
+    let set = secrets::load(&d).unwrap();
+    assert_eq!(set.epoch(), 2);
+    assert_eq!(set.previous().unwrap().0, &s1);
+    let again = meshd(&["lighthouse", "join-string"], &d);
+    assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), js2);
+
+    // a second rotation inside the grace is refused, and nothing changes
+    let out = meshd(&["lighthouse", "rotate-secret"], &d);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("--force"), "{}", text(&out));
+    assert_eq!(secrets::load(&d).unwrap().epoch(), 2);
+    // bad durations are refused
+    for bad in ["soon", "7", "-1d", "1x"] {
+        let out = meshd(
+            &["lighthouse", "rotate-secret", "--grace", bad, "--force"],
+            &d,
+        );
+        assert!(!out.status.success(), "{bad}");
+    }
+    assert_eq!(secrets::load(&d).unwrap().epoch(), 2);
+    let out = meshd(
+        &["lighthouse", "rotate-secret", "--force", "--grace", "0"],
+        &d,
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let js3 = ca::join_string(&d).unwrap();
+    assert!(js3.ends_with("/3"), "{js3}");
+    assert!(secrets::load(&d).unwrap().previous().is_none());
+    assert!(
+        text(&out).contains("not accepted any more"),
+        "{}",
+        text(&out)
+    );
+
+    // a machine that is enrolled at epoch 1
+    let n = t.join("node");
+    std::fs::create_dir_all(&n).unwrap();
+    config::Config::new("127.0.0.1:9", &ca::load_ca_pub(&d).unwrap())
+        .save(&config::config_path(&n))
+        .unwrap();
+    config::write_secrets(&n, &secrets::SecretSet::initial(s1)).unwrap();
+    // `join` on it with the newer string points to `rekey`
+    let out = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(["join", &js3, "--name", "n", "--timeout-secs", "1", "--dir"])
+        .arg(&n)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out).contains("meshd rekey"), "{}", text(&out));
+    assert_eq!(config::load_secrets(&n).unwrap().epoch(), 1);
+
+    // rekey from a private file and from stdin
+    let f = t.join("js.txt");
+    std::fs::write(&f, &js3).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let out = meshd(&["rekey", "--join-string-file", f.to_str().unwrap()], &n);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("chmod 600"), "{}", text(&out));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = meshd(&["rekey", "--join-string-file", f.to_str().unwrap()], &n);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(config::load_secrets(&n).unwrap().epoch(), 3);
+    assert!(!text(&out).contains(&js3), "the join string was echoed");
+    // the same again: already current
+    let mut c = Command::new(env!("CARGO_BIN_EXE_meshd"));
+    c.args(["rekey", "-", "--dir"])
+        .arg(&n)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(js3.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("already"), "{}", text(&out));
+
+    // a join string of another mesh is refused
+    let d2 = t.join("lh2");
+    let (other, _) = init_lighthouse(&d2);
+    let out = meshd(&["rekey", &other], &n);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("another mesh"), "{}", text(&out));
+    assert_eq!(config::load_secrets(&n).unwrap().epoch(), 3);
+    // a directory that is not enrolled
+    let out = meshd(&["rekey", &js3], &t.join("nothing"));
+    assert!(!out.status.success());
+    assert!(text(&out).contains("not enrolled"), "{}", text(&out));
+
+    // revoke --rotate-secret does both; the flags need each other
+    let src: SocketAddr = "203.0.113.5:1000".parse().unwrap();
+    ca::write_pending(&d, "lost", &[9u8; 32], src).unwrap();
+    assert!(meshd(&["approve", "lost"], &d).status.success());
+    let out = meshd(&["revoke", "lost", "--grace", "1h"], &d);
+    assert!(!out.status.success(), "--grace needs --rotate-secret");
+    let out = meshd(&["revoke", "lost", "--rotate-secret", "--grace", "1h"], &d);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(secrets::load(&d).unwrap().epoch(), 4);
+    assert!(ca::load_crl(&d).unwrap().is_some());
+    assert!(text(&out).contains("Revoked lost"), "{}", text(&out));
+}
