@@ -340,9 +340,11 @@ ask_yn() {
 
 # choose PROMPT DEFAULT_KEY, items in MENU as lines "key:label" -> CHOICE.
 choose() {
-  ch_n=1; ch_def=1
+  ch_n=1; ch_def=1; ch_quit=""
   while IFS= read -r ch_l; do
     [ -n "$ch_l" ] || continue
+    # "quit" (always last) is 0, so that no slip of one digit lands on it or from it
+    if [ "${ch_l%%:*}" = quit ]; then ch_quit="${ch_l#*:}"; continue; fi
     printf '  %s) %s\n' "$ch_n" "${ch_l#*:}"
     [ "${ch_l%%:*}" = "$2" ] && ch_def=$ch_n
     ch_n=$((ch_n + 1))
@@ -350,8 +352,10 @@ choose() {
 $MENU
 EOF
   ch_n=$((ch_n - 1))
+  [ -z "$ch_quit" ] || printf '  0) %s\n' "$ch_quit"
   while :; do
     ask_line "$1" "$ch_def"
+    if [ -n "$ch_quit" ] && [ "$REPLY" = 0 ]; then CHOICE=quit; return 0; fi
     case "$REPLY" in
       ''|*[!0-9]*|0*) ;;
       *) if [ "$REPLY" -le "$ch_n" ]; then
@@ -1631,6 +1635,9 @@ node_active() {
 do_uninstall() {
   head1 "Uninstall meshd"
   ensure_root
+  if [ "$INTERACTIVE" = 1 ]; then
+    ask_yn "Stop meshd and remove it from this machine? (keys are kept)" n || { say "Nothing was changed."; return 0; }
+  fi
   un_any=0
   if [ "$OS" = Darwin ]; then
     un_p="$UNIT_DIR/$MAC_LABEL.plist"

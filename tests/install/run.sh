@@ -387,10 +387,10 @@ a_out "kept $T/lh" "still reports the kept state"
 
 new_test "uninstall: state is deleted only when its path is typed"
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --service no --yes
-printf 'nope\n' > "$T/ans"
+printf 'y\nnope\n' > "$T/ans"
 run_answers "$T/ans" --uninstall
 a_file "$T/lh/ca.key" "wrong text: kept"
-printf '%s\n' "$T/lh" > "$T/ans"
+printf 'y\n%s\n' "$T/lh" > "$T/ans"
 run_answers "$T/ans" --uninstall
 a_nofile "$T/lh" "exact path typed: deleted"
 
@@ -859,6 +859,22 @@ run_answers "$T/ans"
 a_out "1 datagrams without a valid tag" "the packet is counted"
 a_out "Verdict: healthy" "and the verdict is healthy"
 stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
+fi
+
+if want S4; then
+new_test "S4: uninstall asks first (default no); Quit is 0, not next to Uninstall"
+lh_ready; run_installer --role binary --yes
+printf '\n' > "$T/ans"
+run_answers "$T/ans" --uninstall
+a_rc 0 "exit 0"
+a_out "Stop meshd and remove it from this machine?" "asks"
+a_out "Nothing was changed" "Enter keeps everything"
+a_file "$T/bin/meshd" "binary kept"
+printf '0\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "0) Quit" "Quit is number 0"
+a_rc 0 "0 quits"
+a_file "$T/bin/meshd" "and removes nothing"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
