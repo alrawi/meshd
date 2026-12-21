@@ -196,7 +196,14 @@ jobs:
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$REPO" --clobber \
               SHA256SUMS meshd-*.tar.gz meshd-*.tar.gz.sha256
-            gh release edit "$TAG" --repo "$REPO" --notes-file ../notes.md
+            # Keep what the author wrote and put the install notes under it.
+            gh release view "$TAG" --repo "$REPO" --json body --jq .body > ../written.md
+            if [ -s ../written.md ] && ! grep -q 'install.sh' ../written.md; then
+              { cat ../written.md; printf '\n\n---\n\n'; cat ../notes.md; } > ../combined.md
+              gh release edit "$TAG" --repo "$REPO" --notes-file ../combined.md
+            elif [ ! -s ../written.md ]; then
+              gh release edit "$TAG" --repo "$REPO" --notes-file ../notes.md
+            fi
           else
             gh release create "$TAG" --repo "$REPO" --title "meshd $TAG" --notes-file ../notes.md \
               SHA256SUMS meshd-*.tar.gz meshd-*.tar.gz.sha256
