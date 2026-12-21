@@ -1,0 +1,5 @@
+#!/bin/sh
+# shellcheck disable=SC2034,SC2154,SC2329,SC2317,SC2015,SC2086,SC2143,SC2153,SC1091
+# fake id: pretend to be an ordinary user when FAKE_UID is set
+if [ -n "${FAKE_UID:-}" ] && [ "${1:-}" = "-u" ]; then echo "$FAKE_UID"; exit 0; fi
+PATH=$(printf '%s' "$PATH" | sed "s|^$FAKE_BIN:||"); exec id "$@"

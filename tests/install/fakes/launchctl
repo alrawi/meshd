@@ -1,0 +1,18 @@
+#!/bin/sh
+# "slow-bootout" holds a number: the daemon stays loaded for that many `print`s
+# after bootout. "bootstrap-fails-once": the first bootstrap fails.
+echo "launchctl $*" >> "${FAKE_LOG:-/dev/null}"
+case "$1" in
+  print)
+    if [ -f "$FAKE_STATE/stopping" ]; then
+      n=$(cat "$FAKE_STATE/stopping")
+      if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE_STATE/stopping"; else rm -f "$FAKE_STATE/stopping" "$FAKE_STATE/loaded"; fi
+    fi
+    [ -f "$FAKE_STATE/loaded" ] || exit 113; echo "system/com.meshd = {"; echo "	state = running"; echo "	pid = 4242"; echo "}" ;;
+  bootstrap)
+    if [ -f "$FAKE_STATE/bootstrap-fails-once" ]; then rm -f "$FAKE_STATE/bootstrap-fails-once"; echo "Bootstrap failed: 37: Operation already in progress" >&2; exit 37; fi
+    [ -f "$FAKE_STATE/loaded" ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }; touch "$FAKE_STATE/loaded" ;;
+  bootout)
+    if [ -f "$FAKE_STATE/slow-bootout" ]; then cp "$FAKE_STATE/slow-bootout" "$FAKE_STATE/stopping"; else rm -f "$FAKE_STATE/loaded"; fi ;;
+esac
+exit 0

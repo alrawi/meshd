@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "iptables $*" >> "${FAKE_LOG:-/dev/null}"
+[ -f "$FAKE_STATE/iptables" ] && cat "$FAKE_STATE/iptables"; exit 0

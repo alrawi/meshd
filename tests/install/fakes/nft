@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "nft $*" >> "${FAKE_LOG:-/dev/null}"
+[ -f "$FAKE_STATE/nft" ] && cat "$FAKE_STATE/nft"; exit 0
