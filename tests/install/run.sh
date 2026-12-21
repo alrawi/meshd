@@ -145,7 +145,7 @@ leak_check() { # the join string must be nowhere a process list or a log can see
 if want node; then
 new_test "node: real join + real approval, service, verification, no secret leaks"
 node_setup
-printf 'x\n' > "$T/sentinel"; ( sleep 2 SENTINEL-ARGV-CHECK ) 2>/dev/null &
+printf 'x\n' > "$T/sentinel"; sh -c "sleep 3" SENTINEL-ARGV-CHECK &
 snapshot_ps "$T/ps.txt" & PSP=$!
 run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
 sleep 0.5; kill $PSP 2>/dev/null; wait $PSP 2>/dev/null

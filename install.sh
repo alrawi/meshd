@@ -742,8 +742,13 @@ self_test_probe() { # JOIN_STRING in $1
   chmod 0700 "$st_dir"
   st_log="$tmp/probe.log"
   : > "$st_log"
-  ( printf '%s\n' "$1" | timeout 20 "$MESHD" join - --name meshd-selftest --dir "$st_dir" >"$st_log" 2>&1 ) &
+  # The join string goes in through a pipe (never an argument); $! is then the
+  # `timeout` itself, which can be killed together with the join it runs.
+  st_fifo="$tmp/probe.fifo"
+  mkfifo "$st_fifo"
+  timeout 20 "$MESHD" join - --name meshd-selftest --dir "$st_dir" <"$st_fifo" >"$st_log" 2>&1 &
   st_pid=$!
+  printf '%s\n' "$1" >"$st_fifo"
   st_n=0
   while [ "$st_n" -lt "${MESHD_PROBE_TRIES:-40}" ]; do
     if grep -q 'has your request' "$st_log" 2>/dev/null; then PROBE=yes; break; fi

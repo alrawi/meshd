@@ -108,6 +108,6 @@ run_installer_for() { # secs args...
     >"$T/out" 2>&1 </dev/null &
   rf_pid=$!
   sleep "$rf_s"
-  kill -TERM -- "-$rf_pid" 2>/dev/null
+  /bin/kill -TERM -- "-$rf_pid" 2>/dev/null || kill -TERM "$rf_pid" 2>/dev/null
   wait "$rf_pid" 2>/dev/null; RC=$?
 }
