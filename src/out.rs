@@ -78,3 +78,27 @@ macro_rules! outln {
 macro_rules! errln {
     ($($arg:tt)*) => { $crate::out::stderr_args(format_args!("{}\n", format_args!($($arg)*))) };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a closed pipe silences standard output for good; a transient
+    /// error (a full disk on a redirected log) is remembered but later
+    /// writes are still tried. (The test touches the process-wide state of
+    /// standard output only with errors that are not a closed pipe.)
+    #[test]
+    fn only_a_closed_pipe_makes_standard_output_go_quiet() {
+        let full = io::Error::new(io::ErrorKind::StorageFull, "no space left on device");
+        note_stdout_error(&full);
+        assert!(
+            !STDOUT_CLOSED.load(Ordering::Relaxed),
+            "a write error that is not a closed pipe must not silence later writes"
+        );
+        assert_eq!(
+            take_stdout_error().as_deref(),
+            Some("no space left on device")
+        );
+        assert_eq!(take_stdout_error(), None);
+    }
+}
