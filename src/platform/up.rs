@@ -96,7 +96,7 @@ fn acquire_lock(runtime_dir: &Path) -> Result<FileLock> {
 /// state file it wrote *before* each change. Best effort; every step is
 /// idempotent.
 fn recover(runner: &dyn Runner, os: Os, prev: &Changes) {
-    eprintln!(
+    crate::errln!(
         "meshd: a previous run (pid {}) ended without cleaning up; restoring from its state file",
         prev.pid
     );
@@ -190,9 +190,9 @@ fn run_node(
     let (prev, unusable) = match StateFile::read(&state_path) {
         Ok(p) => (p, false),
         Err(e) => {
-            eprintln!("meshd: WARNING: the state file of an earlier run is unusable: {e}");
+            crate::errln!("meshd: WARNING: the state file of an earlier run is unusable: {e}");
             match quarantine(&state_path) {
-                Ok(to) => eprintln!(
+                Ok(to) => crate::errln!(
                     "meshd: kept it as {}. meshd cannot tell what that run changed, so it \
                      removes what it can recognise as its own (its nft tables, tagged iptables \
                      rules and policy rules) and cannot put sysctl values back: if the earlier \
@@ -349,7 +349,7 @@ fn run_node(
     routes.start()?;
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
-    eprintln!(
+    crate::errln!(
         "meshd: {} is up as {}/{} on {} (lighthouse {}, listening on UDP port {}){}",
         cert.name,
         cert.ip,
@@ -370,7 +370,7 @@ fn run_node(
     let mut fatal: Option<String> = None;
     while !shutdown.sleep(Duration::from_millis(250)) {
         if let Some(e) = handle.fatal_error() {
-            eprintln!("meshd: fatal: {e}; shutting down (a service manager will restart meshd)");
+            crate::errln!("meshd: fatal: {e}; shutting down (a service manager will restart meshd)");
             fatal = Some(e);
             break;
         }
@@ -391,7 +391,7 @@ fn run_node(
         match enumerate(&ifname) {
             Ok(now) => {
                 if now != local {
-                    eprintln!(
+                    crate::errln!(
                         "meshd: network change: addresses {:?}, subnets {:?}",
                         now.ips, now.subnets
                     );
@@ -399,7 +399,7 @@ fn run_node(
                     local = now;
                 }
             }
-            Err(e) => eprintln!("meshd: cannot list network interfaces: {e}"),
+            Err(e) => crate::errln!("meshd: cannot list network interfaces: {e}"),
         }
         // macOS: follow the default interface. The exit route goes out
         // *before* the socket is unbound and comes back only after it is
@@ -412,10 +412,10 @@ fn run_node(
                 }
                 match handle.bind_interface(idx) {
                     Ok(()) => {
-                        eprintln!("meshd: now sending through interface index {idx:?}");
+                        crate::errln!("meshd: now sending through interface index {idx:?}");
                         bound_if = idx;
                     }
-                    Err(e) => eprintln!("meshd: cannot bind to interface {idx:?}: {e}"),
+                    Err(e) => crate::errln!("meshd: cannot bind to interface {idx:?}: {e}"),
                 }
             }
             routes.set_bound(bound_if.is_some());
@@ -427,7 +427,7 @@ fn run_node(
         }
     }
 
-    eprintln!("meshd: shutting down");
+    crate::errln!("meshd: shutting down");
     // engine first (so no hook can run again), then (in this order) NAT and
     // forwarding, the routes and rules, and the state file; the interface
     // itself goes last
@@ -437,7 +437,7 @@ fn run_node(
     drop(tun);
     match fatal {
         None => {
-            eprintln!("meshd: stopped");
+            crate::errln!("meshd: stopped");
             Ok(())
         }
         Some(e) => Err(Error::state(format!("stopped after a fatal error: {e}"))),
@@ -449,22 +449,29 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
     let shutdown = Shutdown::install()?;
     let dir = opts.dir.clone();
     let handle = lighthouse::start(opts)?;
-    println!(
+    crate::outln!(
         "meshd: lighthouse listening on {} (state in {})",
         handle.local_addr(),
         dir.display()
+    );
+    crate::outln!(
+        "meshd: lighthouse pad_data: {}",
+        match handle.pad_data() {
+            crate::pad::PadData::Off => "off".to_owned(),
+            p => format!("{p} (also the default for nodes that set none)"),
+        }
     );
     // SIGUSR1 prints the counters (drop counters included) to stdout
     let report = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGUSR1, report.clone())?;
     while !shutdown.sleep(Duration::from_secs(1)) {
         if report.swap(false, Ordering::Relaxed) {
-            println!("{}", handle.stats().report());
+            crate::outln!("{}", handle.stats().report());
         }
     }
-    println!("meshd: lighthouse shutting down");
+    crate::outln!("meshd: lighthouse shutting down");
     handle.shutdown();
-    println!("meshd: lighthouse stopped");
+    crate::outln!("meshd: lighthouse stopped");
     Ok(())
 }
 

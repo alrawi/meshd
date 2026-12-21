@@ -53,6 +53,7 @@ use crate::fsutil::{
     atomic_write, ensure_dir, lock_exclusive, remove_durable, rename_durable, sync_dir, write_new,
     FileLock, MODE_PRIVATE, MODE_PUBLIC,
 };
+use crate::pad::PadData;
 use crate::session::generate_static_keypair;
 
 pub const DEFAULT_DIR: &str = "/var/lib/meshd";
@@ -91,6 +92,11 @@ fn is_missing(e: &io::Error) -> bool {
 pub struct MeshConfig {
     pub network: String,
     pub endpoint: String,
+    /// `pad_data` of the lighthouse, and the mesh-wide default it advertises
+    /// to nodes that do not set their own (see DESIGN.md, "Padding and
+    /// overhead"). Absent: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_data: Option<PadData>,
 }
 
 impl MeshConfig {
@@ -306,6 +312,16 @@ pub fn load_lighthouse_cert(dir: &Path) -> Result<Cert> {
 /// moved into place, with `ca.key` last: it is the commit point. A failure at
 /// any earlier step cleans up after itself, so `init` can simply be re-run.
 pub fn init(dir: &Path, network_cidr: &str, endpoint: &str) -> Result<String> {
+    init_with(dir, network_cidr, endpoint, None)
+}
+
+/// [`init`] with the mesh-wide `pad_data` written to `mesh.toml`.
+pub fn init_with(
+    dir: &Path,
+    network_cidr: &str,
+    endpoint: &str,
+    pad_data: Option<PadData>,
+) -> Result<String> {
     let (net, prefix) = parse_cidr(network_cidr)?;
     if !(8..=30).contains(&prefix) {
         return Err(Error::invalid("network prefix must be between /8 and /30"));
@@ -323,7 +339,7 @@ pub fn init(dir: &Path, network_cidr: &str, endpoint: &str) -> Result<String> {
     let stage = dir.join(format!(".init-{:016x}", rand::random::<u64>()));
     fs::DirBuilder::new().mode(0o700).create(&stage)?;
     let mut moved: Vec<PathBuf> = Vec::new();
-    let res = init_staged(dir, &stage, &mut moved, net, prefix, endpoint);
+    let res = init_staged(dir, &stage, &mut moved, net, prefix, endpoint, pad_data);
     if res.is_err() {
         for path in moved.iter().rev() {
             let _ = if path.is_dir() {
@@ -346,6 +362,7 @@ fn init_staged(
     net: Ipv4Addr,
     prefix: u8,
     endpoint: &str,
+    pad_data: Option<PadData>,
 ) -> Result<String> {
     let lh_ip = Ipv4Addr::from(u32::from(net) + 1);
     let seed = SigningKey::generate(&mut OsRng);
@@ -388,6 +405,7 @@ fn init_staged(
     let cfg = MeshConfig {
         network: format_cidr(net, prefix),
         endpoint: endpoint.to_owned(),
+        pad_data,
     };
     let text = toml::to_string(&cfg).map_err(|e| Error::state(e.to_string()))?;
     atomic_write(&stage.join("mesh.toml"), text.as_bytes(), MODE_PUBLIC)?;

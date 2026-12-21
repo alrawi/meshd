@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use crate::cert::validate_name;
 use crate::codec::Reader;
 use crate::error::{Error, Result};
+use crate::pad::PadData;
 
 pub const PKT_HS1: u8 = 0x01;
 pub const PKT_HS2: u8 = 0x02;
@@ -24,6 +25,14 @@ pub const MSG_REGISTER: u8 = 10;
 pub const MSG_PEER: u8 = 11;
 pub const MSG_RELAY: u8 = 12;
 pub const MSG_CRL: u8 = 13;
+pub const MSG_PAD_DATA: u8 = 14;
+
+/// Bytes before the ciphertext in a DATA packet: type, receiver index,
+/// counter.
+pub const DATA_HEADER_LEN: usize = 13;
+/// Bytes of a RELAY message before the inner packet: type, mesh IP, padding
+/// length.
+pub const RELAY_HEADER_LEN: usize = 1 + 4 + 2;
 
 /// Poly1305 tag length; a DATA ciphertext can never be shorter.
 pub const AEAD_TAG_LEN: usize = 16;
@@ -208,9 +217,21 @@ pub enum Message {
         cert: Vec<u8>,
     },
     /// To the lighthouse: destination mesh IP; from it: source mesh IP.
-    Relay { ip: Ipv4Addr, inner: Vec<u8> },
+    /// `pad` zero bytes follow `inner` inside the message (authenticated
+    /// with the rest of the session's DATA packet, and ignored by the
+    /// receiver): the sender uses them to size the datagram by the class of
+    /// the packet it carries, which the lighthouse cannot see, and the
+    /// lighthouse repeats the amount on its leg. See DESIGN.md, "Padding and
+    /// overhead".
+    Relay {
+        ip: Ipv4Addr,
+        inner: Vec<u8>,
+        pad: u16,
+    },
     /// An encoded revocation list.
     Crl(Vec<u8>),
+    /// Lighthouse to node: the mesh-wide `pad_data` default.
+    PadData(PadData),
 }
 
 fn put_endpoints(b: &mut Vec<u8>, eps: &[SocketAddrV4]) -> Result<()> {
@@ -267,14 +288,20 @@ impl Message {
                 put_endpoints(&mut b, endpoints)?;
                 b.extend_from_slice(cert);
             }
-            Message::Relay { ip, inner } => {
+            Message::Relay { ip, inner, pad } => {
                 b.push(MSG_RELAY);
                 b.extend_from_slice(&ip.octets());
+                b.extend_from_slice(&pad.to_be_bytes());
                 b.extend_from_slice(inner);
+                b.resize(b.len() + usize::from(*pad), 0);
             }
             Message::Crl(c) => {
                 b.push(MSG_CRL);
                 b.extend_from_slice(c);
+            }
+            Message::PadData(p) => {
+                b.push(MSG_PAD_DATA);
+                b.extend_from_slice(&p.to_wire().to_be_bytes());
             }
         }
         Ok(b)
@@ -308,12 +335,33 @@ impl Message {
             }
             MSG_RELAY => {
                 let ip = Ipv4Addr::from(r.array::<4>()?);
+                let pad = r.u16()?;
+                let rest = r.rest();
+                // the padding is the last `pad` bytes, all zero, and the
+                // packet before it is not empty
+                let inner_len = rest
+                    .len()
+                    .checked_sub(usize::from(pad))
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| Error::invalid("relay padding longer than the message"))?;
+                let (inner, padding) = rest.split_at(inner_len);
+                if padding.iter().any(|b| *b != 0) {
+                    return Err(Error::invalid("relay padding is not zero"));
+                }
                 Ok(Message::Relay {
                     ip,
-                    inner: nonempty(r.rest())?,
+                    inner: inner.to_vec(),
+                    pad,
                 })
             }
             MSG_CRL => Ok(Message::Crl(nonempty(r.rest())?)),
+            MSG_PAD_DATA => {
+                let v = r.u16()?;
+                r.finish()?;
+                let p = PadData::from_wire(v)
+                    .ok_or_else(|| Error::invalid("pad_data value out of range"))?;
+                Ok(Message::PadData(p))
+            }
             t => Err(Error::invalid(format!("unknown message type {t}"))),
         }
     }
@@ -480,9 +528,21 @@ mod tests {
             Message::Relay {
                 ip: Ipv4Addr::new(10, 77, 0, 9),
                 inner: vec![1, 2, 3],
+                pad: 0,
             },
-            6,
+            8,
         );
+        check_msg(
+            Message::Relay {
+                ip: Ipv4Addr::new(10, 77, 0, 9),
+                inner: vec![1, 2, 3],
+                pad: 40,
+            },
+            8,
+        );
+        check_msg(Message::PadData(PadData::Off), 3);
+        check_msg(Message::PadData(PadData::Bucket(256)), 3);
+        check_msg(Message::PadData(PadData::Mtu), 3);
         check_msg(Message::Crl(vec![1; 90]), 2);
     }
 

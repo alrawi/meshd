@@ -10,7 +10,8 @@ use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, verification_c
 use meshd::config::{self, Config, DEFAULT_NODE_DIR};
 use meshd::enroll::{self, JoinEvent, JoinOpts};
 use meshd::lighthouse::LighthouseOpts;
-use meshd::{Error, Result};
+use meshd::pad::PadData;
+use meshd::{errln, out, outln, Error, Result};
 
 /// A status file older than this is probably from a daemon that is gone.
 const STATUS_STALE_SECS: u64 = 30;
@@ -131,6 +132,13 @@ enum LighthouseCommand {
         /// Public host:port of this lighthouse
         #[arg(long)]
         endpoint: String,
+        /// Padding of DATA datagrams for the whole mesh: 0 (off), a number
+        /// N from 2 to 1472 (round every datagram up to a multiple of N
+        /// bytes) or `mtu` (one constant size). Written to mesh.toml;
+        /// the lighthouse applies it and tells every node that does not set
+        /// its own `pad_data`
+        #[arg(long, value_name = "N|mtu", value_parser = parse_pad_arg)]
+        pad_data: Option<PadData>,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -144,9 +152,19 @@ enum LighthouseCommand {
         /// UDP address to listen on
         #[arg(long, default_value = "0.0.0.0:51820")]
         listen: SocketAddrV4,
+        /// Padding of the DATA datagrams this lighthouse sends, relayed
+        /// ones included, and the mesh-wide default it tells nodes: 0, a
+        /// number from 2 to 1472, or `mtu`. Overrides `pad_data` in
+        /// mesh.toml
+        #[arg(long, value_name = "N|mtu", value_parser = parse_pad_arg)]
+        pad_data: Option<PadData>,
         #[command(flatten)]
         dir: LhDir,
     },
+}
+
+fn parse_pad_arg(s: &str) -> std::result::Result<PadData, String> {
+    s.parse()
 }
 
 fn parse_cidr_arg(s: &str) -> std::result::Result<(Ipv4Addr, u8), String> {
@@ -181,12 +199,13 @@ fn run(cli: Cli) -> Result<()> {
             LighthouseCommand::Init {
                 network,
                 endpoint,
+                pad_data,
                 dir,
             } => {
-                let join = ca::init(&dir.dir, &network, &endpoint)?;
-                println!("Lighthouse initialised in {}", dir.dir.display());
-                println!("Join string (give this to new machines):\n\n  {join}\n");
-                println!(
+                let join = ca::init_with(&dir.dir, &network, &endpoint, pad_data)?;
+                outln!("Lighthouse initialised in {}", dir.dir.display());
+                outln!("Join string (give this to new machines):\n\n  {join}\n");
+                outln!(
                     "The join string is a SECRET: it holds the mesh secret that makes meshd's \
                      traffic look like random bytes, and anyone who has it can reach the \
                      enrollment endpoint (approval is still yours). Hand it over privately; \
@@ -195,21 +214,27 @@ fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
             LighthouseCommand::JoinString { dir } => {
-                println!("{}", ca::join_string(&dir.dir)?);
+                outln!("{}", ca::join_string(&dir.dir)?);
                 Ok(())
             }
-            LighthouseCommand::Run { listen, dir } => {
-                meshd::platform::run_lighthouse(LighthouseOpts::new(dir.dir.clone(), listen))
+            LighthouseCommand::Run {
+                listen,
+                pad_data,
+                dir,
+            } => {
+                let mut opts = LighthouseOpts::new(dir.dir.clone(), listen);
+                opts.pad_data = pad_data;
+                meshd::platform::run_lighthouse(opts)
             }
         },
         Command::Pending(d) => {
             let reqs = ca::list_pending(&d.dir)?;
             if reqs.is_empty() {
-                println!("No pending requests.");
+                outln!("No pending requests.");
             }
             let now = now_unix();
             for r in reqs {
-                println!(
+                outln!(
                     "{:<20} code {}  from {}  {}s ago",
                     r.name,
                     r.code(),
@@ -239,8 +264,8 @@ fn run(cli: Cli) -> Result<()> {
                     expect_code: code,
                 },
             )?;
-            println!("Issued: {}", describe(&cert));
-            println!(
+            outln!("Issued: {}", describe(&cert));
+            outln!(
                 "Signed the key with verification code {}",
                 verification_code(&cert.name, &cert.pubkey)
             );
@@ -248,12 +273,12 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Deny { name, dir } => {
             ca::deny(&dir.dir, &name)?;
-            println!("Denied {name}.");
+            outln!("Denied {name}.");
             Ok(())
         }
         Command::Revoke { name, dir } => {
             let crl = ca::revoke(&dir.dir, &name)?;
-            println!(
+            outln!(
                 "Revoked {name}; revocation list is now version {}.",
                 crl.version
             );
@@ -262,10 +287,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::List(d) => {
             let issued = ca::list_issued(&d.dir)?;
             if issued.is_empty() {
-                println!("No certificates issued.");
+                outln!("No certificates issued.");
             }
             for c in issued {
-                println!("{}", describe(&c));
+                outln!("{}", describe(&c));
             }
             Ok(())
         }
@@ -292,22 +317,22 @@ fn run(cli: Cli) -> Result<()> {
             opts.timeout = Duration::from_secs(timeout_secs);
             let cert = enroll::join(&opts, |ev| match ev {
                 JoinEvent::Code(code) => {
-                    println!("Verification code: {code}");
-                    println!(
+                    outln!("Verification code: {code}");
+                    outln!(
                         "Waiting for approval. On the lighthouse, check that `meshd pending` \
                          shows this code, then run: meshd approve {name} --code {code}"
                     );
                 }
-                JoinEvent::Pending => println!("The lighthouse has your request."),
-                JoinEvent::NoReply => eprintln!("meshd: {}", enroll::NO_REPLY_HINT),
+                JoinEvent::Pending => outln!("The lighthouse has your request."),
+                JoinEvent::NoReply => errln!("meshd: {}", enroll::NO_REPLY_HINT),
             })?;
-            println!(
+            outln!(
                 "Approved: {} is {} on the mesh (certificate expires {}).",
                 cert.name,
                 cert.ip,
                 format_date(cert.not_after)
             );
-            println!("Wrote key, certificate and config to {}", dir.dir.display());
+            outln!("Wrote key, certificate and config to {}", dir.dir.display());
             Ok(())
         }
         Command::Up {
@@ -328,7 +353,7 @@ fn run(cli: Cli) -> Result<()> {
                     Error::Io(e)
                 }
             })?;
-            print!("{text}");
+            out!("{text}");
             let updated = text
                 .lines()
                 .find_map(|l| l.strip_prefix("updated: "))
@@ -336,7 +361,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(u) = updated {
                 let age = now_unix().saturating_sub(u);
                 if age > STATUS_STALE_SECS {
-                    eprintln!("meshd: warning: this status is {age}s old; is meshd still running?");
+                    errln!("meshd: warning: this status is {age}s old; is meshd still running?");
                 }
             }
             Ok(())
@@ -345,10 +370,20 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+    let result = run(Cli::parse());
+    // A closed pipe on standard output is not an error (the work is done and
+    // the output is simply not wanted); any other failure to write it is.
+    let write_error = meshd::out::take_stdout_error();
+    match result {
+        Ok(()) => match write_error {
+            None => ExitCode::SUCCESS,
+            Some(e) => {
+                errln!("meshd: error: cannot write to standard output: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Err(e) => {
-            eprintln!("meshd: error: {e}");
+            errln!("meshd: error: {e}");
             ExitCode::FAILURE
         }
     }

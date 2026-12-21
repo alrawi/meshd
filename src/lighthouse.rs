@@ -33,14 +33,15 @@ use crate::error::{Error, Result};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF_OPEN_PER_SOURCE};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
 use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, PadPolicy};
+use crate::pad::{Link, PadData};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::wire::{Message, Packet, MAX_ENDPOINTS, PKT_DATA};
 
 /// Largest inner packet the lighthouse will relay: a DATA packet carrying an
 /// IP packet of [`crate::routing::MAX_IP_PACKET`] bytes (13 header + 16 tag +
-/// 1 message type + 1370). Wrapped in RELAY and sealed again by the obfuscation
-/// layer it is exactly one maximum-size datagram.
-pub const MAX_RELAY_INNER: usize = 1400;
+/// 1 message type + 1368). Wrapped in RELAY (7 bytes of header) and sealed again
+/// by the obfuscation layer it is exactly one maximum-size datagram.
+pub const MAX_RELAY_INNER: usize = 1398;
 /// Sessions kept per node (a node re-handshaking leaves older ones behind
 /// until they idle out).
 const MAX_SESSIONS_PER_NODE: usize = 4;
@@ -122,6 +123,10 @@ pub struct LighthouseOpts {
     /// in-process tests run everything on 127.0.0.1. Defaults to false and is
     /// deliberately not read from any file or command-line flag.
     pub allow_loopback_endpoints: bool,
+    /// `pad_data` for this run (`--pad-data`); it wins over `mesh.toml`. It
+    /// pads every DATA datagram the lighthouse sends, relayed ones
+    /// included, and is the default advertised to nodes.
+    pub pad_data: Option<PadData>,
 }
 
 impl LighthouseOpts {
@@ -131,6 +136,7 @@ impl LighthouseOpts {
             listen,
             timing: Timing::default(),
             allow_loopback_endpoints: false,
+            pad_data: None,
         }
     }
 }
@@ -250,6 +256,7 @@ pub struct Stats {
 
 pub struct LighthouseHandle {
     addr: SocketAddr,
+    pad: PadData,
     counters: Arc<Counters>,
     drops: Arc<Drops>,
     stop: Arc<AtomicBool>,
@@ -259,6 +266,11 @@ pub struct LighthouseHandle {
 impl LighthouseHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The `pad_data` in effect (flag, else `mesh.toml`, else off).
+    pub fn pad_data(&self) -> PadData {
+        self.pad
     }
 
     pub fn stats(&self) -> Stats {
@@ -392,6 +404,9 @@ struct Core {
     /// endpoint.
     own_ips: Vec<Ipv4Addr>,
     allow_loopback: bool,
+    /// The effective `pad_data`: how this lighthouse pads what it sends, and
+    /// the mesh-wide default it tells nodes.
+    pad: PadData,
 }
 
 /// The lighthouse's own underlay addresses: its listening address if it has
@@ -436,6 +451,10 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         ));
     }
     let secret = ca::load_mesh_secret(&dir)?;
+    let pad = opts
+        .pad_data
+        .or(ca::load_mesh(&dir)?.pad_data)
+        .unwrap_or_default();
     let obfs = Arc::new(Obfs::new(&secret));
     let drops = Arc::new(Drops::default());
     let crl = ca::load_crl(&dir)?;
@@ -473,6 +492,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         mesh: (cert_ip, cert_prefix),
         own_ips: own_addresses(&dir, &opts.listen, opts.allow_loopback_endpoints),
         allow_loopback: opts.allow_loopback_endpoints,
+        pad,
         timing: opts.timing.clone(),
         ctr: ctr.clone(),
         dir: dir.clone(),
@@ -490,6 +510,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         .spawn(move || run(core, sock, drops2, stop2))?;
     Ok(LighthouseHandle {
         addr,
+        pad,
         counters: ctr,
         drops,
         stop,
@@ -594,7 +615,7 @@ impl Core {
 
     /// Wrap a packet of class `kind` in the obfuscation layer and send it.
     fn send(&self, to: SocketAddrV4, packet: &[u8], kind: PacketKind) {
-        let pad = PadPolicy::Auto { pad_data: 0 };
+        let pad = self.pad.policy(kind, Link::Lighthouse);
         if let Some(datagram) = self.obfs.seal(kind, packet, pad) {
             let _ = self.sock.send_to(&datagram, to);
         } else if let Some(line) = self.drops.oversize(packet.len()) {
@@ -894,7 +915,11 @@ impl Core {
                 self.send_on(idx, src, &Message::Pong(nonce));
             }
             Message::Register { endpoints } => self.on_register(now, ip, idx, src, endpoints),
-            Message::Relay { ip: dst, inner } => self.on_relay(now, ip, dst, inner),
+            Message::Relay {
+                ip: dst,
+                inner,
+                pad,
+            } => self.on_relay(now, ip, dst, inner, pad),
             // PONG just proves liveness; nodes may not send anything else.
             _ => {}
         }
@@ -958,6 +983,7 @@ impl Core {
         if let Some(crl) = &self.crl_msg {
             replies.push(Message::Crl(crl.clone()));
         }
+        replies.push(Message::PadData(self.pad));
         replies.push(Message::Pong(0));
         for m in &replies {
             self.send_on(idx, src, m);
@@ -1013,7 +1039,22 @@ impl Core {
 
     /// `from` is the authenticated session's mesh IP; it is the only source
     /// the destination ever sees.
-    fn on_relay(&mut self, now: Instant, from: Ipv4Addr, dst: Ipv4Addr, inner: Vec<u8>) {
+    ///
+    /// The lighthouse cannot look inside a DATA packet, so it cannot tell a
+    /// relayed keepalive from relayed traffic. The sender can, and has put
+    /// the padding for the packet's class in `pad` (authenticated by its
+    /// session with us); the leg to the destination carries the same
+    /// amount, and then this lighthouse's own `pad_data` applies on top.
+    /// A relayed handshake packet is told apart by its type and is padded
+    /// into the common handshake range instead.
+    fn on_relay(
+        &mut self,
+        now: Instant,
+        from: Ipv4Addr,
+        dst: Ipv4Addr,
+        inner: Vec<u8>,
+        pad: u16,
+    ) {
         let online = self
             .nodes
             .get(&dst)
@@ -1038,7 +1079,19 @@ impl Core {
         } else {
             &self.ctr.relayed_handshake
         });
-        if !self.send_msg(dst, &Message::Relay { ip: from, inner }) {
+        let pad = if inner.first() == Some(&PKT_DATA) {
+            pad
+        } else {
+            0
+        };
+        if !self.send_msg(
+            dst,
+            &Message::Relay {
+                ip: from,
+                inner,
+                pad,
+            },
+        ) {
             bump(&self.ctr.relay_dropped);
         }
     }

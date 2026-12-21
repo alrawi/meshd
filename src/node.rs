@@ -41,10 +41,11 @@ use crate::hs::{
 };
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, PadPolicy};
+use crate::obfs::{kind_of_message, Drops, Obfs, PacketKind, OVERHEAD};
+use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
-use crate::wire::{Message, Packet, MAX_ENDPOINTS};
+use crate::wire::{DATA_HEADER_LEN, RELAY_HEADER_LEN, AEAD_TAG_LEN, Message, Packet, MAX_ENDPOINTS};
 
 pub use crate::routing::{ExitInfo, RouteEntry};
 
@@ -436,6 +437,9 @@ pub struct Status {
     pub routes: Vec<RouteEntry>,
     pub exit: Option<ExitInfo>,
     pub counters: Counters,
+    /// The `pad_data` in effect and where it comes from.
+    pub pad_data: PadData,
+    pub pad_source: PadSource,
     /// Unix time of the snapshot.
     pub updated: u64,
     /// The daemon's process id and start time: a status file that does not
@@ -499,6 +503,11 @@ impl Status {
                 p.name, p.ip, p.path, endpoint, seen
             );
         }
+        let pad = match self.pad_data {
+            PadData::Off => "off".to_owned(),
+            p => p.to_string(),
+        };
+        let _ = writeln!(s, "pad_data: {pad} (source: {})", self.pad_source);
         let c = &self.counters;
         let _ = writeln!(
             s,
@@ -792,6 +801,8 @@ struct Engine {
     jitter: Jitter,
     /// Drops of the obfuscation layer, counted by the socket thread.
     drops: Arc<Drops>,
+    /// `pad_data`: this node's own setting and the lighthouse's default.
+    pad: PadChoice,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -892,6 +903,10 @@ impl Engine {
             allow_loopback,
             jitter: Jitter::new(timing.jitter, timing.jitter_seed),
             drops,
+            pad: PadChoice {
+                local: config.pad_data,
+                advertised: None,
+            },
             timing,
         })
     }
@@ -989,8 +1004,14 @@ impl Engine {
     }
 
     /// Wrap a wire packet for `dst` in a RELAY through the lighthouse. `kind`
-    /// is the class of the packet inside; the datagram to the lighthouse is
-    /// padded like one of that class.
+    /// is the class of the packet inside, and the datagram to the lighthouse
+    /// is padded like one of that class.
+    ///
+    /// A handshake packet is padded by the obfuscation layer (the lighthouse
+    /// can tell it is one and pads its leg the same way). Anything else is a
+    /// DATA packet the lighthouse cannot look into, so the padding for its
+    /// class is put in the RELAY message itself, which the lighthouse
+    /// repeats on its leg; the obfuscation layer adds nothing more.
     fn relay_wire(
         &mut self,
         dst: Ipv4Addr,
@@ -1001,7 +1022,19 @@ impl Engine {
         if inner.len() > MAX_RELAY_INNER {
             return false;
         }
-        self.send_lighthouse(&Message::Relay { ip: dst, inner }, kind, out)
+        let (pad, kind) = if kind == PacketKind::Handshake {
+            (0, kind)
+        } else {
+            let base = OVERHEAD
+                + DATA_HEADER_LEN
+                + AEAD_TAG_LEN
+                + RELAY_HEADER_LEN
+                + inner.len();
+            let policy = self.pad.effective().0.policy(kind, Link::Lighthouse);
+            let pad = u16::try_from(policy.amount(kind, base)).unwrap_or(0);
+            (pad, PacketKind::Sized)
+        };
+        self.send_lighthouse(&Message::Relay { ip: dst, inner, pad }, kind, out)
     }
 
     /// Deliver a wire packet of class `kind` along `path`.
@@ -1638,7 +1671,8 @@ impl Engine {
             Message::Pong(_) => {}
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
             Message::Crl(bytes) => self.on_crl(&bytes, out),
-            Message::Relay { ip, inner } => {
+            Message::PadData(p) => self.pad.advertised = Some(p),
+            Message::Relay { ip, inner, .. } => {
                 // Only the lighthouse relays, and only once: anything it
                 // relays is processed like a UDP packet from that peer.
                 self.on_wire(now, NetPath::Relay(ip), &inner, out);
@@ -2430,6 +2464,8 @@ impl Engine {
                 c.limiter_entries = (self.hs1_ip.len() + self.hs1_relayed.len()) as u64;
                 c
             },
+            pad_data: self.pad.effective().0,
+            pad_source: self.pad.effective().1,
             updated: now_unix(),
             pid: std::process::id(),
             started: self.started,
@@ -2455,7 +2491,6 @@ struct Shared {
     /// The obfuscation layer around every datagram, and `pad_data` from the
     /// configuration.
     obfs: Obfs,
-    pad_data: u16,
     drops: Arc<Drops>,
     device: Arc<dyn Device>,
     hooks: Arc<dyn Hooks>,
@@ -2493,17 +2528,19 @@ impl Shared {
     fn locked<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> (R, Vec<Hs1Job>) {
         let mut out = Out::default();
         let now = Instant::now();
-        let r = {
+        let (r, pad, lighthouse) = {
             let mut e = lock(&self.state);
             let r = f(&mut e, now, &mut out);
             e.finish(now);
-            r
+            (r, e.pad.effective().0, e.lh.addr)
         };
         for (to, pkt, kind) in out.udp {
-            let pad = PadPolicy::Auto {
-                pad_data: self.pad_data,
+            let link = if Some(to) == lighthouse {
+                Link::Lighthouse
+            } else {
+                Link::Peer
             };
-            let Some(datagram) = self.obfs.seal(kind, &pkt, pad) else {
+            let Some(datagram) = self.obfs.seal(kind, &pkt, pad.policy(kind, link)) else {
                 if let Some(line) = self.drops.oversize(pkt.len()) {
                     eprintln!("{line}");
                 }
@@ -2870,7 +2907,6 @@ impl Node {
             state: Mutex::new(engine),
             sock,
             obfs: Obfs::new(&secret),
-            pad_data: u16::try_from(config.pad_data).unwrap_or(0),
             drops,
             device,
             hooks: hooks.clone(),

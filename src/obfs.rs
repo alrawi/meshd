@@ -93,6 +93,10 @@ pub enum PacketKind {
     Control,
     /// Transport DATA carrying IP packets (and a RELAY carrying them).
     Data,
+    /// Already sized by its sender, inside the message (a RELAY whose
+    /// `pad` field holds the padding for the class of the packet it
+    /// carries): the layer adds nothing.
+    Sized,
 }
 
 /// The class of the wire packet inside a RELAY: HS1, HS2 and HS3 are
@@ -118,7 +122,8 @@ pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
         | Message::Pong(_)
         | Message::Register { .. }
         | Message::Peer { .. }
-        | Message::Crl(_) => PacketKind::Control,
+        | Message::Crl(_)
+        | Message::PadData(_) => PacketKind::Control,
     }
 }
 
@@ -138,6 +143,9 @@ pub enum PadPolicy {
         floor: u16,
         extra: u16,
     },
+    /// Pad the whole datagram up to exactly this many bytes (a constant
+    /// size); one already as long, or longer, is left alone.
+    To(u16),
     /// By [`PacketKind`]: handshake class `Range { HANDSHAKE_FLOOR,
     /// HANDSHAKE_PAD_MAX }`; control `Random(CONTROL_PAD_MAX)`; DATA and
     /// (when `pad_data` is set) control `Bucket(pad_data)`, none when 0.
@@ -147,8 +155,31 @@ pub enum PadPolicy {
 }
 
 impl PadPolicy {
+    /// How many padding bytes a datagram of class `kind` that is `base`
+    /// bytes long without padding gets. Never takes it past
+    /// [`MAX_DATAGRAM`]; a `base` already at or past it gets none.
+    pub fn amount(self, kind: PacketKind, base: usize) -> usize {
+        let room = MAX_DATAGRAM.saturating_sub(base);
+        match self.resolve(kind) {
+            PadPolicy::None | PadPolicy::Auto { .. } => 0,
+            PadPolicy::Range { floor, extra } => {
+                let total = base.max(usize::from(floor))
+                    + rand::thread_rng().gen_range(0..=usize::from(extra));
+                total.min(MAX_DATAGRAM).saturating_sub(base)
+            }
+            PadPolicy::Random(max) => rand::thread_rng().gen_range(0..=usize::from(max).min(room)),
+            PadPolicy::To(len) => usize::from(len).min(MAX_DATAGRAM).saturating_sub(base),
+            PadPolicy::Bucket(0) => 0,
+            PadPolicy::Bucket(n) => {
+                let n = usize::from(n);
+                (base.div_ceil(n) * n).min(MAX_DATAGRAM).max(base) - base
+            }
+        }
+    }
+
     fn resolve(self, kind: PacketKind) -> PadPolicy {
         match (self, kind) {
+            (PadPolicy::Auto { .. }, PacketKind::Sized) => PadPolicy::None,
             (PadPolicy::Auto { .. }, PacketKind::Handshake) => PadPolicy::Range {
                 floor: HANDSHAKE_FLOOR as u16,
                 extra: u16::from(HANDSHAKE_PAD_MAX),
@@ -471,21 +502,7 @@ impl Obfs {
             return None;
         }
         let base = OVERHEAD + packet.len();
-        let room = MAX_DATAGRAM - base;
-        let pad_len = match pad.resolve(kind) {
-            PadPolicy::None | PadPolicy::Auto { .. } => 0,
-            PadPolicy::Range { floor, extra } => {
-                let total = base.max(usize::from(floor))
-                    + rand::thread_rng().gen_range(0..=usize::from(extra));
-                total.min(MAX_DATAGRAM) - base
-            }
-            PadPolicy::Random(max) => rand::thread_rng().gen_range(0..=usize::from(max).min(room)),
-            PadPolicy::Bucket(0) => 0,
-            PadPolicy::Bucket(n) => {
-                let n = usize::from(n);
-                (base.div_ceil(n) * n).min(MAX_DATAGRAM).max(base) - base
-            }
-        };
+        let pad_len = pad.amount(kind, base);
         let inner_len = INNER_HEADER_LEN + packet.len() + pad_len;
         let mut out = Vec::with_capacity(NONCE_LEN + inner_len + TAG_LEN);
         let mut nonce = [0u8; NONCE_LEN];

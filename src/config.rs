@@ -22,6 +22,7 @@ use crate::ca::{key_text, read_private_key32};
 use crate::cert::{validate_name, Cert};
 use crate::error::{Error, Result};
 use crate::fsutil::{atomic_write, MODE_PRIVATE, MODE_PUBLIC};
+use crate::pad::PadData;
 
 pub const DEFAULT_NODE_DIR: &str = "/etc/meshd";
 pub const DEFAULT_RUNTIME_DIR: &str = "/var/run/meshd";
@@ -161,11 +162,14 @@ pub struct Config {
     /// that would use it instead of letting it go out directly (Linux only).
     #[serde(default)]
     pub exit_strict: bool,
-    /// Round the size of every DATA datagram this node sends up to a multiple
-    /// of this many bytes (never beyond 1472), so packet sizes say less about
-    /// the traffic. 0 (the default) adds no padding.
-    #[serde(default)]
-    pub pad_data: u32,
+    /// Padding of the datagrams that carry DATA: a number `N` rounds each
+    /// up to a multiple of `N` bytes (2 to 1472, never beyond 1472), `"mtu"`
+    /// pads each to one constant size, `0` turns it off. Not set (the
+    /// default): the lighthouse's mesh-wide default applies, and with none,
+    /// no padding. Whatever is set here, `0` included, wins over the
+    /// lighthouse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_data: Option<PadData>,
 }
 
 impl Config {
@@ -186,7 +190,7 @@ impl Config {
             rule_priority: DEFAULT_RULE_PRIORITY,
             refresh_secs: DEFAULT_REFRESH_SECS,
             exit_strict: false,
-            pad_data: 0,
+            pad_data: None,
         }
     }
 
@@ -215,12 +219,6 @@ impl Config {
         }
         if !(1..=3600).contains(&self.refresh_secs) {
             return Err(Error::state("config: refresh_secs must be 1 to 3600"));
-        }
-        if self.pad_data > crate::obfs::MAX_PAD_DATA {
-            return Err(Error::state(format!(
-                "config: pad_data must be 0 (off) to {}",
-                crate::obfs::MAX_PAD_DATA
-            )));
         }
         if let Some(n) = &self.exit_node {
             validate_name(n).map_err(|e| Error::state(format!("config: exit_node: {e}")))?;
