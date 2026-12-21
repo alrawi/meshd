@@ -4,7 +4,8 @@ A lightweight mesh overlay for one person's computers. Each machine gets a
 private mesh IP and talks to the others over UDP using meshd's own protocol
 (Noise XX handshakes, certificates signed by a CA that lives on a public VPS
 "lighthouse"). Direct paths are preferred; the lighthouse relays ciphertext
-when NAT gets in the way. Targets macOS and Ubuntu Linux.
+when NAT gets in the way. On networks that drop UDP a node falls back to a TCP
+connection to the lighthouse (port 443 by default) and is relayed from there. Targets macOS and Ubuntu Linux.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design and
 [docs/INSTALL.md](docs/INSTALL.md) for installing and running it.
@@ -13,7 +14,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design and
 
 Early development, but usable (all traffic is wrapped in an obfuscation layer
 keyed by a mesh secret, so it looks like random bytes and nothing answers a
-stranger; UDP only for now, a TCP/443 fallback is future work): `meshd up` creates the interface and runs the
+stranger; UDP is the primary transport, with an optional TCP/443 fallback to the
+lighthouse for networks that block UDP): `meshd up` creates the interface and runs the
 mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
 
 - certificates and revocation lists (`cert`), the file-backed CA and

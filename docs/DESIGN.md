@@ -748,7 +748,7 @@ replayed HS1. The server sends **nothing** (not even its nonce) until that
 first frame authenticates.
 
 On any violation (bad length, bad tag, wrong first message, replayed first
-frame, a second HS1 flood) the server sends nothing and does not reset. It
+frame) the server sends nothing and does not reset. It
 keeps reading and discarding until a randomized deadline, then closes: 5-15 s
 after accept for a connection that never authenticated (the deadline is fixed
 at accept, so a violation does not shorten it, and trickling bytes does not
