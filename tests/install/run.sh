@@ -396,6 +396,17 @@ printf 'y\n%s\n' "$T/lh" > "$T/ans"
 run_answers "$T/ans" --uninstall
 a_nofile "$T/lh" "exact path typed: deleted"
 
+new_test "uninstall: removes a veth pair that a killed meshd left"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+: > "$FAKE_LOG"; FAKE_LEFTOVER=1; export FAKE_LEFTOVER
+run_installer --uninstall
+a_rc 0 "exit 0"
+a_log "meshd remove-device" "the program is asked"
+a_out "removed the veth pair that meshd had left" "says so"
+unset FAKE_LEFTOVER
+stop_bg "$LH_PID"
+
 new_test "uninstall: nothing installed"
 run_installer --uninstall
 a_rc 0 "exit 0"
@@ -710,6 +721,23 @@ a_nofile "$T/units/meshd.service" "no unit installed"
 a_nolog "meshd join" "no join request"
 unset FAKE_PROBE
 
+new_test "B3: a broken config.toml is reported as itself, not as a missing device"
+no_tun; FAKE_PROBE=badconfig FAKE_VIRT=lxc; export FAKE_PROBE FAKE_VIRT
+no_tun_run
+a_rc 1 "exit 1"
+a_out "TOML parse error at line 3" "the program's error"
+a_out "meshd probe-device failed" "named as the cause"
+a_noout "no usable TUN device" "not blamed on the device"
+a_noout "pct set" "no advice about the host"
+a_nolog "meshd join" "no join request"
+
+new_test "B3: device = \"tun\" without a TUN: the reason is not filed under veth"
+no_tun; FAKE_PROBE=tun-only FAKE_VIRT=lxc; export FAKE_PROBE FAKE_VIRT; no_tun_run
+a_rc 1 "exit 1"
+a_out 'config.toml has device = "tun"' "says why"
+a_noout "It cannot use a veth pair either" "veth was not tried"
+unset FAKE_PROBE
+
 new_test "B3: Docker, OpenVZ, WSL1 and a plain machine each get their own explanation"
 no_tun; FAKE_VIRT=docker; export FAKE_VIRT; no_tun_run
 a_out "--device /dev/net/tun --cap-add NET_ADMIN" "docker"
@@ -771,6 +799,36 @@ for pair in "Address already in use (os error 98)|another program already uses t
   run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
   a_out "${pair#*|}" "cause for: ${pair%%|*}"
 done
+
+new_test "B3: a veth node: a taken name and a missing 'ip' are named, not /dev/net/tun"
+node_setup; touch "$T/fake/flap"
+cat > "$T/fake/journal" <<'LOG'
+meshd: error: cannot create a network interface.
+  TUN: cannot open /dev/net/tun: No such file or directory (os error 2)
+  veth pair: the interface mesh0 was not made by this meshd (or its runtime_dir has changed); if it is a leftover: `ip link del mesh0`
+LOG
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_out "veth pair: the interface mesh0 was not made" "shows the reason"
+a_out "cause: an interface that meshd did not make" "names it"
+a_noout "pct set" "no host advice"
+rm -f "$T/fake"/active.* "$T/fake"/seen.*
+# shellcheck disable=SC2016 # the backquotes are meshd's own
+printf 'meshd: error: cannot create a network interface.\n  TUN: cannot open /dev/net/tun: nope\n  veth pair: cannot run `ip` (install iproute2): not found\n' > "$T/fake/journal"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_out "cause: the 'ip' program is missing" "iproute2"
+a_noout "pct set" "no host advice"
+stop_bg "$LH_PID"
+
+new_test "B3: a veth node killed without an error: the normal start line is no error"
+node_setup; touch "$T/fake/flap"
+for why in "No such file or directory (os error 2)" "Operation not permitted (os error 1)"; do
+  rm -f "$T/fake"/active.* "$T/fake"/seen.*
+  printf 'meshd: there is no TUN here (cannot open /dev/net/tun: %s); using a veth pair for mesh0 instead\nmeshd: nodea is up\n' "$why" > "$T/fake/journal"
+  run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+  a_out "does not stay running" "the diagnosis was reached"
+  a_noout "cause:" "no cause made up ($why)"
+done
+stop_bg "$LH_PID"
 
 new_test "B3: macOS: the same checks read /var/log/meshd.log, new lines only"
 FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
