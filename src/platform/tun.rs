@@ -105,11 +105,6 @@ pub fn is_unavailable(e: &io::Error) -> bool {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn is_unavailable(_e: &io::Error) -> bool {
-    false
-}
-
 fn set_nonblocking_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fcntl` with F_GETFL/F_SETFL/F_GETFD/F_SETFD on a descriptor we
     // own takes and returns plain integers.

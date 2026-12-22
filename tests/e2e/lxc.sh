@@ -41,7 +41,7 @@ eventually() { # desc seconds cmd...
 # run a shell command inside container $1
 in_ct() {
   local c=$1; shift
-  lxc-attach -n "$c" --clear-env -- env PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root sh -c "$*"
+  lxc-attach -n "$c" --clear-env -- env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root sh -c "$*"
 }
 
 cleanup() {

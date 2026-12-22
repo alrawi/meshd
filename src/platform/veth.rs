@@ -370,12 +370,9 @@ fn offloads_off(name: &str) -> Result<(), VethError> {
 
 /// The ones' complement sum of `data` added to `sum`.
 fn sum16(mut sum: u32, data: &[u8]) -> u32 {
-    let mut words = data.chunks_exact(2);
-    for w in &mut words {
-        sum += u32::from(u16::from_be_bytes([w[0], w[1]]));
-    }
-    if let [b] = words.remainder() {
-        sum += u32::from(*b) << 8;
+    // an odd last byte counts as if a zero followed it
+    for w in data.chunks(2) {
+        sum += u32::from(w[0]) << 8 | w.get(1).map_or(0, |b| u32::from(*b));
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);

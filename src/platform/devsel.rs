@@ -9,16 +9,20 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::platform::cmd::Runner;
 use crate::platform::nat::Os;
-use crate::platform::tun::{is_unavailable, TunDevice};
+#[cfg(target_os = "linux")]
+use crate::platform::tun::is_unavailable;
+use crate::platform::tun::TunDevice;
 #[cfg(target_os = "linux")]
 use crate::platform::veth::{self, VethDevice, VethLink};
 
 /// A backend that could not be had. `permanent`: trying again will not help.
+#[cfg(any(target_os = "linux", test))]
 struct Failure {
     permanent: bool,
     msg: String,
 }
 
+#[cfg(any(target_os = "linux", test))]
 enum Choice<T, V> {
     Tun(T),
     /// With why there is no TUN, when nobody asked for veth.
@@ -27,6 +31,7 @@ enum Choice<T, V> {
 
 /// The selection rule, apart from the system calls: the TUN when it can be
 /// had; a veth pair only when `unavailable` says the TUN never can be.
+#[cfg(any(target_os = "linux", test))]
 fn choose<T, V>(
     mode: DeviceMode,
     advice: &str,
@@ -86,6 +91,7 @@ pub fn advice(container: Option<&str>) -> String {
 }
 
 /// The kind of container from what the system says about itself.
+#[cfg(any(target_os = "linux", test))]
 fn container_from(environ: &[u8], run_file: Option<&str>, dockerenv: bool) -> Option<String> {
     let from_env = environ
         .split(|b| *b == 0)
@@ -97,6 +103,7 @@ fn container_from(environ: &[u8], run_file: Option<&str>, dockerenv: bool) -> Op
         .or_else(|| dockerenv.then(|| "docker".to_owned()))
 }
 
+#[cfg(target_os = "linux")]
 fn container() -> Option<String> {
     container_from(
         &std::fs::read("/proc/1/environ").unwrap_or_default(),
@@ -234,9 +241,6 @@ pub fn open(
             "device = \"veth\" works on Linux only; set device = \"auto\" in config.toml",
         ));
     }
-    if os == Os::MacOs {
-        return Ok(Opened::tun(TunDevice::open(name)?));
-    }
     #[cfg(target_os = "linux")]
     {
         let choice = choose(
@@ -258,23 +262,9 @@ pub fn open(
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // the macOS kernel always has utun
         let _ = (owner, runner);
-        let choice: Choice<TunDevice, ()> = choose(
-            mode,
-            &advice(container().as_deref()),
-            || TunDevice::open(name),
-            is_unavailable,
-            || {
-                Err(Failure {
-                    permanent: true,
-                    msg: "Linux only".to_owned(),
-                })
-            },
-        )?;
-        match choice {
-            Choice::Tun(t) => Ok(Opened::tun(t)),
-            Choice::Veth(..) => Err(Error::state("veth devices work on Linux only")),
-        }
+        Ok(Opened::tun(TunDevice::open(name)?))
     }
 }
 
