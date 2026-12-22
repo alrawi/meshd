@@ -1280,6 +1280,10 @@ eventually "E's status shows the lighthouse over udp again (UDP probe within the
 echo "  E was back on UDP $((SECONDS - UNBLOCKED)) s after the block was lifted"
 # a lost session would mean the rekey runs above pushed the daemon's own out
 ok "E never lost its session with the lighthouse (not through the rekey runs either)" bash -c "! grep -q 'lighthouse silent' '$LOG/e.log'"
+if grep -q 'lighthouse silent' "$LOG/e.log"; then
+  echo "---- E log (all of it)"; cat -n "$LOG/e.log"
+  echo "---- lighthouse log (tail)"; grep -v '^ ' "$LOG/lighthouse.log" | tail -40
+fi
 eventually "E still pings A" 30 has_ping e "$A_IP"
 if ! status_has e '^lighthouse: .* up (udp)' || ! has_ping e "$A_IP"; then   # diagnostics for a failure
   for ns in e a inet; do

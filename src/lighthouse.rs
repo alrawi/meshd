@@ -735,8 +735,8 @@ struct LhSess {
     /// The last authenticated transport packet (the handshake does not
     /// count): what says a session is being used, not just established.
     last_data: Option<Instant>,
-    /// How many authenticated transport packets it has carried.
-    packets: u64,
+    /// The first one: with `last_data`, how long the session has been in use.
+    first_data: Option<Instant>,
     heard: bool,
     last_dup_ping: Option<Instant>,
     /// REGISTER budget of this session.
@@ -1702,7 +1702,7 @@ impl Core {
                 created: now,
                 last_rx: now,
                 last_data: None,
-                packets: 0,
+                first_data: None,
                 heard: false,
                 last_dup_ping: None,
                 reg: TokenBucket::new(self.timing.register_per_session, now),
@@ -1751,34 +1751,32 @@ impl Core {
         self.send_on(idx, src, &Message::Ping(rand::random()));
     }
 
-    /// Keep at most [`MAX_SESSIONS_PER_NODE`] sessions per node, dropping the
-    /// oldest that are neither current nor the one the node has used most:
-    /// `meshd rekey` next to a daemon opens a session per run, and the
-    /// daemon's own must survive a few of them in a row.
+    /// Keep at most [`MAX_SESSIONS_PER_NODE`] sessions per node. Besides the
+    /// current one, what goes first is what has been in use for the shortest
+    /// time: `meshd rekey` next to a daemon opens a session per run, which
+    /// lives for a moment, and the daemon's own must survive any number of
+    /// them in a row. (A count of packets would not do: a dead earlier run
+    /// has sent more than a daemon that has just started.) A session not
+    /// heard for `peer_fresh` counts as never used.
     fn trim_sessions(&mut self, ip: Ipv4Addr) {
         let current = self.nodes.get(&ip).map(|r| r.route.current);
         let fresh = self.timing.peer_fresh;
         let now = Instant::now();
-        let in_use = self
+        let used_for = |s: &LhSess| match (s.first_data, s.last_data) {
+            (Some(first), Some(last)) if now.saturating_duration_since(last) <= fresh => {
+                last.saturating_duration_since(first)
+            }
+            _ => Duration::ZERO,
+        };
+        let mut mine: Vec<(Duration, Instant, u32)> = self
             .sessions
             .iter()
-            .filter(|(_, s)| {
-                s.ip == ip
-                    && s.last_data
-                        .is_some_and(|t| now.saturating_duration_since(t) <= fresh)
-            })
-            .max_by_key(|(_, s)| s.packets)
-            .map(|(i, _)| *i);
-        let mut mine: Vec<(Instant, u32)> = self
-            .sessions
-            .iter()
-            .filter(|(i, s)| s.ip == ip && Some(**i) != current && Some(**i) != in_use)
-            .map(|(i, s)| (s.created, *i))
+            .filter(|(i, s)| s.ip == ip && Some(**i) != current)
+            .map(|(i, s)| (used_for(s), s.created, *i))
             .collect();
         mine.sort();
-        let kept = 1 + usize::from(in_use.is_some() && in_use != current);
-        let excess = (mine.len() + kept).saturating_sub(MAX_SESSIONS_PER_NODE);
-        for (_, i) in mine.into_iter().take(excess) {
+        let excess = (mine.len() + 1).saturating_sub(MAX_SESSIONS_PER_NODE);
+        for (_, _, i) in mine.into_iter().take(excess) {
             self.sessions.remove(&i);
         }
     }
@@ -1847,7 +1845,7 @@ impl Core {
         };
         s.last_rx = now;
         s.last_data = Some(now);
-        s.packets += 1;
+        s.first_data.get_or_insert(now);
         s.heard = true;
         s.rx_epoch = self.cur_epoch.or(s.rx_epoch);
         let ip = s.ip;

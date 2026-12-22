@@ -1217,10 +1217,18 @@ fn a_burst_of_handshakes_with_one_identity_does_not_evict_the_session_in_use() {
         assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
         raw
     };
-    let mut daemon = connect();
-    for n in 10..15 {
-        daemon.send(&Message::Ping(n));
+    // an earlier run of the daemon, killed: it has sent far more than the
+    // new one has yet, and its session is still there
+    let mut earlier = connect();
+    for n in 100..140 {
+        earlier.send(&Message::Ping(n));
     }
+    let _ = earlier.recv_all(SHORT);
+    // the daemon: a few packets, over a while
+    let mut daemon = connect();
+    daemon.send(&Message::Ping(10));
+    std::thread::sleep(Duration::from_millis(500));
+    daemon.send(&Message::Ping(11));
     let _ = daemon.recv_all(SHORT);
     // each of the others says something too, as a rekey process does
     let _others: Vec<Raw> = (0..8)
