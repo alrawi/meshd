@@ -1,9 +1,19 @@
 #!/bin/sh
 # Test double for the installed binary: everything goes to the real meshd
-# ($REAL_MESHD) except `status` (canned) and, with FAKE_JOIN set, `join`.
+# ($REAL_MESHD) except `status` (canned), `probe-device` (FAKE_PROBE: the real
+# one would look at this machine) and, with FAKE_JOIN set, `join`.
 echo "meshd $(printf '%s' "$*" | cut -c1-200)" >> "${FAKE_LOG:-/dev/null}"
 [ -z "${FAKE_DUMP_ENV:-}" ] || env >> "$FAKE_STATE/environ"
 case "${1:-}" in
+  probe-device)
+    case "${FAKE_PROBE:-old}" in
+      veth) echo veth; exit 0 ;;
+      neither)
+        echo "meshd: error: cannot create a network interface." >&2
+        echo "  veth pair: \`ip link add\` failed: Operation not permitted" >&2
+        exit 78 ;;
+      *) echo "error: unrecognized subcommand 'probe-device'" >&2; exit 2 ;;
+    esac ;;
   status)
     if [ -f "$FAKE_STATE/status.txt" ]; then cat "$FAKE_STATE/status.txt"; exit 0; fi
     echo "meshd: error: no status (is meshd running?)" >&2; exit 1 ;;

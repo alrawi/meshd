@@ -677,12 +677,38 @@ no_tun; FAKE_VIRT=lxc; export FAKE_VIRT
 no_tun_run
 a_rc 1 "exit 1"
 a_out "LXC container without a TUN device" "explains"
+a_out "pct set <CTID> --dev0 /dev/net/tun" "Proxmox command"
+[ "$(grep -n 'pct set' "$T/out" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'lxc.cgroup2' "$T/out" | head -n 1 | cut -d: -f1)" ] && pass "pct set comes first" || fail "order" "$(cat "$T/out")"
+a_out "A newer meshd release can also run without it" "a release without the probe says so"
 a_out "lxc.cgroup2.devices.allow = c 10:200 rwm" "first host setting"
 a_out "lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file" "second host setting"
 a_out "FAILED" "end state"
 a_nofile "$T/units/meshd.service" "no unit installed"
 a_nolog "meshd join" "no join request"
 a_log "modprobe tun" "tried to load the module first"
+
+new_test "B3: no TUN device but the program can use a veth pair: the setup carries on"
+node_setup; rm -f "$T/tun"; FAKE_PROBE=veth FAKE_VIRT=lxc; export FAKE_PROBE FAKE_VIRT
+no_tun_run
+a_rc 0 "exit 0"
+a_out "meshd will use a veth pair instead" "says which device"
+a_noout "without a TUN device" "no TUN lecture"
+a_file "$T/units/meshd.service" "the service is installed"
+a_grep '^RestartPreventExitStatus=78$' "$T/units/meshd.service" "no restart loop when no interface can be made"
+a_log "meshd probe-device" "the program was asked"
+stop_bg "$LH_PID"
+
+new_test "B3: neither TUN nor veth: FAILED, with the program's reason"
+no_tun; FAKE_PROBE=neither FAKE_VIRT=lxc; export FAKE_PROBE FAKE_VIRT
+no_tun_run
+a_rc 1 "exit 1"
+a_out "It cannot use a veth pair either" "says it tried"
+a_out "Operation not permitted" "and why"
+a_noout "A newer meshd release" "not an old program"
+a_out "FAILED" "end state"
+a_nofile "$T/units/meshd.service" "no unit installed"
+a_nolog "meshd join" "no join request"
+unset FAKE_PROBE
 
 new_test "B3: Docker, OpenVZ, WSL1 and a plain machine each get their own explanation"
 no_tun; FAKE_VIRT=docker; export FAKE_VIRT; no_tun_run
@@ -712,7 +738,7 @@ a_rc 1 "exit 1"
 a_out "does not stay running" "says so"
 a_noout "is running and stays up" "no success line"
 a_out "cannot open /dev/net/tun" "prints the log line"
-a_out "cause: meshd cannot create its network interface (TUN)" "translated"
+a_out "cause: meshd cannot create its network interface." "translated"
 a_out "FAILED" "end state"
 a_noout "is on the mesh" "no false success"
 stop_bg "$LH_PID"

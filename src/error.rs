@@ -4,6 +4,9 @@ use std::fmt;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The exit status for [`Error::NoDevice`] (`EX_CONFIG` of `sysexits.h`).
+pub const EXIT_NO_DEVICE: u8 = 78;
+
 #[derive(Debug)]
 pub enum Error {
     /// Malformed or out-of-range input (decoding, validation, bad arguments).
@@ -24,6 +27,10 @@ pub enum Error {
     Crypto(String),
     /// Operation not valid in the current on-disk or protocol state.
     State(String),
+    /// This machine cannot create a mesh interface at all, and trying again
+    /// will not change that (`meshd` exits with [`EXIT_NO_DEVICE`], which
+    /// the service file does not restart).
+    NoDevice(String),
     Io(std::io::Error),
 }
 
@@ -50,7 +57,7 @@ impl fmt::Display for Error {
             Error::KeyMismatch => write!(f, "certificate key does not match the session key"),
             Error::Replay => write!(f, "replayed or stale packet"),
             Error::Crypto(m) => write!(f, "crypto error: {m}"),
-            Error::State(m) => write!(f, "{m}"),
+            Error::State(m) | Error::NoDevice(m) => write!(f, "{m}"),
             Error::Io(e) => write!(f, "i/o error: {e}"),
         }
     }

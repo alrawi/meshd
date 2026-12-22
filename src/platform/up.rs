@@ -14,6 +14,7 @@ use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
 use crate::node::{bind_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
 use crate::platform::cmd::{Runner, SystemRunner};
+use crate::platform::devsel;
 use crate::platform::iface::configure_interface;
 use crate::platform::ifaddrs::list_interfaces;
 use crate::platform::loopback::SelfLoop;
@@ -30,7 +31,6 @@ use crate::platform::state::{
 };
 use crate::platform::sys;
 use crate::platform::teardown::Teardown;
-use crate::platform::tun::TunDevice;
 
 /// Does this certificate make the node a router (and not `forward = false`)?
 pub fn should_forward(cert: &Cert, forward: Option<bool>) -> bool {
@@ -233,9 +233,29 @@ fn run_node(
     };
     // a status file that is still here is from a run that is gone
     let _ = std::fs::remove_file(&status_path);
-    // Dropped last: closing the descriptor removes the Linux interface.
-    let tun = Arc::new(TunDevice::open(&config.interface)?);
-    let ifname = tun.name();
+    // A veth pair outlives its process: one a dead run of ours left goes
+    // first, or its name would be in the way of either kind of device.
+    #[cfg(target_os = "linux")]
+    let owner = crate::platform::veth::owner_of(&runtime_dir);
+    #[cfg(not(target_os = "linux"))]
+    let owner = String::new();
+    let mut names = vec![config.interface.as_str()];
+    if let Some(p) = &prev {
+        if !p.interface.is_empty() && p.interface != config.interface {
+            names.push(&p.interface);
+        }
+    }
+    devsel::remove_stale(&*runner, os, &owner, &names);
+    // Dropped last: closing the descriptor removes the Linux TUN, and a veth
+    // pair is deleted (also by the teardown step below).
+    let opened = devsel::open(config.device, os, &config.interface, &owner, runner.clone())?;
+    let ifname = opened.name.clone();
+    let tun = opened.device.clone();
+    if let Some(why) = &opened.why {
+        crate::errln!(
+            "meshd: there is no TUN here ({why}); using a veth pair for {ifname} instead"
+        );
+    }
     // Cleanup steps registered below run in reverse order, on success, on a
     // startup error and on a panic alike.
     let mut td = Teardown::new();
@@ -263,6 +283,14 @@ fn run_node(
     td.push("state file", move || {
         s.finish();
     });
+    if let Some(remove) = opened.remover() {
+        let s = saved.clone();
+        td.push("veth pair", move || {
+            if !remove() {
+                s.mark_dirty();
+            }
+        });
+    }
     if os == Os::MacOs {
         let ip = cert.ip.to_string();
         saved.update(|c| c.interface_ip = Some(ip.clone()))?;
@@ -309,10 +337,14 @@ fn run_node(
     {
         let r = routes.clone();
         let f = forwarding.clone();
+        let remove = opened.remover();
         shutdown.on_force(move || {
             r.cleanup_forced();
             if let Some(f) = &f {
                 f.stop_forced();
+            }
+            if let Some(remove) = &remove {
+                remove();
             }
         });
     }
@@ -374,6 +406,7 @@ fn run_node(
         routes.set_bound(bound_if.is_some());
     }
     routes.start()?;
+    board.set("device", opened.status_lines());
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
     crate::errln!(
@@ -403,6 +436,7 @@ fn run_node(
             fatal = Some(e);
             break;
         }
+        board.set("device", opened.status_lines());
         let mut due = Instant::now() >= next;
         // macOS: the socket is bound to one interface; a failing send
         // usually means the default route moved
@@ -465,6 +499,7 @@ fn run_node(
     let _ = std::fs::remove_file(&status_path);
     td.run();
     drop(tun);
+    drop(opened);
     match fatal {
         None => {
             crate::errln!("meshd: stopped");

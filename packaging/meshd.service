@@ -7,12 +7,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Needs root: it creates the TUN interface, installs routes and, on a subnet
+# Needs root: it creates the mesh interface, installs routes and, on a subnet
 # router or exit node, enables forwarding and NAT. On SIGTERM it removes all
 # of that again before exiting.
 ExecStart=/usr/local/bin/meshd up
 Restart=on-failure
 RestartSec=5
+# 78: this machine cannot create a mesh interface at all (no TUN and no veth
+# pair). Restarting would not help; `journalctl -u meshd` says what to do.
+RestartPreventExitStatus=78
 KillSignal=SIGTERM
 # SIGTERM goes to meshd alone, which undoes its changes and exits; whatever is
 # still left in the cgroup afterwards (helper commands) is killed.

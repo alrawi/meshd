@@ -903,9 +903,10 @@ explain_failure() { # unit
   say "      the last lines of its log:"
   printf '%s\n' "$ef_err" | cut -c1-240 | sed 's/^/        /'
   case "$ef_err" in
-    */dev/net/tun*|*"cannot create interface"*"not permitted"*|*"utun"*)
-      say "      cause: meshd cannot create its network interface (TUN). In a container the"
-      say "      host must allow it (Docker: --device /dev/net/tun --cap-add NET_ADMIN)."
+    */dev/net/tun*|*"cannot create a network interface"*|*"cannot create interface"*"not permitted"*|*"veth pair"*|*"utun"*)
+      say "      cause: meshd cannot create its network interface. In a container the host"
+      say "      must allow it (Docker: --device /dev/net/tun --cap-add NET_ADMIN;"
+      say "      Proxmox: pct set <CTID> --dev0 /dev/net/tun, then stop and start it)."
       CAUSE_NEXT="give this machine /dev/net/tun and NET_ADMIN, then run:  $SETUP_CMD" ;;
     *"Address already in use"*|*"address already in use"*)
       say "      cause: another program already uses the port meshd needs."
@@ -959,8 +960,13 @@ explain_no_tun() {
   case "$(container_kind)" in
     lxc*)
       say "  This machine is an LXC container without a TUN device. Only the HOST can grant"
-      say "  it. On the host (Proxmox: /etc/pve/lxc/<container id>.conf) add these two lines"
-      say "  and restart the container:"
+      say "  it. On the host (Proxmox 8.1 or newer):"
+      say ""
+      say "    pct set <CTID> --dev0 /dev/net/tun"
+      say "    pct stop <CTID> && pct start <CTID>"
+      say ""
+      say "  On older hosts add these two lines to the container's config (Proxmox:"
+      say "  /etc/pve/lxc/<CTID>.conf) and restart it:"
       say ""
       say "    lxc.cgroup2.devices.allow = c 10:200 rwm"
       say "    lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file" ;;
@@ -990,6 +996,26 @@ explain_no_tun() {
   say "  meshd cannot run without it, so I have not installed a service that would only"
   say "  crash and restart."
 }
+# Without /dev/net/tun newer releases make the interface from a veth pair. Ask
+# the program: it makes one, removes it, and prints what kind it was.
+# 0: meshd can run here. 1: it cannot (PROBE_SAID says why, when it knows).
+PROBE_SAID=""
+PROBE_OLD=0
+probe_device() {
+  PROBE_SAID=""; PROBE_OLD=0
+  pd_rc=0
+  pd_kind=$(priv "$MESHD" probe-device --dir "$NODE_DIR" 2>"$tmp/probe.err") || pd_rc=$?
+  case "$pd_rc:$pd_kind" in
+    0:veth)
+      ok "no TUN device here; meshd will use a veth pair instead"
+      return 0 ;;
+    0:tun) return 0 ;;
+    # an unknown command: a release from before the probe
+    2:*) PROBE_OLD=1 ;;
+    *) PROBE_SAID=$(sed -n 's/^meshd: error: //p;/^  veth pair:/p' "$tmp/probe.err" | head -n 3) ;;
+  esac
+  return 1
+}
 check_tun() {
   [ "$OS" = Linux ] || return 0
   tun_opens && return 0
@@ -1005,7 +1031,14 @@ check_tun() {
     fi
     return 0
   fi
+  probe_device && return 0
   explain_no_tun
+  if [ "$PROBE_OLD" = 1 ]; then
+    say "  A newer meshd release can also run without it (with a veth pair)."
+  elif [ -n "$PROBE_SAID" ]; then
+    say "  It cannot use a veth pair either:"
+    printf '%s\n' "$PROBE_SAID" | sed 's/^/    /'
+  fi
   die "this machine has no usable TUN device ($TUN_DEV)" "give this machine a TUN device (see above), then run:  $SETUP_CMD"
 }
 

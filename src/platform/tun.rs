@@ -48,8 +48,66 @@ fn is_gone(e: &io::Error) -> bool {
     matches!(code, libc::EIO | libc::ENXIO | libc::ENODEV | libc::EBADF)
 }
 
+#[cfg(target_os = "macos")]
 fn os_err(what: &str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+/// A failure to create the TUN that keeps the step and the error number, so
+/// that [`is_unavailable`] can tell "there is no TUN here" from the rest.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct OpenError {
+    /// `/dev/net/tun` itself could not be opened (else: TUNSETIFF failed).
+    at_open: bool,
+    code: i32,
+    msg: String,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for OpenError {}
+
+#[cfg(target_os = "linux")]
+fn open_err(at_open: bool, what: &str, e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        OpenError {
+            at_open,
+            code: e.raw_os_error().unwrap_or(0),
+            msg: format!("{what}: {e}"),
+        },
+    )
+}
+
+/// Does this error of [`TunDevice::open`] mean that this machine gives us no
+/// TUN, and that trying again will not change it: no device node, no driver,
+/// or no permission? Never for a name that is taken (`EBUSY`, `EINVAL`) or a
+/// passing lack of resources.
+#[cfg(target_os = "linux")]
+pub fn is_unavailable(e: &io::Error) -> bool {
+    let Some(o) = e.get_ref().and_then(|i| i.downcast_ref::<OpenError>()) else {
+        return false;
+    };
+    if o.at_open {
+        matches!(
+            o.code,
+            libc::ENOENT | libc::ENODEV | libc::ENXIO | libc::EPERM | libc::EACCES
+        )
+    } else {
+        o.code == libc::EPERM
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_unavailable(_e: &io::Error) -> bool {
+    false
 }
 
 fn set_nonblocking_cloexec(fd: RawFd) -> io::Result<()> {
@@ -116,8 +174,9 @@ impl TunDevice {
         // SAFETY: the path is a valid NUL-terminated C string.
         let raw = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if raw < 0 {
-            return Err(os_err(
-                "cannot open /dev/net/tun (is meshd running as root, and is the tun module loaded?)",
+            return Err(open_err(
+                true,
+                "cannot open /dev/net/tun",
                 io::Error::last_os_error(),
             ));
         }
@@ -139,7 +198,8 @@ impl TunDevice {
             } else {
                 String::new()
             };
-            return Err(os_err(
+            return Err(open_err(
+                false,
                 &format!("cannot create interface {preferred}{hint}"),
                 e,
             ));
@@ -513,6 +573,29 @@ mod tests {
         // and sending a non-IPv4 packet is refused
         let e = dev.send(&[0x60, 0, 0, 0]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_missing_or_forbidden_tun_counts_as_unavailable() {
+        let e = |at_open, code| open_err(at_open, "x", io::Error::from_raw_os_error(code));
+        for code in [
+            libc::ENOENT,
+            libc::ENODEV,
+            libc::ENXIO,
+            libc::EPERM,
+            libc::EACCES,
+        ] {
+            assert!(is_unavailable(&e(true, code)), "open {code}");
+        }
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EBUSY] {
+            assert!(!is_unavailable(&e(true, code)), "open {code}");
+        }
+        assert!(is_unavailable(&e(false, libc::EPERM)));
+        for code in [libc::EBUSY, libc::EINVAL, libc::EEXIST, libc::ENOENT] {
+            assert!(!is_unavailable(&e(false, code)), "TUNSETIFF {code}");
+        }
+        assert!(!is_unavailable(&io::Error::from_raw_os_error(libc::ENOENT)));
     }
 
     #[cfg(target_os = "linux")]

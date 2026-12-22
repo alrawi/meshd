@@ -1,16 +1,21 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
 use meshd::ca::{self, ApproveOpts, DEFAULT_DAYS, DEFAULT_DIR};
 use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, verification_code, Cert};
-use meshd::config::{self, Config, DEFAULT_NODE_DIR};
+use meshd::config::{self, Config, DeviceMode, DEFAULT_NODE_DIR};
 use meshd::enroll::{self, JoinEvent, JoinOpts};
+use meshd::error::EXIT_NO_DEVICE;
 use meshd::lighthouse::LighthouseOpts;
 use meshd::pad::PadData;
+use meshd::platform;
+use meshd::platform::cmd::SystemRunner;
+use meshd::platform::nat::Os;
 use meshd::transport::TransportMode;
 use meshd::{errln, out, outln, Error, Result};
 
@@ -204,6 +209,10 @@ enum Command {
     },
     /// Show peers and paths
     Status(NodeDir),
+    /// Check that this machine can create the mesh interface: creates one,
+    /// removes it, and prints its kind (`tun` or `veth`). Exit status 78:
+    /// it cannot
+    ProbeDevice(NodeDir),
 }
 
 #[derive(Subcommand)]
@@ -384,6 +393,24 @@ fn describe(c: &Cert) -> String {
     )
 }
 
+fn probe(mode: DeviceMode) -> Result<&'static str> {
+    platform::devsel::probe(mode, Os::current(), Arc::new(SystemRunner))
+}
+
+/// Before asking the lighthouse for a certificate: say so if `meshd up` will
+/// not work on this machine. (Only root can tell.)
+fn warn_if_no_device() {
+    if !platform::sys::is_root() {
+        return;
+    }
+    if let Err(e @ Error::NoDevice(_)) = probe(DeviceMode::Auto) {
+        errln!(
+            "meshd: warning: {e}\nmeshd: you can still join, but `meshd up` will not work \
+             until this is fixed."
+        );
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Lighthouse { command } => match command {
@@ -559,6 +586,7 @@ fn run(cli: Cli) -> Result<()> {
             opts.poll_interval = Duration::from_millis(poll_ms.max(1));
             opts.timeout = Duration::from_secs(timeout_secs);
             opts.transport = transport;
+            warn_if_no_device();
             let cert = enroll::join(&opts, |ev| match ev {
                 JoinEvent::Code(code) => {
                     outln!("Verification code: {code}");
@@ -642,6 +670,21 @@ fn run(cli: Cli) -> Result<()> {
             );
             meshd::platform::run_up(&dir.dir, exit_node, relay_only)
         }
+        Command::ProbeDevice(d) => {
+            if !platform::sys::is_root() {
+                return Err(Error::state("`meshd probe-device` must run as root"));
+            }
+            // a joined node's own `device` setting counts
+            let path = config::config_path(&d.dir);
+            let mode = if path.exists() {
+                Config::load(&path)?.device
+            } else {
+                DeviceMode::Auto
+            };
+            let kind = probe(mode)?;
+            outln!("{kind}");
+            Ok(())
+        }
         Command::Status(d) => {
             let cfg = Config::load(&config::config_path(&d.dir))?;
             let path = cfg.runtime_dir.join("status");
@@ -686,7 +729,10 @@ fn main() -> ExitCode {
         },
         Err(e) => {
             errln!("meshd: error: {e}");
-            ExitCode::FAILURE
+            match e {
+                Error::NoDevice(_) => ExitCode::from(EXIT_NO_DEVICE),
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }
