@@ -226,7 +226,9 @@ a_out "not answering on" "S10: and still checks the lighthouse"
 a_nolog "set-ntp" "not changed without being asked"
 
 new_test "diagnosis: web clock check (asked first) finds a 5 minute skew"
-FAKE_JOIN=noreply; FAKE_SKEW=300; export FAKE_JOIN FAKE_SKEW
+# 310, not 300: the installer reads its clock after the server wrote the date, and
+# a second that ticks in between must not leave less than 300
+FAKE_JOIN=noreply; FAKE_SKEW=310; export FAKE_JOIN FAKE_SKEW
 printf 'meshd://127.0.0.1:%s/AAAAAAAA/BBBBBBBB\n' "$P" > "$T/join.txt"; chmod 600 "$T/join.txt"
 printf 'y\ny\n' > "$T/ans"
 run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea --service no
