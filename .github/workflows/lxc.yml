@@ -1,0 +1,61 @@
+name: containers without /dev/net/tun
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # tests/e2e/veth.sh: user, mount and network namespaces; subnet router, exit
+  # node, relay, kill -9.
+  namespaces:
+    name: veth end-to-end (unprivileged namespaces)
+    runs-on: ubuntu-24.04
+    steps:
+      # This repository uses the SHA-256 object format, which actions/checkout@v4
+      # cannot fetch (it initialises a SHA-1 repository), so check out by hand.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - name: End-to-end without /dev/net/tun
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 nftables iputils-ping python3 tcpdump
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo -E env "PATH=$PATH" tests/e2e/veth.sh
+
+  # tests/e2e/lxc.sh: real unprivileged LXC containers, the wizard, systemd,
+  # a reboot.
+  lxc:
+    name: real unprivileged LXC containers
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release
+      - name: Two containers without /dev/net/tun
+        run: sudo tests/e2e/lxc.sh

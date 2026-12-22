@@ -1,7 +1,7 @@
 # meshd design
 
 A lightweight mesh overlay for one person's computers. Each machine runs `meshd`,
-gets a private mesh IP on a TUN interface, and exchanges encrypted packets with
+gets a private mesh IP on a TUN interface (a veth pair where there is no TUN), and exchanges encrypted packets with
 the others over plain UDP using meshd's own wire protocol. A public VPS runs the
 lighthouse: it is the certificate authority, introduces peers to each other, and
 relays ciphertext when a direct path cannot be established.
@@ -1171,8 +1171,8 @@ power it lacked.
 ## Platform layer
 
 Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
-`#![deny(unsafe_code)]`), only in three small modules that carry
-`#![allow(unsafe_code)]` (`tun`, `ifaddrs`, and `sys`, which holds `geteuid` and
+`#![deny(unsafe_code)]`), only in four small modules that carry
+`#![allow(unsafe_code)]` (`tun`, `veth`, `ifaddrs`, and `sys`, which holds `geteuid` and
 `if_nametoindex`; CI fails if `unsafe` appears anywhere else), and every block has a SAFETY comment. Signals use
 `signal-hook`'s safe iterator API on a thread; no handler runs arbitrary code.
 
@@ -1194,6 +1194,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   nothing came, and checks the closed flag that `close()` sets, so shutdown
   never waits on a blocked `read(2)`. The descriptor is closed (and the Linux
   interface removed by the kernel) when the last reference is dropped.
+- Where Linux has no `/dev/net/tun` the same trait is implemented on a veth
+  pair (next section).
 - The engine reports changes through `Hooks`, called on their own thread in
   order: the set of accepted subnet routes, the exit node, and the set of
   underlay addresses for which exit routing needs host routes: the resolved
@@ -1408,6 +1410,85 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   route table (peer routes that now overlap a local subnet are skipped, ones
   that no longer do are installed), with `on_routes_changed` reporting the
   difference. The platform layer calls it from the 30 s refresh.
+
+## Without /dev/net/tun
+
+An LXC (or Docker) container often has no `/dev/net/tun`, and only its host can
+add it. Such a container usually may create a veth pair in its own network
+namespace, because that needs nothing but `CAP_NET_ADMIN` there. meshd then
+builds the mesh interface from one (Linux only):
+
+```
+  applications, routes, NAT         meshd
+          |                           |
+        mesh0  <==== veth pair ====> mesh0p  <-- AF_PACKET socket
+  (mesh address, MTU 1300)        (no address)
+```
+
+`mesh0` is configured like the TUN (address, MTU, routes, firewall rules by
+name), so routing, subnet routers, exit nodes and `exit_strict` are the same
+code. What the system sends into `mesh0` is read from a packet socket on
+`mesh0p`; what meshd sends on that socket, addressed to `mesh0`'s hardware
+address, arrives on `mesh0`. The engine sees the `Device` trait and nothing
+else.
+
+**Selection** (`device` in `config.toml`): `auto` (default) opens the TUN and
+uses a veth pair only if the TUN is unavailable for good: the node is missing
+(`ENOENT`), there is no driver (`ENODEV`, `ENXIO`) or no permission (`EPERM`,
+`EACCES`). A name that is taken (`EBUSY`, `EINVAL`) or a passing lack of
+resources is reported as before and never changes the backend. `tun` and `veth`
+force one. The choice is logged once and shown by `meshd status`.
+
+**The kernel must ignore `mesh0p`.** Its IP stack sees those frames too:
+
+- ARP is off on both ends, so a unicast packet sent into `mesh0` is addressed
+  to `mesh0`'s own hardware address. At `mesh0p` that is another host's frame
+  (`PACKET_OTHERHOST`), which IPv4 drops before netfilter and routing, also
+  with `ip_forward = 1`.
+- Broadcast and multicast frames are processed up to the route lookup, which
+  refuses them: their source is one of this machine's own addresses
+  (martian). A `prerouting` rule or a capture on `mesh0p` can see them.
+- IPv6 is disabled on both ends and the socket takes IPv4 only, so no ARP,
+  neighbour discovery or link-local traffic enters the mesh.
+
+**Complete packets only.** A veth interface claims checksum and segmentation
+offload, and a packet socket then sees half-finished packets (TCP does not even
+connect). meshd turns off tx checksumming, scatter-gather, TSO, GSO and GRO with
+the ethtool ioctls (no `ethtool` program needed) and refuses to start if they
+stay on. As a safety net it reads `PACKET_AUXDATA`: a TCP or UDP checksum still
+marked unfinished is computed, anything else unfinished is dropped and counted,
+and a frame too long for the engine is dropped and counted, never truncated.
+
+**Queueing.** The socket buffer is capped by `net.core.rmem_max` unless meshd
+has `CAP_NET_ADMIN` on the host, so meshd empties it into a queue of 500
+packets (a TUN's) before it works on each one. What the kernel still drops is
+counted in `meshd status`.
+
+**Ownership and cleanup.** A veth pair outlives a killed process. Its two
+hardware addresses are derived from the runtime directory and the interface
+name and are set by the command that creates it, so it is recognisably ours
+from the first instant; a pair with those addresses is removed at a normal
+stop, a startup error, a panic, and by the next start after `kill -9`. An
+interface called `mesh0` or `mesh0p` that does not carry them is never touched:
+`meshd up` fails and says so. `meshd probe-device` (used by the installer and
+`join`) creates a pair under a random name and removes it.
+
+**When neither works**, `meshd up` exits with status 78 and says what to change
+for the kind of container it is in; the service file has
+`RestartPreventExitStatus=78`.
+
+**Limits and differences from a TUN.**
+
+- After a `kill -9` the pair and the routes into it stay until the next start,
+  so an exit client's traffic is dropped meanwhile instead of going out
+  directly (the service restarts meshd after 5 s).
+- Every packet costs one more copy and the offloads are off.
+- It needs `CAP_NET_ADMIN` and `CAP_NET_RAW` in the node's network namespace,
+  iproute2's `ip`, and writable `/proc/sys/net` for a router or exit client (as
+  the TUN does).
+- Renaming `mesh0` while meshd runs counts as deleting it.
+- A process with `CAP_NET_RAW` in the same namespace can send packets on
+  `mesh0p`; it could as well read the node key.
 
 ## Lighthouse service
 

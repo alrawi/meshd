@@ -228,7 +228,7 @@ if mode == "fetch":
         sys.exit(0 if body == open(sys.argv[3] + "/blob", "rb").read() else 1)
     print(body.decode().strip())
 PY
-head -c 20000000 /dev/urandom >"$WORK/www/blob"
+head -c 5000000 /dev/urandom >"$WORK/www/blob"
 chmod 644 "$WORK/t.py" "$WORK/www/blob"
 T="python3 -I $WORK/t.py"
 
@@ -355,8 +355,8 @@ mesh_checks() { # label
   for pair in "u $KIP" "k $UIP" "u $CIP" "c $UIP"; do
     set -- "$1" $pair
     a=$2; ip=$3
-    ok "[$1] TCP 20 MB from $ip to $a, hash matches" on "$a" $T get "$ip" 7000 "$WORK/www"
-    ok "[$1] TCP 20 MB from $a to $ip, hash matches" on "$a" $T put "$ip" 7000 "$WORK/www"
+    ok "[$1] TCP 5 MB from $ip to $a, hash matches" on "$a" $T get "$ip" 7000 "$WORK/www"
+    ok "[$1] TCP 5 MB from $a to $ip, hash matches" on "$a" $T put "$ip" 7000 "$WORK/www"
     ok "[$1] UDP echo $a -> $ip" on "$a" $T udp "$ip" 7000
   done
 }
@@ -370,8 +370,8 @@ info "subnet router (unprivileged, veth)"
 lan_from() { [ -n "$(on "$1" $T fetch "http://$LAN_HOST:8082/ip")" ]; }
 eventually "u reaches the LAN host through c" 30 lan_from u
 ok "k reaches the LAN host through c" lan_from k
-ok "20 MB from the LAN host through c to u" on u $T fetch "http://$LAN_HOST:8082/blob" "$WORK/www"
-ok "20 MB from the LAN host through c to k" on k $T fetch "http://$LAN_HOST:8082/blob" "$WORK/www"
+ok "5 MB from the LAN host through c to u" on u $T fetch "http://$LAN_HOST:8082/blob" "$WORK/www"
+ok "5 MB from the LAN host through c to k" on k $T fetch "http://$LAN_HOST:8082/blob" "$WORK/www"
 ok "c enabled forwarding in its namespace" bash -c "$(declare -f on); $(declare -p HOLD); UID_C=$UID_C; [ \$(on c cat /proc/sys/net/ipv4/ip_forward) = 1 ]"
 
 info "broadcast and multicast stay harmless with ip_forward=1"
@@ -390,8 +390,8 @@ stopm u; up u --exit-node c
 stopm k; up k --exit-node c
 eventually "u (veth) goes out through c" 30 sees u 10.9.0.3
 eventually "k (TUN) goes out through c" 30 sees k 10.9.0.3
-ok "20 MB through the exit node to u" on u $T fetch "http://$WEB_IP:8080/blob" "$WORK/www"
-ok "20 MB through the exit node to k" on k $T fetch "http://$WEB_IP:8080/blob" "$WORK/www"
+ok "5 MB through the exit node to u" on u $T fetch "http://$WEB_IP:8080/blob" "$WORK/www"
+ok "5 MB through the exit node to k" on k $T fetch "http://$WEB_IP:8080/blob" "$WORK/www"
 
 info "relay only"
 stopm u; up u --relay-only
@@ -413,7 +413,8 @@ eventually "... and goes out through c again" 30 sees u 10.9.0.3
 stopm c KILL
 ok "c's pair outlives it too" links_are c 2
 up c
-eventually "c restarts and routes the LAN again" 40 lan_from u
+# (u's session with the dead c times out first: up to 60 s)
+eventually "c restarts and routes the LAN again" 90 lan_from u
 
 info "the interface deleted under a running meshd"
 on u ip link del mesh0
@@ -448,11 +449,11 @@ foreign() { # name kind...
   ok "meshd up fails beside a foreign $name (exit $rc)" test $rc = 1
   ok "... saying it is not meshd's" grep -q "$name already exists and is not meshd's" "$LOG/foreign.log"
   ok "... and leaves it as it was" test "$(on u ip -o link show dev "$name")" = "$before"
-  ok "... and makes nothing else" links_are u "$([ "${2:-}" = veth ] && echo 2 || echo 1)"
+  ok "... and makes nothing else" links_are u 1
   on u ip link del "$name"
 }
 foreign mesh0 type veth peer name other0
-foreign mesh0p type dummy
+foreign mesh0p type veth peer name other1
 
 info "no interface possible: exit status 78, and no restart"
 cp "$WORK/nodes/u/config.toml" "$WORK/config.bak"

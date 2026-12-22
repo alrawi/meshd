@@ -99,7 +99,7 @@ fails; it is never ignored.
 
 When a service does not stay up, the wizard prints the last lines of its log
 (`journalctl`, or `/var/log/meshd.log` on a Mac) and, when it recognises them,
-the cause: no TUN device, not root, port in use, broken configuration, expired
+the cause: no way to create the interface, not root, port in use, broken configuration, expired
 or revoked certificate, no reply from the lighthouse.
 
 **Repair and upgrade keep your changes to the service file where they can.**
@@ -112,17 +112,27 @@ printed). Drop-ins made with `systemctl edit` are never touched.
 ### Containers and TUN
 
 A node creates a network interface through `/dev/net/tun` (a lighthouse does
-not). The wizard checks for it before anything else; if it is missing it tries
-`modprobe tun` and, if that helps, makes it permanent in
-`/etc/modules-load.d/meshd.conf`. Otherwise it stops with `FAILED` and installs
-no service. The host of a container has to grant the device:
+not). Containers often lack it. meshd (0.5.0 and newer, Linux) then makes the
+interface from a veth pair by itself; nothing has to be changed on the host, and
+`meshd status` shows `device: veth pair mesh0 + mesh0p`. The wizard tries
+`modprobe tun` first, then asks the program whether a veth pair works
+(`sudo meshd probe-device`). Only if neither does it stop with `FAILED` and
+install no service.
+
+The TUN is still the better choice where you can grant it (less work per
+packet). The host of a container grants it like this:
 
 | Where | What to do on the host |
 | --- | --- |
-| LXC / Proxmox | in `/etc/pve/lxc/<id>.conf`: `lxc.cgroup2.devices.allow = c 10:200 rwm` and `lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file`; restart the container |
-| Docker / Podman | create the container with `--device /dev/net/tun --cap-add NET_ADMIN` |
+| Proxmox 8.1 or newer | `pct set <CTID> --dev0 /dev/net/tun`, then `pct stop <CTID> && pct start <CTID>` |
+| older Proxmox / LXC | in `/etc/pve/lxc/<CTID>.conf`: `lxc.cgroup2.devices.allow = c 10:200 rwm` and `lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file`; restart the container |
+| Docker / Podman | create the container with `--device /dev/net/tun --cap-add NET_ADMIN` (the veth pair needs only `--cap-add NET_ADMIN`) |
 | OpenVZ | switch on TUN/TAP in the hosting control panel |
 | Windows | WSL1 is not supported; use WSL2 |
+
+`device` in `/etc/meshd/config.toml` picks it: `"auto"` (default), `"tun"` or
+`"veth"`. See [DESIGN.md](DESIGN.md#without-devnettun) for how it works and
+where it differs.
 
 ### Options
 
@@ -420,7 +430,8 @@ each its own `runtime_dir`, `interface`, `route_table`, `fwmark` and
 `rule_priority` (see [An exit node](#an-exit-node)); only one of them can use an
 exit node.
 
-The interface is called `mesh0`. To use another name, set `interface = "..."` in
+The interface is called `mesh0` (where there is no TUN, with a peer `mesh0p`).
+To use another name, set `interface = "..."` in
 `/etc/meshd/config.toml`.
 
 ## Enroll a machine on macOS
@@ -970,8 +981,10 @@ rule within 30 seconds.
 
 A normal stop (SIGINT, SIGTERM, `systemctl stop`, `launchctl bootout`) leaves
 nothing behind. After a `kill -9`, an out-of-memory kill, a power loss or a
-panic, the interface and the routes through it are gone with the process, but
-other things stay until the next start:
+panic, the interface and the routes through it are gone with the process (a
+veth pair, used where there is no TUN, stays with its routes, so an exit
+client's traffic is dropped until meshd is back), and other things stay until
+the next start:
 
 - Linux: the policy rules (`ip rule`, the ones that say `not fwmark 0xcabc`)
   and, with `exit_strict`, the blackhole rule among them, which is what keeps
@@ -1024,8 +1037,10 @@ restart meshd): that is the point of the option.
 ### Other messages
 
 - `meshd up must run as root`: use `sudo`.
-- `cannot open /dev/net/tun`: load the module (`sudo modprobe tun`), or, in a
-  container, have the host grant the device ([Containers and TUN](#containers-and-tun)).
+- `cannot create a network interface` (exit status 78, the service is not
+  restarted): there is no TUN device and a veth pair was refused too. Do what
+  the message says ([Containers and TUN](#containers-and-tun)), then
+  `sudo systemctl restart meshd`.
 - `cannot create interface mesh0 ... already exists`: another meshd is running
   (or a previous one is stuck); `systemctl status meshd`.
 - `this node's certificate is not usable`: expired, revoked or issued to
