@@ -1132,10 +1132,12 @@ fn a_half_open_flood_stops_neither_udp_nor_authenticated_tcp_nodes() {
     let flood: Vec<TcpStream> = (0..60)
         .filter_map(|_| TcpStream::connect(mesh.tcp_addr()).ok())
         .collect();
+    // both in one wait: the accept loop may not have come to the 41st
+    // connection when the 40th is counted
     wait_until("the cap to be reached", WAIT, || {
-        mesh.lh().stats().tcp_unauthenticated >= 40
+        let st = mesh.lh().stats();
+        st.tcp_unauthenticated >= 40 && st.tcp_rejected_cap >= 1
     });
-    assert!(mesh.lh().stats().tcp_rejected_cap >= 1);
     // everything that was up still works, and a new UDP node still joins
     exchange(&a, &b, 11);
     let c = mesh.node("c", NodeCfg::default());
