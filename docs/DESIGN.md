@@ -173,7 +173,7 @@ is the packet type.
   the only addition is the key label `meshd-obfs-v4 k_stream` used by the TCP
   stream, so 0.3.0 nodes and a 0.4.0 lighthouse (and the reverse) work with
   each other over UDP. A 0.3 node cannot use TCP, and a 0.3 lighthouse
-  cannot serve it.
+  cannot serve it. meshd 0.5.0 (the veth pair) changes nothing on the wire.
   Upgrading is replacing the binary everywhere, lighthouse first; keys,
   certificates and the mesh secret are unchanged (a bare 0.2 `mesh.secret` is
   read as epoch 1 and moved to `secrets/mesh.secrets` by the tools), so
@@ -1489,6 +1489,9 @@ for the kind of container it is in; the service file has
 - Renaming `mesh0` while meshd runs counts as deleting it.
 - A process with `CAP_NET_RAW` in the same namespace can send packets on
   `mesh0p`; it could as well read the node key.
+- The handling of broadcast and multicast relies on the default
+  `accept_local = 0` and on no multicast routing daemon on the node; other
+  settings have not been tried.
 
 ## Lighthouse service
 
@@ -1747,6 +1750,17 @@ meshd lighthouse join-string                       (print the join string again)
   or an exit route on macOS (a real one would cut the runner off); those first
   run on the owner's Mac. `cargo check` for both
   `aarch64-apple-darwin` and `x86_64-apple-darwin` runs in CI.
+
+- Without `/dev/net/tun`: `tests/e2e/veth.sh` (root; two nodes in user
+  namespaces of an ordinary user with an empty `/dev/net`, one of them subnet
+  router and exit node, and one node with a TUN: ping at full MTU, TCP and UDP
+  with content checks, direct and relayed, exit clients, `kill -9` and restart,
+  interface deleted, clean stop, foreign interfaces, exit status 78) and
+  `tests/e2e/lxc.sh` (CI: two real unprivileged LXC containers on Ubuntu 24.04,
+  set up by the wizard, run by systemd, rebooted). The checksum completion and
+  oversize drops are covered by unit tests only, because with the offloads off
+  no such frame appeared. Not tested: Proxmox, Docker, OpenVZ, arm64, busybox
+  `ip`, and macOS has no veth.
 
 ## Open questions
 

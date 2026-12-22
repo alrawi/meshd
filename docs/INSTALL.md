@@ -119,8 +119,9 @@ interface from a veth pair by itself; nothing has to be changed on the host, and
 (`sudo meshd probe-device`). Only if neither does it stop with `FAILED` and
 install no service.
 
-The TUN is still the better choice where you can grant it (less work per
-packet). The host of a container grants it like this:
+The veth pair has been tested in unprivileged LXC containers on Ubuntu 24.04
+and in Linux namespaces, not on Proxmox, Docker or OpenVZ themselves. The TUN is
+still the better choice where you can grant it (less work per packet). The host of a container grants it like this:
 
 | Where | What to do on the host |
 | --- | --- |

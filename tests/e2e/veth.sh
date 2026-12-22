@@ -464,6 +464,10 @@ cp "$WORK/config.bak" "$WORK/nodes/u/config.toml"
 nonet "$MESHD" up --dir "$WORK/nodes/u" >"$LOG/neither.log" 2>&1
 ok "no TUN and no veth: meshd up exits 78" test $? = 78
 ok "... and says what was tried" grep -q 'veth pair:' "$LOG/neither.log"
+mkdir -p "$WORK/nodes/w"; chown $UID_C:$UID_C "$WORK/nodes/w"
+nonet "$MESHD" join "$JOIN" --name w --dir "$WORK/nodes/w" --timeout-secs 2 >"$LOG/join-w.log" 2>&1
+ok "join warns before enrolling when no interface can be made" \
+  grep -q 'warning: cannot create a network interface' "$LOG/join-w.log"
 
 info "device = \"veth\" where there is a TUN"
 sed -i '1i device = "veth"' "$WORK/nodes/k/config.toml"
