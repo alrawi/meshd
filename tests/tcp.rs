@@ -985,7 +985,7 @@ fn read_to_end(mut s: TcpStream, patience: Duration) -> (usize, Option<Duration>
 fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
     let limits = meshd::tcp::TcpLimits {
         max_unauth: 100,
-        // macOS has only 127.0.0.1: all 32 connections come from it there
+        // macOS has only 127.0.0.1: every held connection comes from it there
         unauth_per_ip: if cfg!(target_os = "linux") { 8 } else { 100 },
         max_auth: 6,
         auth_per_ip: 3,
@@ -994,14 +994,18 @@ fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
     };
     let mesh = Mesh::with_tcp_limits(limits);
     // 4 source addresses with 8 connections each: more than every
-    // authenticated cap (6 in all, 3 per address) allows
+    // authenticated cap (6 in all, 3 per address) allows. Where all of them
+    // come from node a's own address (no other loopback), 24: the lighthouse
+    // lets one source address have 32 handshakes half open
+    // (`LH_HALF_OPEN_PER_SOURCE`, src/hs.rs), and at 32 a would be refused
+    // until these expired
     let mut held = Vec::new();
     let hosts = if cfg!(target_os = "linux") {
         2..=5u8
     } else {
         1..=1u8
     };
-    let per_host = if cfg!(target_os = "linux") { 8 } else { 32 };
+    let per_host = if cfg!(target_os = "linux") { 8 } else { 24 };
     for host in hosts {
         for _ in 0..per_host {
             held.push(connect_from(
@@ -1019,13 +1023,14 @@ fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
     }
     // ... but none of them is an authenticated connection
     assert_eq!(mesh.lh().stats().tcp_authenticated, 0);
-    assert!(mesh.lh().stats().tcp_unauthenticated >= 32);
-    // so a real node still gets in, while all 32 are still connected
+    let n = held.len();
+    assert!(mesh.lh().stats().tcp_unauthenticated >= n);
+    // so a real node still gets in, while all of them are still connected
     let a = mesh.node("a", NodeCfg::tcp());
     wait_until("a is up over tcp", WAIT, || up(&a));
     let st = mesh.lh().stats();
     assert_eq!(st.tcp_authenticated, 1, "{st:?}");
-    assert!(st.tcp_unauthenticated >= 32, "{st:?}");
+    assert!(st.tcp_unauthenticated >= n, "{st:?}");
     drop(held);
 }
 
