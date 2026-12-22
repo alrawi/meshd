@@ -710,6 +710,18 @@ impl Hooks for RecordingHooks {
     }
 }
 
+/// Why a [`Raw`] handshake failed.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// No datagram came back within the read timeout (lost, or a stall).
+    NoReply,
+    Io(std::io::ErrorKind),
+    /// Something came back that is no HS2.
+    Undecodable(&'static str),
+    /// An HS2 came back and the handshake refused it.
+    Rejected(String),
+}
+
 /// A hand-driven protocol client: handshakes with a lighthouse (or node) and
 /// then speaks raw messages.
 pub struct Raw {
@@ -752,7 +764,7 @@ impl Raw {
     }
 
     /// Full initiator handshake; `None` if the other side never answers HS1
-    /// or its certificate does not verify.
+    /// or its certificate does not verify (see [`Raw::try_connect`]).
     pub fn connect(
         peer: SocketAddr,
         secret: &[u8; 32],
@@ -761,6 +773,18 @@ impl Raw {
         ca_pub: &[u8; 32],
         expect_kind: Kind,
     ) -> Option<Raw> {
+        Raw::try_connect(peer, secret, cert, key, ca_pub, expect_kind).ok()
+    }
+
+    /// [`Raw::connect`], saying why it failed. HS1 is sent once.
+    pub fn try_connect(
+        peer: SocketAddr,
+        secret: &[u8; 32],
+        cert: &Cert,
+        key: &[u8; 32],
+        ca_pub: &[u8; 32],
+        expect_kind: Kind,
+    ) -> Result<Raw, ConnectError> {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let obfs = Obfs::new(secret);
@@ -778,16 +802,22 @@ impl Raw {
         sock.send_to(&d1, peer).unwrap();
         capture.push(d1);
         let mut buf = [0u8; 4096];
-        let (n, _) = sock.recv_from(&mut buf).ok()?;
+        let (n, _) = sock.recv_from(&mut buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ConnectError::NoReply,
+            kind => ConnectError::Io(kind),
+        })?;
         capture.push(buf[..n].to_vec());
-        let plain = obfs.open(&buf[..n])?.packet;
+        let plain = obfs
+            .open(&buf[..n])
+            .ok_or(ConnectError::Undecodable("does not open under the secret"))?
+            .packet;
         let Ok(Packet::Hs2 {
             resp_idx,
             init_idx,
             msg,
         }) = Packet::decode(&plain)
         else {
-            return None;
+            return Err(ConnectError::Undecodable("not an HS2"));
         };
         assert_eq!(init_idx, idx);
         let anchor = TrustAnchor {
@@ -800,13 +830,13 @@ impl Raw {
                 assert_eq!(p.cert.kind, expect_kind);
                 Ok(())
             })
-            .ok()?;
+            .map_err(|e| ConnectError::Rejected(e.into_error().to_string()))?;
         let (m3, sess, _) = acc.write_msg3().unwrap();
         let hs3 = Packet::Hs3 { resp_idx, msg: m3 }.encode().unwrap();
         let d3 = seal_as(&obfs, PacketKind::Handshake, &hs3).unwrap();
         sock.send_to(&d3, peer).unwrap();
         capture.push(d3);
-        Some(Raw {
+        Ok(Raw {
             sock,
             obfs,
             capture: std::cell::RefCell::new(capture),
