@@ -24,6 +24,8 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -203,6 +205,49 @@ pub fn remove_ours(runner: &dyn Runner, owner: &str, name: &str) -> Result<bool,
     Ok(false)
 }
 
+/// The `owner` of the pairs that probes make.
+pub const PROBE_OWNER: &str = "probe";
+
+/// Held for as long as a probe uses `name`: an abstract socket, which belongs
+/// to the network namespace like the interfaces do and which the kernel frees
+/// however the process ends. `None`: a probe that is running holds it.
+pub fn probe_lock(name: &str) -> Option<UnixListener> {
+    let addr = SocketAddr::from_abstract_name(format!("meshd-probe-{name}")).ok()?;
+    UnixListener::bind_addr(&addr).ok()
+}
+
+fn is_probe_name(name: &str) -> bool {
+    name.strip_prefix("mdpr")
+        .is_some_and(|r| r.len() == 4 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Delete the pairs of probes that were killed before they could. A pair
+/// counts as a probe's by its hardware address, not by its name alone, and
+/// one whose probe is still running stays.
+pub fn remove_dead_probes(runner: &dyn Runner) {
+    let Ok(out) = runner.run(&Cmd::new("ip", &["-o", "link", "show"])) else {
+        return;
+    };
+    for line in out.stdout.lines() {
+        // "7: mdpr1a2b@mdpr1a2bp: <...> ... link/ether 02:... brd ..."
+        let Some(name) = line.split(": ").nth(1).and_then(|n| n.split('@').next()) else {
+            continue;
+        };
+        if !is_probe_name(name) || parse_link_mac(line) != Some(macs(PROBE_OWNER, name).0) {
+            continue;
+        }
+        let Some(_held) = probe_lock(name) else {
+            continue;
+        };
+        if let Err(e) = remove_ours(runner, PROBE_OWNER, name) {
+            crate::errln!(
+                "meshd: cannot remove {name}, left by an earlier probe: {}",
+                e.msg
+            );
+        }
+    }
+}
+
 /// The pair itself. Deletes it when dropped (or [`VethLink::remove`]d).
 pub struct VethLink {
     runner: Arc<dyn Runner>,
@@ -222,8 +267,9 @@ impl VethLink {
         for dev in [name, &peer] {
             if look(&*runner, dev)? != Existing::Absent {
                 return Err(VethError::other(format!(
-                    "the interface {dev} already exists and is not meshd's; remove it or set \
-                     another `interface` in config.toml"
+                    "the interface {dev} was not made by this meshd (or its runtime_dir has \
+                     changed); if it is a leftover: `ip link del {dev}`; else set another \
+                     `interface` in config.toml"
                 )));
             }
         }
@@ -812,6 +858,11 @@ mod tests {
             let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
             let mut t = t.lock().unwrap();
             Some(Ok(match a[..] {
+                ["-o", "link", "show"] => Output::success(
+                    &t.iter()
+                        .map(|(n, m)| format!("7: {n}@x: <NOARP>\\    link/ether {m} brd ff\n"))
+                        .collect::<String>(),
+                ),
                 ["-o", "link", "show", "dev", n] => match t.get(n) {
                     Some(m) => Output::success(&format!(
                         "7: {n}@x: <BROADCAST> mtu 1500\\    link/ether {m} brd ff:ff:ff:ff:ff:ff"
@@ -887,6 +938,26 @@ mod tests {
     }
 
     #[test]
+    fn the_pairs_of_dead_probes_are_removed_and_nothing_else() {
+        // names no real probe uses at the same time as this test
+        let mut links = pair_of(PROBE_OWNER, "mdprfff0");
+        links.extend(pair_of(PROBE_OWNER, "mdprfff1"));
+        links.extend(pair_of("/run/a", "mdprfff2"));
+        links.insert("mdprfff3".to_owned(), "02:00:00:00:00:01".to_owned());
+        let links = Arc::new(Mutex::new(links));
+        let running = probe_lock("mdprfff1").unwrap();
+        remove_dead_probes(&*fake(&links));
+        let left: Vec<String> = links.lock().unwrap().keys().cloned().collect();
+        assert_eq!(
+            left,
+            ["mdprfff1", "mdprfff1p", "mdprfff2", "mdprfff2p", "mdprfff3"]
+        );
+        drop(running);
+        remove_dead_probes(&*fake(&links));
+        assert!(!links.lock().unwrap().contains_key("mdprfff1"));
+    }
+
+    #[test]
     fn a_failure_after_the_pair_exists_deletes_it() {
         // the fake `ip` makes the pair on paper only, so turning the offloads
         // off (a real ioctl) fails: a startup error half way through
@@ -916,7 +987,7 @@ mod tests {
                 .expect("refused");
             assert!(!e.permanent);
             assert!(
-                e.msg.contains("not meshd's") && e.msg.contains(taken),
+                e.msg.contains("not made by this meshd") && e.msg.contains(taken),
                 "{}",
                 e.msg
             );

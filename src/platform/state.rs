@@ -67,6 +67,10 @@ pub struct Changes {
     pub policy_fwmark: Option<u32>,
     /// macOS: routes (`net/prefix`) added through the mesh interface.
     pub mac_routes: Vec<String>,
+    /// Linux: a veth pair was (about to be) made under this name. It outlives
+    /// the process, and `interface` in config.toml may change before the next
+    /// start. (Older releases ignore the field.)
+    pub veth: Option<String>,
 }
 
 fn sysctl_ok(v: &Option<String>) -> bool {
@@ -91,6 +95,9 @@ impl Changes {
     pub fn validate(&self) -> std::result::Result<(), String> {
         if !self.interface.is_empty() {
             crate::config::validate_interface(&self.interface).map_err(|e| e.to_string())?;
+        }
+        if let Some(name) = &self.veth {
+            crate::config::validate_interface(name).map_err(|e| e.to_string())?;
         }
         if let Some(ip) = &self.interface_ip {
             ip.parse::<std::net::Ipv4Addr>()
@@ -147,6 +154,16 @@ impl StateFile {
                 interface: interface.to_owned(),
                 ..Changes::default()
             }),
+            dirty: AtomicBool::new(false),
+        }
+    }
+
+    /// Go on with the record of a dead run, to add to it without losing what
+    /// is still to be undone.
+    pub fn resume(path: PathBuf, prev: Changes) -> StateFile {
+        StateFile {
+            path: Some(path),
+            cur: Mutex::new(prev),
             dirty: AtomicBool::new(false),
         }
     }
@@ -292,6 +309,29 @@ mod tests {
         assert!(s.finish());
         assert!(!p.exists());
         assert!(s.finish(), "twice is fine");
+    }
+
+    #[test]
+    fn a_veth_pair_is_added_to_a_record_without_losing_it() {
+        let d = tmp();
+        let p = d.join(STATE_FILE);
+        // as an earlier release wrote it: no `veth`
+        std::fs::write(
+            &p,
+            "pid = 7\ninterface = \"mesh0\"\nforwarding_orig = \"0\"\n",
+        )
+        .unwrap();
+        let old = StateFile::read(&p).unwrap().unwrap();
+        assert_eq!(old.veth, None);
+        StateFile::resume(p.clone(), old)
+            .update(|c| c.veth = Some("mesh1".into()))
+            .unwrap();
+        let now = StateFile::read(&p).unwrap().unwrap();
+        assert_eq!(now.veth.as_deref(), Some("mesh1"));
+        assert_eq!(now.interface, "mesh0");
+        assert_eq!(now.forwarding_orig.as_deref(), Some("0"));
+        std::fs::write(&p, "veth = \"a b\"\n").unwrap();
+        assert!(StateFile::read(&p).is_err());
     }
 
     #[test]

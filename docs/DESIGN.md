@@ -1470,8 +1470,13 @@ name and are set by the command that creates it, so it is recognisably ours
 from the first instant; a pair with those addresses is removed at a normal
 stop, a startup error, a panic, and by the next start after `kill -9`. An
 interface called `mesh0` or `mesh0p` that does not carry them is never touched:
-`meshd up` fails and says so. `meshd probe-device` (used by the installer and
-`join`) creates a pair under a random name and removes it.
+`meshd up` fails and says so. The name is also written to the state file before
+the pair is made, so that the next start finds it after `interface` changed.
+`meshd probe-device` (used by the installer and `join`) creates a pair under a
+random name and removes it; it holds back SIGINT and SIGTERM meanwhile, and the
+next probe removes what a killed one left (its hardware addresses say it was a
+probe's, and an abstract socket whether that probe still runs). `--uninstall`
+removes a leftover pair too (`meshd remove-device`).
 
 **When neither works**, `meshd up` exits with status 78 and says what to change
 for the kind of container it is in; the service file has
@@ -1487,6 +1492,8 @@ for the kind of container it is in; the service file has
   iproute2's `ip`, and writable `/proc/sys/net` for a router or exit client (as
   the TUN does).
 - Renaming `mesh0` while meshd runs counts as deleting it.
+- A packet above 1300 bytes from a peer whose MTU was raised by hand is dropped
+  (`device write failed: Message too long`); a TUN takes it.
 - A process with `CAP_NET_RAW` in the same namespace can send packets on
   `mesh0p`; it could as well read the node key.
 - The handling of broadcast and multicast relies on the default

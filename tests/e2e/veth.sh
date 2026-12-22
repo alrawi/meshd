@@ -251,6 +251,45 @@ ok "the probe leaves nothing behind" bash -c "[ \$(ip -n $P-k -o link | wc -l) =
 left=$(on u ip -o link | grep -c 'mdpr')
 ok "nor in u" test "$left" = 0
 
+info "an interrupted probe"
+# an `ip` that lingers after making a pair, to interrupt the probe in between
+mkdir -p "$WORK/slow"
+cat >"$WORK/slow/ip" <<SH
+#!/bin/sh
+if [ "\$1 \$2" = "link add" ]; then "$(command -v ip)" "\$@"; rc=\$?; sleep 3; exit \$rc; fi
+exec "$(command -v ip)" "\$@"
+SH
+chmod 755 "$WORK/slow" "$WORK/slow/ip"
+slow_probe() { # sets SP
+  # (`&` in a script would leave the child ignoring SIGINT)
+  setpriv --reuid=$UID_C --regid=$UID_C --clear-groups \
+    nsenter -t "${HOLD[u]}" -U -n -m --preserve-credentials \
+    env --default-signal=INT "PATH=$WORK/slow:$PATH" "$MESHD" probe-device --dir "$WORK/nodes/none" >>"$LOG/probe-slow.log" 2>&1 &
+  SP=$!
+}
+probe_links() { on u ip -o link | grep -c ': mdpr'; }
+for sig in INT TERM; do
+  slow_probe
+  eventually "the probe's pair exists (SIG$sig)" 10 bash -c "$(declare -f on probe_links); $(declare -p HOLD); UID_C=$UID_C; [ \$(probe_links) = 2 ]"
+  kill -$sig "$SP"; wait "$SP"
+  ok "SIG$sig during a probe leaves no pair" test "$(probe_links)" = 0
+done
+slow_probe
+eventually "the probe's pair exists (SIGKILL)" 10 bash -c "$(declare -f on probe_links); $(declare -p HOLD); UID_C=$UID_C; [ \$(probe_links) = 2 ]"
+kill -KILL "$SP"; wait "$SP" 2>/dev/null
+ok "a killed probe leaves its pair" test "$(probe_links)" = 2
+on u ip link add mdpr0000 type veth peer name mdpr0000p
+ok "the next probe works" probe_says u veth
+ok "... and removes what the killed one left" test "$(probe_links)" = 2
+ok "... but not a pair that only has a probe's name" on u ip link show dev mdpr0000
+on u ip link del mdpr0000
+slow_probe
+eventually "a probe is running" 10 bash -c "$(declare -f on probe_links); $(declare -p HOLD); UID_C=$UID_C; [ \$(probe_links) = 2 ]"
+ok "a second probe beside it works" probe_says u veth
+ok "... and leaves the running one's pair alone" test "$(probe_links)" = 2
+ok "the first ends well" wait "$SP"
+ok "... and removes its pair" test "$(probe_links)" = 0
+
 # neither: an ordinary user's namespace that does not own its network
 nonet() { setpriv --reuid=$UID_C --regid=$UID_C --clear-groups unshare -U -r "$@"; }
 nonet "$MESHD" probe-device --dir "$WORK/nodes/none" >"$LOG/probe-none.log" 2>&1
@@ -310,6 +349,26 @@ for n in u c k; do
   on "$n" ip route show >"$WORK/routes.$n.before"
   on "$n" ip -4 rule show >"$WORK/rules.$n.before"
 done
+
+info "kill -9 of a plain node, then another interface name"
+# before any router is up: nothing but the pair would make u write a state file
+cp "$WORK/nodes/u/config.toml" "$WORK/config.u"
+up u
+eventually "u is up as a plain node" 15 status_has u '^device: veth pair mesh0'
+stopm u KILL
+sed -i '/^interface *=/d' "$WORK/nodes/u/config.toml"
+sed -i '1i interface = "mesh1"' "$WORK/nodes/u/config.toml"
+: >"$LOG/up-u.log"
+up u
+eventually "u restarts as mesh1" 15 grep -q "is up as" "$LOG/up-u.log"
+ok "... and the old pair is gone" links_are u 0
+ok "... with the new one there" on u ip link show dev mesh1p
+stopm u
+nok "a normal stop removes mesh1" on u ip link show dev mesh1
+ok "and leaves no state file" test ! -e "$WORK/run/u/state"
+cp "$WORK/config.u" "$WORK/nodes/u/config.toml"
+on u ip link del mesh0 2>/dev/null   # (left over if the check above failed)
+: >"$LOG/up-u.log"
 
 # ---------------------------------------------------------------------------
 info "up"
@@ -416,6 +475,19 @@ up c
 # (u's session with the dead c times out first: up to 60 s)
 eventually "c restarts and routes the LAN again" 90 lan_from u
 
+info "remove-device, for uninstall"
+stopm u
+up u
+eventually "u is up" 15 status_has u '^device: veth pair mesh0'
+nok "it refuses while meshd runs" on u "$MESHD" remove-device --dir "$WORK/nodes/u"
+ok "... and leaves the pair" links_are u 2
+stopm u KILL
+ok "it removes a killed meshd's pair" on u "$MESHD" remove-device --dir "$WORK/nodes/u"
+ok "... both ends" links_are u 0
+
+up u --exit-node c
+eventually "u is an exit client once more" 30 sees u 10.9.0.3
+
 info "the interface deleted under a running meshd"
 on u ip link del mesh0
 eventually "u's meshd ends" 10 ended u
@@ -447,7 +519,7 @@ foreign() { # name kind...
   on u timeout 20 "$MESHD" up --dir "$WORK/nodes/u" >"$LOG/foreign.log" 2>&1
   local rc=$?
   ok "meshd up fails beside a foreign $name (exit $rc)" test $rc = 1
-  ok "... saying it is not meshd's" grep -q "$name already exists and is not meshd's" "$LOG/foreign.log"
+  ok "... saying it did not make it" grep -q "$name was not made by this meshd" "$LOG/foreign.log"
   ok "... and leaves it as it was" test "$(on u ip -o link show dev "$name")" = "$before"
   ok "... and makes nothing else" links_are u 1
   on u ip link del "$name"

@@ -199,11 +199,16 @@ fn open_veth(
     runner: Arc<dyn Runner>,
     owner: &str,
     name: &str,
+    before: &dyn Fn() -> Result<()>,
 ) -> std::result::Result<(Arc<VethDevice>, Arc<VethLink>), Failure> {
     let fail = |e: veth::VethError| Failure {
         permanent: e.permanent,
         msg: e.msg,
     };
+    before().map_err(|e| Failure {
+        permanent: false,
+        msg: e.to_string(),
+    })?;
     let link = VethLink::create(runner, owner, name).map_err(fail)?;
     // dropping `link` on a failure deletes the pair again
     let dev = VethDevice::open(&link).map_err(fail)?;
@@ -230,12 +235,15 @@ pub fn remove_stale(runner: &dyn Runner, os: Os, owner: &str, names: &[&str]) {
 }
 
 /// Create the device called `name` (macOS picks its own name).
+/// `before_veth` runs before a veth pair is made, so that the caller can
+/// record it: unlike a TUN it outlives the process.
 pub fn open(
     mode: DeviceMode,
     os: Os,
     name: &str,
     owner: &str,
     runner: Arc<dyn Runner>,
+    before_veth: &dyn Fn() -> Result<()>,
 ) -> Result<Opened> {
     if os == Os::MacOs && mode == DeviceMode::Veth {
         return Err(Error::state(
@@ -249,7 +257,7 @@ pub fn open(
             &advice(container().as_deref()),
             || TunDevice::open(name),
             is_unavailable,
-            || open_veth(runner, owner, name),
+            || open_veth(runner, owner, name, before_veth),
         )?;
         Ok(match choice {
             Choice::Tun(t) => Opened::tun(t),
@@ -264,7 +272,7 @@ pub fn open(
     #[cfg(not(target_os = "linux"))]
     {
         // the macOS kernel always has utun
-        let _ = (owner, runner);
+        let _ = (owner, runner, before_veth);
         Ok(Opened::tun(TunDevice::open(name)?))
     }
 }
@@ -272,9 +280,24 @@ pub fn open(
 /// Could this machine make a mesh interface? Creates one under a throwaway
 /// name, removes it again, and says which kind it was.
 pub fn probe(mode: DeviceMode, os: Os, runner: Arc<dyn Runner>) -> Result<&'static str> {
+    #[cfg(target_os = "linux")]
+    if os == Os::Linux {
+        veth::remove_dead_probes(&*runner);
+    }
     let name = format!("mdpr{:04x}", rand::random::<u16>());
-    let opened = open(mode, os, &name, "probe", runner)?;
-    Ok(opened.kind())
+    #[cfg(target_os = "linux")]
+    let _held = veth::probe_lock(&name);
+    #[cfg(target_os = "linux")]
+    let owner = veth::PROBE_OWNER;
+    #[cfg(not(target_os = "linux"))]
+    let owner = "";
+    let kind = open(mode, os, &name, owner, runner.clone(), &|| Ok(())).map(|o| o.kind());
+    // an `ip` that a Ctrl-C killed may have made the pair and still failed
+    #[cfg(target_os = "linux")]
+    if kind.is_err() && os == Os::Linux {
+        let _ = veth::remove_ours(&*runner, owner, &name);
+    }
+    kind
 }
 
 #[cfg(test)]

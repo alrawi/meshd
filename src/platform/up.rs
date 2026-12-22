@@ -62,6 +62,53 @@ fn enumerate(mesh_if: &str) -> Result<LocalNets> {
     Ok(local_nets(&all, mesh_if))
 }
 
+/// The names a veth pair of an earlier run may have.
+fn old_names<'a>(config: &'a config::Config, prev: Option<&'a Changes>) -> Vec<&'a str> {
+    let mut names = vec![config.interface.as_str()];
+    if let Some(p) = prev {
+        for n in [p.veth.as_deref(), Some(p.interface.as_str())]
+            .into_iter()
+            .flatten()
+        {
+            if !n.is_empty() && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    names
+}
+
+/// Remove the veth pairs a killed `meshd up` or probe left (for `uninstall`).
+/// Nothing is touched while a meshd runs with this node's runtime directory.
+pub fn remove_leftovers(dir: &Path) -> Result<()> {
+    let os = Os::current();
+    if os != Os::Linux {
+        return Ok(());
+    }
+    let runner = SystemRunner;
+    #[cfg(target_os = "linux")]
+    crate::platform::veth::remove_dead_probes(&runner);
+    let path = config::config_path(dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let config = config::Config::load(&path)?;
+    let runtime_dir = &config.runtime_dir;
+    let _lock = if runtime_dir.exists() {
+        Some(acquire_lock(runtime_dir)?)
+    } else {
+        None
+    };
+    // an unusable state file only means that there are no older names
+    let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
+    #[cfg(target_os = "linux")]
+    let owner = crate::platform::veth::owner_of(runtime_dir);
+    #[cfg(not(target_os = "linux"))]
+    let owner = String::new();
+    devsel::remove_stale(&runner, os, &owner, &old_names(&config, prev.as_ref()));
+    Ok(())
+}
+
 /// Take the instance lock of this runtime directory, or say who has it. The
 /// lock is released by the kernel when the process ends, however it ends.
 fn acquire_lock(runtime_dir: &Path) -> Result<FileLock> {
@@ -239,16 +286,31 @@ fn run_node(
     let owner = crate::platform::veth::owner_of(&runtime_dir);
     #[cfg(not(target_os = "linux"))]
     let owner = String::new();
-    let mut names = vec![config.interface.as_str()];
-    if let Some(p) = &prev {
-        if !p.interface.is_empty() && p.interface != config.interface {
-            names.push(&p.interface);
-        }
-    }
-    devsel::remove_stale(&*runner, os, &owner, &names);
+    devsel::remove_stale(&*runner, os, &owner, &old_names(&config, prev.as_ref()));
     // Dropped last: closing the descriptor removes the Linux TUN, and a veth
     // pair is deleted (also by the teardown step below).
-    let opened = devsel::open(config.device, os, &config.interface, &owner, runner.clone())?;
+    // A pair is recorded before it is made, so that it is found again even if
+    // `interface` changes after this run is killed.
+    let record_veth = || {
+        let file = match &prev {
+            Some(p) => StateFile::resume(state_path.clone(), p.clone()),
+            None => StateFile::new(state_path.clone(), &config.interface),
+        };
+        file.update(|c| c.veth = Some(config.interface.clone()))
+    };
+    let opened = devsel::open(
+        config.device,
+        os,
+        &config.interface,
+        &owner,
+        runner.clone(),
+        &record_veth,
+    )
+    .inspect_err(|_| {
+        if prev.is_none() {
+            let _ = std::fs::remove_file(&state_path);
+        }
+    })?;
     let ifname = opened.name.clone();
     let dev = opened.device.clone();
     if let Some(why) = &opened.why {
@@ -263,6 +325,19 @@ fn run_node(
     let saved = Arc::new(StateFile::new(state_path.clone(), &ifname));
     let board = Arc::new(StatusBoard::new());
     let net = os_net(os, runner.clone(), &config, &ifname, saved.clone());
+    // forgets the state file once everything registered after it is undone,
+    // unless a cleanup step failed (then the next start finishes the job).
+    // With the file of a dead run still to be handled, only after that.
+    let s = saved.clone();
+    let forget = move || {
+        s.finish();
+    };
+    let forget = if prev.is_none() {
+        td.push("state file", forget);
+        None
+    } else {
+        Some(forget)
+    };
     if let Some(prev) = &prev {
         recover(&*runner, os, prev);
     }
@@ -273,16 +348,16 @@ fn run_node(
     // another rule at one of our priorities: not ours to remove, so not ours
     // to run beside
     net.preflight()?;
-    if prev.is_some() {
-        // everything it listed is handled; from here the new run's own file
+    // everything it listed is handled; from here the new run's own file (which
+    // replaces the old one in one step when there is a pair to remember)
+    if opened.kind() == "veth" {
+        saved.update(|c| c.veth = Some(ifname.clone()))?;
+    } else if prev.is_some() {
         let _ = std::fs::remove_file(&state_path);
     }
-    // forgets the state file once everything below is undone, unless a
-    // cleanup step failed (then the next start finishes the job)
-    let s = saved.clone();
-    td.push("state file", move || {
-        s.finish();
-    });
+    if let Some(forget) = forget {
+        td.push("state file", forget);
+    }
     if let Some(remove) = opened.remover() {
         let s = saved.clone();
         td.push("veth pair", move || {

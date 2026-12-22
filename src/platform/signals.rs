@@ -19,6 +19,28 @@ const FORCE_BUDGET: Duration = Duration::from_secs(3);
 
 type ForceHook = Box<dyn Fn() + Send + Sync>;
 
+/// Run `f`, which makes something that must be removed again, with SIGINT and
+/// SIGTERM held back until it is done; then they take their usual effect. A
+/// second one of the same kind does not wait.
+pub fn defer<T>(f: impl FnOnce() -> T) -> io::Result<T> {
+    let mut pending = Vec::new();
+    for sig in [SIGINT, SIGTERM] {
+        let seen = Arc::new(AtomicBool::new(false));
+        // the order matters: the first signal finds `seen` still false
+        signal_hook::flag::register_conditional_default(sig, seen.clone())?;
+        signal_hook::flag::register(sig, seen.clone())?;
+        pending.push((sig, seen));
+    }
+    let out = f();
+    for (sig, seen) in pending {
+        // from here on the default action, also for one that arrived above
+        if seen.swap(true, Ordering::SeqCst) {
+            signal_hook::low_level::emulate_default_handler(sig)?;
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Clone)]
 pub struct Shutdown {
     flag: Arc<AtomicBool>,

@@ -213,6 +213,9 @@ enum Command {
     /// removes it, and prints its kind (`tun` or `veth`). Exit status 78:
     /// it cannot
     ProbeDevice(NodeDir),
+    /// Remove the veth pair a killed `meshd up` left behind (for uninstall)
+    #[command(hide = true)]
+    RemoveDevice(NodeDir),
 }
 
 #[derive(Subcommand)]
@@ -394,7 +397,10 @@ fn describe(c: &Cert) -> String {
 }
 
 fn probe(mode: DeviceMode) -> Result<&'static str> {
-    platform::devsel::probe(mode, Os::current(), Arc::new(SystemRunner))
+    // a Ctrl-C between making and removing the test pair would leave it
+    platform::signals::defer(|| {
+        platform::devsel::probe(mode, Os::current(), Arc::new(SystemRunner))
+    })?
 }
 
 /// Before asking the lighthouse for a certificate: say so if `meshd up` will
@@ -669,6 +675,12 @@ fn run(cli: Cli) -> Result<()> {
                 tcp_reprobe_cap_secs.map(|s| Duration::from_secs(s.max(1))),
             );
             meshd::platform::run_up(&dir.dir, exit_node, relay_only)
+        }
+        Command::RemoveDevice(d) => {
+            if !platform::sys::is_root() {
+                return Err(Error::state("`meshd remove-device` must run as root"));
+            }
+            meshd::platform::remove_leftovers(&d.dir)
         }
         Command::ProbeDevice(d) => {
             if !platform::sys::is_root() {

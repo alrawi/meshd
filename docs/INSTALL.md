@@ -1025,6 +1025,7 @@ sudo ip rule del priority 31900 not fwmark 0xcabc lookup main suppress_prefixlen
 sudo ip rule del priority 31901 not fwmark 0xcabc lookup 51900
 sudo ip rule del priority 31902 not fwmark 0xcabc blackhole         # exit_strict
 sudo ip route flush table 51900
+sudo ip link del mesh0                                             # veth pair (no TUN)
 sudo nft delete table ip meshd-mark-mesh0                           # exit client
 sudo sysctl -w net.ipv4.conf.all.src_valid_mark=0                   # if it was 0 before
 sudo nft delete table ip meshd-mesh0                                # router
