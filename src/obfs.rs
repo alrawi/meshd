@@ -88,6 +88,10 @@ pub const TS_WINDOW_SECS: u32 = 120;
 /// message (mesh secret rotation).
 const DOMAIN_MASK: &[u8] = b"meshd-obfs-v4 k_mask";
 const DOMAIN_TAG: &[u8] = b"meshd-obfs-v4 k_tag";
+/// The key of the TCP stream's length mask (see [`crate::stream`]). A third
+/// domain, so it is never the masking or the MAC key. Adding it changes no
+/// UDP datagram, so the wire version stays 4.
+const DOMAIN_STREAM: &[u8] = b"meshd-obfs-v4 k_stream";
 /// The tag label of the previous wire version, used only to recognise a
 /// peer that speaks it (never to accept its datagrams).
 const DOMAIN_TAG_PREVIOUS: &[u8] = b"meshd-obfs-v3 k_tag";
@@ -506,6 +510,7 @@ struct KeySet {
     epoch: u32,
     k_mask: [u8; 32],
     k_tag: [u8; 32],
+    k_stream: [u8; 32],
     /// The tag key of the previous wire version, to recognise a peer that
     /// speaks it. Only the current secret has one.
     k_old_wire: Option<[u8; 32]>,
@@ -515,6 +520,7 @@ impl Drop for KeySet {
     fn drop(&mut self) {
         self.k_mask.zeroize();
         self.k_tag.zeroize();
+        self.k_stream.zeroize();
         if let Some(k) = &mut self.k_old_wire {
             k.zeroize();
         }
@@ -543,6 +549,7 @@ impl KeySet {
             epoch,
             k_mask: derive(secret, DOMAIN_MASK),
             k_tag: derive(secret, DOMAIN_TAG),
+            k_stream: derive(secret, DOMAIN_STREAM),
             k_old_wire: recognise_old_wire.then(|| derive(secret, DOMAIN_TAG_PREVIOUS)),
         }
     }
@@ -556,6 +563,43 @@ impl KeySet {
 
     fn tag_of(&self, body: &[u8]) -> [u8; TAG_LEN] {
         mac_tag(&self.k_tag, body)
+    }
+}
+
+/// The key that masks the length fields of one TCP connection, derived from
+/// one mesh secret. A connection holds the one its client used when it
+/// connected until it ends (a rotation changes the datagrams at once, but not
+/// the stream, which is why the node replaces its connection after adopting a
+/// new secret and the lighthouse closes one whose secret is no longer
+/// accepted), and wipes it on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StreamKey {
+    /// The epoch of the secret it comes from. Local knowledge.
+    pub epoch: u32,
+    key: [u8; 32],
+}
+
+impl StreamKey {
+    /// The key itself, for [`crate::stream`].
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    /// A key from raw bytes (tests).
+    pub fn from_bytes(epoch: u32, key: [u8; 32]) -> StreamKey {
+        StreamKey { epoch, key }
+    }
+}
+
+impl Drop for StreamKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl std::fmt::Debug for StreamKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StreamKey(epoch {}, <redacted>)", self.epoch)
     }
 }
 
@@ -709,6 +753,33 @@ impl Obfs {
         self.ring().current.epoch
     }
 
+    /// The stream keys a server may have to try for a connection's first
+    /// frame at `now`: the current secret's, then the previous one's while
+    /// it is still accepted. A client uses the newest it holds.
+    pub fn stream_keys(&self, now: u64) -> Vec<StreamKey> {
+        let ring = self.ring();
+        let mut v = vec![StreamKey {
+            epoch: ring.current.epoch,
+            key: ring.current.k_stream,
+        }];
+        if let Some(p) = ring.live_previous(now) {
+            v.push(StreamKey {
+                epoch: p.epoch,
+                key: p.k_stream,
+            });
+        }
+        v
+    }
+
+    /// The stream key a client connecting now uses: the newest secret's.
+    pub fn newest_stream_key(&self) -> StreamKey {
+        let ring = self.ring();
+        StreamKey {
+            epoch: ring.current.epoch,
+            key: ring.current.k_stream,
+        }
+    }
+
     /// The epoch and end of the previous key, if one is held.
     pub fn previous(&self) -> Option<(u32, u64)> {
         self.ring().previous.as_ref().map(|(k, u)| (k.epoch, *u))
@@ -788,6 +859,18 @@ impl Obfs {
         drop(ring);
         out.extend_from_slice(&tag);
         Some(out)
+    }
+
+    /// A cover datagram for the first flight of a TCP connection: validly
+    /// sealed, padded into the handshake length range (random per datagram),
+    /// and carrying a one-byte packet of a type nothing uses (0xFE), which the receiver opens
+    /// and ignores.
+    pub fn cover_datagram(&self) -> Option<Vec<u8>> {
+        self.seal(
+            PacketKind::Handshake,
+            &[0xFE],
+            PadPolicy::Auto { pad_data: 0 },
+        )
     }
 
     /// Unwrap a datagram: the tag is checked first and in constant time,

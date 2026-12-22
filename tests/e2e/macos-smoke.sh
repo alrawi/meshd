@@ -120,7 +120,8 @@ echo "before: net.inet.ip.forwarding=$PREV_FWD pf=$PREV_PF"
 JOIN=$(grep -o 'meshd://[^ ]*' "$WORK/init.out" | head -1)
 if [ -z "$JOIN" ]; then cat "$WORK/init.out"; fail "lighthouse init printed a join string"; dump; exit 1; fi
 pass "lighthouse init printed a join string"
-"$MESHD" lighthouse run --dir "$WORK/lh" --listen "$LH_BIND:$PORT" >"$WORK/lighthouse.log" 2>&1 &
+TCPPORT=$((PORT + 1))
+"$MESHD" lighthouse run --dir "$WORK/lh" --listen "$LH_BIND:$PORT" --listen-tcp "$LH_BIND:$TCPPORT" >"$WORK/lighthouse.log" 2>&1 &
 LH_PID=$!
 eventually "the lighthouse is listening" 10 grep -q "listening on" "$WORK/lighthouse.log"
 
@@ -267,6 +268,20 @@ ok "no exit route was installed" bash -c "! netstat -rn -f inet | awk '\$1 == \"
 ok "the default route is unchanged" test "$(route_iface 8.8.8.8)" = "$DEFAULT_IF"
 stop_up
 ok "the routing table is as it was after the exit-node run" test "$(route_snapshot)" = "$BASE_ROUTES"
+
+# ---- TCP fallback transport ---------------------------------------------------
+# transport = "tcp" forces the TCP path; the TCP socket is bound to the default
+# interface with IP_BOUND_IF like the UDP one, so it bypasses the tunnel
+echo "---- transport = tcp against the local lighthouse"
+cp "$WORK/node/config.toml" "$WORK/node/config.toml.udp"
+printf 'transport = "tcp"\nlighthouse_tcp = "%s:%s"\n' "$LH_BIND" "$TCPPORT" >"$WORK/tcp-head.toml"
+cat "$WORK/tcp-head.toml" "$WORK/node/config.toml.udp" >"$WORK/node/config.toml"
+start_up
+eventually "meshd up reports it is up (tcp)" 20 grep -q " is up as " "$WORK/up.log"
+eventually "the lighthouse session is up over tcp" 30 status_has "^lighthouse: .* up (tcp)"
+stop_up
+cp "$WORK/node/config.toml.udp" "$WORK/node/config.toml"
+ok "the routing table is as it was after the tcp run" test "$(route_snapshot)" = "$BASE_ROUTES"
 
 # ---- kill -9 ------------------------------------------------------------------
 echo "---- kill -9, then a restart"

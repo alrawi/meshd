@@ -1,6 +1,6 @@
 [package]
 name = "meshd"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Lightweight mesh overlay for personal computers"
 license = "MIT"

@@ -25,6 +25,7 @@ use crate::error::{Error, Result};
 use crate::fsutil::{atomic_write, MODE_PRIVATE, MODE_PUBLIC};
 use crate::pad::PadData;
 use crate::secrets::{self, SecretSet};
+use crate::transport::TransportMode;
 
 pub const DEFAULT_NODE_DIR: &str = "/etc/meshd";
 pub const DEFAULT_RUNTIME_DIR: &str = "/var/run/meshd";
@@ -172,9 +173,40 @@ pub struct Config {
     /// lighthouse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad_data: Option<PadData>,
+    /// How to reach the lighthouse: `"auto"` (the default: UDP, and TCP as
+    /// well when UDP stays silent), `"udp"` (never TCP) or `"tcp"` (TCP
+    /// only). See DESIGN.md, "TCP fallback".
+    #[serde(default, skip_serializing_if = "is_default_transport")]
+    pub transport: TransportMode,
+    /// Where the lighthouse listens for the TCP fallback, `host:port`. Not
+    /// set: port 443 on the host of `lighthouse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_tcp: Option<String>,
 }
 
+fn is_default_transport(t: &TransportMode) -> bool {
+    *t == TransportMode::Auto
+}
+
+/// The default TCP port of the lighthouse.
+pub const DEFAULT_TCP_PORT: u16 = 443;
+
 impl Config {
+    /// The lighthouse's TCP endpoint as text: `lighthouse_tcp`, else the
+    /// host of `lighthouse` with port 443.
+    pub fn tcp_endpoint(&self) -> String {
+        match &self.lighthouse_tcp {
+            Some(t) => t.clone(),
+            None => {
+                let host = self
+                    .lighthouse
+                    .rsplit_once(':')
+                    .map_or(self.lighthouse.as_str(), |(h, _)| h);
+                format!("{host}:{DEFAULT_TCP_PORT}")
+            }
+        }
+    }
+
     /// A configuration with every optional setting at its default.
     pub fn new(lighthouse: &str, ca_pub: &[u8; 32]) -> Config {
         Config {
@@ -193,6 +225,8 @@ impl Config {
             refresh_secs: DEFAULT_REFRESH_SECS,
             exit_strict: false,
             pad_data: None,
+            transport: TransportMode::Auto,
+            lighthouse_tcp: None,
         }
     }
 
@@ -207,6 +241,10 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         crate::ca::validate_endpoint(&self.lighthouse)
             .map_err(|e| Error::state(format!("config: lighthouse: {e}")))?;
+        if let Some(t) = &self.lighthouse_tcp {
+            crate::ca::validate_endpoint(t)
+                .map_err(|e| Error::state(format!("config: lighthouse_tcp: {e}")))?;
+        }
         self.ca_pub()?;
         validate_interface(&self.interface)?;
         validate_route_table(self.route_table).map_err(|e| Error::state(format!("config: {e}")))?;

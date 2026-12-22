@@ -5,7 +5,7 @@
 mod common;
 
 use std::fs;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,12 @@ fn online_nodes_pick_up_a_rotation_without_a_restart() {
         assert!(!text.contains(&b64), "the status shows the secret");
     }
 
-    // persisted: epoch 2 current, the former secret as previous
+    // persisted: epoch 2 current, the former secret as previous. The daemon
+    // switches in memory (what `status` shows) and writes the file after, so
+    // the file is waited for, not read in the same instant
+    wait_until("a's secrets file", WAIT, || {
+        config::load_secrets(&a.dir).is_ok_and(|s| s.epoch() == 2)
+    });
     let on_disk = config::load_secrets(&a.dir).unwrap();
     assert_eq!(on_disk.epoch(), 2);
     assert_eq!(on_disk.current(), new.current());
@@ -90,8 +95,21 @@ fn online_nodes_pick_up_a_rotation_without_a_restart() {
     assert_eq!(s.secret_epoch, 2);
     assert_eq!(s.rotations, 1);
     assert!(s.secret_previous_until.is_some());
-    assert!(s.secrets_sent >= 2, "{}", s.secrets_sent);
     assert!(s.report().contains("epoch"), "{}", s.report());
+    // each node was sent it (by the push or by the REGISTER reply, whichever
+    // came first), and one that has reported the new epoch is sent no more
+    let sent = || [&a, &b].map(|n| mesh.lh().secrets_sent_to(n.ip()));
+    let after_reporting = sent();
+    assert!(
+        after_reporting.iter().all(|n| *n >= 1),
+        "{after_reporting:?}"
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        sent(),
+        after_reporting,
+        "sent again after the node reported"
+    );
     exchange(&a, &b, 100);
 }
 
@@ -165,7 +183,10 @@ fn a_node_enrolled_after_a_rotation_reaches_one_that_only_has_the_old_secret() {
     assert_ne!(a.peer_path("c"), Some(PathState::Direct));
     let s = mesh.lh().stats();
     assert!(s.obfs_previous_key > 0, "{s:?}");
-    assert_eq!(s.nodes_current_epoch, 1, "only c is on epoch 2");
+    // (the gauge is brought up to date by the housekeeping: waited for)
+    wait_until("only c counted on epoch 2", WAIT, || {
+        mesh.lh().stats().nodes_current_epoch == 1
+    });
 
     // once the lighthouse lets go of the secret, `a` refreshes and the
     // two find each other directly
@@ -568,9 +589,10 @@ fn a_node_with_an_expired_previous_secret_erases_it_at_start() {
 
 #[test]
 fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
-    let mesh = Mesh::new();
-    // a certificate with enough time left for a slow machine to bring both
-    // nodes up; the test then waits for the clock, not for a guess
+    // the lighthouse's certificate clock is moved, not waited for
+    let skew = Arc::new(AtomicU64::new(0));
+    let s2 = skew.clone();
+    let mesh = Mesh::with_lh_opts(move |o| o.cert_clock_skew_for_test = Some(s2));
     let kp = meshd::session::generate_static_keypair().unwrap();
     ca::write_pending(
         &mesh.ca_dir,
@@ -579,39 +601,87 @@ fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
         "127.0.0.1:1".parse().unwrap(),
     )
     .unwrap();
-    let cert = ca::approve_at(
+    let cert = ca::approve(
         &mesh.ca_dir,
         "old",
         ca::ApproveOpts {
             days: 1,
             ..ca::ApproveOpts::default()
         },
-        now_unix() - 86_400 + 15,
     )
     .unwrap();
-    let not_after = cert.not_after;
     let a = mesh.node_with("old", cert, kp.private, &mesh.ca_pub, NodeCfg::default());
     let b = mesh.node("b", NodeCfg::default());
     wait_until("both up", WAIT, || {
         a.status().lighthouse == LighthouseState::Up && b.status().lighthouse == LighthouseState::Up
     });
-    assert!(
-        now_unix() < not_after,
-        "the machine was too slow for this test: the certificate expired before the node was up"
-    );
-    // let it expire, and rotate afterwards
-    wait_until("certificate expired", Duration::from_secs(30), || {
-        now_unix() > not_after
-    });
+    // two days on: a's one-day certificate is over, b's is not
+    skew.store(2 * 86_400, Ordering::SeqCst);
     rotate(&mesh, 600);
     wait_until("b on epoch 2", WAIT, || epoch_of(&b) == 2);
-    std::thread::sleep(Duration::from_secs(1));
+    // a is still online and goes on saying it is on epoch 1
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(mesh.lh().stats().nodes_online, 2);
     assert_eq!(
         epoch_of(&a),
         1,
         "an expired certificate was sent the secret"
     );
-    assert_eq!(mesh.lh().stats().secrets_sent, 1, "only b was sent it");
+    assert_eq!(mesh.lh().secrets_sent_to(a.ip()), 0, "a was sent it");
+    // b may be sent it again if its REGISTER was slow, so no exact count
+    assert!(mesh.lh().secrets_sent_to(b.ip()) >= 1);
+}
+
+/// The push of a rotation and the reply to a REGISTER that still names the
+/// old epoch carry the same thing: whichever goes first, the node gets one.
+/// A REGISTER that still says so a while later is answered again (the copy
+/// was lost).
+#[test]
+fn a_register_crossing_the_push_does_not_get_the_secret_twice() {
+    let mesh = Mesh::with_lighthouse_timing(lighthouse::Timing {
+        rotation_stagger: Duration::from_millis(600),
+        ..fast_lh_timing()
+    });
+    let (xcert, xkey) = issue(&mesh.ca_dir, "x", &[], false);
+    let mut x = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &xcert,
+        &xkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
+    let register = Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    };
+    x.send(&register);
+    let _ = x.recv_all(Duration::from_millis(300));
+    rotate(&mesh, 600);
+    wait_until("the rotation", WAIT, || mesh.lh().stats().rotations == 1);
+    x.send(&register);
+    let secrets = |m: &[Message]| {
+        m.iter()
+            .filter(|m| matches!(m, Message::Secret { .. }))
+            .count()
+    };
+    let first = |x: &mut Raw| loop {
+        match x.recv(WAIT) {
+            Some(Message::Secret { .. }) => break,
+            Some(_) => {}
+            None => panic!("no SECRET"),
+        }
+    };
+    first(&mut x);
+    // past the latest time the push could be due: no second one
+    let got = x.recv_all(Duration::from_millis(800));
+    assert_eq!(secrets(&got), 0, "{got:?}");
+
+    // past the resend gap (1 s), still on epoch 1: sent again
+    std::thread::sleep(Duration::from_millis(1200));
+    x.send(&register);
+    first(&mut x);
 }
 
 // ---------------------------------------------------------------------------
@@ -654,7 +724,7 @@ fn rekey_does_not_take_the_epoch_of_a_join_string_on_trust() {
     // pin the node above every future rotation: nobody answers under that
     // secret, so nothing is installed
     let forged = string_for(&mesh, &[7u8; 32], u32::MAX);
-    let e = enroll::rekey_online(&dir, &forged, Duration::from_secs(3))
+    let e = enroll::rekey_online(&dir, &forged, Duration::from_secs(3), None)
         .unwrap_err()
         .to_string();
     assert!(e.contains("no answer"), "{e}");
@@ -679,7 +749,7 @@ fn an_online_rekey_installs_the_lighthouses_epoch_not_the_strings() {
     let dir = d.join("n");
     enrolled_dir(&mesh, &dir, "n", &SecretSet::initial(mesh.secret));
     let edited = string_for(&mesh, cur.current(), 45);
-    let (outcome, _) = enroll::rekey_online(&dir, &edited, WAIT).unwrap();
+    let (outcome, _) = enroll::rekey_online(&dir, &edited, WAIT, None).unwrap();
     assert_eq!(
         outcome,
         enroll::RekeyOutcome::Installed {
@@ -697,7 +767,7 @@ fn an_online_rekey_installs_the_lighthouses_epoch_not_the_strings() {
     let high = SecretSet::from_parts(45, *cur.current(), None).unwrap();
     enrolled_dir(&mesh, &dir2, "m", &high);
     let ok = string_for(&mesh, cur.current(), cur.epoch());
-    let (outcome, note) = enroll::rekey_online(&dir2, &ok, WAIT).unwrap();
+    let (outcome, note) = enroll::rekey_online(&dir2, &ok, WAIT, None).unwrap();
     assert_eq!(
         outcome,
         enroll::RekeyOutcome::Installed {
@@ -744,7 +814,7 @@ fn rekey_against_a_lighthouse_of_another_ca_installs_nothing() {
     // the string names the other lighthouse and its secret, but this mesh's
     // CA: that lighthouse cannot prove a certificate from our CA
     let s = ca::make_join_string_at(&other.lh_addr.to_string(), &mesh.ca_pub, &other.secret, 2);
-    let e = enroll::rekey_online(&dir, &s, Duration::from_secs(3)).unwrap_err();
+    let e = enroll::rekey_online(&dir, &s, Duration::from_secs(3), None).unwrap_err();
     assert!(!e.to_string().is_empty());
     assert_eq!(fs::read_to_string(secrets::path(&dir)).unwrap(), before);
     assert_eq!(other.lh().stats().secrets_sent, 0);
@@ -827,8 +897,10 @@ fn the_copies_of_a_grace_zero_secret_are_spaced_out() {
         endpoints: vec![],
     });
     std::thread::sleep(Duration::from_millis(300));
-    rotate(&mesh, 0);
+    // taken before the rotation: nothing can be sent before it, so the
+    // bounds below hold however slow the machine is
     let t0 = Instant::now();
+    rotate(&mesh, 0);
     let mut at = Vec::new();
     while at.len() < 3 {
         match x.recv(Duration::from_secs(5)) {
@@ -838,18 +910,12 @@ fn the_copies_of_a_grace_zero_secret_are_spaced_out() {
         }
     }
     assert_eq!(at.len(), 3, "copies of the SECRET: {at:?}");
-    // lower bounds only: a slow machine makes the gaps longer, never shorter
-    let slack = Duration::from_millis(60);
-    assert!(
-        at[1] - at[0] + slack >= gaps[1],
-        "first two copies {:?} apart",
-        at[1] - at[0]
-    );
-    assert!(
-        at[2] - at[1] + slack >= gaps[2] - gaps[1],
-        "last two copies {:?} apart",
-        at[2] - at[1]
-    );
+    // Each copy no earlier than its own offset after the rotation. (The gap
+    // between two arrivals is no bound: a first copy held up on a busy
+    // machine arrives closer to the second.) A burst would have the second
+    // and third arrive at once, well before these.
+    assert!(at[1] >= gaps[1], "copies at {at:?}");
+    assert!(at[2] >= gaps[2], "copies at {at:?}");
 }
 
 #[test]

@@ -16,7 +16,14 @@
 # namespace cannot write crl, ca.pub or mesh.toml, nor read ca.key), and
 # under it enrollment, a rotation picked up by the running daemon, a node
 # getting the new secret from it, and the scrub of the expired previous secret
-# all work. Prints PASS/FAIL per assertion; exits non-zero if any failed.
+# all work. The TCP fallback listens under the same confinement (a port above
+# 1023 needs no capability) and a node reaches it over TCP. Port 443 (offered
+# by mesh.toml, so listened on by default) cannot be bound with an empty
+# bounding set: the lighthouse says why, loudly, and goes on serving UDP; it is
+# bound with CAP_NET_BIND_SERVICE alone, which is all the unit's commented-out
+# CapabilityBoundingSet= line asks for (the daemon runs as root: no ambient
+# capability is needed). Prints PASS/FAIL per assertion; exits non-zero if any
+# failed.
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -35,6 +42,7 @@ LH=$WORK/lh
 NODE=$WORK/node
 LOG=$WORK/lighthouse.log
 PORT=$((20000 + RANDOM % 20000))
+TCPPORT=$((40001 + RANDOM % 20000))
 PASSES=0
 FAILS=0
 DAEMON=""
@@ -46,6 +54,7 @@ ok() { local d=$1; shift; if "$@" >/dev/null 2>&1; then pass "$d"; else fail "$d
 eventually() { local d=$1 secs=$2 i; shift 2; for i in $(seq 1 $((secs * 5))); do "$@" >/dev/null 2>&1 && { pass "$d"; return; }; sleep 0.2; done; fail "$d"; }
 
 cleanup() {
+  [ -n "${P443:-}" ] && kill -TERM "$P443" 2>/dev/null
   [ -n "$JOINPID" ] && kill "$JOINPID" 2>/dev/null
   [ -n "$DAEMON" ] && kill -TERM "$DAEMON" 2>/dev/null
   [ -n "$DAEMON" ] && wait "$DAEMON" 2>/dev/null
@@ -58,7 +67,7 @@ in_ns() { nsenter -m -t "$DAEMON" setpriv --bounding-set=-all --inh-caps=-all --
 
 # ---------------------------------------------------------------------------
 echo "---- init, and an upgrade from the unreleased layout (migrate, as ExecStartPre does)"
-"$MESHD" lighthouse init --dir "$LH" --network 10.77.0.0/24 --endpoint "127.0.0.1:$PORT" >"$WORK/init.out" 2>&1
+"$MESHD" lighthouse init --dir "$LH" --network 10.77.0.0/24 --endpoint "127.0.0.1:$PORT" --tcp-port "$TCPPORT" >"$WORK/init.out" 2>&1
 JOIN=$(grep -o 'meshd://[^ ]*' "$WORK/init.out" | head -1)
 [ -n "$JOIN" ] && pass "init printed a join string" || { fail "init printed a join string"; exit 1; }
 ok "the secret is in secrets/mesh.secrets, mode 0600, in a 0700 directory" bash -c "[ -f '$LH/secrets/mesh.secrets' ] && [ \"\$(stat -c %a '$LH/secrets/mesh.secrets')\" = 600 ] && [ \"\$(stat -c %a '$LH/secrets')\" = 700 ] && [ ! -e '$LH/mesh.secrets' ]"
@@ -78,6 +87,7 @@ SETUP="$SETUP; mount --bind '$INACCESSIBLE' '$LH/ca.key'"
 unshare -m bash -c "$SETUP; exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs '$MESHD' lighthouse run --dir '$LH' --listen 127.0.0.1:$PORT" >"$LOG" 2>&1 &
 DAEMON=$!
 eventually "the confined lighthouse is listening" 10 grep -q "listening on" "$LOG"
+eventually "... on TCP too (listen_tcp from mesh.toml, empty capability bounding set)" 10 grep -q "listening on 0.0.0.0:$TCPPORT (TCP fallback)" "$LOG"
 
 echo "---- the confinement is real (probes inside the daemon's namespace)"
 ok "it cannot overwrite the revocation list" bash -c "! nsenter -m -t $DAEMON setpriv --bounding-set=-all --inh-caps=-all --no-new-privs sh -c ': > \"$LH/crl\"' 2>/dev/null"
@@ -105,11 +115,67 @@ ok "the node has its certificate and its secrets file in secrets/" bash -c "[ -f
 # ---------------------------------------------------------------------------
 echo "---- a rotation picked up by the running daemon"
 "$MESHD" lighthouse rotate-secret --grace 4s --dir "$LH" >"$WORK/rotate1.out" 2>&1
-ok "rotate-secret (unconfined) succeeded and printed an epoch 2 string" grep -Eq 'meshd://[^ ]*/2$' "$WORK/rotate1.out"
+ok "rotate-secret (unconfined) succeeded and printed an epoch 2 string" grep -Eq 'meshd://[^ ?]*/2(\?tcp=[^ ]*)?$' "$WORK/rotate1.out"
 eventually "the daemon switched to epoch 2 without a restart" 10 grep -q "mesh secret rotated: now epoch 2" "$LOG"
 JOIN2=$(grep -o 'meshd://[^ ]*' "$WORK/rotate1.out" | head -1)
 "$MESHD" rekey "$JOIN2" --dir "$NODE" >"$WORK/rekey.out" 2>&1
 ok "the node (still on epoch 1) gets the new secret from the confined daemon with rekey" grep -q "Installed mesh secret epoch 2 (was epoch 1)" "$WORK/rekey.out"
+
+echo "---- the TCP port under the confinement"
+cat >"$WORK/probe.py" <<'PY'
+import os, socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+s.send(os.urandom(200))
+s.settimeout(3)
+try:
+    sys.exit(1 if s.recv(10) else 0)
+except socket.timeout:
+    sys.exit(0)
+PY
+ok "a client without the secret gets no byte back from the TCP port" python3 "$WORK/probe.py" "$TCPPORT"
+JOIN3=$("$MESHD" lighthouse join-string --dir "$LH")
+ok "the join string carries the TCP port" bash -c "echo '$JOIN3' | grep -q '?tcp=$TCPPORT\$'"
+"$MESHD" rekey "$JOIN3" --transport tcp --dir "$NODE" >"$WORK/rekey-tcp.out" 2>&1
+ok "a node reaches the confined daemon over TCP (rekey --transport tcp)" bash -c "grep -Eq 'already has mesh secret|Installed mesh secret' '$WORK/rekey-tcp.out'"
+echo "---- port 443 needs CAP_NET_BIND_SERVICE (what the unit's CapabilityBoundingSet=CAP_NET_BIND_SERVICE gives)"
+# mesh.toml offers TCP on 443 (init --tcp-port), so `lighthouse run` listens
+# there by default; a bind that fails must not take UDP down
+LH2=$WORK/lh2
+"$MESHD" lighthouse init --dir "$LH2" --network 10.78.0.0/24 --endpoint "127.0.0.1:$PORT" --tcp-port 443 >"$WORK/init2.out" 2>&1
+JOIN443=$(grep -o 'meshd://[^ ]*' "$WORK/init2.out" | head -1)
+ok "init --tcp-port 443 wrote listen_tcp to mesh.toml and the join string advertises it" bash -c "grep -q '0.0.0.0:443' '$LH2/mesh.toml' && echo '$JOIN443' | grep -q '?tcp=443\$'"
+P443=""
+start443() { # bounding-set [extra lighthouse run arguments]
+  local b=$1; shift
+  : >"$WORK/443.log"
+  unshare -n -m bash -c "ip link set lo up; exec setpriv --bounding-set=$b --inh-caps=-all --no-new-privs '$MESHD' lighthouse run --dir '$LH2' --listen 127.0.0.1:$PORT $*" >"$WORK/443.log" 2>&1 &
+  P443=$!
+  eventually "the lighthouse is listening (UDP)" 10 grep -q "listening on 127.0.0.1:$PORT" "$WORK/443.log"
+}
+stop443() { kill -TERM "$P443" 2>/dev/null; wait "$P443" 2>/dev/null; P443=""; }
+udp_serves() { # does the daemon in $P443's namespace take an enrollment over UDP?
+  local name=$1
+  nsenter -n -t "$P443" "$MESHD" join "$JOIN443" --name "$name" --dir "$WORK/node-$name" --poll-ms 300 --timeout-secs 4 --transport udp >/dev/null 2>&1
+  "$MESHD" pending --dir "$LH2" | awk -v n="$name" '$1 == n { f = 1 } END { exit !f }'
+}
+
+start443 -all
+ok "with an empty bounding set the TCP bind fails, and the log says why (prominently, naming the capability)" bash -c "grep -q 'ERROR: the TCP fallback is NOT available' '$WORK/443.log' && grep -q 'CAP_NET_BIND_SERVICE' '$WORK/443.log'"
+ok "... the lighthouse is still running" kill -0 "$P443"
+ok "... and still serves UDP (an enrollment request arrives)" udp_serves n443
+kill -USR1 "$P443"; sleep 0.5
+ok "... and SIGUSR1's report says the TCP side is not listening" grep -q 'tcp: NOT LISTENING' "$WORK/443.log"
+stop443
+
+start443 -all,+net_bind_service
+eventually "with CAP_NET_BIND_SERVICE alone it listens on TCP 443" 10 grep -q 'listening on 0.0.0.0:443 (TCP fallback)' "$WORK/443.log"
+ok "... without an error" bash -c "! grep -q 'NOT available' '$WORK/443.log'"
+stop443
+
+start443 -all --no-tcp
+ok "--no-tcp: no TCP bind is attempted (no error, no listener), and the lighthouse says join strings still advertise it" bash -c "! grep -q 'NOT available' '$WORK/443.log' && ! grep -q '(TCP fallback)' '$WORK/443.log' && grep -q 'join-string --no-tcp' '$WORK/443.log'"
+ok "... and UDP serves" udp_serves n443b
+stop443
 
 echo "---- the previous secret is scrubbed from the file by the confined daemon"
 eventually "the daemon reports the previous secret expired" 15 grep -q "previous mesh secret has expired" "$LOG"

@@ -123,6 +123,22 @@ fn recover_unidentified(runner: &dyn Runner, os: Os, ifname: &str) {
     remove_stale_firewall(runner, os, ifname);
 }
 
+/// Timers of the TCP fallback that tests shorten (`meshd up`'s hidden
+/// `--tcp-fallback-secs`, `--tcp-reprobe-secs` and `--tcp-reprobe-cap-secs`).
+type TcpTiming = (Option<Duration>, Option<Duration>, Option<Duration>);
+static TCP_TIMING: std::sync::OnceLock<TcpTiming> = std::sync::OnceLock::new();
+
+/// Set once, before [`run_up`]: how long without a lighthouse session before
+/// TCP is brought up, how often UDP is tried again while on TCP, and the
+/// longest that interval grows to after failed returns.
+pub fn set_tcp_timing(
+    fallback_after: Option<Duration>,
+    reprobe_every: Option<Duration>,
+    reprobe_cap: Option<Duration>,
+) {
+    let _ = TCP_TIMING.set((fallback_after, reprobe_every, reprobe_cap));
+}
+
 /// Bring the mesh up and run until SIGINT/SIGTERM. Requires root.
 pub fn run_up(dir: &Path, exit_node: Option<String>, relay_only: bool) -> Result<()> {
     // First of all: a signal during startup is then honoured at the first
@@ -334,6 +350,17 @@ fn run_node(
         secrets,
         device,
     );
+    if let Some((fallback, reprobe, cap)) = TCP_TIMING.get() {
+        if let Some(d) = fallback {
+            opts.timing.tcp_fallback_after = *d;
+        }
+        if let Some(d) = reprobe {
+            opts.timing.tcp_reprobe_every = *d;
+        }
+        if let Some(d) = cap {
+            opts.timing.tcp_reprobe_cap = *d;
+        }
+    }
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
     opts.local_subnets = local.subnets.clone();
@@ -457,6 +484,9 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
         handle.local_addr(),
         dir.display()
     );
+    for a in handle.tcp_addrs() {
+        crate::outln!("meshd: lighthouse listening on {a} (TCP fallback)");
+    }
     crate::outln!(
         "meshd: lighthouse pad_data: {}",
         match handle.pad_data() {

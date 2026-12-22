@@ -11,6 +11,7 @@ use meshd::config::{self, Config, DEFAULT_NODE_DIR};
 use meshd::enroll::{self, JoinEvent, JoinOpts};
 use meshd::lighthouse::LighthouseOpts;
 use meshd::pad::PadData;
+use meshd::transport::TransportMode;
 use meshd::{errln, out, outln, Error, Result};
 
 /// A status file older than this is probably from a daemon that is gone.
@@ -138,6 +139,10 @@ enum Command {
         /// Give up after this many seconds
         #[arg(long, hide = true, default_value_t = 3_600)]
         timeout_secs: u64,
+        /// How to reach the lighthouse: `auto` (UDP, and TCP too when UDP
+        /// gets no answer; the default), `udp` or `tcp`
+        #[arg(long, value_name = "auto|udp|tcp")]
+        transport: Option<TransportMode>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -168,6 +173,10 @@ enum Command {
             conflicts_with = "offline"
         )]
         timeout: u64,
+        /// How to reach the lighthouse: `auto` (the default: the node's
+        /// config.toml says), `udp` or `tcp`
+        #[arg(long, value_name = "auto|udp|tcp", conflicts_with = "offline")]
+        transport: Option<TransportMode>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -179,6 +188,17 @@ enum Command {
         /// Never use direct paths; send everything through the lighthouse
         #[arg(long)]
         relay_only: bool,
+        /// Seconds without a lighthouse session before TCP is brought up
+        /// (testing)
+        #[arg(long, hide = true, value_name = "SECONDS")]
+        tcp_fallback_secs: Option<u64>,
+        /// Seconds between UDP probes while on TCP (testing)
+        #[arg(long, hide = true, value_name = "SECONDS")]
+        tcp_reprobe_secs: Option<u64>,
+        /// Longest interval between UDP probes after failed returns to UDP
+        /// (testing)
+        #[arg(long, hide = true, value_name = "SECONDS")]
+        tcp_reprobe_cap_secs: Option<u64>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -203,11 +223,20 @@ enum LighthouseCommand {
         /// its own `pad_data`
         #[arg(long, value_name = "N|mtu", value_parser = parse_pad_arg)]
         pad_data: Option<PadData>,
+        /// Enable the TCP fallback: listen on this TCP port (0.0.0.0) and put
+        /// `?tcp=PORT` in the join string. Written to mesh.toml as
+        /// `listen_tcp`. Port 443 is the usual choice
+        #[arg(long, value_name = "PORT")]
+        tcp_port: Option<u16>,
         #[command(flatten)]
         dir: LhDir,
     },
     /// Print the join string again (it is a secret: see INSTALL.md)
     JoinString {
+        /// Leave out the `?tcp=` suffix, for a 0.3 node (which rejects a
+        /// join string that has one and so cannot use the TCP fallback)
+        #[arg(long)]
+        no_tcp: bool,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -237,6 +266,17 @@ enum LighthouseCommand {
         /// mesh.toml
         #[arg(long, value_name = "N|mtu", value_parser = parse_pad_arg)]
         pad_data: Option<PadData>,
+        /// TCP address to listen on for the TCP fallback (repeatable).
+        /// Default: what mesh.toml offers (`listen_tcp`, else `tcp_port` on
+        /// 0.0.0.0, which `init --tcp-port` writes); nothing if it offers
+        /// none. Port 443 needs root or CAP_NET_BIND_SERVICE; if the bind
+        /// fails the lighthouse keeps serving UDP and retries
+        #[arg(long, value_name = "ADDR:PORT")]
+        listen_tcp: Vec<SocketAddrV4>,
+        /// Do not listen for TCP, whatever mesh.toml offers (join strings
+        /// still advertise it: see `join-string --no-tcp`)
+        #[arg(long, conflicts_with = "listen_tcp")]
+        no_tcp: bool,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -351,9 +391,10 @@ fn run(cli: Cli) -> Result<()> {
                 network,
                 endpoint,
                 pad_data,
+                tcp_port,
                 dir,
             } => {
-                let join = ca::init_with(&dir.dir, &network, &endpoint, pad_data)?;
+                let join = ca::init_full(&dir.dir, &network, &endpoint, pad_data, tcp_port)?;
                 outln!("Lighthouse initialised in {}", dir.dir.display());
                 outln!("Join string (give this to new machines):\n\n  {join}\n");
                 outln!(
@@ -364,8 +405,8 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 Ok(())
             }
-            LighthouseCommand::JoinString { dir } => {
-                outln!("{}", ca::join_string(&dir.dir)?);
+            LighthouseCommand::JoinString { no_tcp, dir } => {
+                outln!("{}", ca::join_string_with(&dir.dir, !no_tcp)?);
                 Ok(())
             }
             LighthouseCommand::RotateSecret { rotation, dir } => {
@@ -387,10 +428,25 @@ fn run(cli: Cli) -> Result<()> {
             LighthouseCommand::Run {
                 listen,
                 pad_data,
+                listen_tcp,
+                no_tcp,
                 dir,
             } => {
                 let mut opts = LighthouseOpts::new(dir.dir.clone(), listen);
                 opts.pad_data = pad_data;
+                if no_tcp && ca::load_mesh(&dir.dir)?.advertised_tcp().is_some() {
+                    errln!(
+                        "meshd: note: --no-tcp: this mesh's join strings still advertise TCP \
+                         (`meshd lighthouse join-string --no-tcp` prints one without)"
+                    );
+                }
+                opts.listen_tcp = if no_tcp {
+                    Vec::new()
+                } else if listen_tcp.is_empty() {
+                    ca::load_mesh(&dir.dir)?.listen_tcp_default()?
+                } else {
+                    listen_tcp
+                };
                 meshd::platform::run_lighthouse(opts)
             }
         },
@@ -495,12 +551,14 @@ fn run(cli: Cli) -> Result<()> {
             name,
             poll_ms,
             timeout_secs,
+            transport,
             dir,
         } => {
             let join_string = read_join_arg(join_string, join_string_file)?;
             let mut opts = JoinOpts::new(&join_string, &name, dir.dir.clone());
             opts.poll_interval = Duration::from_millis(poll_ms.max(1));
             opts.timeout = Duration::from_secs(timeout_secs);
+            opts.transport = transport;
             let cert = enroll::join(&opts, |ev| match ev {
                 JoinEvent::Code(code) => {
                     outln!("Verification code: {code}");
@@ -526,6 +584,7 @@ fn run(cli: Cli) -> Result<()> {
             join_string_file,
             offline,
             timeout,
+            transport,
             dir,
         } => {
             let join_string = read_join_arg(join_string, join_string_file)?;
@@ -533,7 +592,12 @@ fn run(cli: Cli) -> Result<()> {
                 enroll::rekey_offline(&dir.dir, &join_string)?
             } else {
                 outln!("Asking the lighthouse for the current mesh secret...");
-                enroll::rekey_online(&dir.dir, &join_string, Duration::from_secs(timeout.max(1)))?
+                enroll::rekey_online(
+                    &dir.dir,
+                    &join_string,
+                    Duration::from_secs(timeout.max(1)),
+                    transport,
+                )?
             };
             match outcome {
                 enroll::RekeyOutcome::Installed {
@@ -566,8 +630,18 @@ fn run(cli: Cli) -> Result<()> {
         Command::Up {
             exit_node,
             relay_only,
+            tcp_fallback_secs,
+            tcp_reprobe_secs,
+            tcp_reprobe_cap_secs,
             dir,
-        } => meshd::platform::run_up(&dir.dir, exit_node, relay_only),
+        } => {
+            meshd::platform::set_tcp_timing(
+                tcp_fallback_secs.map(|s| Duration::from_secs(s.max(1))),
+                tcp_reprobe_secs.map(|s| Duration::from_secs(s.max(1))),
+                tcp_reprobe_cap_secs.map(|s| Duration::from_secs(s.max(1))),
+            );
+            meshd::platform::run_up(&dir.dir, exit_node, relay_only)
+        }
         Command::Status(d) => {
             let cfg = Config::load(&config::config_path(&d.dir))?;
             let path = cfg.runtime_dir.join("status");

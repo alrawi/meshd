@@ -71,17 +71,29 @@ fn handshake_and_enrollment_datagrams_share_one_length_range() {
     let (cert, key) = issue(&ca_dir, "stat", &[], false);
     let mut classes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
 
-    // HS1 / HS2 / HS3 straight to the lighthouse
-    for _ in 0..320 {
-        let raw = Raw::connect(
-            lh.local_addr(),
-            &secret,
-            &cert,
-            &key,
-            &ca_pub,
-            Kind::Lighthouse,
-        )
-        .expect("handshake");
+    // HS1 / HS2 / HS3 straight to the lighthouse. A datagram can be lost, or
+    // a runner stall past the read timeout: as a node would, try again, on a
+    // timeout only, and so few times in all that a lighthouse which drops
+    // handshakes with any regularity still fails
+    let mut unanswered = 0;
+    for n in 0..320 {
+        let raw = loop {
+            match Raw::try_connect(
+                lh.local_addr(),
+                &secret,
+                &cert,
+                &key,
+                &ca_pub,
+                Kind::Lighthouse,
+            ) {
+                Ok(raw) => break raw,
+                Err(ConnectError::NoReply) if unanswered < 3 => {
+                    unanswered += 1;
+                    eprintln!("handshake {n}: no reply, retry {unanswered} of 3");
+                }
+                Err(e) => panic!("handshake {n}: {e:?} ({unanswered} retries before)"),
+            }
+        };
         let cap = raw.capture.borrow();
         classes.entry("hs1").or_default().push(cap[0].len());
         classes.entry("hs2").or_default().push(cap[1].len());

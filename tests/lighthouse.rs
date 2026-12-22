@@ -1072,3 +1072,177 @@ fn the_padding_budget_is_per_sending_node() {
     assert_eq!(got[0].0, meshd::pad::relayed_max(), "{got:?}");
     let _ = cz;
 }
+
+/// A second process with the same identity (`meshd rekey` next to the
+/// daemon, a daemon that was restarted) completes a handshake after the
+/// first one and then goes away or stays quiet. What the lighthouse sends
+/// the node afterwards must go to the session that is still in use, not to
+/// the newest handshake: found in a netns run where a node never heard a
+/// relayed HS2 after three `meshd rekey` runs on its identity.
+#[test]
+fn relayed_packets_follow_the_session_the_node_is_still_using() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "x", &[], false);
+    let connect = |s: &Setup| {
+        let mut raw = Raw::connect(
+            s.lh.local_addr(),
+            &s.secret,
+            &cert,
+            &key,
+            &s.ca_pub,
+            Kind::Lighthouse,
+        )
+        .expect("handshake with the lighthouse");
+        assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
+        raw
+    };
+    let mut daemon = connect(&s);
+    let (mut y, _cy) = s.client("y");
+    // a second process with the same identity, newer than the daemon's session
+    let mut other = connect(&s);
+
+    // the daemon speaks (as it does every few seconds): from then on the
+    // lighthouse talks to it
+    daemon.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
+    let _ = daemon.recv_all(SHORT);
+    for round in 0..5u8 {
+        y.send(&Message::Relay {
+            ip: cert.ip,
+            inner: vec![0x01, round, 2, 3],
+            pad: 0,
+        });
+        let got = loop {
+            match daemon
+                .recv(WAIT)
+                .expect("relayed packet reaches the daemon")
+            {
+                Message::Relay { inner, .. } => break inner,
+                _ => continue,
+            }
+        };
+        assert_eq!(got, vec![0x01, round, 2, 3]);
+    }
+
+    // and when the other one speaks, it gets them (the latest speaker wins)
+    other.send(&Message::Ping(1));
+    let _ = other.recv_all(SHORT);
+    y.send(&Message::Relay {
+        ip: cert.ip,
+        inner: vec![0x01, 9, 9, 9],
+        pad: 0,
+    });
+    assert!(other
+        .recv_all(SHORT)
+        .iter()
+        .any(|m| matches!(m, Message::Relay { .. })));
+}
+
+/// A packet of an older session that arrives a moment after the newer
+/// session's own (the network reordered them) does not take the node back to
+/// the older one: relayed packets keep going to the session that spoke last
+/// *in time*. Once the newer one has been quiet for a while, the older
+/// speaker wins again (see the test above).
+#[test]
+fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "x", &[], false);
+    let connect = |s: &Setup| {
+        let mut raw = Raw::connect(
+            s.lh.local_addr(),
+            &s.secret,
+            &cert,
+            &key,
+            &s.ca_pub,
+            Kind::Lighthouse,
+        )
+        .expect("handshake with the lighthouse");
+        assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
+        raw
+    };
+    let mut old = connect(&s);
+    let (mut y, _cy) = s.client("y");
+    let mut new = connect(&s);
+    let relayed = |r: &mut Raw| {
+        r.recv_all(SHORT)
+            .iter()
+            .any(|m| matches!(m, Message::Relay { .. }))
+    };
+
+    // the newer session speaks, then a straggler of the older one arrives
+    new.send(&Message::Ping(1));
+    old.send(&Message::Ping(2));
+    let _ = new.recv_all(SHORT);
+    let _ = old.recv_all(SHORT);
+    y.send(&Message::Relay {
+        ip: cert.ip,
+        inner: vec![0x01, 1, 2, 3],
+        pad: 0,
+    });
+    assert!(relayed(&mut new), "the newer session keeps the node");
+    assert!(!relayed(&mut old), "the straggler took the node back");
+
+    // later, the older one is the one that speaks: it gets them
+    std::thread::sleep(Duration::from_millis(600));
+    old.send(&Message::Ping(3));
+    let _ = old.recv_all(SHORT);
+    y.send(&Message::Relay {
+        ip: cert.ip,
+        inner: vec![0x01, 4, 5, 6],
+        pad: 0,
+    });
+    assert!(relayed(&mut old));
+}
+
+/// Short-lived processes with the node's identity (`meshd rekey` next to the
+/// daemon, run a few times in a row) each add a session. They must not push
+/// the daemon's own session out while it is still in use: the daemon would be
+/// deaf until it noticed the silence, 35 s later.
+#[test]
+fn a_burst_of_handshakes_with_one_identity_does_not_evict_the_session_in_use() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "x", &[], false);
+    let connect = || {
+        let mut raw = Raw::connect(
+            s.lh.local_addr(),
+            &s.secret,
+            &cert,
+            &key,
+            &s.ca_pub,
+            Kind::Lighthouse,
+        )
+        .expect("handshake with the lighthouse");
+        assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
+        raw
+    };
+    // an earlier run of the daemon, killed: it has sent far more than the
+    // new one has yet, and its session is still there
+    let mut earlier = connect();
+    for n in 100..140 {
+        earlier.send(&Message::Ping(n));
+    }
+    let _ = earlier.recv_all(SHORT);
+    // the daemon: a few packets, over a while
+    let mut daemon = connect();
+    daemon.send(&Message::Ping(10));
+    std::thread::sleep(Duration::from_millis(500));
+    daemon.send(&Message::Ping(11));
+    let _ = daemon.recv_all(SHORT);
+    // each of the others says something too, as a rekey process does
+    let _others: Vec<Raw> = (0..8)
+        .map(|_| {
+            let mut r = connect();
+            r.send(&Message::Ping(1));
+            let _ = r.recv(WAIT);
+            r
+        })
+        .collect();
+    let _ = daemon.recv_all(SHORT);
+    daemon.send(&Message::Ping(2));
+    assert!(
+        daemon.recv_all(SHORT).contains(&Message::Pong(2)),
+        "the daemon's session was dropped"
+    );
+}

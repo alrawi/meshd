@@ -247,6 +247,8 @@ pub struct Mesh {
     lh_timing: lighthouse::Timing,
     lh_pad: Option<PadData>,
     lh_hold: Option<Arc<AtomicBool>>,
+    /// The lighthouse also listens on TCP (loopback); its port once started.
+    tcp: Option<u16>,
 }
 
 #[derive(Default)]
@@ -277,9 +279,31 @@ pub struct NodeCfg {
     /// The node's whole secret state (wins over `secret`): a node that
     /// was enrolled at another epoch.
     pub secrets: Option<SecretSet>,
+    /// `transport` of the node's configuration.
+    pub transport: Option<meshd::transport::TransportMode>,
+    /// `lighthouse_tcp` of the node's configuration; `Mesh::with_tcp`
+    /// meshes fill in the lighthouse's TCP address when it is `None` and
+    /// the transport is not `udp`.
+    pub lighthouse_tcp: Option<String>,
 }
 
 impl NodeCfg {
+    /// A node that uses the TCP fallback only.
+    pub fn tcp() -> NodeCfg {
+        NodeCfg {
+            transport: Some(meshd::transport::TransportMode::Tcp),
+            ..NodeCfg::default()
+        }
+    }
+
+    /// A node on `auto` (the default), with short fallback timers.
+    pub fn auto() -> NodeCfg {
+        NodeCfg {
+            transport: Some(meshd::transport::TransportMode::Auto),
+            ..NodeCfg::default()
+        }
+    }
+
     pub fn relay_only() -> NodeCfg {
         NodeCfg {
             relay_only: true,
@@ -355,6 +379,68 @@ impl Mesh {
         Mesh::build(strict, fast_lh_timing(), None)
     }
 
+    /// [`Mesh::with_tcp`] whose lighthouse does not send SECRET messages
+    /// while `hold` is set (see [`Mesh::with_secret_hold`]).
+    pub fn with_tcp_secret_hold(hold: Arc<AtomicBool>) -> Mesh {
+        let mut m = Mesh::build_tcp(
+            false,
+            fast_lh_timing(),
+            None,
+            Some(hold),
+            Some(meshd::tcp::TcpLimits::default()),
+        );
+        m.tcp = Some(m.lh().tcp_addrs()[0].port());
+        m
+    }
+
+    /// A mesh whose lighthouse also listens on TCP (127.0.0.1, any port).
+    pub fn with_tcp() -> Mesh {
+        Mesh::with_tcp_limits(meshd::tcp::TcpLimits::default())
+    }
+
+    /// [`Mesh::with_tcp`] with the TCP limits of the lighthouse.
+    pub fn with_tcp_limits(limits: meshd::tcp::TcpLimits) -> Mesh {
+        Mesh::with_tcp_custom(limits, |_| {})
+    }
+
+    /// [`Mesh::with_tcp_limits`], with the lighthouse's timers adjusted.
+    pub fn with_tcp_custom(
+        limits: meshd::tcp::TcpLimits,
+        edit: impl FnOnce(&mut lighthouse::Timing),
+    ) -> Mesh {
+        let mut timing = fast_lh_timing();
+        edit(&mut timing);
+        let mut m = Mesh::build_tcp(false, timing, None, None, Some(limits));
+        m.tcp = Some(m.lh().tcp_addrs()[0].port());
+        m
+    }
+
+    /// A mesh whose lighthouse is configured for TCP, with its options
+    /// edited by `edit` (listen addresses, bind retry, queue quota, ...).
+    /// `tcp` is not read from the listener: the caller knows the address.
+    pub fn with_tcp_opts(edit: impl FnOnce(&mut LighthouseOpts)) -> Mesh {
+        let mut m = Mesh::build_opts(
+            false,
+            fast_lh_timing(),
+            None,
+            None,
+            Some(meshd::tcp::TcpLimits::default()),
+            edit,
+        );
+        m.tcp = m.lh().tcp_addrs().first().map(|a| a.port());
+        m
+    }
+
+    /// A mesh with the lighthouse's options edited by `edit` (no TCP).
+    pub fn with_lh_opts(edit: impl FnOnce(&mut LighthouseOpts)) -> Mesh {
+        Mesh::build_opts(false, fast_lh_timing(), None, None, None, edit)
+    }
+
+    /// Where the lighthouse listens for TCP.
+    pub fn tcp_addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.tcp.expect("no TCP listener")))
+    }
+
     fn build(strict: bool, lh_timing: lighthouse::Timing, lh_pad: Option<PadData>) -> Mesh {
         Mesh::build_held(strict, lh_timing, lh_pad, None)
     }
@@ -384,18 +470,44 @@ impl Mesh {
         lh_pad: Option<PadData>,
         lh_hold: Option<Arc<AtomicBool>>,
     ) -> Mesh {
+        Mesh::build_tcp(strict, lh_timing, lh_pad, lh_hold, None)
+    }
+
+    fn build_tcp(
+        strict: bool,
+        lh_timing: lighthouse::Timing,
+        lh_pad: Option<PadData>,
+        lh_hold: Option<Arc<AtomicBool>>,
+        tcp: Option<meshd::tcp::TcpLimits>,
+    ) -> Mesh {
+        Mesh::build_opts(strict, lh_timing, lh_pad, lh_hold, tcp, |_| {})
+    }
+
+    fn build_opts(
+        strict: bool,
+        lh_timing: lighthouse::Timing,
+        lh_pad: Option<PadData>,
+        lh_hold: Option<Arc<AtomicBool>>,
+        tcp: Option<meshd::tcp::TcpLimits>,
+        edit: impl FnOnce(&mut LighthouseOpts),
+    ) -> Mesh {
         let tmp = TempDir::new();
         let ca_dir = tmp.join("lh");
         let ca_pub = init_ca(&ca_dir);
-        let lh = lighthouse::start(Mesh::lh_opts(
+        let mut o = Mesh::lh_opts(
             &ca_dir,
             0,
             lh_timing.clone(),
             !strict,
             lh_pad,
             lh_hold.clone(),
-        ))
-        .unwrap();
+        );
+        if let Some(l) = tcp {
+            o.listen_tcp = vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)];
+            o.tcp = l;
+        }
+        edit(&mut o);
+        let lh = lighthouse::start(o).unwrap();
         let lh_addr = lh.local_addr();
         let secret = secret_of(&ca_dir);
         Mesh {
@@ -409,6 +521,7 @@ impl Mesh {
             lh_timing,
             lh_pad,
             lh_hold,
+            tcp: None,
         }
     }
 
@@ -423,17 +536,18 @@ impl Mesh {
     /// Start the lighthouse again on the port it had.
     pub fn start_lighthouse_again(&mut self) {
         assert!(self.lh.is_none());
-        self.lh = Some(
-            lighthouse::start(Mesh::lh_opts(
-                &self.ca_dir,
-                self.lh_addr.port(),
-                self.lh_timing.clone(),
-                !self.strict,
-                self.lh_pad,
-                self.lh_hold.clone(),
-            ))
-            .unwrap(),
+        let mut o = Mesh::lh_opts(
+            &self.ca_dir,
+            self.lh_addr.port(),
+            self.lh_timing.clone(),
+            !self.strict,
+            self.lh_pad,
+            self.lh_hold.clone(),
         );
+        if let Some(p) = self.tcp {
+            o.listen_tcp = vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, p)];
+        }
+        self.lh = Some(lighthouse::start(o).unwrap());
     }
 
     /// Issue a certificate and start a node with it.
@@ -466,6 +580,14 @@ impl Mesh {
         config.forward = cfg.forward;
         config.runtime_dir = runtime.clone();
         config.pad_data = cfg.pad_data;
+        if let Some(t) = cfg.transport {
+            config.transport = t;
+        }
+        config.lighthouse_tcp = cfg.lighthouse_tcp.clone().or_else(|| {
+            self.tcp
+                .map(|p| format!("127.0.0.1:{p}"))
+                .filter(|_| config.transport != meshd::transport::TransportMode::Udp)
+        });
         let (dev, os) = mem_pair(&format!("mem-{name}"));
         let secrets = cfg
             .secrets
@@ -588,6 +710,18 @@ impl Hooks for RecordingHooks {
     }
 }
 
+/// Why a [`Raw`] handshake failed.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// No datagram came back within the read timeout (lost, or a stall).
+    NoReply,
+    Io(std::io::ErrorKind),
+    /// Something came back that is no HS2.
+    Undecodable(&'static str),
+    /// An HS2 came back and the handshake refused it.
+    Rejected(String),
+}
+
 /// A hand-driven protocol client: handshakes with a lighthouse (or node) and
 /// then speaks raw messages.
 pub struct Raw {
@@ -630,7 +764,7 @@ impl Raw {
     }
 
     /// Full initiator handshake; `None` if the other side never answers HS1
-    /// or its certificate does not verify.
+    /// or its certificate does not verify (see [`Raw::try_connect`]).
     pub fn connect(
         peer: SocketAddr,
         secret: &[u8; 32],
@@ -639,6 +773,18 @@ impl Raw {
         ca_pub: &[u8; 32],
         expect_kind: Kind,
     ) -> Option<Raw> {
+        Raw::try_connect(peer, secret, cert, key, ca_pub, expect_kind).ok()
+    }
+
+    /// [`Raw::connect`], saying why it failed. HS1 is sent once.
+    pub fn try_connect(
+        peer: SocketAddr,
+        secret: &[u8; 32],
+        cert: &Cert,
+        key: &[u8; 32],
+        ca_pub: &[u8; 32],
+        expect_kind: Kind,
+    ) -> Result<Raw, ConnectError> {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let obfs = Obfs::new(secret);
@@ -656,16 +802,22 @@ impl Raw {
         sock.send_to(&d1, peer).unwrap();
         capture.push(d1);
         let mut buf = [0u8; 4096];
-        let (n, _) = sock.recv_from(&mut buf).ok()?;
+        let (n, _) = sock.recv_from(&mut buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ConnectError::NoReply,
+            kind => ConnectError::Io(kind),
+        })?;
         capture.push(buf[..n].to_vec());
-        let plain = obfs.open(&buf[..n])?.packet;
+        let plain = obfs
+            .open(&buf[..n])
+            .ok_or(ConnectError::Undecodable("does not open under the secret"))?
+            .packet;
         let Ok(Packet::Hs2 {
             resp_idx,
             init_idx,
             msg,
         }) = Packet::decode(&plain)
         else {
-            return None;
+            return Err(ConnectError::Undecodable("not an HS2"));
         };
         assert_eq!(init_idx, idx);
         let anchor = TrustAnchor {
@@ -678,13 +830,13 @@ impl Raw {
                 assert_eq!(p.cert.kind, expect_kind);
                 Ok(())
             })
-            .ok()?;
+            .map_err(|e| ConnectError::Rejected(e.into_error().to_string()))?;
         let (m3, sess, _) = acc.write_msg3().unwrap();
         let hs3 = Packet::Hs3 { resp_idx, msg: m3 }.encode().unwrap();
         let d3 = seal_as(&obfs, PacketKind::Handshake, &hs3).unwrap();
         sock.send_to(&d3, peer).unwrap();
         capture.push(d3);
-        Some(Raw {
+        Ok(Raw {
             sock,
             obfs,
             capture: std::cell::RefCell::new(capture),
@@ -854,6 +1006,8 @@ struct TapLog {
     down: Vec<Vec<u8>>,
     /// Datagrams from the target still to be swallowed.
     drop_down: usize,
+    /// Swallow everything, both ways (a network that drops UDP).
+    blocked: bool,
 }
 
 impl Tap {
@@ -880,7 +1034,12 @@ impl Tap {
                             backs.len() - 1
                         }
                     };
-                    log2.lock().unwrap().up.push(buf[..n].to_vec());
+                    let mut l = log2.lock().unwrap();
+                    l.up.push(buf[..n].to_vec());
+                    if l.blocked {
+                        continue;
+                    }
+                    drop(l);
                     let _ = backs[i].1.send_to(&buf[..n], target);
                 }
                 for (client, back) in &backs {
@@ -891,6 +1050,9 @@ impl Tap {
                         }
                         let mut l = log2.lock().unwrap();
                         l.down.push(buf[..n].to_vec());
+                        if l.blocked {
+                            continue;
+                        }
                         if l.drop_down > 0 {
                             l.drop_down -= 1;
                             continue;
@@ -910,6 +1072,11 @@ impl Tap {
             stop,
             thread: Some(thread),
         }
+    }
+
+    /// Swallow everything (`true`) or let it through again (`false`).
+    pub fn set_blocked(&self, blocked: bool) {
+        self.log.lock().unwrap().blocked = blocked;
     }
 
     /// Swallow the next `n` datagrams that come back from the target.
@@ -967,4 +1134,187 @@ pub fn seal_as_previous_version(secret: &[u8; 32], packet: &[u8], ts: u32) -> Ve
     m.update(&out);
     out.extend_from_slice(&m.finalize().into_bytes()[..8]);
     out
+}
+
+/// A byte-only TCP tap: a forwarding proxy in front of `target` that records
+/// every connection's bytes in both directions and never holds the mesh
+/// secret. `stall` stops it from reading what the target sends (a reader
+/// that never reads).
+pub struct TcpTap {
+    pub addr: SocketAddr,
+    conns: Arc<Mutex<Vec<Arc<Mutex<TapConn>>>>>,
+    stall: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    socks: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// When each `read` of a proxy returned, and how many bytes.
+pub type Chunks = Vec<(Instant, usize)>;
+
+/// What passed through one proxied connection.
+#[derive(Default)]
+pub struct TapConn {
+    /// Client to target.
+    pub up: Vec<u8>,
+    /// Target to client.
+    pub down: Vec<u8>,
+    /// What each `read` of the proxy returned, per direction, with the time
+    /// it did: a peer with `TCP_NODELAY` makes one segment per write, so
+    /// these are the segment sizes an observer on the wire sees (as long as
+    /// the proxy keeps up, which loopback makes all but certain for the
+    /// first flight of a connection).
+    pub up_chunks: Chunks,
+    pub down_chunks: Chunks,
+}
+
+impl TcpTap {
+    pub fn start(target: SocketAddr) -> TcpTap {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::atomic::Ordering::Relaxed;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let addr = l.local_addr().unwrap();
+        let conns: Arc<Mutex<Vec<Arc<Mutex<TapConn>>>>> = Arc::default();
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tap = TcpTap {
+            addr,
+            conns: conns.clone(),
+            stall: stall.clone(),
+            stop: stop.clone(),
+            socks: Arc::default(),
+            threads: Mutex::new(Vec::new()),
+        };
+        let accept = {
+            let (conns, stall, stop) = (conns.clone(), stall.clone(), stop.clone());
+            let socks = tap.socks.clone();
+            std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !stop.load(Relaxed) {
+                    let Ok((client, _)) = l.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    // a small receive window: a reader that stops reading
+                    // backs the sender up after a few kilobytes, not after
+                    // the megabytes of an autotuned buffer
+                    let server = {
+                        use socket2::{Domain, Protocol, Socket, Type};
+                        let sock =
+                            Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+                        let _ = sock.set_recv_buffer_size(8192);
+                        if sock.connect(&target.into()).is_err() {
+                            continue;
+                        }
+                        TcpStream::from(sock)
+                    };
+                    client.set_nonblocking(false).unwrap();
+                    socks.lock().unwrap().push(client.try_clone().unwrap());
+                    let log = Arc::new(Mutex::new(TapConn::default()));
+                    conns.lock().unwrap().push(log.clone());
+                    for up in [true, false] {
+                        let (mut from, mut to) = if up {
+                            (client.try_clone().unwrap(), server.try_clone().unwrap())
+                        } else {
+                            (server.try_clone().unwrap(), client.try_clone().unwrap())
+                        };
+                        let (log, stall, stop) = (log.clone(), stall.clone(), stop.clone());
+                        from.set_read_timeout(Some(Duration::from_millis(50)))
+                            .unwrap();
+                        workers.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 8192];
+                            while !stop.load(Relaxed) {
+                                if !up && stall.load(Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                    continue;
+                                }
+                                match from.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        {
+                                            let mut l = log.lock().unwrap();
+                                            if up {
+                                                l.up.extend_from_slice(&buf[..n]);
+                                                l.up_chunks.push((Instant::now(), n));
+                                            } else {
+                                                l.down.extend_from_slice(&buf[..n]);
+                                                l.down_chunks.push((Instant::now(), n));
+                                            }
+                                        }
+                                        if to.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = to.shutdown(Shutdown::Both);
+                            let _ = from.shutdown(Shutdown::Both);
+                        }));
+                    }
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            })
+        };
+        tap.threads.lock().unwrap().push(accept);
+        tap
+    }
+
+    /// Stop reading what the target sends back (`true`), or go on.
+    pub fn set_stalled(&self, stalled: bool) {
+        self.stall
+            .store(stalled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Close every proxied connection now (both ends see a reset or EOF).
+    pub fn drop_connections(&self) {
+        for s in self.socks.lock().unwrap().drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The chunks (see [`TapConn`]) of each connection, oldest first.
+    pub fn chunks(&self) -> Vec<(Chunks, Chunks)> {
+        self.conns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let c = c.lock().unwrap();
+                (c.up_chunks.clone(), c.down_chunks.clone())
+            })
+            .collect()
+    }
+
+    /// A copy of what each connection carried so far, oldest first.
+    pub fn connections(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.conns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let c = c.lock().unwrap();
+                (c.up.clone(), c.down.clone())
+            })
+            .collect()
+    }
+}
+
+impl Drop for TcpTap {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in self.threads.lock().unwrap().drain(..) {
+            let _ = t.join();
+        }
+    }
 }

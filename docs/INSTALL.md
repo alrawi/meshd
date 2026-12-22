@@ -321,7 +321,39 @@ Everything below runs as root on the VPS.
    sudo iptables -A INPUT -p udp --dport 51820 -j ACCEPT     # iptables
    ```
 
-   Only UDP is used. Nothing needs to be open on the machines behind NATs.
+   UDP is the primary transport. Nothing needs to be open on the machines
+   behind NATs.
+
+   **Optional TCP fallback.** For nodes on networks that block UDP, the
+   lighthouse can also listen on a TCP port (443 by default for nodes):
+
+   ```sh
+   sudo meshd lighthouse init ... --tcp-port 443    # on a new mesh (writes mesh.toml)
+   sudo ufw allow 443/tcp                           # and the provider's firewall
+   ```
+
+   Once mesh.toml offers TCP (`init --tcp-port`, or `tcp_port` /
+   `listen_tcp` in the file), `meshd lighthouse run` listens on it by
+   default: on `0.0.0.0:<tcp_port>`, or on the `listen_tcp` addresses.
+   `--listen-tcp ADDR:PORT` (repeatable) overrides that, and `--no-tcp`
+   turns the listener off while mesh.toml still offers TCP. The join string
+   then ends in `?tcp=443` (`meshd lighthouse join-string` prints it;
+   `meshd lighthouse join-string --no-tcp` prints one without).
+
+   Port 443 is below 1024. The shipped systemd unit runs the daemon as root
+   but with an empty capability bounding set, which also takes away binding
+   low ports: for 443, replace `CapabilityBoundingSet=` in the unit with
+   `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` (that alone suffices; no
+   `AmbientCapabilities` line). A port above 1023 needs nothing. If the bind
+   fails (the capability is missing, the port is taken), the lighthouse does
+   not stop: it logs `ERROR: the TCP fallback is NOT available: ...` naming
+   the cause, keeps serving UDP, retries the bind every 30 seconds, and says
+   `tcp: NOT LISTENING` in the `kill -USR1` statistics until it succeeds.
+   Nothing else may already listen on that port: a web server on 443
+   of the same VPS conflicts, so pick another port (`?tcp=host:port` in the
+   join string, or `lighthouse_tcp` in a node's `config.toml`) or another host.
+   The stream is random-looking, not TLS: it passes a port filter, not a
+   censor that probes or classifies traffic (see DESIGN.md, "TCP fallback").
 
 Check from any other machine that the port answers: after step 1 of enrolling
 below, `meshd join` keeps retrying until it hears the lighthouse.
@@ -694,7 +726,12 @@ Nothing else changes: keys, certificates, the mesh secret, the join string and
 on a node), so **nobody re-enrolls**. If you wrote your own lighthouse unit,
 copy `ReadWritePaths=` and the `ExecStartPre=` line from the new one (or run
 `sudo meshd lighthouse migrate` once and give the unit write access to
-`secrets/`). Going from 0.2
+`secrets/`). Going from 0.3 to 0.4 does **not** change the wire
+version (the TCP fallback is additive): 0.3 nodes keep working over UDP against a
+0.4 lighthouse, and upgrade in any order; TCP needs 0.4 on both ends. A 0.3
+node does not accept a join string that ends in `?tcp=...` (it reads it as
+malformed): for machines still on 0.3, print one without it with
+`meshd lighthouse join-string --no-tcp`. Going from 0.2
 to 0.3 changes the wire version (the secret rotation messages), so 0.2 and 0.3
 machines cannot talk to each other at all; replace the binary everywhere in one
 sitting, lighthouse first. Nodes reconnect on their
@@ -807,7 +844,7 @@ lighthouse and on every node when the grace ends (and at the next start).
 ```
 updated: 1766000000
 node: studio 10.77.0.2/24
-lighthouse: 203.0.113.1:51820 up, heard 3s ago
+lighthouse: 203.0.113.1:51820 up (udp), heard 3s ago
 exit node: none
 peers: 2
   laptop    10.77.0.3   direct   198.51.100.6:48552  seen 4s ago   routes -
@@ -819,6 +856,15 @@ packets: sent 1042 received 977 dropped 0
   reach the lighthouse. Check the name resolves, the UDP port is open on the VPS
   and in the provider's firewall (`sudo ss -ulnp | grep 51820` on the VPS), and
   that outgoing UDP is not blocked where you are. The log says what it tried.
+  With `transport = "auto"` (the default) a node whose UDP gets no answer
+  tries TCP after about 10 s (about 45 s when UDP stops working under a node
+  that was connected: the lighthouse has to go quiet first); `up (tcp)` in the
+  status line means it did. It tries UDP again every 5 minutes and goes back
+  only once UDP has answered steadily for 10 s, so a network that lets a few
+  packets through does not make it flap. Force
+  it with `transport = "tcp"` in `config.toml` or `meshd join --transport tcp`;
+  `lighthouse_tcp = "host:port"` sets the address (default: the lighthouse host,
+  port 443). The lighthouse needs `--listen-tcp` and its TCP port open.
 - `meshd status` warns that the status is old: the daemon is not running (or is
   stuck). `systemctl status meshd` / `tail /var/log/meshd.log`.
 - A peer missing from the list: it is not connected to the lighthouse, or its
