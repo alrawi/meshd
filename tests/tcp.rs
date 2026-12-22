@@ -605,6 +605,10 @@ fn meshd_secrets(mesh: &Mesh) -> SecretSet {
 /// `secrets` that decode every length field of it.
 fn stream_epochs(up: &[u8], secrets: &SecretSet) -> Vec<u32> {
     use meshd::stream::{Dir, FrameReader, LenMask};
+    // a connection just opened may not have sent its first flight yet
+    if up.len() < 24 {
+        return Vec::new();
+    }
     let obfs = meshd::obfs::Obfs::with_secrets(secrets);
     let mut nonce = [0u8; 24];
     nonce.copy_from_slice(&up[..24]);
@@ -660,10 +664,10 @@ fn a_rotation_reaches_a_tcp_node_which_reconnects_under_the_new_secret() {
     });
     // the previous secret is still accepted (grace), yet the node moves its
     // stream to the new one
+    // (the new connection exists a moment before its bytes are on record)
     wait_until("a to reconnect under epoch 2", WAIT, || {
-        tap.connections().len() >= 2 && up(&a)
+        tap.connections().len() >= 2 && up(&a) && stream_epochs(&newest(&tap), &set) == [2]
     });
-    assert_eq!(stream_epochs(&newest(&tap), &set), [2]);
     mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 31);
 
@@ -672,10 +676,10 @@ fn a_rotation_reaches_a_tcp_node_which_reconnects_under_the_new_secret() {
     let set = ca::rotate_secret(&mesh.ca_dir, 0, true).unwrap().secrets;
     assert_eq!(set.epoch(), 3);
     wait_until("epoch 3", WAIT, || a.status().secret_epoch == 3);
+    // (the new connection exists a moment before its bytes are on record)
     wait_until("a to reconnect under epoch 3", WAIT, || {
-        tap.connections().len() >= 3 && up(&a)
+        tap.connections().len() >= 3 && up(&a) && stream_epochs(&newest(&tap), &set) == [3]
     });
-    assert_eq!(stream_epochs(&newest(&tap), &set), [3]);
     mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 41);
     wait_until("one connection left", WAIT, || {
@@ -1374,13 +1378,22 @@ fn the_stream_has_no_structure_a_passive_observer_without_the_secret_can_see() {
     mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 1);
     let before = tap.connections().len();
-    for i in 0..1100u32 {
+    // 1100 packets each way, and on a machine so busy that the bounded
+    // queues dropped many of them, more until the sample is there
+    let sampled = || {
+        let c = tap.connections();
+        c[before - 1].0.len() >= 500_000 && c[before - 1].1.len() >= 500_000
+    };
+    let patience = Instant::now() + Duration::from_secs(60);
+    let mut i = 0u32;
+    while i < 1100 || (!i.is_multiple_of(100) || !sampled()) && Instant::now() < patience {
         let p = sized_packet(a.ip(), b.ip(), 1200, i);
         a.os.inject(&p);
         let q = sized_packet(b.ip(), a.ip(), 1200, 10_000 + i);
         b.os.inject(&q);
         // paced: a stream this size is not a flood
         thread::sleep(Duration::from_millis(2));
+        i += 1;
     }
     // (on a loaded machine the bounded queue may drop some: the statistics
     // do not need every packet, only a large sample)
