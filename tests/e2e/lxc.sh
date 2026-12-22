@@ -163,6 +163,13 @@ mesh_checks() { # label
   ok "[$1] TCP 10 MB c1 -> c2, hash matches" tcp_check $C2 $C1 "$IP1"
 }
 
+# the PATH a person gets: a login shell, and sudo's own
+for c in $C1 $C2; do
+  ok "$c: 'meshd status' is found from a login shell" in_ct "$c" 'env -i su - root -c "meshd status"'
+  in_ct "$c" 'command -v sudo' >/dev/null 2>&1 &&
+    ok "$c: and under sudo" in_ct "$c" 'env -i /usr/bin/sudo meshd status'
+done
+
 info "the mesh"
 mesh_checks first
 

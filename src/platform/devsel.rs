@@ -1,6 +1,7 @@
 //! Which device carries the mesh interface: the kernel's TUN, or (Linux,
 //! where there is no TUN) a veth pair. See DESIGN.md, "Without /dev/net/tun".
 
+#[cfg(any(target_os = "linux", test))]
 use std::io;
 use std::sync::Arc;
 
