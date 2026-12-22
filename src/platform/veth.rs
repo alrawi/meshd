@@ -121,7 +121,11 @@ fn look(runner: &dyn Runner, name: &str) -> Result<Existing, VethError> {
         return Ok(Existing::Mac(parse_link_mac(&out.stdout)));
     }
     let text = out.combined();
-    if text.contains("does not exist") || text.contains("Cannot find device") {
+    // iproute2 says "does not exist" or "Cannot find", busybox "can't find"
+    if ["does not exist", "Cannot find device", "can't find device"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
         Ok(Existing::Absent)
     } else {
         Err(VethError::other(format!(
@@ -817,6 +821,11 @@ mod tests {
                     )),
                     None => Output::failure(&format!("Device \"{n}\" does not exist.")),
                 },
+                ["link", "add", n, "address", m, "type", "veth", "peer", "name", p, "address", pm] => {
+                    t.insert(n.to_owned(), m.to_owned());
+                    t.insert(p.to_owned(), pm.to_owned());
+                    Output::success("")
+                }
                 ["link", "del", "dev", n] => {
                     t.remove(n);
                     t.remove(&peer_name(n));
@@ -878,6 +887,23 @@ mod tests {
             !remove_ours(&*r, "/run/a", "mesh0").unwrap(),
             "twice is fine"
         );
+    }
+
+    #[test]
+    fn a_failure_after_the_pair_exists_deletes_it() {
+        // the fake `ip` makes the pair on paper only, so turning the offloads
+        // off (a real ioctl) fails: a startup error half way through
+        let links = Arc::new(Mutex::new(BTreeMap::new()));
+        let r = fake(&links);
+        let e = VethLink::create(r.clone(), "/run/a", "mdut0");
+        assert!(e.is_err());
+        let lines = r.lines();
+        assert!(lines.iter().any(|l| l.starts_with("ip link add mdut0 ")));
+        assert!(
+            lines.iter().any(|l| l == "ip link del dev mdut0"),
+            "{lines:?}"
+        );
+        assert!(links.lock().unwrap().is_empty());
     }
 
     #[test]

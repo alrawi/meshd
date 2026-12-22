@@ -21,7 +21,7 @@ set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BIN=${MESHD:-$HERE/../../target/debug/meshd}
-P=mv                 # namespace name prefix (netns.sh uses mz)
+P="mv"               # namespace name prefix (netns.sh uses mz)
 UID_C=100000         # the ordinary user that owns u and c
 LH_IP=203.0.113.1
 WEB_IP=203.0.113.80
@@ -343,14 +343,14 @@ EXTRA+=($!)
 for n in u c k; do serve "$n" serve "0.0.0.0" 7000 "$WORK/www"; done
 
 mesh_checks() { # label
-  local pair a b ip
+  local pair a ip
   eventually "[$1] u pings k" 30 on u ping -c1 -W1 "$KIP"
   eventually "[$1] c pings u" 90 on c ping -c1 -W1 "$UIP"
   for pair in "u $KIP" "u $CIP" "k $UIP" "c $UIP" "c $KIP" "k $CIP"; do
     set -- "$1" $pair
     a=$2; ip=$3
     ok "[$1] ping $a -> $ip, no duplicates" bash -c "$(declare -f on); $(declare -p HOLD); UID_C=$UID_C; P=$P; out=\$(on $a ping -c3 -i0.2 -W2 $ip) && ! echo \"\$out\" | grep -q DUP && echo \"\$out\" | grep -q ' 0% packet loss'"
-    ok "[$1] full-MTU ping $a -> $ip (1300 bytes, do not fragment)" on "$a" ping -c2 -i0.2 -W2 -M do -s 1272 "$ip"
+    ok "[$1] full-MTU ping $a -> $ip (1300 bytes, do not fragment)" on "$a" ping -c2 -i0.2 -W2 -M "do" -s 1272 "$ip"
   done
   for pair in "u $KIP" "k $UIP" "u $CIP" "c $UIP"; do
     set -- "$1" $pair
@@ -364,7 +364,7 @@ mesh_checks() { # label
 info "direct paths"
 mesh_checks direct
 eventually "u reaches c directly" 20 bash -c "grep -E '^peer c ' '$WORK/run/u/status' | grep -q direct || grep -E '\\bc\\b.*direct' '$WORK/run/u/status'"
-nok "a packet above the MTU is refused locally" on u ping -c1 -W1 -M do -s 1300 "$KIP"
+nok "a packet above the MTU is refused locally" on u ping -c1 -W1 -M "do" -s 1300 "$KIP"
 
 info "subnet router (unprivileged, veth)"
 lan_from() { [ -n "$(on "$1" $T fetch "http://$LAN_HOST:8082/ip")" ]; }

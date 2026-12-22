@@ -250,7 +250,7 @@ fn run_node(
     // pair is deleted (also by the teardown step below).
     let opened = devsel::open(config.device, os, &config.interface, &owner, runner.clone())?;
     let ifname = opened.name.clone();
-    let tun = opened.device.clone();
+    let dev = opened.device.clone();
     if let Some(why) = &opened.why {
         crate::errln!(
             "meshd: there is no TUN here ({why}); using a veth pair for {ifname} instead"
@@ -351,9 +351,9 @@ fn run_node(
 
     // macOS routes our own mesh address into the interface; Linux does not
     let device: Arc<dyn Device> = if os == Os::MacOs {
-        Arc::new(SelfLoop::new(tun.clone(), cert.ip))
+        Arc::new(SelfLoop::new(dev.clone(), cert.ip))
     } else {
-        tun.clone()
+        dev.clone()
     };
     // Bind the UDP socket before any route is installed: a route that
     // exists while the socket is not yet kept off the tunnel would carry
@@ -498,7 +498,7 @@ fn run_node(
     handle.shutdown();
     let _ = std::fs::remove_file(&status_path);
     td.run();
-    drop(tun);
+    drop(dev);
     drop(opened);
     match fatal {
         None => {

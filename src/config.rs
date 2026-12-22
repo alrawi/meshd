@@ -795,4 +795,22 @@ mod tests {
         assert_eq!(t.join().unwrap(), Saved::Written);
         assert_eq!(load_secrets(&d).unwrap().epoch(), 2);
     }
+
+    #[test]
+    fn the_device_setting_is_optional_and_checked() {
+        let base = "lighthouse = \"h:1\"\nca_pubkey = \"x\"\n";
+        let parse = |extra: &str| toml::from_str::<Config>(&format!("{base}{extra}"));
+        assert_eq!(parse("").unwrap().device, DeviceMode::Auto);
+        for (text, mode) in [
+            ("auto", DeviceMode::Auto),
+            ("tun", DeviceMode::Tun),
+            ("veth", DeviceMode::Veth),
+        ] {
+            assert_eq!(parse(&format!("device = \"{text}\"")).unwrap().device, mode);
+        }
+        assert!(parse("device = \"tap\"").is_err());
+        // an existing config stays as it was when it is written again
+        let c = parse("").unwrap();
+        assert!(!toml::to_string(&c).unwrap().contains("device"));
+    }
 }
