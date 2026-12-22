@@ -2,6 +2,8 @@
 //!
 //! * [`tun`]: the real TUN [`Device`](crate::device::Device) (Linux
 //!   `/dev/net/tun`, macOS `utun`), with an interruptible `recv`;
+//! * `veth`: the Linux stand-in where there is no TUN, a veth pair with a
+//!   packet socket; [`devsel`] picks one of the two;
 //! * [`ifaddrs`] and [`net`]: interface enumeration and the pure helpers
 //!   around it (netmasks, default-gateway parsers);
 //! * [`routes`]: [`routes::OsRoutes`], the [`Hooks`](crate::node::Hooks)
@@ -13,10 +15,11 @@
 //! * [`cmd`], [`iface`]: running the OS tools, configuring the interface;
 //! * [`signals`], [`teardown`], [`up`]: `meshd up` and clean shutdown.
 //!
-//! `unsafe` is allowed only in [`tun`], [`ifaddrs`] and [`sys`]; every block
-//! there carries a SAFETY comment.
+//! `unsafe` is allowed only in [`tun`], `veth`, [`ifaddrs`] and [`sys`]; every
+//! block there carries a SAFETY comment.
 
 pub mod cmd;
+pub mod devsel;
 pub mod iface;
 pub mod ifaddrs;
 pub mod loopback;
@@ -30,6 +33,8 @@ pub mod sys;
 pub mod teardown;
 pub mod tun;
 pub mod up;
+#[cfg(target_os = "linux")]
+pub mod veth;
 
 pub use signals::Shutdown;
-pub use up::{run_lighthouse, run_up, set_tcp_timing};
+pub use up::{remove_leftovers, run_lighthouse, run_up, set_tcp_timing};

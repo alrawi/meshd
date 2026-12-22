@@ -802,15 +802,33 @@ impl Raw {
         sock.send_to(&d1, peer).unwrap();
         capture.push(d1);
         let mut buf = [0u8; 4096];
-        let (n, _) = sock.recv_from(&mut buf).map_err(|e| match e.kind() {
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ConnectError::NoReply,
-            kind => ConnectError::Io(kind),
-        })?;
-        capture.push(buf[..n].to_vec());
-        let plain = obfs
-            .open(&buf[..n])
-            .ok_or(ConnectError::Undecodable("does not open under the secret"))?
-            .packet;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let plain = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ConnectError::NoReply);
+            }
+            sock.set_read_timeout(Some(left)).unwrap();
+            let (n, _) = sock.recv_from(&mut buf).map_err(|e| match e.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                    ConnectError::NoReply
+                }
+                kind => ConnectError::Io(kind),
+            })?;
+            let plain = obfs
+                .open(&buf[..n])
+                .ok_or(ConnectError::Undecodable("does not open under the secret"))?
+                .packet;
+            // The OS may give this socket the port of one closed a moment
+            // ago, whose session the lighthouse is still sending on. A node
+            // ignores a transport packet for a session it does not know.
+            if plain.first() == Some(&meshd::wire::PKT_DATA) {
+                continue;
+            }
+            capture.push(buf[..n].to_vec());
+            break plain;
+        };
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let Ok(Packet::Hs2 {
             resp_idx,
             init_idx,

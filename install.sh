@@ -883,6 +883,16 @@ unit_log() { # unit
   fi
 }
 error_lines() { grep -Ei 'meshd: error|panic|fatal|failed to|Failed with|Main process exited' || true; }
+# The last three log entries that match a pattern (awk), each with the indented
+# lines that continue it.
+log_entries() { # PATTERN
+  awk -v pat="$1" '
+    more && /^  / { e[n] = e[n] "\n" $0; next }
+    { more = 0 }
+    $0 ~ pat { e[++n] = $0; more = 1 }
+    END { for (i = (n > 3 ? n - 2 : 1); i <= n; i++) print e[i] }'
+}
+LOG_ERRORS='meshd: error|panic|no reply from the lighthouse|certificate'
 
 # Print the last error lines and, when recognised, the cause. Sets CAUSE_NEXT.
 CAUSE_NEXT=""
@@ -892,21 +902,38 @@ explain_failure() { # unit
     say "      could not read the log."
     return 0
   fi
-  ef_err=$(printf '%s\n' "$ef_log" | grep -E 'meshd: error|panic|no reply from the lighthouse|certificate' | tail -n 3)
+  ef_err=$(printf '%s\n' "$ef_log" | log_entries "$LOG_ERRORS")
   # a unit that is restarting may have a new, still empty run: look further back
   if [ -z "$ef_err" ] && [ "$OS" != Darwin ] && [ "$RUN_START" != 0 ]; then
     ef_log=$(priv journalctl -u "$1" --since "@$RUN_START" -n 40 --no-pager -o cat 2>/dev/null) || ef_log=""
-    ef_err=$(printf '%s\n' "$ef_log" | grep -E 'meshd: error|panic|no reply from the lighthouse|certificate' | tail -n 3)
+    ef_err=$(printf '%s\n' "$ef_log" | log_entries "$LOG_ERRORS")
   fi
   [ -n "$ef_err" ] || ef_err=$(printf '%s\n' "$ef_log" | grep . | tail -n 3)
   [ -n "$ef_err" ] || { say "      the log is empty."; return 0; }
   say "      the last lines of its log:"
   printf '%s\n' "$ef_err" | cut -c1-240 | sed 's/^/        /'
-  case "$ef_err" in
-    */dev/net/tun*|*"cannot create interface"*"not permitted"*|*"utun"*)
-      say "      cause: meshd cannot create its network interface (TUN). In a container the"
-      say "      host must allow it (Docker: --device /dev/net/tun --cap-add NET_ADMIN)."
-      CAUSE_NEXT="give this machine /dev/net/tun and NET_ADMIN, then run:  $SETUP_CMD" ;;
+  # what meshd itself gave up over (its normal start also names /dev/net/tun)
+  ef_dev=$(printf '%s\n' "$ef_log" | log_entries 'meshd: error')
+  # the line that only says which device is used is no error
+  ef_why=$(printf '%s\n' "$ef_err" | grep -v 'using a veth pair for' || true)
+  case "$ef_dev" in
+    *"was not made by this meshd"*)
+      say "      cause: an interface that meshd did not make already has the name it needs"
+      say "      (see above)."
+      CAUSE_NEXT="remove that interface or set another 'interface' in $NODE_DIR/config.toml, then run:  $SETUP_CMD"
+      return 0 ;;
+    *"install iproute2"*)
+      say "      cause: the 'ip' program is missing. Install the iproute2 package."
+      CAUSE_NEXT="install iproute2, then run:  $SETUP_CMD"
+      return 0 ;;
+    */dev/net/tun*|*"cannot create a network interface"*|*"cannot create interface"*"not permitted"*|*"veth pair:"*|*"utun"*)
+      say "      cause: meshd cannot create its network interface. In a container the host"
+      say "      must allow it (Docker: --device /dev/net/tun --cap-add NET_ADMIN;"
+      say "      Proxmox: pct set <CTID> --dev0 /dev/net/tun, then stop and start it)."
+      CAUSE_NEXT="give this machine /dev/net/tun and NET_ADMIN, then run:  $SETUP_CMD"
+      return 0 ;;
+  esac
+  case "$ef_why" in
     *"Address already in use"*|*"address already in use"*)
       say "      cause: another program already uses the port meshd needs."
       say "      see which:  sudo ss -ulnp"
@@ -959,8 +986,13 @@ explain_no_tun() {
   case "$(container_kind)" in
     lxc*)
       say "  This machine is an LXC container without a TUN device. Only the HOST can grant"
-      say "  it. On the host (Proxmox: /etc/pve/lxc/<container id>.conf) add these two lines"
-      say "  and restart the container:"
+      say "  it. On the host (Proxmox 8.1 or newer):"
+      say ""
+      say "    pct set <CTID> --dev0 /dev/net/tun"
+      say "    pct stop <CTID> && pct start <CTID>"
+      say ""
+      say "  On older hosts add these two lines to the container's config (Proxmox:"
+      say "  /etc/pve/lxc/<CTID>.conf) and restart it:"
       say ""
       say "    lxc.cgroup2.devices.allow = c 10:200 rwm"
       say "    lxc.mount.entry = /dev/net/tun dev/net/tun none bind,create=file" ;;
@@ -990,6 +1022,36 @@ explain_no_tun() {
   say "  meshd cannot run without it, so I have not installed a service that would only"
   say "  crash and restart."
 }
+# Without /dev/net/tun newer releases make the interface from a veth pair. Ask
+# the program: it makes one, removes it, and prints what kind it was.
+# 0: meshd can run here. 1: no device can be had (exit status 78, PROBE_SAID
+# says why), or the release has no probe (PROBE_OLD). Any other failure is not
+# about the device and ends the setup with the program's own words.
+PROBE_SAID=""
+PROBE_OLD=0
+probe_device() {
+  PROBE_SAID=""; PROBE_OLD=0
+  pd_rc=0
+  pd_kind=$(priv "$MESHD" probe-device --dir "$NODE_DIR" 2>"$tmp/probe.err") || pd_rc=$?
+  case "$pd_rc:$pd_kind" in
+    0:veth)
+      ok "no TUN device here; meshd will use a veth pair instead"
+      return 0 ;;
+    0:tun) return 0 ;;
+    78:*)
+      PROBE_SAID=$(sed -n 's/^meshd: error: //p;/^  veth pair:/p' "$tmp/probe.err" | head -n 3)
+      return 1 ;;
+  esac
+  # an unknown command: a release from before the probe
+  if [ "$pd_rc" = 2 ] && grep -q 'unrecognized subcommand' "$tmp/probe.err"; then
+    PROBE_OLD=1
+    return 1
+  fi
+  say ""
+  say "  meshd could not check for a network device (exit status $pd_rc):"
+  head -n 15 "$tmp/probe.err" | sed 's/^/    /'
+  die "meshd probe-device failed: see its message above" "fix what it says, then run:  $SETUP_CMD"
+}
 check_tun() {
   [ "$OS" = Linux ] || return 0
   tun_opens && return 0
@@ -1005,7 +1067,17 @@ check_tun() {
     fi
     return 0
   fi
+  probe_device && return 0
   explain_no_tun
+  if [ "$PROBE_OLD" = 1 ]; then
+    say "  A newer meshd release can also run without it (with a veth pair)."
+  elif [ -n "$PROBE_SAID" ]; then
+    case "$PROBE_SAID" in
+      *'device = "tun"'*) say "  meshd says:" ;;
+      *) say "  It cannot use a veth pair either:" ;;
+    esac
+    printf '%s\n' "$PROBE_SAID" | sed 's/^/    /'
+  fi
   die "this machine has no usable TUN device ($TUN_DEV)" "give this machine a TUN device (see above), then run:  $SETUP_CMD"
 }
 
@@ -1886,6 +1958,16 @@ do_uninstall() {
   INSTALL_DIR_RESOLVED="$INSTALL_DIR"
   case "$INSTALL_DIR_RESOLVED" in /*) ;; *) INSTALL_DIR_RESOLVED="$(pwd)/$INSTALL_DIR_RESOLVED" ;; esac
   un_bin="$INSTALL_DIR_RESOLVED/meshd"
+  # a veth pair (no TUN) that a killed meshd left; only the program can tell
+  if [ "$OS" = Linux ] && [ -x "$un_bin" ]; then
+    un_rc=0
+    un_said=$(priv "$un_bin" remove-device --dir "$NODE_DIR" 2>&1) || un_rc=$?
+    case "$un_rc:$un_said" in
+      0:*"removed the veth pair"*) ok "removed the veth pair that meshd had left"; un_any=1 ;;
+      0:*|2:*"unrecognized subcommand"*) ;;
+      *) warn "could not look for a leftover veth pair; see:  ip link" ;;
+    esac
+  fi
   if [ -e "$un_bin" ]; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
   un_helper="$INSTALL_DIR_RESOLVED/meshd-setup"
   if [ -e "$un_helper" ]; then priv rm -f "$un_helper"; ok "removed $un_helper"; un_any=1; fi

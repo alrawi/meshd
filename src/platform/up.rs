@@ -14,6 +14,7 @@ use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
 use crate::node::{bind_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
 use crate::platform::cmd::{Runner, SystemRunner};
+use crate::platform::devsel;
 use crate::platform::iface::configure_interface;
 use crate::platform::ifaddrs::list_interfaces;
 use crate::platform::loopback::SelfLoop;
@@ -30,7 +31,6 @@ use crate::platform::state::{
 };
 use crate::platform::sys;
 use crate::platform::teardown::Teardown;
-use crate::platform::tun::TunDevice;
 
 /// Does this certificate make the node a router (and not `forward = false`)?
 pub fn should_forward(cert: &Cert, forward: Option<bool>) -> bool {
@@ -60,6 +60,53 @@ pub fn os_net(
 fn enumerate(mesh_if: &str) -> Result<LocalNets> {
     let all = list_interfaces()?;
     Ok(local_nets(&all, mesh_if))
+}
+
+/// The names a veth pair of an earlier run may have.
+fn old_names<'a>(config: &'a config::Config, prev: Option<&'a Changes>) -> Vec<&'a str> {
+    let mut names = vec![config.interface.as_str()];
+    if let Some(p) = prev {
+        for n in [p.veth.as_deref(), Some(p.interface.as_str())]
+            .into_iter()
+            .flatten()
+        {
+            if !n.is_empty() && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    names
+}
+
+/// Remove the veth pairs a killed `meshd up` or probe left (for `uninstall`).
+/// Nothing is touched while a meshd runs with this node's runtime directory.
+pub fn remove_leftovers(dir: &Path) -> Result<()> {
+    let os = Os::current();
+    if os != Os::Linux {
+        return Ok(());
+    }
+    let runner = SystemRunner;
+    #[cfg(target_os = "linux")]
+    crate::platform::veth::remove_dead_probes(&runner);
+    let path = config::config_path(dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let config = config::Config::load(&path)?;
+    let runtime_dir = &config.runtime_dir;
+    let _lock = if runtime_dir.exists() {
+        Some(acquire_lock(runtime_dir)?)
+    } else {
+        None
+    };
+    // an unusable state file only means that there are no older names
+    let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
+    #[cfg(target_os = "linux")]
+    let owner = crate::platform::veth::owner_of(runtime_dir);
+    #[cfg(not(target_os = "linux"))]
+    let owner = String::new();
+    devsel::remove_stale(&runner, os, &owner, &old_names(&config, prev.as_ref()));
+    Ok(())
 }
 
 /// Take the instance lock of this runtime directory, or say who has it. The
@@ -233,9 +280,44 @@ fn run_node(
     };
     // a status file that is still here is from a run that is gone
     let _ = std::fs::remove_file(&status_path);
-    // Dropped last: closing the descriptor removes the Linux interface.
-    let tun = Arc::new(TunDevice::open(&config.interface)?);
-    let ifname = tun.name();
+    // A veth pair outlives its process: one a dead run of ours left goes
+    // first, or its name would be in the way of either kind of device.
+    #[cfg(target_os = "linux")]
+    let owner = crate::platform::veth::owner_of(&runtime_dir);
+    #[cfg(not(target_os = "linux"))]
+    let owner = String::new();
+    devsel::remove_stale(&*runner, os, &owner, &old_names(&config, prev.as_ref()));
+    // Dropped last: closing the descriptor removes the Linux TUN, and a veth
+    // pair is deleted (also by the teardown step below).
+    // A pair is recorded before it is made, so that it is found again even if
+    // `interface` changes after this run is killed.
+    let record_veth = || {
+        let file = match &prev {
+            Some(p) => StateFile::resume(state_path.clone(), p.clone()),
+            None => StateFile::new(state_path.clone(), &config.interface),
+        };
+        file.update(|c| c.veth = Some(config.interface.clone()))
+    };
+    let opened = devsel::open(
+        config.device,
+        os,
+        &config.interface,
+        &owner,
+        runner.clone(),
+        &record_veth,
+    )
+    .inspect_err(|_| {
+        if prev.is_none() {
+            let _ = std::fs::remove_file(&state_path);
+        }
+    })?;
+    let ifname = opened.name.clone();
+    let dev = opened.device.clone();
+    if let Some(why) = &opened.why {
+        crate::errln!(
+            "meshd: there is no TUN here ({why}); using a veth pair for {ifname} instead"
+        );
+    }
     // Cleanup steps registered below run in reverse order, on success, on a
     // startup error and on a panic alike.
     let mut td = Teardown::new();
@@ -243,6 +325,19 @@ fn run_node(
     let saved = Arc::new(StateFile::new(state_path.clone(), &ifname));
     let board = Arc::new(StatusBoard::new());
     let net = os_net(os, runner.clone(), &config, &ifname, saved.clone());
+    // forgets the state file once everything registered after it is undone,
+    // unless a cleanup step failed (then the next start finishes the job).
+    // With the file of a dead run still to be handled, only after that.
+    let s = saved.clone();
+    let forget = move || {
+        s.finish();
+    };
+    let forget = if prev.is_none() {
+        td.push("state file", forget);
+        None
+    } else {
+        Some(forget)
+    };
     if let Some(prev) = &prev {
         recover(&*runner, os, prev);
     }
@@ -253,16 +348,24 @@ fn run_node(
     // another rule at one of our priorities: not ours to remove, so not ours
     // to run beside
     net.preflight()?;
-    if prev.is_some() {
-        // everything it listed is handled; from here the new run's own file
+    // everything it listed is handled; from here the new run's own file (which
+    // replaces the old one in one step when there is a pair to remember)
+    if opened.kind() == "veth" {
+        saved.update(|c| c.veth = Some(ifname.clone()))?;
+    } else if prev.is_some() {
         let _ = std::fs::remove_file(&state_path);
     }
-    // forgets the state file once everything below is undone, unless a
-    // cleanup step failed (then the next start finishes the job)
-    let s = saved.clone();
-    td.push("state file", move || {
-        s.finish();
-    });
+    if let Some(forget) = forget {
+        td.push("state file", forget);
+    }
+    if let Some(remove) = opened.remover() {
+        let s = saved.clone();
+        td.push("veth pair", move || {
+            if !remove() {
+                s.mark_dirty();
+            }
+        });
+    }
     if os == Os::MacOs {
         let ip = cert.ip.to_string();
         saved.update(|c| c.interface_ip = Some(ip.clone()))?;
@@ -309,19 +412,23 @@ fn run_node(
     {
         let r = routes.clone();
         let f = forwarding.clone();
+        let remove = opened.remover();
         shutdown.on_force(move || {
             r.cleanup_forced();
             if let Some(f) = &f {
                 f.stop_forced();
+            }
+            if let Some(remove) = &remove {
+                remove();
             }
         });
     }
 
     // macOS routes our own mesh address into the interface; Linux does not
     let device: Arc<dyn Device> = if os == Os::MacOs {
-        Arc::new(SelfLoop::new(tun.clone(), cert.ip))
+        Arc::new(SelfLoop::new(dev.clone(), cert.ip))
     } else {
-        tun.clone()
+        dev.clone()
     };
     // Bind the UDP socket before any route is installed: a route that
     // exists while the socket is not yet kept off the tunnel would carry
@@ -374,6 +481,7 @@ fn run_node(
         routes.set_bound(bound_if.is_some());
     }
     routes.start()?;
+    board.set("device", opened.status_lines());
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
     crate::errln!(
@@ -403,6 +511,7 @@ fn run_node(
             fatal = Some(e);
             break;
         }
+        board.set("device", opened.status_lines());
         let mut due = Instant::now() >= next;
         // macOS: the socket is bound to one interface; a failing send
         // usually means the default route moved
@@ -464,7 +573,8 @@ fn run_node(
     handle.shutdown();
     let _ = std::fs::remove_file(&status_path);
     td.run();
-    drop(tun);
+    drop(dev);
+    drop(opened);
     match fatal {
         None => {
             crate::errln!("meshd: stopped");

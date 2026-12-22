@@ -26,6 +26,7 @@ mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
   and peer sessions, direct and relayed paths, rekeying, routing and filtering
   from `routing`), and enrollment (`enroll`, `meshd join`)
 - the platform layer (`platform`): the real TUN (`/dev/net/tun`, macOS `utun`),
+  or on Linux without one a veth pair,
   interface enumeration, OS routes for subnet routes and the exit node
   (Linux policy routing in a table of its own, macOS interface binding),
   forwarding and NAT that only forward connections started from the mesh
@@ -127,8 +128,9 @@ Start meshd now and at every boot? [Y/n]
   | This computer is on the mesh at 10.77.0.2.
 ```
 
-A node needs a TUN device. Containers (LXC/Proxmox, Docker, OpenVZ, WSL1) often
-have none; the wizard says so, with the setting the host needs, and stops.
+Containers (LXC/Proxmox, Docker, OpenVZ) often have no TUN device. On Linux
+meshd then uses a veth pair instead; if the container may not make one either,
+the wizard says which setting the host needs, and stops.
 See [Containers and TUN](docs/INSTALL.md#containers-and-tun).
 
 Scripting, no questions (`--yes` never asks; flags can also be set as
@@ -300,7 +302,8 @@ endpoint, when it was last heard and the subnet routes or exit role in use.
 
 Node settings live in `config.toml` (see DESIGN.md, "Commands and files"):
 `relay_only`, `accept_routes`, `exit_node`, `exit_strict`, `forward`,
-`listen_port`, `runtime_dir`, `interface` (Linux; default `mesh0`),
+`listen_port`, `runtime_dir`, `interface` (Linux; default `mesh0`), `device`
+(`auto`, `tun` or `veth`),
 `route_table`, `fwmark` and `rule_priority` (Linux policy routing; 51900,
 51900 and 31900), `refresh_secs` (how often routes and rules are re-checked; 30)
 and `pad_data` (to hide packet sizes: `N`, 2 to 1472, rounds every datagram that

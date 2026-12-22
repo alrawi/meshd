@@ -110,6 +110,23 @@ pub fn validate_route_table(table: u32) -> std::result::Result<(), String> {
     }
 }
 
+/// What carries the mesh interface (`device` in `config.toml`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceMode {
+    /// The kernel's TUN; on Linux a veth pair when there is no TUN.
+    #[default]
+    Auto,
+    /// The kernel's TUN only.
+    Tun,
+    /// A veth pair (Linux only).
+    Veth,
+}
+
+fn is_default_device(d: &DeviceMode) -> bool {
+    *d == DeviceMode::Auto
+}
+
 /// `config.toml`. Unknown keys are an error so that a typo in a security
 /// relevant setting cannot silently leave it at its default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,10 +156,14 @@ pub struct Config {
     /// Where the daemon keeps its status file.
     #[serde(default = "default_runtime_dir")]
     pub runtime_dir: PathBuf,
-    /// Name of the TUN interface on Linux. Ignored on macOS, where the
+    /// Name of the mesh interface on Linux. Ignored on macOS, where the
     /// kernel names the interface `utunN`.
     #[serde(default = "default_interface")]
     pub interface: String,
+    /// `"auto"` (the default), `"tun"` or `"veth"`: see DESIGN.md, "Without
+    /// /dev/net/tun".
+    #[serde(default, skip_serializing_if = "is_default_device")]
+    pub device: DeviceMode,
     /// Linux: routing table for the routes meshd installs for destinations
     /// outside the mesh (see DESIGN.md, "Routing"). Ignored on macOS.
     #[serde(default = "default_route_table")]
@@ -219,6 +240,7 @@ impl Config {
             forward: None,
             runtime_dir: default_runtime_dir(),
             interface: default_interface(),
+            device: DeviceMode::Auto,
             route_table: DEFAULT_ROUTE_TABLE,
             fwmark: DEFAULT_FWMARK,
             rule_priority: DEFAULT_RULE_PRIORITY,
@@ -772,5 +794,23 @@ mod tests {
         drop(held);
         assert_eq!(t.join().unwrap(), Saved::Written);
         assert_eq!(load_secrets(&d).unwrap().epoch(), 2);
+    }
+
+    #[test]
+    fn the_device_setting_is_optional_and_checked() {
+        let base = "lighthouse = \"h:1\"\nca_pubkey = \"x\"\n";
+        let parse = |extra: &str| toml::from_str::<Config>(&format!("{base}{extra}"));
+        assert_eq!(parse("").unwrap().device, DeviceMode::Auto);
+        for (text, mode) in [
+            ("auto", DeviceMode::Auto),
+            ("tun", DeviceMode::Tun),
+            ("veth", DeviceMode::Veth),
+        ] {
+            assert_eq!(parse(&format!("device = \"{text}\"")).unwrap().device, mode);
+        }
+        assert!(parse("device = \"tap\"").is_err());
+        // an existing config stays as it was when it is written again
+        let c = parse("").unwrap();
+        assert!(!toml::to_string(&c).unwrap().contains("device"));
     }
 }

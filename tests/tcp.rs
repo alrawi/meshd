@@ -605,6 +605,10 @@ fn meshd_secrets(mesh: &Mesh) -> SecretSet {
 /// `secrets` that decode every length field of it.
 fn stream_epochs(up: &[u8], secrets: &SecretSet) -> Vec<u32> {
     use meshd::stream::{Dir, FrameReader, LenMask};
+    // a connection just opened may not have sent its first flight yet
+    if up.len() < 24 {
+        return Vec::new();
+    }
     let obfs = meshd::obfs::Obfs::with_secrets(secrets);
     let mut nonce = [0u8; 24];
     nonce.copy_from_slice(&up[..24]);
@@ -660,10 +664,10 @@ fn a_rotation_reaches_a_tcp_node_which_reconnects_under_the_new_secret() {
     });
     // the previous secret is still accepted (grace), yet the node moves its
     // stream to the new one
+    // (the new connection exists a moment before its bytes are on record)
     wait_until("a to reconnect under epoch 2", WAIT, || {
-        tap.connections().len() >= 2 && up(&a)
+        tap.connections().len() >= 2 && up(&a) && stream_epochs(&newest(&tap), &set) == [2]
     });
-    assert_eq!(stream_epochs(&newest(&tap), &set), [2]);
     mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 31);
 
@@ -672,10 +676,10 @@ fn a_rotation_reaches_a_tcp_node_which_reconnects_under_the_new_secret() {
     let set = ca::rotate_secret(&mesh.ca_dir, 0, true).unwrap().secrets;
     assert_eq!(set.epoch(), 3);
     wait_until("epoch 3", WAIT, || a.status().secret_epoch == 3);
+    // (the new connection exists a moment before its bytes are on record)
     wait_until("a to reconnect under epoch 3", WAIT, || {
-        tap.connections().len() >= 3 && up(&a)
+        tap.connections().len() >= 3 && up(&a) && stream_epochs(&newest(&tap), &set) == [3]
     });
-    assert_eq!(stream_epochs(&newest(&tap), &set), [3]);
     mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 41);
     wait_until("one connection left", WAIT, || {
@@ -981,7 +985,7 @@ fn read_to_end(mut s: TcpStream, patience: Duration) -> (usize, Option<Duration>
 fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
     let limits = meshd::tcp::TcpLimits {
         max_unauth: 100,
-        // macOS has only 127.0.0.1: all 32 connections come from it there
+        // macOS has only 127.0.0.1: every held connection comes from it there
         unauth_per_ip: if cfg!(target_os = "linux") { 8 } else { 100 },
         max_auth: 6,
         auth_per_ip: 3,
@@ -990,14 +994,18 @@ fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
     };
     let mesh = Mesh::with_tcp_limits(limits);
     // 4 source addresses with 8 connections each: more than every
-    // authenticated cap (6 in all, 3 per address) allows
+    // authenticated cap (6 in all, 3 per address) allows. Where all of them
+    // come from node a's own address (no other loopback), 24: the lighthouse
+    // lets one source address have 32 handshakes half open
+    // (`LH_HALF_OPEN_PER_SOURCE`, src/hs.rs), and at 32 a would be refused
+    // until these expired
     let mut held = Vec::new();
     let hosts = if cfg!(target_os = "linux") {
         2..=5u8
     } else {
         1..=1u8
     };
-    let per_host = if cfg!(target_os = "linux") { 8 } else { 32 };
+    let per_host = if cfg!(target_os = "linux") { 8 } else { 24 };
     for host in hosts {
         for _ in 0..per_host {
             held.push(connect_from(
@@ -1015,13 +1023,14 @@ fn hs1s_from_throwaway_keys_cannot_lock_real_nodes_out() {
     }
     // ... but none of them is an authenticated connection
     assert_eq!(mesh.lh().stats().tcp_authenticated, 0);
-    assert!(mesh.lh().stats().tcp_unauthenticated >= 32);
-    // so a real node still gets in, while all 32 are still connected
+    let n = held.len();
+    assert!(mesh.lh().stats().tcp_unauthenticated >= n);
+    // so a real node still gets in, while all of them are still connected
     let a = mesh.node("a", NodeCfg::tcp());
     wait_until("a is up over tcp", WAIT, || up(&a));
     let st = mesh.lh().stats();
     assert_eq!(st.tcp_authenticated, 1, "{st:?}");
-    assert!(st.tcp_unauthenticated >= 32, "{st:?}");
+    assert!(st.tcp_unauthenticated >= n, "{st:?}");
     drop(held);
 }
 
@@ -1123,10 +1132,12 @@ fn a_half_open_flood_stops_neither_udp_nor_authenticated_tcp_nodes() {
     let flood: Vec<TcpStream> = (0..60)
         .filter_map(|_| TcpStream::connect(mesh.tcp_addr()).ok())
         .collect();
+    // both in one wait: the accept loop may not have come to the 41st
+    // connection when the 40th is counted
     wait_until("the cap to be reached", WAIT, || {
-        mesh.lh().stats().tcp_unauthenticated >= 40
+        let st = mesh.lh().stats();
+        st.tcp_unauthenticated >= 40 && st.tcp_rejected_cap >= 1
     });
-    assert!(mesh.lh().stats().tcp_rejected_cap >= 1);
     // everything that was up still works, and a new UDP node still joins
     exchange(&a, &b, 11);
     let c = mesh.node("c", NodeCfg::default());
@@ -1374,13 +1385,22 @@ fn the_stream_has_no_structure_a_passive_observer_without_the_secret_can_see() {
     mesh.wait_peers(&[&a, &b]);
     exchange(&a, &b, 1);
     let before = tap.connections().len();
-    for i in 0..1100u32 {
+    // 1100 packets each way, and on a machine so busy that the bounded
+    // queues dropped many of them, more until the sample is there
+    let sampled = || {
+        let c = tap.connections();
+        c[before - 1].0.len() >= 500_000 && c[before - 1].1.len() >= 500_000
+    };
+    let patience = Instant::now() + Duration::from_secs(60);
+    let mut i = 0u32;
+    while i < 1100 || (!i.is_multiple_of(100) || !sampled()) && Instant::now() < patience {
         let p = sized_packet(a.ip(), b.ip(), 1200, i);
         a.os.inject(&p);
         let q = sized_packet(b.ip(), a.ip(), 1200, 10_000 + i);
         b.os.inject(&q);
         // paced: a stream this size is not a flood
         thread::sleep(Duration::from_millis(2));
+        i += 1;
     }
     // (on a loaded machine the bounded queue may drop some: the statistics
     // do not need every packet, only a large sample)
