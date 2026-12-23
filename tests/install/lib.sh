@@ -42,7 +42,11 @@ a_grep() { if grep -Eq -- "$1" "$2"; then pass "$3"; else fail "$3 (no match for
 a_nogrep() { if grep -Eq -- "$1" "$2"; then fail "$3 (found /$1/ in $2)"; else pass "$3"; fi; }
 
 PORTN=0
-next_port() { PORTN=$((PORTN + 1)); P=$((21000 + ($$ % 4000) * 5 + PORTN)); }
+# Every port the tests listen on stays below the ephemeral ranges (Linux from
+# 32768, macOS from 49152), where any outgoing connection may hold one:
+# P is 20001 to 22995 (P + 2000 at most 24995), the TCP tests' P + 6000 is
+# 26001 to 28996. That is room for 1000 tests.
+next_port() { PORTN=$((PORTN + 1)); P=$((20000 + ($$ % 400) * 5 + PORTN)); }
 
 new_test() { # name
   TESTNO=$((TESTNO + 1))

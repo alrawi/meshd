@@ -1621,7 +1621,7 @@ REAL_MESHD="$NEW"
 unit() { printf '%s' "$T/units/meshd-lighthouse.service"; }
 toml() { printf '%s' "$T/lh/mesh.toml"; }
 # the lighthouse on loopback, with port $P (UDP) and $TP (TCP)
-tcp_test() { new_test "$1"; TP=$((P + 20000)); FAKE_RUN=1; export FAKE_RUN; : > "$T/fake/real-tcp"; MESHD_PROBE_TRIES=40; }
+tcp_test() { new_test "$1"; TP=$((P + 6000)); FAKE_RUN=1; export FAKE_RUN; : > "$T/fake/real-tcp"; MESHD_PROBE_TRIES=40; }
 lh_run() { run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes "$@"; }
 lh_stop() { [ ! -f "$T/fake/pid.meshd-lighthouse" ] || { kill "$(cat "$T/fake/pid.meshd-lighthouse")" 2>/dev/null; sleep 0.3; rm -f "$T/fake/pid.meshd-lighthouse"; }; }
 cap_is() { # value, what
