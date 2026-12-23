@@ -413,9 +413,11 @@ need_flag() { die "$1 is required here ($2); there is no terminal to ask on"; }
 # --- privileges -------------------------------------------------------------------
 SUDO_H=""
 # Run as root, take nothing from the caller's home or environment. sudo keeps
-# HOME on a Mac (and on some Linux setups): without this, ~/.curlrc, ~/.wgetrc
-# or the user's Python packages (ufw is Python) would steer programs that run as
-# root. Proxy variables stay (networks need them; TLS is still checked).
+# HOME on a Mac, and on Linux where sudoers says so: without this, ~/.curlrc,
+# ~/.wgetrc or the user's Python packages (ufw is Python) could steer programs
+# that run as root. (Apple's curl, run as root, was seen to ignore the caller's
+# curlrc; other curls obey it.) Proxy variables stay (networks need them; TLS is
+# still checked).
 scrub_env() {
   unset CURL_HOME XDG_CONFIG_HOME XDG_DATA_HOME WGETRC SYSTEM_WGETRC \
     CURL_CA_BUNDLE CURL_SSL_BACKEND SSL_CERT_FILE SSL_CERT_DIR SSLKEYLOGFILE \

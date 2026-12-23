@@ -137,14 +137,18 @@ would not help, because those entries come after `/usr/local/bin`. Running the
 installer as `curl ... | sudo sh` also avoids keeping its temporary files under
 your user.
 
-**What runs as root takes nothing from your home directory or environment.** On a
-Mac (and on some Linux setups) `sudo` keeps `HOME`, so a program running as you
-could plant a `~/.curlrc` or `~/.wgetrc` for root's downloads to obey. The
+**What runs as root takes nothing from your home directory or environment.**
+`sudo` keeps your `HOME` on a Mac, and on a Linux system whose sudoers says so.
+A program running as you could then plant a `~/.curlrc` or `~/.wgetrc` for
+root's downloads to obey. That happens on such a Linux system, and on a Mac with
+a `curl` other than Apple's (Homebrew's, say); Apple's `/usr/bin/curl` run as
+root was seen to ignore the file (curl 8.7.1, on GitHub's macOS runner). The
 wizard therefore never reads a curlrc or wgetrc (the system's `wgetrc` neither),
 uses `sudo -H`, and when it runs as root replaces `HOME` and `TMPDIR` with a
 fresh directory of root's own and drops variables such as `CURL_CA_BUNDLE`,
 `SSL_CERT_FILE`, `SSLKEYLOGFILE` and `TAR_OPTIONS`. So a private certificate
-authority has to be in the system's trust store.
+authority has to be in the system's trust store. (It also runs no program from a
+directory that others than root can write, a Homebrew `curl` included.)
 
 Proxy variables (`https_proxy`, `ALL_PROXY`, `no_proxy`) **are** honoured, since
 some networks have no other way out; `sudo` usually drops them unless you pass

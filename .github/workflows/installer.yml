@@ -468,20 +468,39 @@ jobs:
           [ ! -e "$DIR" ]
           [ ! -L /usr/local/bin/meshd ] && [ ! -L /usr/local/bin/meshd-setup ]
           sudo test -f /etc/meshd/node.cert
-      # sudo keeps HOME on a Mac: root's downloads must not obey the user's file
-      - name: A planted .curlrc does not steer root's curl
+      # sudo keeps HOME on a Mac. Apple's curl, run as root, does not read the
+      # user's .curlrc all the same; other curls (Homebrew's) do.
+      - name: A planted .curlrc does not steer root's downloads
         run: |
           set -eu
           [ "$(sudo sh -c 'echo "$HOME"')" = "$HOME" ]  # the premise
+          brew_curl=/opt/homebrew/opt/curl/bin/curl
+          [ -x "$brew_curl" ]
+          # Homebrew's directory is the user's: a root installer must not take
+          # anything from it, or from any such directory in PATH
+          [ "$(stat -f %u /opt/homebrew)" != 0 ]
+          mine="$RUNNER_TEMP/mine"; mkdir -p "$mine"
+          printf '#!/bin/sh\ntouch /tmp/meshd-user-curl-ran\nexit 1\n' > "$mine/curl"; chmod 755 "$mine/curl"
+          # ... and Homebrew's curl behind a root-only name, so that root uses it
+          safe=/Library/meshd-ci/bin
+          sudo mkdir -p "$safe"
+          printf '#!/bin/sh\necho "$*" >> /tmp/meshd-curl-args\nexec %s "$@"\n' "$brew_curl" | sudo tee "$safe/curl" > /dev/null
+          sudo chmod 755 "$safe/curl"
           printf 'output = "/tmp/meshd-pwned"\nproxy = "http://127.0.0.1:1"\ninsecure\n' > "$HOME/.curlrc"
-          # control: without -q, root's curl does obey it
-          sudo curl -sS file:///etc/hosts
+          # control: without -q, this curl run as root obeys the user's file
+          sudo "$safe/curl" -sS file:///etc/hosts
           [ -f /tmp/meshd-pwned ]
-          sudo rm /tmp/meshd-pwned
-          sudo sh install.sh --role binary --version "$MESHD_PREVIOUS_RELEASE" --yes | tee curlrc.out
+          sudo rm -f /tmp/meshd-pwned /tmp/meshd-curl-args
+          sudo env PATH="$mine:$safe:$PATH" sh install.sh --role binary --version "$MESHD_PREVIOUS_RELEASE" --yes | tee curlrc.out
+          [ ! -e /tmp/meshd-user-curl-ran ]
           [ ! -e /tmp/meshd-pwned ]
           grep -q 'checksum ok' curlrc.out
+          # it was that curl which downloaded, always with -q first
+          cat /tmp/meshd-curl-args
+          grep -q 'releases/download' /tmp/meshd-curl-args
+          if grep -qv '^-q ' /tmp/meshd-curl-args; then exit 1; fi
           sudo sh install.sh --uninstall
+          sudo rm -rf /Library/meshd-ci /tmp/meshd-curl-args
           rm "$HOME/.curlrc"
       - name: Daemon log on failure
         if: failure()
@@ -577,38 +596,3 @@ jobs:
         run: |
           sudo journalctl -u meshd-lighthouse -n 60 --no-pager || true
           sudo tail -n 40 /tmp/far.log || true
-
-  diag-curlrc:
-    name: DIAG curlrc (temporary)
-    runs-on: macos-latest
-    steps:
-      - name: look
-        run: |
-          set +e
-          echo "me=$(id -un) HOME=$HOME CURL_HOME=${CURL_HOME:-unset} XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-unset}"
-          echo "--- which"; which -a curl; echo "sudo: $(sudo which curl)"
-          echo "--- versions"; sudo curl --version; /usr/bin/curl --version
-          echo "--- sudo env"; sudo env | grep -E '^(HOME|CURL|XDG|PATH|SUDO_HOME)'
-          echo "--- sudo HOME via sh: $(sudo sh -c 'echo $HOME')"
-          ls -la "$HOME"/.curlrc "$HOME"/.config/curlrc "$HOME"/.config/.curlrc 2>&1
-          printf 'output = "/tmp/meshd-pwned"\n' > "$HOME/.curlrc"
-          ls -l "$HOME/.curlrc"
-          brew_curl=$(ls /opt/homebrew/opt/curl/bin/curl /usr/local/opt/curl/bin/curl 2>/dev/null | head -n 1)
-          for c in curl /usr/bin/curl $brew_curl; do
-            for s in "" sudo; do
-              for u in file:///etc/hosts http://example.com/; do
-                sudo rm -f /tmp/meshd-pwned
-                echo "=== $s $c -sS $u"
-                $s $c -v -sS "$u" > /tmp/out 2> /tmp/err
-                echo "rc=$? pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no) stdout_bytes=$(wc -c < /tmp/out)"
-                grep -iE 'curlrc|config|warning' /tmp/err | head -5
-              done
-            done
-          done
-          echo "=== sudo curl with HOME forced, and -K"
-          sudo rm -f /tmp/meshd-pwned; sudo env HOME="$HOME" /usr/bin/curl -sS file:///etc/hosts >/dev/null; echo "env HOME: pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no)"
-          sudo rm -f /tmp/meshd-pwned; sudo env CURL_HOME="$HOME" /usr/bin/curl -sS file:///etc/hosts >/dev/null; echo "env CURL_HOME: pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no)"
-          sudo rm -f /tmp/meshd-pwned; sudo /usr/bin/curl -K "$HOME/.curlrc" -sS file:///etc/hosts >/dev/null; echo "-K: pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no)"
-          echo "=== rc with url"; printf 'output = "/tmp/meshd-pwned"\nurl = "file:///etc/hosts"\n' > "$HOME/.curlrc"
-          sudo rm -f /tmp/meshd-pwned; sudo /usr/bin/curl -sS > /dev/null; echo "url in rc: pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no)"
-          rm "$HOME/.curlrc"; sudo rm -f /tmp/meshd-pwned

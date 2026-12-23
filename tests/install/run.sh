@@ -743,7 +743,7 @@ fi
 
 # ---------------------------------------------------------------- nothing of the caller's runs as root
 if want rootenv; then
-# The caller's home, as sudo on a Mac leaves it for root: rc files that would
+# The caller's home, as a sudo that keeps HOME leaves it for root: rc files that would
 # write a file of their choosing and send requests elsewhere.
 planted_home() {
   H="$T/home"; mkdir -p "$H/.config" "$H/xdg"
