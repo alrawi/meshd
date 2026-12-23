@@ -76,6 +76,8 @@ jobs:
       # A real utun interface on a real macOS: `meshd up`, routes, pf, SIGTERM.
       - name: End-to-end, macOS smoke test
         if: runner.os == 'macOS'
+        # the exit node cases take the runner's own route away for a while
+        timeout-minutes: 10
         run: sudo tests/e2e/macos-smoke.sh
       - name: Cross-check x86_64 macOS
         if: runner.os == 'macOS'

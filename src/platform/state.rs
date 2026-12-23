@@ -67,6 +67,12 @@ pub struct Changes {
     pub policy_fwmark: Option<u32>,
     /// macOS: routes (`net/prefix`) added through the mesh interface.
     pub mac_routes: Vec<String>,
+    /// macOS: meshd (was about to) add an interface-scoped default route on
+    /// this interface, via `mac_scoped_gw` (none: `-interface`). Only the
+    /// route meshd added is recorded, never one that was already there.
+    /// (Older releases ignore both fields.)
+    pub mac_scoped_if: Option<String>,
+    pub mac_scoped_gw: Option<String>,
     /// Linux: a veth pair was (about to be) made under this name. It outlives
     /// the process, and `interface` in config.toml may change before the next
     /// start. (Older releases ignore the field.)
@@ -125,6 +131,13 @@ impl Changes {
             if tok.is_empty() || tok.len() > 40 || !tok.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!("pf_token {tok:?} is not a number"));
             }
+        }
+        if let Some(name) = &self.mac_scoped_if {
+            crate::config::validate_interface(name).map_err(|e| e.to_string())?;
+        }
+        if let Some(gw) = &self.mac_scoped_gw {
+            gw.parse::<std::net::Ipv4Addr>()
+                .map_err(|_| format!("mac_scoped_gw {gw:?} is not an IPv4 address"))?;
         }
         for r in &self.mac_routes {
             crate::cert::parse_cidr(r)
@@ -228,11 +241,20 @@ impl StateFile {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
-    /// After a clean shutdown: forget everything, unless some step failed.
+    /// After a clean shutdown: forget everything, unless some step failed or
+    /// a scoped default route of ours is still recorded (it outlives the
+    /// interface, so somebody has to remember it).
     /// Returns whether the file was removed (or never existed).
     pub fn finish(&self) -> bool {
         if self.dirty.load(Ordering::SeqCst) {
             crate::errln!("meshd: leaving the state file for the next start to finish the cleanup");
+            return false;
+        }
+        if self.lock().mac_scoped_if.is_some() {
+            crate::errln!(
+                "meshd: the scoped default route could not be removed; leaving the state file \
+                 for the next start"
+            );
             return false;
         }
         if let Some(path) = &self.path {
@@ -393,6 +415,8 @@ mod tests {
         assert!(bad(&|c| c.src_valid_mark_orig = Some("yes".into())));
         assert!(bad(&|c| c.pf_token = Some("12 -X".into())));
         assert!(bad(&|c| c.mac_routes = vec!["default".into()]));
+        assert!(bad(&|c| c.mac_scoped_if = Some("en0;x".into())));
+        assert!(bad(&|c| c.mac_scoped_gw = Some("link#4".into())));
         // and through the file: a bad value is an error, not a default
         let d = tmp();
         let p = d.join(STATE_FILE);
