@@ -86,6 +86,9 @@ pub struct Installed {
     /// The exit route (and the blackhole) were wanted and were *not*
     /// installed, because installing them would strand the machine: why.
     pub refused: Option<String>,
+    /// Exit routes that should be gone and could not be removed (macOS):
+    /// whatever else is said, that traffic is not going out directly.
+    pub stuck: bool,
 }
 
 /// The operating system side. Implementations keep no important state of
@@ -812,7 +815,11 @@ pub fn macos_route_is(text: &str, net: Ipv4Addr, p: u8, iface: &str) -> bool {
     for l in text.lines() {
         let l = l.trim();
         if let Some(v) = l.strip_prefix("destination:") {
-            dest = v.trim().parse::<Ipv4Addr>().ok();
+            // `route` prints 0.0.0.0 as `default`; the mask tells them apart
+            dest = match v.trim() {
+                "default" => Some(Ipv4Addr::UNSPECIFIED),
+                v => v.parse::<Ipv4Addr>().ok(),
+            };
         } else if let Some(v) = l.strip_prefix("mask:") {
             mask = v.trim().parse::<Ipv4Addr>().ok();
         } else if let Some(v) = l.strip_prefix("interface:") {
@@ -882,6 +889,33 @@ pub fn macos_scoped_cmd(action: &str, route: &Gateway) -> Cmd {
     Cmd::with_args("route", a)
 }
 
+/// Does the output of `route -n get -ifscope <if> default` show `route` as
+/// meshd adds it? A lookup that finds no scoped default answers with the
+/// unscoped one, which has neither flag.
+fn macos_scoped_is_ours(text: &str, route: &Gateway) -> bool {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(name))
+            .map(str::trim)
+    };
+    let flags: Vec<&str> = field("flags:")
+        .map(|f| f.trim_matches(['<', '>']).split(',').collect())
+        .unwrap_or_default();
+    field("destination:") == Some("default")
+        && field("interface:") == Some(route.iface.as_str())
+        && field("gateway:").and_then(|g| g.parse().ok()) == route.ip
+        && flags.contains(&"IFSCOPE")
+        && flags.contains(&"PROTO1")
+}
+
+/// A whole answer of `netstat -rn -f inet`: a working system has at least the
+/// loopback route, so there is always a section with its header.
+fn is_routing_table(o: &Output) -> bool {
+    o.stdout.lines().any(|l| l.trim() == "Internet:")
+        && o.stdout.lines().any(|l| l.starts_with("Destination"))
+        && !o.stderr.lines().any(|l| l.starts_with("netstat:"))
+}
+
 /// Apple's `route` exits 0 when the kernel refuses a change and only says so
 /// in text. What it says is not the last word: the table is read back.
 fn route_said_ok(o: &Output) -> bool {
@@ -902,6 +936,8 @@ struct Mine {
     unreadable: bool,
     /// The same for the probe.
     unprobed: bool,
+    /// Halves that should be gone were still in at the last look.
+    stuck: bool,
 }
 
 /// What `netstat` shows.
@@ -1007,7 +1043,8 @@ impl MacNet {
             }
         }
         let recorded = self.record(&mine.routes);
-        let scoped = !EXIT_HALVES.iter().any(|h| mine.routes.contains(h)) && self.drop_scoped(mine);
+        let scoped = !EXIT_HALVES.iter().any(|h| mine.routes.contains(h))
+            && matches!(self.drop_scoped(mine), Removal::Deleted | Removal::Gone);
         recorded && scoped && mine.routes.is_empty()
     }
 
@@ -1016,7 +1053,9 @@ impl MacNet {
             .runner
             .run(&Cmd::new("netstat", &["-rn", "-f", "inet"]))
         {
-            Ok(o) if o.ok => Ok(Table {
+            // it exits 0 also when it cannot read the table: then there is a
+            // warning, and no `Internet:` section
+            Ok(o) if o.ok && is_routing_table(&o) => Ok(Table {
                 defaults: parse_macos_defaults(&o.stdout),
                 routes: parse_macos_routes(&o.stdout),
             }),
@@ -1028,12 +1067,36 @@ impl MacNet {
         }
     }
 
+    /// No route of ours for `r` through `iface`, by `table`. A route that is
+    /// only missing there is asked for a second way; `false` if the two
+    /// disagree: nothing is then known, and it stays in the record.
+    fn not_ours(&self, table: &Table, r: (Ipv4Addr, u8), iface: &str) -> bool {
+        match table.holder(r) {
+            Some(i) => i != iface,
+            None => !self.present(r.0, r.1, iface),
+        }
+    }
+
+    /// The scoped default `route`, meshd's own, is in the table, by either of
+    /// the two ways of asking.
+    fn scoped_in(&self, table: &Table, route: &Gateway) -> bool {
+        table.has_ours(route) || self.scoped_present(route)
+    }
+
+    fn scoped_present(&self, route: &Gateway) -> bool {
+        let get = Cmd::new("route", &["-n", "get", "-ifscope", &route.iface, "default"]);
+        self.runner
+            .run(&get)
+            .ok()
+            .is_some_and(|o| macos_scoped_is_ours(&o.stdout, route))
+    }
+
     /// Delete the route `r` if it leads through `iface`. `true`: no route of
     /// ours for it is left (deleted, gone already, or somebody else's).
     /// macOS deletes by destination alone, so the interface is checked first.
     fn delete_route(&self, r: (Ipv4Addr, u8), iface: &str) -> bool {
         match self.table() {
-            Ok(t) if t.holder(r) != Some(iface) => return true,
+            Ok(t) if t.holder(r) != Some(iface) => return self.not_ours(&t, r, iface),
             Ok(_) => {}
             // the other way of asking; a "no" from it proves nothing
             Err(_) if self.present(r.0, r.1, iface) => {}
@@ -1045,7 +1108,7 @@ impl MacNet {
         let cmd = macos_route_cmd("delete", r.0, r.1, iface);
         let out = self.runner.run(&cmd);
         let gone = match self.table() {
-            Ok(t) => t.holder(r) != Some(iface),
+            Ok(t) => self.not_ours(&t, r, iface),
             Err(_) => out.as_ref().is_ok_and(route_said_ok) && !self.present(r.0, r.1, iface),
         };
         if !gone {
@@ -1073,6 +1136,7 @@ impl MacNet {
     fn delete_scoped(&self, route: &Gateway) -> Removal {
         match self.table() {
             Ok(t) if t.has_ours(route) => {}
+            Ok(_) if self.scoped_present(route) => return Removal::Unknown,
             Ok(_) => return Removal::Gone,
             Err(e) => {
                 crate::errln!("meshd: cannot check the scoped default route: {e}");
@@ -1082,7 +1146,7 @@ impl MacNet {
         let cmd = macos_scoped_cmd("delete", route);
         let out = self.runner.run(&cmd);
         match self.table() {
-            Ok(t) if !t.has_ours(route) => Removal::Deleted,
+            Ok(t) if !self.scoped_in(&t, route) => Removal::Deleted,
             Ok(_) => {
                 let why = match out {
                     Ok(o) => failure_text(&o),
@@ -1095,19 +1159,20 @@ impl MacNet {
         }
     }
 
-    /// Remove our scoped default, if we have one. `false`: it is, or may be,
-    /// still there, and it stays in the record to be tried again.
-    fn drop_scoped(&self, mine: &mut Mine) -> bool {
+    /// Remove our scoped default, if we have one. After `Stays` or `Unknown`
+    /// it is, or may be, still there, and it stays in the record to be tried
+    /// again.
+    fn drop_scoped(&self, mine: &mut Mine) -> Removal {
         let Some(route) = mine.scoped.clone() else {
-            return true;
+            return Removal::Gone;
         };
-        match self.delete_scoped(&route) {
-            Removal::Deleted | Removal::Gone => {
-                mine.scoped = None;
-                self.record_scoped(None)
-            }
-            Removal::Stays | Removal::Unknown => false,
+        let what = self.delete_scoped(&route);
+        if matches!(what, Removal::Deleted | Removal::Gone) {
+            mine.scoped = None;
+            // a record that cannot be written only keeps a stale note
+            self.record_scoped(None);
         }
+        what
     }
 
     /// Make sure that the default route's interface has a scoped default
@@ -1125,7 +1190,7 @@ impl MacNet {
             ));
         };
         let iface = primary.iface.clone();
-        if mine.scoped.as_ref() == Some(&primary) && table.has_ours(&primary) {
+        if mine.scoped.as_ref() == Some(&primary) && self.scoped_in(table, &primary) {
             return Ok(iface);
         }
         // one that is not the record's: somebody else's
@@ -1142,16 +1207,14 @@ impl MacNet {
         }
         // ours for another network, another next hop, or gone
         if let Some(old) = mine.scoped.clone() {
-            if !self.drop_scoped(mine) {
-                let why = format!(
-                    "the old scoped default route on {} could not be removed",
-                    old.iface
-                );
-                return Err(if self.table().is_ok() {
-                    Refused(why)
-                } else {
-                    Unknown(why)
-                });
+            let why = format!(
+                "the old scoped default route on {} could not be removed",
+                old.iface
+            );
+            match self.drop_scoped(mine) {
+                Removal::Deleted | Removal::Gone => {}
+                Removal::Stays => return Err(Refused(why)),
+                Removal::Unknown => return Err(Unknown(why)),
             }
         }
         // record first: a crash right after the `add` must leave a note
@@ -1161,7 +1224,7 @@ impl MacNet {
         let add = macos_scoped_cmd("add", &primary);
         let out = self.runner.run(&add);
         let ours = match self.table() {
-            Ok(t) => t.has_ours(&primary),
+            Ok(t) => self.scoped_in(&t, &primary),
             Err(_) => out.as_ref().is_ok_and(route_said_ok),
         };
         if ours {
@@ -1198,17 +1261,26 @@ impl MacNet {
             refused = Some(format!("cannot tell what is routed where: {why}"));
         }
         crate::errln!("meshd: cannot read the routing table: {why}");
-        self.installed(mine, refused, Vec::new())
+        self.installed(mine, want.exit, refused, Vec::new())
     }
 
     fn installed(
         &self,
-        mine: &Mine,
+        mine: &mut Mine,
+        wanted: bool,
         refused: Option<String>,
         skipped: Vec<(String, String)>,
     ) -> Installed {
         let base = *lock_set(&self.base);
         let both = EXIT_HALVES.iter().all(|h| mine.routes.contains(h));
+        // not wanted or refused, yet a half is still in: say so, and look
+        // again soon, but only once
+        let any = EXIT_HALVES.iter().any(|h| mine.routes.contains(h));
+        let stuck = any && !(wanted && refused.is_none() && both);
+        if stuck && !mine.stuck {
+            self.retry.store(true, Ordering::Relaxed);
+        }
+        mine.stuck = stuck;
         // refused, yet `route delete` did not take it out: say that too
         let exit = both && refused.is_none();
         let refused = refused.map(|why| {
@@ -1229,6 +1301,7 @@ impl MacNet {
             blackhole: false,
             skipped,
             refused,
+            stuck,
         }
     }
 
@@ -1338,7 +1411,6 @@ impl RouteNet for MacNet {
             Ok(t) => t,
             Err(e) => return self.unknown(&mut all, want, &e.to_string()),
         };
-        all.unreadable = false;
         let was_in = EXIT_HALVES.iter().all(|h| all.routes.contains(h));
         // the scoped default goes in before the exit route does
         let mut refused = None;
@@ -1362,12 +1434,18 @@ impl RouteNet for MacNet {
                 }
             }
         }
+        all.unreadable = false;
         let mut skipped = Vec::new();
         let mut wanted: BTreeSet<(Ipv4Addr, u8)> = BTreeSet::new();
         for &(n, p) in &want.subnets {
             // macOS finds the default route, also the scoped one, by looking
             // up 0.0.0.0: any route that contains it gets in the way
-            if n.is_unspecified() {
+            if EXIT_HALVES.contains(&(n, p)) && !n.is_unspecified() {
+                skipped.push((
+                    cidr_text(n, p),
+                    "it is one half of the exit route; use an exit node".to_owned(),
+                ));
+            } else if n.is_unspecified() {
                 skipped.push((
                     cidr_text(n, p),
                     "it contains 0.0.0.0, which macOS uses to find the default route of \
@@ -1387,7 +1465,7 @@ impl RouteNet for MacNet {
         let mut foreign = lock_set(&self.foreign);
         // what we put in may have been taken out, or taken over
         for r in mine.clone() {
-            if !wanted.contains(&r) || table.holder(r) == Some(self.mesh_if.as_str()) {
+            if !wanted.contains(&r) || !self.not_ours(&table, r, &self.mesh_if) {
                 continue;
             }
             match table.holder(r) {
@@ -1437,7 +1515,7 @@ impl RouteNet for MacNet {
             let after = self.table().ok();
             let holder = after.as_ref().and_then(|t| t.holder(r));
             let ours = match &after {
-                Some(_) => holder == Some(self.mesh_if.as_str()),
+                Some(t) => !self.not_ours(t, r, &self.mesh_if),
                 None => out.as_ref().is_ok_and(route_said_ok),
             };
             if ours {
@@ -1504,7 +1582,7 @@ impl RouteNet for MacNet {
                     )
                 }),
         );
-        self.installed(&all, refused, skipped)
+        self.installed(&mut all, want.exit, refused, skipped)
     }
 
     fn set_base_route(&self, net: (Ipv4Addr, u8)) {
@@ -1879,7 +1957,16 @@ impl Inner {
                 }
             }
             ExitState::Inactive => {
-                if let Some(why) = &self.have.refused {
+                if self.have.stuck {
+                    crate::errln!(
+                        "meshd: EXIT NODE NOT ACTIVE, but its routes could not be removed{}: \
+                         traffic for them still goes into the tunnel",
+                        self.have
+                            .refused
+                            .as_ref()
+                            .map_or(String::new(), |why| format!(" (refused: {why})"))
+                    );
+                } else if let Some(why) = &self.have.refused {
                     crate::errln!(
                         "meshd: EXIT NODE NOT ACTIVE (refused: {why}): traffic is going out \
                          DIRECTLY, not through the tunnel"
@@ -1907,6 +1994,13 @@ impl Inner {
         if let Some(name) = &self.exit_cfg.configured {
             lines.push(if self.have.exit && self.exit.is_some() {
                 format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
+            } else if self.have.stuck {
+                let why = self.have.refused.as_ref();
+                format!(
+                    "exit: NOT ACTIVE, but its routes could not be removed: traffic for them \
+                     still goes into the tunnel{}",
+                    why.map_or(String::new(), |why| format!(" (refused: {why})"))
+                )
             } else if let Some(why) = &self.have.refused {
                 format!("exit: NOT ACTIVE (refused: {why})")
             } else if !self.bound {
@@ -2964,6 +3058,7 @@ mod tests {
                 blackhole: want.blackhole && !refused,
                 skipped: Vec::new(),
                 refused: refuse.filter(|_| refused),
+                stuck: false,
             }
         }
         fn remove_stale(&self, _: Option<&Changes>) -> bool {
@@ -3291,6 +3386,14 @@ mod tests {
         deletes_fail: Arc<Mutex<bool>>,
         /// That many of the next `netstat` runs fail.
         netstat_fails: Arc<Mutex<u32>>,
+        /// These `netstat` runs fail (the first is number 1).
+        netstat_fail_runs: Arc<Mutex<BTreeSet<u32>>>,
+        netstat_runs: Arc<Mutex<u32>>,
+        /// `netstat` complains on stderr beside what looks like a table.
+        netstat_warns: Arc<Mutex<bool>>,
+        /// Entries `netstat` leaves out, though they are there: a route's
+        /// `net/prefix`, or `scoped`.
+        netstat_hides: Arc<Mutex<BTreeSet<String>>>,
         /// The next probes fail with these OS errors.
         probe_errors: Arc<Mutex<Vec<i32>>>,
     }
@@ -3331,23 +3434,36 @@ mod tests {
         fn run(&self, c: &Cmd) -> Option<std::io::Result<Output>> {
             let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
             if c.prog == "netstat" {
+                let mut runs = self.netstat_runs.lock().unwrap();
+                *runs += 1;
                 let mut fails = self.netstat_fails.lock().unwrap();
-                if *fails > 0 {
-                    *fails -= 1;
-                    return Some(Ok(Output::failure(
-                        "netstat: sysctl: Cannot allocate memory",
-                    )));
+                if *fails > 0 || self.netstat_fail_runs.lock().unwrap().contains(&runs) {
+                    *fails = fails.saturating_sub(1);
+                    // like Apple's, which warns and exits 0
+                    return Some(Ok(Output::success("Routing tables\n")));
                 }
-                let mut out = String::from("Destination Gateway Flags Netif Expire\n");
+                let hidden = self.netstat_hides.lock().unwrap();
+                let mut out = String::from(
+                    "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n",
+                );
                 for (g, s, i, ours) in self.defaults.lock().unwrap().iter() {
+                    if *s && hidden.contains("scoped") {
+                        continue;
+                    }
                     let one = if *ours { "1" } else { "" };
                     let f = if *s { "cIg" } else { "cg" };
                     out.push_str(&format!("default {g} UGS{one}{f} {i}\n"));
                 }
                 for (net, i) in self.routes.lock().unwrap().iter() {
-                    out.push_str(&format!("{net} {i} USc {i}\n"));
+                    if !hidden.contains(net) {
+                        out.push_str(&format!("{net} {i} USc {i}\n"));
+                    }
                 }
-                return Some(Ok(Output::success(&out)));
+                let mut o = Output::success(&out);
+                if *self.netstat_warns.lock().unwrap() {
+                    o.stderr = "netstat: sysctl: Cannot allocate memory\n".into();
+                }
+                return Some(Ok(o));
             }
             match a.as_slice() {
                 ["-n", "add", "-ifscope", ifc, rest @ ..] => {
@@ -3399,16 +3515,40 @@ mod tests {
                     }
                     Some(Ok(Output::success("delete net\n")))
                 }
+                // as macOS prints them: `0.0.0.0` is `default`
                 ["-n", "get", "-net", net] => {
                     let (n, p) = crate::cert::parse_cidr(net).unwrap();
+                    let dest = if n.is_unspecified() {
+                        "default".to_owned()
+                    } else {
+                        n.to_string()
+                    };
                     Some(Ok(Output::success(&match self.holder(net) {
                         Some(i) => format!(
-                            "destination: {n}\n       mask: {}\n  interface: {i}\n",
+                            "destination: {dest}\n       mask: {}\n  interface: {i}\n",
                             prefix_to_netmask(p)
                         ),
                         None => "destination: default\n       mask: default\n  interface: en0\n"
                             .to_owned(),
                     })))
+                }
+                ["-n", "get", "-ifscope", ifc, "default"] => {
+                    let d = self.defaults.lock().unwrap();
+                    let scoped = d.iter().find(|d| d.1 && d.2 == *ifc);
+                    let (gw, flags) = match scoped {
+                        Some(d) if d.3 => (d.0.clone(), "UP,GATEWAY,STATIC,PROTO1,IFSCOPE"),
+                        Some(d) => (d.0.clone(), "UP,GATEWAY,STATIC,IFSCOPE"),
+                        None => ("192.168.1.1".to_owned(), "UP,GATEWAY,STATIC"),
+                    };
+                    let gateway = if gw.starts_with("link#") {
+                        String::new()
+                    } else {
+                        format!("    gateway: {gw}\n")
+                    };
+                    Some(Ok(Output::success(&format!(
+                        "destination: default\n       mask: default\n{gateway}  interface: \
+                         {ifc}\n      flags: <{flags}>\n"
+                    ))))
                 }
                 _ => None,
             }
@@ -3570,7 +3710,10 @@ mod tests {
         k.set_defaults(&[("172.16.0.1", false, "en5"), ("172.16.0.9", true, "en5")]);
         runner.clear();
         net.remove_all();
-        assert!(!runner.lines().iter().any(|l| l.contains("-ifscope")));
+        assert!(!runner
+            .lines()
+            .iter()
+            .any(|l| l.contains("-ifscope") && !l.contains(" get ")));
         assert_eq!(k.scoped().len(), 1);
         // the network is gone: no exit route, and our scoped default goes
         let k = mac_kernel();
@@ -4075,5 +4218,153 @@ mod tests {
         assert!(have.subnets.is_empty());
         assert_eq!(have.skipped.len(), 2, "{have:?}");
         assert!(!runner.lines().iter().any(|l| l.contains("0.0.0.0/")));
+    }
+
+    fn recorded(sp: &std::path::Path) -> Changes {
+        StateFile::read(sp).unwrap().unwrap_or_default()
+    }
+
+    #[test]
+    fn macos_one_netstat_failure_while_withdrawing_forgets_nothing() {
+        for run in 1..=8 {
+            let k = mac_kernel();
+            let (state, sp) = mac_state();
+            let (net, _) = mac_on(&k, state);
+            assert!(net.sync(&exit_want()).exit);
+            let at = *k.netstat_runs.lock().unwrap() + run;
+            k.netstat_fail_runs.lock().unwrap().insert(at);
+            net.sync(&want(&[], false, false));
+            let saved = recorded(&sp);
+            assert_eq!(saved.mac_routes.len(), ours(&k), "run {run}: {saved:?}");
+            if ours(&k) > 0 {
+                assert_eq!(k.scoped().len(), 1, "run {run}");
+                assert!(saved.mac_scoped_if.is_some(), "run {run}");
+            }
+            net.sync(&want(&[], false, false));
+            assert!(net.remove_all());
+            assert!(ours(&k) == 0 && k.scoped().is_empty(), "run {run}");
+        }
+    }
+
+    #[test]
+    fn macos_a_netstat_that_warns_is_not_believed() {
+        let k = mac_kernel();
+        let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+        *k.netstat_warns.lock().unwrap() = true;
+        assert!(net.default_gateway().is_err());
+        *k.netstat_warns.lock().unwrap() = false;
+        *k.netstat_fails.lock().unwrap() = 1;
+        assert!(net.default_gateway().is_err());
+        assert!(net.default_gateway().unwrap().is_some());
+    }
+
+    #[test]
+    fn macos_keeps_what_only_netstat_says_is_missing() {
+        let k = mac_kernel();
+        let (state, sp) = mac_state();
+        let (net, runner) = mac_on(&k, state);
+        let w = want(&["192.168.50.0/24"], true, false);
+        assert!(net.sync(&w).exit);
+        k.netstat_hides
+            .lock()
+            .unwrap()
+            .extend(["0.0.0.0/1", "128.0.0.0/1", "192.168.50.0/24", "scoped"].map(String::from));
+        runner.clear();
+        assert!(net.sync(&w).exit, "still there");
+        assert!(!runner.lines().iter().any(|l| l.contains(" add ")));
+        net.sync(&want(&[], false, false));
+        assert!(!net.remove_all(), "cannot be sure, so not clean");
+        let saved = recorded(&sp);
+        assert_eq!(saved.mac_routes.len(), 3, "{saved:?}");
+        assert_eq!(saved.mac_scoped_if.as_deref(), Some("en0"));
+        k.netstat_hides.lock().unwrap().clear();
+        assert!(net.remove_all());
+        assert!(ours(&k) == 0 && k.scoped().is_empty());
+    }
+
+    #[test]
+    fn macos_keeps_a_scoped_default_that_only_netstat_says_is_missing() {
+        let k = mac_kernel();
+        let (state, sp) = mac_state();
+        let (net, _) = mac_on(&k, state);
+        assert!(net.sync(&exit_want()).exit);
+        k.netstat_hides.lock().unwrap().insert("scoped".into());
+        net.sync(&want(&[], false, false));
+        assert_eq!(k.scoped().len(), 1);
+        assert_eq!(recorded(&sp).mac_scoped_if.as_deref(), Some("en0"));
+    }
+
+    #[test]
+    fn macos_reads_the_first_half_as_route_get_prints_it() {
+        let text = "   route to: default\ndestination: default\n       mask: 128.0.0.0\n  \
+                    interface: utun4\n";
+        assert!(macos_route_is(text, Ipv4Addr::UNSPECIFIED, 1, "utun4"));
+        let none = "destination: default\n       mask: default\n  interface: utun4\n";
+        assert!(!macos_route_is(none, Ipv4Addr::UNSPECIFIED, 1, "utun4"));
+    }
+
+    #[test]
+    fn macos_a_subnet_route_that_is_half_of_the_exit_route_is_skipped() {
+        let (net, runner, _) = mac();
+        let w = want(&["128.0.0.0/1"], false, false);
+        let have = net.sync(&w);
+        net.sync(&w);
+        assert_eq!(have.skipped.len(), 1, "{have:?}");
+        assert!(have.subnets.is_empty());
+        assert!(!runner.lines().iter().any(|l| l.contains("128.0.0.0/1")));
+    }
+
+    #[test]
+    fn macos_status_never_says_direct_while_a_half_is_in() {
+        for left in [2, 1] {
+            let k = mac_kernel();
+            let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+            let os = OsRoutes::new(
+                Arc::new(net),
+                ExitConfig {
+                    configured: Some("c".into()),
+                    strict: false,
+                    needs_bound: false,
+                },
+                Arc::new(StatusBoard::new()),
+            );
+            os.on_exit_changed(Some(&exit_info()));
+            assert!(os.installed().exit);
+            if left == 1 {
+                k.routes.lock().unwrap().remove("128.0.0.0/1");
+            }
+            *k.deletes_fail.lock().unwrap() = true;
+            os.on_exit_changed(None);
+            assert_eq!(ours(&k), left);
+            let status = os.status_lines().join("\n");
+            assert!(!status.contains("directly"), "{status}");
+            assert!(status.contains("could not be removed"), "{status}");
+            assert!(os.retry_soon());
+            os.refresh();
+            assert!(!os.retry_soon(), "once, not every second");
+            *k.deletes_fail.lock().unwrap() = false;
+            os.refresh();
+            let status = os.status_lines().join("\n");
+            assert!(status.contains("going out directly"), "{status}");
+        }
+    }
+
+    #[test]
+    fn macos_one_failed_reading_during_a_gateway_change_keeps_the_exit() {
+        // the look before the delete, and the one after it
+        for run in [2, 3] {
+            let k = mac_kernel();
+            let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+            assert!(net.sync(&exit_want()).exit);
+            k.set_defaults(&[("10.1.0.1", false, "en0")]);
+            k.add_ours("192.168.1.1", "en0");
+            let at = *k.netstat_runs.lock().unwrap() + run;
+            k.netstat_fail_runs.lock().unwrap().insert(at);
+            let have = net.sync(&exit_want());
+            assert!(have.exit && have.refused.is_none(), "run {run}: {have:?}");
+            assert!(net.retry_soon() && ours(&k) == 2);
+            assert!(net.sync(&exit_want()).exit);
+            assert_eq!(k.scoped(), [en0("10.1.0.1")]);
+        }
     }
 }

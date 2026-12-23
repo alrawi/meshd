@@ -222,7 +222,6 @@ pub fn run_up(dir: &Path, exit_node: Option<String>, relay_only: bool) -> Result
     run_node(dir, files, &shutdown, Arc::new(SystemRunner), Os::current())
 }
 
-/// The interface index of the default route (macOS binds the socket to it).
 /// The interface index to be bound to, after looking at the default route
 /// again. One that could not be read changes nothing: unbinding takes the
 /// exit route out, and `netstat` failing once says nothing about the network.
@@ -240,6 +239,7 @@ fn followed_if_index(
     }
 }
 
+/// The interface index of the default route (macOS binds the socket to it).
 fn default_if_index(net: &dyn RouteNet) -> Option<u32> {
     net.default_gateway()
         .ok()

@@ -517,7 +517,7 @@ if exit_up "first run" 210 --tcp-fallback-secs 3; then
   fi
 
   # This node is a router, so forwarding is on: the two flows go into the
-  # tunnel with the uplink's address as their source (the exit node refuses
+  # tunnel with the uplink's address as their source (no answer comes back to
   # that), and nothing of them leaves through the uplink.
   ok "forwarding is on in this case" test "$(sysctl -n net.inet.ip.forwarding)" = 1
   send_around "$IF"

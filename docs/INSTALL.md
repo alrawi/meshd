@@ -800,8 +800,8 @@ versions may differ):
 - `0`, the usual state of a Mac that only uses an exit: they **keep going out
   directly**, with your own address;
 - `1` (the Mac is a mesh router or exit node, or shares its connection): they
-  are sent into the tunnel with your own address as source, which the exit
-  node refuses, so they stop working until reopened.
+  are sent into the tunnel with your own address as source and get no answer
+  from there, so they stop working until reopened.
 
 If you use the exit for privacy, restart or reconnect programs once `meshd
 status` says `exit: ACTIVE`; a program that binds to the interface or its

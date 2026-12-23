@@ -1299,7 +1299,11 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     takes whatever has that destination, whichever interface it names (both
     seen on a macos-latest runner). So meshd reads every change back from
     `netstat -rn -f inet` and deletes only what that shows on its own
-    interface. If the table cannot be read nothing is added; a working exit
+    interface. `netstat` too exits 0 when it fails, so an answer without its
+    `Internet:` section counts as none, and a route of meshd's that it leaves
+    out is only forgotten once `route -n get` agrees. Halves that cannot be
+    removed are said in `meshd status`. If the table cannot be read nothing is
+    added; a working exit
     stays for one failed reading (and one probe error other than
     unreachable), is read again after a second, and comes out after two.
     Stale routes from a dead
@@ -1332,7 +1336,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     leaves a bound socket working, unless it also contains `0.0.0.0` (a `/2`
     to `/8` at `0.0.0.0`), because macOS looks the default route up by that
     address (from Apple's `xnu` source); meshd does not install those on
-    macOS. The default route is read from `netstat -rn -f inet`, the line
+    macOS. Nor is a subnet route `128.0.0.0/1`,
+    which is one half of the exit route. The default route is read from `netstat -rn -f inet`, the line
     without the `I` flag, because with a scoped default present `route -n get
     default` answers with the scoped one whatever has become of the real one.
   - A peer's route that contains the lighthouse's resolved address or the
@@ -1887,9 +1892,11 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   difference; other versions may differ). Off, the usual state of a client:
   they keep leaving through the uplink, outside the exit. On (a Mac that
   routes, or Internet Sharing): their packets go into the `utun` with the
-  uplink's address as source, and the exit node drops them (`check_inbound`
-  takes only the client's mesh address or one in its certified routes,
-  `drop_inbound_src`), so they stall rather than leak. Sockets bound to the
+  uplink's address as source, so they stall rather than leak. The exit node
+  drops them (`check_inbound` takes only the client's mesh address or one in
+  its certified routes, `drop_inbound_src`), unless the client is a router
+  for its uplink's network: then they pass, but the exit's NAT covers only
+  mesh addresses, so no answer is expected (not tried). Sockets bound to the
   interface itself (`IP_BOUND_IF`, as meshd's are) always use the scoped
   default. Connected UDP sockets were not checked separately with forwarding
   on.
