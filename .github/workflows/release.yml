@@ -186,10 +186,21 @@ jobs:
             dist/meshd-*.tar.gz.sha256
           if-no-files-found: error
 
+  # A release must look like the current Chrome. Not on pull requests, where ci.yml
+  # runs the same comparison as a warning.
+  fingerprint:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/fingerprint.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      blocking: true
+
   publish:
     name: publish release
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, fingerprint]
     runs-on: ubuntu-latest
     permissions:
       contents: write

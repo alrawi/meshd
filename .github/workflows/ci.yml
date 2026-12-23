@@ -80,23 +80,9 @@ jobs:
         timeout-minutes: 10
         run: sudo tests/e2e/macos-smoke.sh
 
-  # The HTTPS fallback's ClientHello against that of the Chrome on the runner,
-  # field by field (tests/e2e/fingerprint.py).
+  # The HTTPS fallback's ClientHello against Chrome's: see fingerprint.yml.
   fingerprint:
-    name: ClientHello equals Chrome's
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout (SHA-256 repository)
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          git init --object-format=sha256 .
-          git remote add origin "https://github.com/${{ github.repository }}"
-          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
-          git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked --example web_hello
-      - name: Compare with Chrome
-        run: python3 -I tests/e2e/fingerprint.py "$(command -v google-chrome)" target/debug/examples/web_hello
+    uses: ./.github/workflows/fingerprint.yml
+    permissions:
+      contents: read
+      pull-requests: read

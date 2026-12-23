@@ -1,0 +1,57 @@
+name: fingerprint
+
+# The HTTPS fallback's ClientHello against that of the current Chrome, field by field
+# (tests/e2e/fingerprint.py). A new Chrome on the runner image must not block work that
+# has nothing to do with TLS: on pull requests and weekly a difference is a warning.
+# It blocks a release, and a pull request that changes the TLS client itself.
+on:
+  workflow_call:
+    inputs:
+      blocking:
+        type: boolean
+        default: false
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * 1'
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  compare:
+    name: ClientHello against Chrome's
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses the SHA-256 object format, which actions/checkout@v4
+      # cannot fetch (it initialises a SHA-1 repository), so check out by hand.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --example web_hello
+      - run: python3 -I tests/e2e/fingerprint.py selftest
+      - name: Compare with Chrome
+        env:
+          BLOCKING: ${{ inputs.blocking }}
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          warn=--warn
+          if [ "$BLOCKING" = true ]; then
+            warn=
+          elif [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/${{ github.repository }}/pulls/$PR/files" --jq '.[].filename')
+            if printf '%s\n' "$files" | grep -Eqx 'src/webtls\.rs|src/platform/tlsext\.rs'; then
+              echo "this pull request changes the TLS client: a difference blocks"
+              warn=
+            fi
+          fi
+          python3 -I tests/e2e/fingerprint.py $warn "$(command -v google-chrome)" target/debug/examples/web_hello

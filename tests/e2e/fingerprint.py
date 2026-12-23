@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """Compare meshd's ClientHello with Chrome's, field by field.
 
-    fingerprint.py CHROME WEB_HELLO
+    fingerprint.py [--warn] CHROME WEB_HELLO
+    fingerprint.py selftest
 
 CHROME is a Chrome or Chrome for Testing binary, WEB_HELLO the built
 examples/web_hello. Both connect to a capture server on localhost that reads the
-ClientHello and closes. Exit 0: they agree. Exit 1: the differences are listed.
+ClientHello and closes. Chrome is launched several times with fresh profiles, and
+again with a profile it has used before (which may have field trials applied), and
+every different ClientHello it sends is a variant. meshd must send one of them.
+
+Exit 0: it does. Exit 1: the differences are listed. With --warn, differences and a
+failed capture are GitHub warnings and the exit status is 0.
 Chrome is run as it is installed, managed policies included.
 """
 
 import json
+import os
 import pathlib
 import socket
 import struct
@@ -22,6 +29,9 @@ import time
 DOMAIN = "mesh.example.org"
 GREASE = {0x0A0A + 0x1010 * i for i in range(16)}
 ECH = 0xFE0D
+FRESH_PROFILES = 5
+HELLOS_PER_LAUNCH = 8
+WARM_SECONDS = 45
 
 
 def name(v):
@@ -32,7 +42,7 @@ def words(b):
     return [name(struct.unpack(">H", b[i : i + 2])[0]) for i in range(0, len(b), 2)]
 
 
-def parse(record):
+def parse(record, ech_lengths=None):
     """The fields of a ClientHello that do not change from connection to connection."""
     d = record
     p = 5
@@ -75,6 +85,8 @@ def parse(record):
             # GREASE ECH: a random payload of one of several lengths.
             value = ["type", b[0]]
             size -= length
+            if ech_lengths is not None:
+                ech_lengths.add(length)
         else:
             value = b.hex()
         extensions.append((str(kind), value))
@@ -89,8 +101,8 @@ def parse(record):
     }
 
 
-def capture(start_client, seconds=30):
-    """The first ClientHello for DOMAIN that the client sends over ALPN http/1.1."""
+def capture(start_client, ech_lengths, count=HELLOS_PER_LAUNCH, seconds=45):
+    """Up to `count` ClientHellos for DOMAIN that the client sends over ALPN http/1.1."""
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(16)
@@ -106,11 +118,13 @@ def capture(start_client, seconds=30):
                 if not chunk:
                     return
                 data += chunk
-            hello = parse(data[: 5 + struct.unpack(">H", data[3:5])[0]])
+            lengths = set()
+            hello = parse(data[: 5 + struct.unpack(">H", data[3:5])[0]], lengths)
             ext = hello["extensions"]
             # a WebSocket offers http/1.1 only; a page load would offer h2 too
             if ext.get("0") == DOMAIN and ext.get("16") == "000908687474702f312e31":
                 found.append(hello)
+                ech_lengths.update(lengths)
         except (OSError, ValueError, IndexError, struct.error):
             pass
         finally:
@@ -119,10 +133,12 @@ def capture(start_client, seconds=30):
     client = start_client(server.getsockname()[1])
     deadline = time.monotonic() + seconds
     try:
-        while not found and time.monotonic() < deadline:
+        while len(found) < count and time.monotonic() < deadline:
             try:
                 conn, _ = server.accept()
             except socket.timeout:
+                if client.poll() is not None and count == 1:
+                    break
                 continue
             thread = threading.Thread(target=read, args=(conn,), daemon=True)
             thread.start()
@@ -131,42 +147,87 @@ def capture(start_client, seconds=30):
         client.kill()
         client.wait()
         server.close()
-    if not found:
-        sys.exit("no ClientHello was captured")
-    return found[0]
+    return found[:count]
 
 
-def chrome_hello(chrome, scratch):
+def chrome_command(chrome, profile, *arguments):
+    return subprocess.Popen(
+        [
+            chrome,
+            "--headless=new",
+            "--no-proxy-server",
+            "--no-first-run",
+            f"--user-data-dir={profile}",
+            "--remote-debugging-port=0",
+            *arguments,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def chrome_hellos(chrome, profile, scratch, ech_lengths):
     def start(port):
         page = pathlib.Path(scratch, "page.html")
         page.write_text(
             "<script>setInterval(function () {"
             f'new WebSocket("wss://{DOMAIN}:{port}/x");'
-            "}, 500);</script>"
+            "}, 300);</script>"
         )
-        return subprocess.Popen(
-            [
-                chrome,
-                "--headless=new",
-                "--no-proxy-server",
-                "--no-first-run",
-                f"--user-data-dir={scratch}/profile",
-                f"--host-resolver-rules=MAP {DOMAIN} 127.0.0.1",
-                "--remote-debugging-port=0",
-                page.as_uri(),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        return chrome_command(
+            chrome,
+            profile,
+            f"--host-resolver-rules=MAP {DOMAIN} 127.0.0.1",
+            page.as_uri(),
         )
 
-    return capture(start)
+    return capture(start, ech_lengths)
 
 
-def meshd_hello(program):
-    def start(port):
-        return subprocess.Popen([program, f"127.0.0.1:{port}", DOMAIN])
+def warm(chrome, profile):
+    """Let Chrome run as usual for a while, so that it can fetch its field trial seed."""
+    client = chrome_command(chrome, profile, "about:blank")
+    time.sleep(WARM_SECONDS)
+    client.terminate()  # not kill: the profile has to be written out
+    try:
+        client.wait(20)
+    except subprocess.TimeoutExpired:
+        client.kill()
+        client.wait()
+    seeded = [str(p.name) for p in pathlib.Path(profile).glob("*Seed*")]
+    state = pathlib.Path(profile, "Local State")
+    if state.exists():
+        keys = json.loads(state.read_text(errors="replace"))
+        seeded += [k for k in keys if k.startswith("variations")]
+    print("field trial data in the used profile:", ", ".join(sorted(seeded)) or "none seen")
 
-    return capture(start)
+
+def meshd_hellos(program, ech_lengths):
+    hellos = []
+    for _ in range(HELLOS_PER_LAUNCH):
+
+        def start(port):
+            return subprocess.Popen(
+                [program, f"127.0.0.1:{port}", DOMAIN], stdout=subprocess.DEVNULL
+            )
+
+        hellos += capture(start, ech_lengths, count=1, seconds=10)
+    return hellos
+
+
+def variants(hellos):
+    """The different hellos, in the order they were first seen."""
+    out = []
+    for hello in hellos:
+        if hello not in out:
+            out.append(hello)
+    return out
+
+
+def unmatched(chrome, meshd):
+    """meshd's variants that are not among Chrome's."""
+    theirs = variants(chrome)
+    return [hello for hello in variants(meshd) if hello not in theirs]
 
 
 def differences(chrome, meshd):
@@ -185,23 +246,92 @@ def differences(chrome, meshd):
     return out
 
 
-def main():
-    chrome, program = sys.argv[1], sys.argv[2]
+def selftest():
+    """The comparison, on made-up hellos: it must pass and fail when it should."""
+    base = {"ciphers": ["a"], "extensions": {"0": "x", "65037": ["type", 0]}, "size": 9}
+    padded = dict(base, extensions=dict(base["extensions"], **{"4832": "0000"}), size=15)
+    other = dict(base, ciphers=["b"])
+    assert variants([base, dict(base), padded]) == [base, padded]
+    assert unmatched([base], [base, base]) == []
+    assert unmatched([base, padded], [padded]) == []
+    assert unmatched([base, padded], [base]) == []
+    assert unmatched([base], [padded]) == [padded]
+    assert unmatched([base], [base, other]) == [other]
+    assert differences(base, padded) == [
+        'extension 4832: Chrome null, meshd "0000"',
+        "size: Chrome 9, meshd 15",
+    ]
+    print("fingerprint.py selftest passed")
+
+
+def report(lines, warn):
+    """Print the differences; in warning mode also where GitHub shows them."""
+    for line in lines:
+        print(("::warning::" if warn else "") + line)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as f:
+            f.write("### meshd's ClientHello against Chrome's\n\n")
+            f.writelines(f"- {line}\n" for line in lines)
+
+
+def compare(chrome, program):
+    """The lines saying how meshd differs from this Chrome; none when it does not."""
     version = subprocess.run(
         [chrome, "--version"], capture_output=True, text=True, check=True
     ).stdout.strip()
     print(version)
+    theirs, their_ech = [], set()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
-        theirs = chrome_hello(chrome, scratch)
-    ours = meshd_hello(program)
-    print("Chrome's extensions:", ", ".join(theirs["extensions"]))
-    print("meshd's extensions: ", ", ".join(ours["extensions"]))
-    found = differences(theirs, ours)
-    for line in found:
-        print("DIFFERENT", line)
-    if found:
+        for n in range(FRESH_PROFILES):
+            got = chrome_hellos(chrome, f"{scratch}/fresh{n}", scratch, their_ech)
+            print(f"fresh profile {n + 1}: {len(got)} hellos, {len(variants(got))} variants")
+            theirs += got
+        used = f"{scratch}/used"
+        warm(chrome, used)
+        for n in range(2):
+            got = chrome_hellos(chrome, used, scratch, their_ech)
+            print(f"used profile, launch {n + 2}: {len(got)} hellos, {len(variants(got))} variants")
+            theirs += got
+    our_ech = set()
+    ours = meshd_hellos(program, our_ech)
+    if len(theirs) < HELLOS_PER_LAUNCH or len(ours) < HELLOS_PER_LAUNCH:
+        return [f"capture failed: {len(theirs)} hellos from {version}, {len(ours)} from meshd"]
+
+    seen = variants(theirs)
+    print(f"Chrome sent {len(seen)} different ClientHellos in {len(theirs)} connections")
+    print("Chrome variant 1:", json.dumps(seen[0], sort_keys=True))
+    for n, other in enumerate(seen[1:], 2):
+        for line in differences(seen[0], other):
+            print(f"variant {n} against variant 1: {line.replace(', meshd ', ', then ')}")
+    print("ECH payload lengths: Chrome", sorted(their_ech), "meshd", sorted(our_ech))
+
+    out = []
+    for hello in unmatched(theirs, ours):
+        closest = min(seen, key=lambda c: len(differences(c, hello)))
+        out += [f"{version}: {line}" for line in differences(closest, hello)]
+    # the payload's length is drawn at random from a few: only a new one is a difference
+    if our_ech - their_ech and len(theirs) >= 4 * HELLOS_PER_LAUNCH:
+        out.append(f"ECH payload length that Chrome never sent: {sorted(our_ech - their_ech)}")
+    return out
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["selftest"]:
+        return selftest()
+    warn = args[:1] == ["--warn"]
+    chrome, program = args[1:] if warn else args
+    try:
+        found = compare(chrome, program)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        found = [f"the comparison could not run: {e}"]
+    if not found:
+        print("the ClientHellos agree")
+        return
+    report(found, warn)
+    if not warn:
         sys.exit(1)
-    print("the ClientHellos agree")
 
 
 if __name__ == "__main__":

@@ -547,9 +547,19 @@ jobs:
       - name: A lighthouse without TCP
         run: |
           set -eu
+          # before meshd is installed, so that a service of the runner's is told apart
+          if sudo ss -tlnp | grep -q ':443 '; then
+            echo "a service of this runner is on 443, before meshd is installed:"
+            sudo ss -tlnp
+            exit 1
+          fi
           sh install.sh --binary "$NEW" --packaging packaging --role lighthouse --endpoint 10.200.0.1:51820 --yes
           grep -qx 'CapabilityBoundingSet=' /etc/systemd/system/meshd-lighthouse.service
-          if sudo ss -tlnp | grep -q ':443 '; then echo "something is on 443 already"; exit 1; fi
+          if sudo ss -tlnp | grep -q ':443 '; then
+            echo "something is on 443 after installing a lighthouse without TCP:"
+            sudo ss -tlnp
+            exit 1
+          fi
       - name: Turn TCP 443 on
         run: |
           set -eu
@@ -594,5 +604,6 @@ jobs:
       - name: Logs on failure
         if: failure()
         run: |
+          sudo ss -tlnp || true
           sudo journalctl -u meshd-lighthouse -n 60 --no-pager || true
           sudo tail -n 40 /tmp/far.log || true
