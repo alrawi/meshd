@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
-use meshd::ca::{self, ApproveOpts, DEFAULT_DAYS, DEFAULT_DIR};
+use meshd::ca::{self, ApproveOpts, WebChange, DEFAULT_DAYS, DEFAULT_DIR};
 use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, verification_code, Cert};
 use meshd::config::{self, Config, DeviceMode, DEFAULT_NODE_DIR};
 use meshd::enroll::{self, JoinEvent, JoinOpts};
@@ -285,6 +285,22 @@ enum LighthouseCommand {
         #[command(flatten)]
         dir: LhDir,
     },
+    /// Show or change the HTTPS fallback of this lighthouse (mesh.toml): a
+    /// web server such as Caddy hands one secret path to it. A domain turns
+    /// it on, `off` turns it off. This changes meshd only; `meshd-setup
+    /// --web` also configures Caddy
+    Web {
+        #[arg(value_name = "DOMAIN|off", conflicts_with = "new_path")]
+        set: Option<String>,
+        /// The loopback address the web server connects to
+        #[arg(long, value_name = "127.0.0.1:PORT", requires = "set")]
+        listen: Option<String>,
+        /// Replace the secret path
+        #[arg(long)]
+        new_path: bool,
+        #[command(flatten)]
+        dir: LhDir,
+    },
     /// Run the lighthouse daemon
     Run {
         /// UDP address to listen on
@@ -341,6 +357,19 @@ fn print_tcp(dir: &std::path::Path) -> Result<()> {
     if let Some(n) = mesh.advertised_tcp() {
         outln!("advertise: {n}");
     }
+    Ok(())
+}
+
+fn print_web(dir: &std::path::Path) -> Result<()> {
+    let Some(w) = ca::load_mesh(dir)?.web else {
+        outln!("web: off");
+        return Ok(());
+    };
+    w.check()?;
+    outln!("web: on");
+    outln!("domain: {}", w.domain);
+    outln!("path: {}", w.path);
+    outln!("listen: {}", w.listen);
     Ok(())
 }
 
@@ -525,6 +554,32 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 Ok(())
             }
+            LighthouseCommand::Web {
+                set,
+                listen,
+                new_path,
+                dir,
+            } => {
+                let change = match set {
+                    Some(s) if s == "off" => Some(WebChange::Off),
+                    Some(domain) => Some(WebChange::On { domain, listen }),
+                    None => new_path.then_some(WebChange::NewPath),
+                };
+                let changed = match change {
+                    Some(c) => ca::set_web(&dir.dir, c)?,
+                    None => false,
+                };
+                print_web(&dir.dir)?;
+                if changed && new_path {
+                    errln!(
+                        "meshd: connected nodes are told the new path; now put it in the web \
+                         server: sudo meshd-setup --web DOMAIN"
+                    );
+                } else if changed {
+                    errln!("meshd: restart the lighthouse to apply this");
+                }
+                Ok(())
+            }
             LighthouseCommand::Run {
                 listen,
                 pad_data,
@@ -540,6 +595,7 @@ fn run(cli: Cli) -> Result<()> {
                          (`meshd lighthouse join-string --no-tcp` prints one without)"
                     );
                 }
+                opts.web = ca::load_mesh(&dir.dir)?.web;
                 opts.listen_tcp = if no_tcp {
                     Vec::new()
                 } else if listen_tcp.is_empty() {

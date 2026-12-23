@@ -57,6 +57,7 @@ use crate::fsutil::{
 use crate::pad::PadData;
 use crate::secrets::{self, SecretSet};
 use crate::session::generate_static_keypair;
+use crate::web::{self, WebConfig};
 
 pub const DEFAULT_DIR: &str = "/var/lib/meshd";
 pub const MAX_PENDING: usize = 64;
@@ -111,6 +112,10 @@ pub struct MeshConfig {
     /// `0.0.0.0:<port>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_port: Option<u16>,
+    /// The HTTPS fallback behind a web server (DESIGN.md, "HTTPS fallback").
+    /// Last in the file: it is a table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebConfig>,
 }
 
 impl MeshConfig {
@@ -414,6 +419,85 @@ pub fn set_tcp(dir: &Path, port: Option<u16>) -> Result<TcpChange> {
     })
 }
 
+/// A change of the `[web]` settings.
+#[derive(Clone, Debug)]
+pub enum WebChange {
+    /// Turn the HTTPS fallback on for the website `domain`, or change it. The
+    /// secret path is kept if there is one; `listen` too, unless given.
+    On {
+        domain: String,
+        listen: Option<String>,
+    },
+    /// Replace the secret path.
+    NewPath,
+    Off,
+}
+
+/// Change `[web]` in the `mesh.toml` of `dir`; every other setting (comments
+/// included) stays. Returns whether the file changed.
+pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
+    let path = p(dir, "mesh.toml");
+    // before the lock: that would create ca.lock in any directory named here
+    read_file(&path)?;
+    let _lock = lock_ca(dir)?;
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let bad = |e: &dyn std::fmt::Display| Error::state(format!("bad mesh.toml: {e}"));
+    let old: MeshConfig = toml::from_str(&text).map_err(|e| bad(&e))?;
+    let want = match change {
+        WebChange::Off => None,
+        WebChange::NewPath => {
+            let mut w = old.web.clone().ok_or_else(|| {
+                Error::state("the HTTPS fallback is off: turn it on before changing its path")
+            })?;
+            w.path = web::new_path();
+            Some(w)
+        }
+        WebChange::On { domain, listen } => {
+            let was = old.web.as_ref();
+            let listen = listen
+                .or_else(|| was.map(|w| w.listen.clone()))
+                .unwrap_or_else(|| web::DEFAULT_LISTEN.into());
+            if web::check_listen(&listen)?.port() == 0 {
+                return Err(Error::invalid("the web listener's port must be 1-65535"));
+            }
+            Some(WebConfig {
+                domain: web::check_domain(&domain)?,
+                path: was
+                    .map(|w| w.path.clone())
+                    .filter(|p| web::check_path(p).is_ok())
+                    .unwrap_or_else(web::new_path),
+                listen,
+            })
+        }
+    };
+    if want == old.web {
+        return Ok(false);
+    }
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| bad(&e))?;
+    match &want {
+        None => {
+            doc.remove("web");
+        }
+        Some(w) => {
+            w.check()?;
+            if !doc.get("web").is_some_and(toml_edit::Item::is_table) {
+                doc["web"] = toml_edit::table();
+            }
+            doc["web"]["domain"] = toml_edit::value(w.domain.as_str());
+            doc["web"]["path"] = toml_edit::value(w.path.as_str());
+            doc["web"]["listen"] = toml_edit::value(w.listen.as_str());
+        }
+    }
+    let new_text = doc.to_string();
+    // never write a file the lighthouse could not start from
+    let new: MeshConfig = toml::from_str(&new_text).map_err(|e| bad(&e))?;
+    if new.web != want {
+        return Err(Error::state("mesh.toml: could not change the web setting"));
+    }
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
+}
+
 // ---------- errors that name their file ----------
 
 fn io_ctx(path: &Path, e: io::Error) -> Error {
@@ -698,6 +782,7 @@ fn init_staged(
             .map(|p| vec![format!("0.0.0.0:{p}")])
             .unwrap_or_default(),
         tcp_port: None,
+        web: None,
     };
     let text = toml::to_string(&cfg).map_err(|e| Error::state(e.to_string()))?;
     atomic_write(&stage.join("mesh.toml"), text.as_bytes(), MODE_PUBLIC)?;
@@ -1635,6 +1720,7 @@ mod tests {
             pad_data: None,
             listen_tcp: vec![],
             tcp_port: None,
+            web: None,
         };
         assert_eq!(m.advertised_tcp(), None);
         m.listen_tcp = vec!["0.0.0.0:443".into()];
@@ -1655,6 +1741,7 @@ mod tests {
             pad_data: None,
             listen_tcp: vec![],
             tcp_port: None,
+            web: None,
         };
         assert!(m.listen_tcp_default().unwrap().is_empty());
         m.tcp_port = Some(443);

@@ -39,6 +39,7 @@ use crate::pad::{Link, PadData};
 use crate::secrets::{self, SecretSet};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::tcp::{Bind, TcpEvent, TcpHub, TcpLimits, TcpServer};
+use crate::web::WebConfig;
 use crate::wire::{Message, Packet, SecretBytes, MAX_ENDPOINTS, PKT_DATA};
 
 /// Largest inner packet the lighthouse will relay: a DATA packet carrying an
@@ -95,8 +96,6 @@ enum Event {
         epoch: u32,
     },
     TcpClosed(u64),
-    /// The TCP listener was bound after all (it could not be at start).
-    TcpUp(TcpHub),
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +213,9 @@ pub struct LighthouseOpts {
     /// TCP addresses to listen on for the TCP fallback (`--listen-tcp`,
     /// `listen_tcp` in `mesh.toml`). Empty: no TCP.
     pub listen_tcp: Vec<SocketAddrV4>,
+    /// The HTTPS fallback's loopback listener (`[web]` in `mesh.toml`, which
+    /// is read again while running for a changed path or domain).
+    pub web: Option<WebConfig>,
     /// Caps and times of the TCP side.
     pub tcp: TcpLimits,
     pub timing: Timing,
@@ -256,6 +258,7 @@ impl LighthouseOpts {
             dir,
             listen,
             listen_tcp: Vec::new(),
+            web: None,
             tcp: TcpLimits::default(),
             timing: Timing::default(),
             allow_loopback_endpoints: false,
@@ -336,7 +339,7 @@ impl Stats {
              \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}, relayed without the lighthouse's own padding (budget used up) {}\n\
              \x20 obfuscation drops: {} without a valid tag, {} from another meshd wire version, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
              \x20 packets too large for one datagram, not sent: {}; datagrams dropped for a full input queue: {}\n\
-             {}\
+             {}{}\
              \x20 tcp: {} connections ({} not yet authenticated); accepted {}, refused over a cap {}, authenticated {}, ended without authenticating {}, violations {}, queue drops {} data / {} control, write stalls {}, idle closed {}, closed unbound at the deadline {}, enrollment connections expired {}, closed for a retired stream key {}, closed for revocation {}, over the per-node cap {}, datagrams refused for TCP's share of the input queue {}\n\
              \x20 mesh secret: epoch {}{}; {} of {} online nodes on the current epoch; {} datagrams accepted under the previous secret; {} SECRET messages sent, {} rotations picked up",
             self.nodes_online,
@@ -367,6 +370,17 @@ impl Stats {
                     "\x20 tcp: NOT LISTENING: {e} (UDP is unaffected; the bind is retried)\n"
                 ),
                 None => String::new(),
+            },
+            match (&self.web_error, self.web_addr) {
+                (Some(e), _) => format!(
+                    "\x20 https: NOT LISTENING: {e} (UDP is unaffected)\n"
+                ),
+                (None, Some(a)) => format!(
+                    "\x20 https: listening on {a} for the web server; requests refused {}, \
+                     connections closed to make room {}\n",
+                    self.web_refused, self.web_evicted
+                ),
+                (None, None) => String::new(),
             },
             self.tcp_connections,
             self.tcp_unauthenticated,
@@ -497,6 +511,11 @@ pub struct Stats {
     /// Why the TCP listener is not up although it should be (the bind
     /// failed; it is retried).
     pub tcp_error: Option<String>,
+    /// The HTTPS fallback's listener: where it is, or why it is not there.
+    pub web_addr: Option<SocketAddr>,
+    pub web_error: Option<String>,
+    pub web_refused: u64,
+    pub web_evicted: u64,
     /// Connections closed because their node was revoked (or timed out), and
     /// because a node opened more than its share.
     pub tcp_closed_revoked: u64,
@@ -525,12 +544,75 @@ impl HubCell {
     }
 }
 
-/// The TCP listener of a running lighthouse: the server, once bound, and why
-/// it is not while it is not.
+fn set_error(cell: &Mutex<Option<String>>, error: Option<String>) {
+    *cell.lock().unwrap_or_else(PoisonError::into_inner) = error;
+}
+
+/// Bind whichever of the two listeners is still wanted; what is left in
+/// `plain` and `web` failed. `first` tries say so.
+fn bind_missing(
+    server: &TcpServer,
+    side: &TcpSide,
+    plain: &mut Option<Vec<SocketAddrV4>>,
+    web: &mut Option<SocketAddrV4>,
+    every: Duration,
+    first: bool,
+) {
+    if let Some(listen) = plain.as_deref() {
+        match server.listen(listen) {
+            Ok(()) => {
+                if !first {
+                    crate::errln!(
+                        "meshd: lighthouse: the TCP fallback is available now: listening on {:?}",
+                        server.local_addrs()
+                    );
+                }
+                set_error(&side.error, None);
+                *plain = None;
+            }
+            Err(e) => {
+                if first {
+                    crate::errln!(
+                        "meshd: lighthouse: ERROR: the TCP fallback is NOT available: {e}. UDP is \
+                         served as usual; the TCP bind is retried every {every:?}"
+                    );
+                }
+                set_error(&side.error, Some(e.to_string()));
+            }
+        }
+    }
+    if let Some(listen) = *web {
+        match server.listen_web(listen) {
+            Ok(()) => {
+                if !first {
+                    crate::errln!(
+                        "meshd: lighthouse: the HTTPS fallback is available now: listening on \
+                         {listen}"
+                    );
+                }
+                set_error(&side.web_error, None);
+                *web = None;
+            }
+            Err(e) => {
+                if first {
+                    crate::errln!(
+                        "meshd: lighthouse: ERROR: the HTTPS fallback is NOT available: {e}. UDP \
+                         is served as usual; the bind is retried every {every:?}"
+                    );
+                }
+                set_error(&side.web_error, Some(e.to_string()));
+            }
+        }
+    }
+}
+
+/// The listeners of a running lighthouse: the server, and why one of its ways
+/// in is missing while it is.
 #[derive(Default)]
 struct TcpSide {
-    server: Mutex<Option<TcpServer>>,
+    server: Mutex<Option<Arc<TcpServer>>>,
     error: Mutex<Option<String>>,
+    web_error: Mutex<Option<String>>,
     /// The thread that retries a failed bind.
     retry: Mutex<Option<JoinHandle<()>>>,
 }
@@ -558,8 +640,18 @@ impl LighthouseHandle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|t| t.local_addrs().to_vec())
+            .map(|t| t.local_addrs())
             .unwrap_or_default()
+    }
+
+    /// Where the HTTPS fallback's loopback listener is, if it is up.
+    pub fn web_addr(&self) -> Option<SocketAddr> {
+        self.tcp
+            .server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|t| t.web_addr())
     }
 
     /// How many SECRET messages have gone to the node with mesh address `ip`.
@@ -635,6 +727,13 @@ impl LighthouseHandle {
                 .clone(),
             ..Stats::default()
         };
+        s.web_error = self
+            .tcp
+            .web_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        s.web_addr = self.web_addr();
         if let Some(h) = &self.hub.get() {
             let t = h.stats();
             let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -652,6 +751,8 @@ impl LighthouseHandle {
             s.tcp_unbound_closed = get(&t.unbound_closed);
             s.tcp_enroll_expired = get(&t.enroll_expired);
             s.tcp_stale_key_closed = get(&t.stale_key_closed);
+            s.web_refused = get(&t.web_refused);
+            s.web_evicted = get(&t.web_evicted);
         }
         s
     }
@@ -686,15 +787,6 @@ impl LighthouseHandle {
 
     fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self
-            .tcp
-            .server
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
-            t.shutdown();
-        }
         let retry = self
             .tcp
             .retry
@@ -703,6 +795,15 @@ impl LighthouseHandle {
             .take();
         if let Some(t) = retry {
             let _ = t.join();
+        }
+        if let Some(t) = self
+            .tcp
+            .server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            t.shutdown();
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -869,6 +970,9 @@ struct Core {
     secrets_key: Option<FileKey>,
     secrets_err_key: Option<FileKey>,
     next_secrets_check: Instant,
+    /// The HTTPS fallback is on: `mesh.toml` is watched for its `[web]`.
+    web_watched: bool,
+    mesh_key: Option<FileKey>,
     /// An expired previous secret must still be removed from the file (the
     /// CA lock was busy).
     scrub_pending: bool,
@@ -999,126 +1103,103 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let hub = HubCell::default();
     let tcp_side = Arc::new(TcpSide::default());
     let tcp_queued = Arc::new(AtomicUsize::new(0));
-    let start_tcp = {
+    // one server for both ways in, so that there is one table of connections
+    let server = (!opts.listen_tcp.is_empty() || opts.web.is_some()).then(|| {
         let (etx, ctr, obfs, drops) = (ev_tx.clone(), ctr.clone(), obfs.clone(), drops.clone());
-        let (listen, limits, quota) = (opts.listen_tcp.clone(), opts.tcp.clone(), opts.tcp_queue);
+        let (limits, quota) = (opts.tcp.clone(), opts.tcp_queue);
         let queued = tcp_queued.clone();
-        move || {
-            let (etx2, ctr2, queued2) = (etx.clone(), ctr.clone(), queued.clone());
-            TcpServer::start(
-                &listen,
-                obfs.clone(),
-                drops.clone(),
-                limits.clone(),
-                move |ev| match ev {
-                    TcpEvent::Datagram {
-                        conn,
-                        peer,
-                        packet,
-                        datagram_len,
-                        epoch,
-                        previous: _,
-                    } => {
-                        // TCP datagrams have a quota of the input queue of
-                        // their own: whoever floods a connection with
-                        // valid datagrams loses its own, and takes no
-                        // place from the UDP nodes
-                        if queued2.fetch_add(1, Ordering::Relaxed) >= quota {
-                            queued2.fetch_sub(1, Ordering::Relaxed);
-                            bump(&ctr2.tcp_queue_full);
-                            return;
-                        }
-                        let e = Event::Datagram {
-                            path: PathId::tcp(peer, conn),
-                            packet,
-                            datagram_len,
-                            epoch,
-                        };
-                        if etx2.try_send(e).is_err() {
-                            queued2.fetch_sub(1, Ordering::Relaxed);
-                            bump(&ctr2.tcp_queue_full);
-                        }
-                    }
-                    TcpEvent::Closed { conn } => {
-                        // never lost: it says nothing can be sent there any more
-                        let _ = etx2.send(Event::TcpClosed(conn));
-                    }
-                },
-            )
-        }
-    };
-    if !opts.listen_tcp.is_empty() {
-        match start_tcp() {
-            Ok(server) => {
-                hub.set(server.hub());
-                *tcp_side
-                    .server
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(server);
+        Arc::new(TcpServer::new(obfs, drops, limits, move |ev| match ev {
+            TcpEvent::Datagram {
+                conn,
+                peer,
+                packet,
+                datagram_len,
+                epoch,
+                previous: _,
+            } => {
+                // TCP datagrams have a quota of the input queue of
+                // their own: whoever floods a connection with
+                // valid datagrams loses its own, and takes no
+                // place from the UDP nodes
+                if queued.fetch_add(1, Ordering::Relaxed) >= quota {
+                    queued.fetch_sub(1, Ordering::Relaxed);
+                    bump(&ctr.tcp_queue_full);
+                    return;
+                }
+                let e = Event::Datagram {
+                    path: PathId::tcp(peer, conn),
+                    packet,
+                    datagram_len,
+                    epoch,
+                };
+                if etx.try_send(e).is_err() {
+                    queued.fetch_sub(1, Ordering::Relaxed);
+                    bump(&ctr.tcp_queue_full);
+                }
+            }
+            TcpEvent::Closed { conn } => {
+                // never lost: it says nothing can be sent there any more
+                let _ = etx.send(Event::TcpClosed(conn));
+            }
+        }))
+    });
+    // what is still to be bound
+    let mut plain = (!opts.listen_tcp.is_empty()).then(|| opts.listen_tcp.clone());
+    let mut web = None;
+    if let (Some(server), Some(w)) = (&server, &opts.web) {
+        hub.set(server.hub());
+        match w.check() {
+            Ok(listen) => {
+                server.hub().set_web_path(&w.path);
+                web = Some(listen);
             }
             Err(e) => {
-                // The TCP fallback is an addition: a lighthouse that cannot
-                // bind its port (no CAP_NET_BIND_SERVICE, the port taken)
-                // goes on serving UDP, says so loudly, and tries again.
                 crate::errln!(
-                    "meshd: lighthouse: ERROR: the TCP fallback is NOT available: {e}. UDP is \
-                     served as usual; the TCP bind is retried every {:?}",
-                    opts.tcp_bind_retry
+                    "meshd: lighthouse: ERROR: the HTTPS fallback is NOT available: [web] in \
+                     mesh.toml: {e}. UDP is served as usual"
                 );
-                *tcp_side
-                    .error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+                set_error(&tcp_side.web_error, Some(e.to_string()));
             }
         }
     }
-    let failed = tcp_side
-        .error
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some();
-    if failed {
-        let (side, stop2, etx, hub2) = (tcp_side.clone(), stop.clone(), ev_tx.clone(), hub.clone());
-        let every = opts.tcp_bind_retry.max(Duration::from_millis(50));
-        let handle = thread::Builder::new()
+    if let Some(server) = &server {
+        hub.set(server.hub());
+        *tcp_side
+            .server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(server.clone());
+        // Both fallbacks are additions: a lighthouse that cannot bind a port
+        // (no CAP_NET_BIND_SERVICE, the port taken) goes on serving UDP, says
+        // so loudly, and tries again.
+        bind_missing(
+            server,
+            &tcp_side,
+            &mut plain,
+            &mut web,
+            opts.tcp_bind_retry,
+            true,
+        );
+        if plain.is_some() || web.is_some() {
+            let (server, side, stop2) = (server.clone(), tcp_side.clone(), stop.clone());
+            let every = opts.tcp_bind_retry.max(Duration::from_millis(50));
+            let handle = thread::Builder::new()
                 .name("meshd-tcp-bind".into())
                 .spawn(move || {
                     let mut last = Instant::now();
-                    while !stop2.load(Ordering::Relaxed) {
+                    while (plain.is_some() || web.is_some()) && !stop2.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(50).min(every));
                         if last.elapsed() < every {
                             continue;
                         }
                         last = Instant::now();
-                        match start_tcp() {
-                            Ok(server) if stop2.load(Ordering::Relaxed) => {
-                                server.shutdown();
-                                return;
-                            }
-                            Ok(server) => {
-                                let h = server.hub();
-                                crate::errln!(
-                                    "meshd: lighthouse: the TCP fallback is available now: listening on {:?}",
-                                    server.local_addrs()
-                                );
-                                *side.server.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    Some(server);
-                                *side.error.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                                hub2.set(h.clone());
-                                let _ = etx.send(Event::TcpUp(h));
-                                return;
-                            }
-                            Err(e) => {
-                                *side.error.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    Some(e.to_string());
-                            }
-                        }
+                        bind_missing(&server, &side, &mut plain, &mut web, every, false);
                     }
                 })?;
-        *tcp_side
-            .retry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+            *tcp_side
+                .retry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        }
     }
     let now = Instant::now();
     let t = &opts.timing;
@@ -1130,6 +1211,8 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         tcp: hub.clone(),
         conn_nodes: HashMap::new(),
         per_node_conns: opts.tcp.per_node.max(1),
+        web_watched: opts.web.is_some(),
+        mesh_key: None,
         secrets_key: file_key(&secrets::path(&dir)),
         secrets_err_key: None,
         next_secrets_check: now + t.secrets_check,
@@ -1300,7 +1383,6 @@ fn run(
                 core.handle(Instant::now(), path, &packet, datagram_len, epoch);
             }
             Ok(Event::TcpClosed(conn)) => core.on_tcp_closed(conn),
-            Ok(Event::TcpUp(hub)) => core.tcp.set(hub),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -2216,11 +2298,31 @@ impl Core {
 
     /// Look for a rotation in `mesh.secrets`, retire an expired previous
     /// secret (memory first, then the file).
+    /// A new web path (`meshd lighthouse web --new-path`) takes effect
+    /// without a restart.
+    fn check_web(&mut self) {
+        if !self.web_watched {
+            return;
+        }
+        let key = file_key(&self.dir.join("mesh.toml"));
+        if key == self.mesh_key {
+            return;
+        }
+        self.mesh_key = key;
+        let web = ca::load_mesh(&self.dir).ok().and_then(|m| m.web);
+        if let Some(w) = web.filter(|w| w.check().is_ok()) {
+            if let Some(h) = self.tcp.get() {
+                h.set_web_path(&w.path);
+            }
+        }
+    }
+
     fn check_secrets(&mut self, now: Instant) {
         if now < self.next_secrets_check {
             return;
         }
         self.next_secrets_check = now + self.timing.secrets_check;
+        self.check_web();
         let path = secrets::path(&self.dir);
         let key = file_key(&path);
         if key != self.secrets_key && key != self.secrets_err_key {

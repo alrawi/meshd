@@ -1140,6 +1140,46 @@ fn lighthouse_tcp_keeps_a_chosen_address_and_refuses_bad_input() {
 }
 
 #[test]
+fn lighthouse_web_shows_and_changes_the_https_fallback() {
+    let d = tmp();
+    init_lighthouse(&d);
+    let toml = || std::fs::read_to_string(d.join("mesh.toml")).unwrap();
+    let base = toml();
+    let show = |args: &[&str]| {
+        let out = meshd(args, &d);
+        assert!(out.status.success(), "{}", text(&out));
+        (String::from_utf8(out.stdout.clone()).unwrap(), text(&out))
+    };
+    assert_eq!(show(&["lighthouse", "web"]).0, "web: off\n");
+
+    let (on, said) = show(&["lighthouse", "web", "Mesh.Example.org"]);
+    let path = ca::load_mesh(&d).unwrap().web.unwrap().path;
+    assert_eq!(
+        on,
+        format!("web: on\ndomain: mesh.example.org\npath: {path}\nlisten: 127.0.0.1:9446\n")
+    );
+    assert!(said.contains("restart"), "{said}");
+    assert_eq!(show(&["lighthouse", "web"]).0, on);
+
+    let (moved, said) = show(&["lighthouse", "web", "--new-path"]);
+    assert_ne!(moved, on);
+    assert!(said.contains("meshd-setup --web"), "{said}");
+
+    let before = toml();
+    for bad in [
+        &["lighthouse", "web", "no spaces.org"][..],
+        &["lighthouse", "web", "a.org", "--listen", "0.0.0.0:9446"],
+        &["lighthouse", "web", "--listen", "127.0.0.1:1"],
+        &["lighthouse", "web", "a.org", "--new-path"],
+    ] {
+        assert!(!meshd(bad, &d).status.success(), "{bad:?}");
+        assert_eq!(toml(), before);
+    }
+    assert_eq!(show(&["lighthouse", "web", "off"]).0, "web: off\n");
+    assert_eq!(toml(), base, "off restores the file");
+}
+
+#[test]
 fn node_lighthouse_tcp_sets_the_port_and_keeps_the_rest() {
     let d = tmp();
     std::fs::create_dir_all(&d).unwrap();
