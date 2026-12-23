@@ -1096,6 +1096,15 @@ tcp_usable() {
   [ "${tu_who#meshd }" != "$tu_who" ]
 }
 
+tcp_read_file() { # sets the same as tcp_read, without running meshd
+  tr_toml=$( (cat "$STATE_DIR/mesh.toml" 2>/dev/null || priv cat "$STATE_DIR/mesh.toml" 2>/dev/null || true) )
+  TCP_LISTEN=$(printf '%s\n' "$tr_toml" | awk '/^listen_tcp *=/ { f = 1 } f { print } f && /\]/ { exit }' |
+    grep -oE ':[0-9]+"' | tr -cd '0-9\n' | tr '\n' ' ')
+  TCP_LISTEN=${TCP_LISTEN% }
+  TCP_ADV=$(printf '%s\n' "$tr_toml" | sed -n 's/^tcp_port *= *\([0-9]*\).*/\1/p')
+  [ -n "$TCP_LISTEN" ] || TCP_LISTEN="$TCP_ADV"
+  [ -n "$TCP_ADV" ] || TCP_ADV=${TCP_LISTEN%% *}
+}
 # what mesh.toml offers: TCP_LISTEN (ports, space separated) and TCP_ADV (the
 # port in join strings); both empty when TCP is off
 tcp_read() {
@@ -1105,12 +1114,7 @@ tcp_read() {
     TCP_ADV=$(printf '%s\n' "$tr_out" | sed -n 's/^advertise: //p')
   else
     # an older meshd without that command: read the file
-    tr_toml=$( (cat "$STATE_DIR/mesh.toml" 2>/dev/null || priv cat "$STATE_DIR/mesh.toml" 2>/dev/null || true) )
-    TCP_LISTEN=$(printf '%s\n' "$tr_toml" | awk '/^listen_tcp *=/ { f = 1 } f { print } f && /\]/ { exit }' |
-      grep -oE ':[0-9]+"' | tr -cd '0-9\n' | tr '\n' ' ')
-    TCP_ADV=$(printf '%s\n' "$tr_toml" | sed -n 's/^tcp_port *= *\([0-9]*\).*/\1/p')
-    [ -n "$TCP_LISTEN" ] || TCP_LISTEN="$TCP_ADV"
-    [ -n "$TCP_ADV" ] || TCP_ADV=${TCP_LISTEN%% *}
+    tcp_read_file
   fi
   TCP_LISTEN=${TCP_LISTEN% }
 }
@@ -2629,6 +2633,10 @@ do_uninstall() {
   un_port=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
   if [ -z "$un_port" ] && lh_exists; then un_port=$(mesh_toml_value endpoint); un_port=${un_port##*:}; fi
   valid_port "$un_port" || un_port=51820
+  TCP_LISTEN=""
+  # (read from the file: nothing is run here)
+  ! lh_exists || tcp_read_file
+  un_tcp="$TCP_LISTEN"
   if [ "$OS" = Darwin ]; then
     un_p="$UNIT_DIR/$MAC_LABEL.plist"
     if [ -f "$un_p" ] || mac_loaded; then
@@ -2704,6 +2712,7 @@ do_uninstall() {
   say ""
   say "If you opened a firewall port for the lighthouse, close it yourself, for example:"
   say "  sudo ufw delete allow $un_port/udp"
+  for un_t in $un_tcp; do say "  sudo ufw delete allow $un_t/tcp"; done
   say "Delete the state later with:  sudo rm -rf $STATE_DIR $NODE_DIR"
 }
 

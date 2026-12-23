@@ -1671,6 +1671,9 @@ FAKE_RUN=; rm -f "$T/fake/real-tcp"; touch "$T/fake/ufw-active"
 lh_run --tcp-port "$TP" --open-firewall yes
 a_log "ufw allow $P/udp" "UDP"
 a_log "ufw allow $TP/tcp" "TCP"
+run_installer --uninstall
+a_out "sudo ufw delete allow $TP/tcp" "uninstall names the TCP port too"
+lh_run --tcp-port "$TP"
 lh_run --tcp-port off --open-firewall yes
 a_out "sudo ufw delete allow $TP/tcp" "off: says how to close it (and does not by itself)"
 a_nolog "ufw delete" "nothing closed"
