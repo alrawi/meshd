@@ -1529,6 +1529,189 @@ a_rc 129 "exit 129 and echo back on (126 otherwise)"
 stop_bg "$LH_PID"
 fi
 
+# ---------------------------------------------------------------- TCP fallback
+if want tcp; then
+REAL_BEFORE="$REAL_MESHD"
+NEW="${MESHD_NEW:-$ROOT/target/debug/meshd}"
+[ -x "$NEW" ] || { echo "the TCP tests need a meshd built from this tree (cargo build, or MESHD_NEW)"; exit 2; }
+: "${MESHD_OLD:?the TCP tests need the v0.5.0 binary in MESHD_OLD}"
+REAL_MESHD="$NEW"
+unit() { printf '%s' "$T/units/meshd-lighthouse.service"; }
+toml() { printf '%s' "$T/lh/mesh.toml"; }
+# the lighthouse on loopback, with port $P (UDP) and $TP (TCP)
+tcp_test() { new_test "$1"; TP=$((P + 20000)); FAKE_RUN=1; export FAKE_RUN; : > "$T/fake/real-tcp"; MESHD_PROBE_TRIES=40; }
+lh_run() { run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes "$@"; }
+lh_stop() { [ ! -f "$T/fake/pid.meshd-lighthouse" ] || { kill "$(cat "$T/fake/pid.meshd-lighthouse")" 2>/dev/null; sleep 0.3; rm -f "$T/fake/pid.meshd-lighthouse"; }; }
+cap_is() { # value, what
+  a_grep "^CapabilityBoundingSet=$1\$" "$(unit)" "$2"
+}
+# a port somebody else holds, as ss would show it
+tcp_taken() { rm -f "$T/fake/real-tcp"; echo "LISTEN 0 128 0.0.0.0:$1 0.0.0.0:* users:((\"nginx\",pid=7,fd=6))" > "$T/fake/tcpbound"; }
+
+tcp_test "tcp: a new lighthouse without --tcp-port does not open one"
+lh_run
+a_rc 0 "exit 0"
+a_nogrep "listen_tcp|tcp_port" "$(toml)" "TCP off"
+cap_is "" "no capability"
+a_noout "TCP fallback: on" "nothing claimed"
+lh_stop
+
+tcp_test "tcp: --tcp-port on a new lighthouse: listening and answering, verified"
+lh_run --tcp-port "$TP"
+a_rc 0 "exit 0"
+a_grep "^listen_tcp = " "$(toml)" "written to mesh.toml"
+cap_is "" "no capability above 1023"
+a_out "TCP port $TP is open on this server" "the port was looked at"
+a_out "a test request over TCP was answered on this server" "and answered over TCP"
+a_out "was answered too" "also at the advertised address"
+a_out "Computers already joined only try TCP port 443" "what the computers need"
+a_out "and TCP $TP from anywhere" "the provider's firewall"
+"$NEW" pending --dir "$T/lh" | grep -q meshd-selftest && fail "a test request was left" || pass "no test request left"
+js=$("$NEW" lighthouse join-string --dir "$T/lh" | grep -o 'meshd://[^ ]*')
+case "$js" in *"?tcp=$TP") pass "the join string carries the port" ;; *) fail "join string has no ?tcp=" ;; esac
+
+# (the same lighthouse) a run without the flag changes nothing
+cp "$(toml)" "$T/toml.before"
+lh_run
+a_rc 0 "again: exit 0"
+cmp -s "$T/toml.before" "$(toml)" && pass "again: mesh.toml untouched" || fail "a run without --tcp-port changed mesh.toml"
+a_out "TCP port $TP is open" "again: still checked"
+# status
+run_answers_status() { printf '2\n' > "$T/ans"; run_answers "$T/ans"; }
+run_answers_status
+a_out "TCP fallback: on, port $TP" "status: on"
+a_out "TCP port $TP is open on this server" "status: listening"
+
+# move it, keeping what else is in mesh.toml and its mode
+echo "# my note" >> "$(toml)"; chmod 640 "$(toml)"
+: > "$FAKE_LOG"
+lh_run --tcp-port $((TP + 1))
+a_rc 0 "moved: exit 0"
+a_log "systemctl restart meshd-lighthouse" "moved: restarted (the unit did not change)"
+a_out "TCP port $((TP + 1)) is open" "moved: listening there"
+a_grep "^# my note$" "$(toml)" "moved: comment kept"
+[ "$(mode_of "$(toml)")" = 640 ] && pass "moved: mode kept" || fail "mode of mesh.toml changed"
+: > "$FAKE_LOG"
+lh_run --tcp-port off
+a_rc 0 "off: exit 0"
+a_nogrep "listen_tcp|tcp_port" "$(toml)" "off: gone from mesh.toml"
+a_log "systemctl restart meshd-lighthouse" "off: restarted"
+a_out "over UDP only" "off: says what it means"
+a_noout "TCP port $((TP + 1)) is open" "off: no TCP claim"
+lh_stop
+
+tcp_test "tcp: port 443 gets the capability, and a port that is not bound is a failure"
+# (nothing here may bind the real port 443: the fake ss sees nothing on it)
+rm -f "$T/fake/real-tcp"; FAKE_RUN=
+lh_run --tcp-port 443
+a_rc 1 "exit 1: the service runs, but TCP does not"
+cap_is "CAP_NET_BIND_SERVICE" "exactly that capability"
+a_out "nothing is listening on TCP 443" "said plainly"
+a_noout "RUNNING" "never claims it works"
+: > "$FAKE_LOG"
+lh_run --tcp-port off
+a_rc 0 "off: exit 0"
+cap_is "" "off: the capability is gone again"
+lh_run --tcp-port 8443
+cap_is "" "8443: none needed"
+
+tcp_test "tcp: a UDP port below 1024 gets the capability too"
+rm -f "$T/fake/real-tcp"; FAKE_RUN=
+run_installer --role lighthouse --endpoint "127.0.0.1:999" --yes
+cap_is "CAP_NET_BIND_SERVICE" "capability for UDP 999"
+
+tcp_test "tcp: 443 taken by a web server: said by whom, nothing created"
+tcp_taken 443; FAKE_RUN=
+lh_run --tcp-port 443
+a_rc 1 "exit 1"
+a_out "TCP port 443 is already in use by nginx" "names it"
+a_nofile "$T/lh/ca.pub" "nothing created"
+
+tcp_test "tcp: interactive, 443 free: offered, and Enter says yes"
+rm -f "$T/fake/real-tcp"; FAKE_RUN=
+printf '\n\ny\ny\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse --endpoint "127.0.0.1:$P"
+a_out "Also accept connections on TCP port 443, for networks that block UDP? [Y/n]" "asked, default yes"
+a_grep '0\.0\.0\.0:443' "$(toml)" "Enter turns it on"
+
+tcp_test "tcp: interactive, 443 taken: another port or no, default no"
+tcp_taken 443; FAKE_RUN=
+printf '\n\ny\ny\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse --endpoint "127.0.0.1:$P"
+a_out "TCP port 443 is already in use by nginx" "says by whom"
+a_out "Accept TCP on another port, for networks that block UDP? [y/N]" "default no"
+a_nogrep "listen_tcp|tcp_port" "$(toml)" "Enter leaves it off"
+
+tcp_test "tcp: on an existing lighthouse, from the menu"
+lh_run; a_rc 0 "set up without TCP"
+# 5: TCP fallback; 1: turn on; then the port
+printf '5\n1\n%s\nn\n' "$TP" > "$T/ans"
+run_answers "$T/ans"
+a_out "TCP fallback, for networks that block UDP" "in the menu"
+a_out "a test request over TCP was answered" "turned on and verified"
+a_grep "listen_tcp = .*:$TP\"" "$(toml)" "written"
+# 2: turn off
+printf '5\n2\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_nogrep "listen_tcp|tcp_port" "$(toml)" "off again"
+lh_stop
+
+tcp_test "tcp: the service file's --no-tcp wins, and is not reported as on"
+FAKE_RUN=; rm -f "$T/fake/real-tcp"
+lh_run --tcp-port 443
+sed 's/^\(ExecStart=.* lighthouse run .*\)$/\1 --no-tcp/' "$(unit)" > "$T/u" && cp "$T/u" "$(unit)"
+lh_run
+a_rc 0 "exit 0"
+a_grep '^ExecStart=.* --no-tcp$' "$(unit)" "the option is kept"
+cap_is "" "and no capability for a port that is not used"
+a_noout "nothing is listening on TCP" "not expected to listen"
+
+tcp_test "tcp: firewall: both ports are opened"
+FAKE_RUN=; rm -f "$T/fake/real-tcp"; touch "$T/fake/ufw-active"
+lh_run --tcp-port "$TP" --open-firewall yes
+a_log "ufw allow $P/udp" "UDP"
+a_log "ufw allow $TP/tcp" "TCP"
+lh_run --tcp-port off --open-firewall yes
+a_out "sudo ufw delete allow $TP/tcp" "off: says how to close it (and does not by itself)"
+a_nolog "ufw delete" "nothing closed"
+
+tcp_test "tcp: v0.5.0 with TCP set up by hand keeps its capability on repair"
+REAL_MESHD="$MESHD_OLD"; FAKE_RUN=; rm -f "$T/fake/real-tcp"
+"$MESHD_OLD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$P" --tcp-port 443 --dir "$T/lh" >/dev/null
+echo "LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:((\"meshd\",pid=7,fd=6))" > "$T/fake/tcpbound"
+run_installer --role lighthouse --yes
+cap_is "CAP_NET_BIND_SERVICE" "capability in the written unit"
+a_out "TCP port 443 is open on this server" "and checked"
+run_installer --role lighthouse --tcp-port off --yes
+a_rc 1 "changing it needs 0.6: exit 1"
+a_out "cannot change the TCP setting" "says so"
+a_out "upgrade" "and what to do"
+REAL_MESHD="$NEW"
+
+tcp_test "tcp: a computer: the port can be set, and the join string with ?tcp= is accepted"
+FAKE_RUN=; rm -f "$T/fake/real-tcp"
+start_lighthouse "$T/lh" "$P"; start_approver "$T/lh"
+"$NEW" lighthouse tcp "$TP" --dir "$T/lh" >/dev/null 2>&1
+# pasted at the hidden prompt: join string, name, continue, service
+printf '%s\nnodea\ny\nn\n' "$(join_string "$T/lh")" > "$T/ans"
+run_answers "$T/ans" --role node
+a_rc 0 "joined with a pasted ?tcp= string"
+a_grep "lighthouse_tcp = \"127.0.0.1:$TP\"" "$T/node/config.toml" "the port is saved"
+run_installer --role node --tcp-port 8443 --service no --yes
+a_rc 0 "set: exit 0"
+a_grep 'lighthouse_tcp = "127.0.0.1:8443"' "$T/node/config.toml" "set"
+run_installer --role node --tcp-port off --yes
+a_rc 1 "off is refused for a computer"
+# the box says which transport is in use
+touch "$T/fake/active.meshd"
+printf 'node: nodea 10.77.0.2/24\nlighthouse: 127.0.0.1:%s up (tcp), heard 1s ago\npeers:\n' "$P" > "$T/fake/status.txt"
+echo '3: mesh0 inet 10.77.0.2/24 scope global mesh0' > "$T/fake/ifaddrs"
+stop_bg "$APPROVER"; stop_bg "$LH_PID"
+run_installer --role node --yes --service yes
+a_out "over TCP" "the end says the transport"
+REAL_MESHD="$REAL_BEFORE"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

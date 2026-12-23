@@ -1,5 +1,10 @@
 #!/bin/sh
 echo "ss $*" >> "${FAKE_LOG:-/dev/null}"
 [ -f "$FAKE_STATE/no-ss" ] && exit 127
-[ -f "$FAKE_STATE/bound" ] && cat "$FAKE_STATE/bound"
+case "$1" in
+  -t*) # TCP: what a test says is bound, or (real-tcp) this machine's real table
+    if [ -f "$FAKE_STATE/real-tcp" ]; then PATH=/usr/sbin:/usr/bin:/sbin:/bin exec ss "$@"; fi
+    [ -f "$FAKE_STATE/tcpbound" ] && cat "$FAKE_STATE/tcpbound" ;;
+  *) [ -f "$FAKE_STATE/bound" ] && cat "$FAKE_STATE/bound" ;;
+esac
 exit 0
