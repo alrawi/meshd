@@ -12,6 +12,8 @@ on:
       - tests/install/**
       - packaging/**
       - .github/workflows/installer.yml
+      - src/**
+      - Cargo.toml
   push:
     branches: [main]
     paths:
@@ -19,12 +21,15 @@ on:
       - tests/install/**
       - packaging/**
       - .github/workflows/installer.yml
+      - src/**
+      - Cargo.toml
 
 permissions:
   contents: read
 
 env:
   MESHD_TEST_RELEASE: v0.3.0
+  MESHD_PREVIOUS_RELEASE: v0.5.0
 
 # `bash -eo pipefail`: the installer's exit status must survive `| tee`.
 # (And `! cmd` never fails a step: write `if cmd; then exit 1; fi`.)
@@ -72,6 +77,17 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/rel/$name.tar.gz" "https://github.com/${{ github.repository }}/releases/download/$MESHD_TEST_RELEASE/$name.tar.gz"
           tar -xzf "$RUNNER_TEMP/rel/$name.tar.gz" -C "$RUNNER_TEMP/rel"
           echo "MESHD_REAL=$RUNNER_TEMP/rel/$name/meshd" >> "$GITHUB_ENV"
+          # the release installed "before", for the tests that move or upgrade it
+          old="meshd-$MESHD_PREVIOUS_RELEASE-$target"
+          curl -fsSL -o "$RUNNER_TEMP/rel/$old.tar.gz" "https://github.com/${{ github.repository }}/releases/download/$MESHD_PREVIOUS_RELEASE/$old.tar.gz"
+          tar -xzf "$RUNNER_TEMP/rel/$old.tar.gz" -C "$RUNNER_TEMP/rel"
+          echo "MESHD_OLD=$RUNNER_TEMP/rel/$old/meshd" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: meshd built from this tree
+        run: |
+          cargo build --locked
+          echo "MESHD_NEW=$PWD/target/debug/meshd" >> "$GITHUB_ENV"
       - name: Fake-tool test suite
         run: sh tests/install/run.sh
 
@@ -114,21 +130,47 @@ jobs:
           sh install.sh --uninstall
           sudo rm -rf /var/lib/meshd /etc/sudoers.d/90-cloud
           sudo userdel -r cloud
-      - name: The one-liner (piped) installs meshd-setup, and it works
+      # On this runner a normal user may write to /usr/local/bin, which is what
+      # Homebrew does to an Intel Mac: the program must go to a root-only place.
+      - name: The one-liner (piped), with a user-writable /usr/local/bin
         run: |
           set -eu
+          [ -w /usr/local/bin ]   # (the premise of this step)
           srv=$(mktemp -d); mkdir -p "$srv/raw/main"; cp install.sh "$srv/raw/main/"
           python3 -I tests/install/fake_release.py "$srv" "$srv.port" > /dev/null 2>&1 &
           for i in $(seq 1 50); do [ -f "$srv.port" ] && break; sleep 0.1; done
           cat install.sh | MESHD_RAW_BASE="http://127.0.0.1:$(cat "$srv.port")/raw" \
             sh -s -- --binary "$REL/meshd" --packaging "$REL/packaging" --role binary --yes | tee piped.out
-          cmp install.sh /usr/local/bin/meshd-setup
-          # (this runner's /usr/local/bin is user-writable, so no sudo and no root owner)
-          [ "$(stat -c %a /usr/local/bin/meshd-setup)" = 755 ]
-          grep -q 'sudo meshd-setup' piped.out
-          sudo meshd-setup --uninstall
-          [ ! -e /usr/local/bin/meshd-setup ]
-          [ ! -e /usr/local/bin/meshd ]
+          dir=$(dirname "$(readlink /usr/local/bin/meshd)")
+          echo "program directory: $dir"
+          [ "$dir" != /usr/local/bin ]
+          [ "$(readlink /usr/local/bin/meshd-setup)" = "$dir/meshd-setup" ]
+          cmp install.sh "$dir/meshd-setup"
+          cmp "$REL/meshd" "$dir/meshd"
+          # the files and every directory above them: root's, closed to others
+          for f in "$dir/meshd" "$dir/meshd-setup"; do
+            p=$f
+            while :; do
+              stat -c '%u %a %n' "$p"
+              [ "$(stat -c %u "$p")" = 0 ]
+              [ $(( 0$(stat -c %a "$p") & 022 )) = 0 ]
+              [ "$p" != / ] || break
+              p=$(dirname "$p")
+            done
+          done
+          grep -q "sudo $dir/meshd-setup" piped.out
+          if grep -q 'sudo meshd-setup' piped.out; then exit 1; fi
+          # a normal user replaces the link: the files sudo and services use stay
+          ln -sfn /bin/false /usr/local/bin/meshd
+          cmp "$REL/meshd" "$dir/meshd"
+          sudo "$dir/meshd-setup" --uninstall
+          [ ! -e "$dir" ]
+          [ ! -e /usr/local/bin/meshd-setup ] && [ ! -L /usr/local/bin/meshd-setup ]
+          [ ! -e /usr/local/bin/meshd ] && [ ! -L /usr/local/bin/meshd ]
+      - name: From here on, /usr/local/bin as on a normal server (root's)
+        run: |
+          sudo chown root:root /usr/local /usr/local/bin
+          sudo chmod go-w /usr/local /usr/local/bin
       - name: Lighthouse, as root-through-sudo, non-interactive
         run: |
           set -eu
