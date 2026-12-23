@@ -577,3 +577,38 @@ jobs:
         run: |
           sudo journalctl -u meshd-lighthouse -n 60 --no-pager || true
           sudo tail -n 40 /tmp/far.log || true
+
+  diag-curlrc:
+    name: DIAG curlrc (temporary)
+    runs-on: macos-latest
+    steps:
+      - name: look
+        run: |
+          set +e
+          echo "me=$(id -un) HOME=$HOME CURL_HOME=${CURL_HOME:-unset} XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-unset}"
+          echo "--- which"; which -a curl; echo "sudo: $(sudo which curl)"
+          echo "--- versions"; sudo curl --version; /usr/bin/curl --version
+          echo "--- sudo env"; sudo env | grep -E '^(HOME|CURL|XDG|PATH|SUDO_HOME)'
+          echo "--- sudo HOME via sh: $(sudo sh -c 'echo $HOME')"
+          ls -la "$HOME"/.curlrc "$HOME"/.config/curlrc "$HOME"/.config/.curlrc 2>&1
+          printf 'output = "/tmp/meshd-pwned"\n' > "$HOME/.curlrc"
+          ls -l "$HOME/.curlrc"
+          brew_curl=$(ls /opt/homebrew/opt/curl/bin/curl /usr/local/opt/curl/bin/curl 2>/dev/null | head -n 1)
+          for c in curl /usr/bin/curl $brew_curl; do
+            for s in "" sudo; do
+              for u in file:///etc/hosts http://example.com/; do
+                sudo rm -f /tmp/meshd-pwned
+                echo "=== $s $c -sS $u"
+                $s $c -v -sS "$u" > /tmp/out 2> /tmp/err
+                echo "rc=$? pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no) stdout_bytes=$(wc -c < /tmp/out)"
+                grep -iE 'curlrc|config|warning' /tmp/err | head -5
+              done
+            done
+          done
+          echo "=== sudo curl with HOME forced, and -K"
+          sudo rm -f /tmp/meshd-pwned; sudo env HOME="$HOME" /usr/bin/curl -sS file:///etc/hosts >/dev/null; echo "env HOME: pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no)"
+          sudo rm -f /tmp/meshd-pwned; sudo env CURL_HOME="$HOME" /usr/bin/curl -sS file:///etc/hosts >/dev/null; echo "env CURL_HOME: pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no)"
+          sudo rm -f /tmp/meshd-pwned; sudo /usr/bin/curl -K "$HOME/.curlrc" -sS file:///etc/hosts >/dev/null; echo "-K: pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no)"
+          echo "=== rc with url"; printf 'output = "/tmp/meshd-pwned"\nurl = "file:///etc/hosts"\n' > "$HOME/.curlrc"
+          sudo rm -f /tmp/meshd-pwned; sudo /usr/bin/curl -sS > /dev/null; echo "url in rc: pwned=$([ -f /tmp/meshd-pwned ] && echo YES || echo no)"
+          rm "$HOME/.curlrc"; sudo rm -f /tmp/meshd-pwned
