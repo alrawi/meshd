@@ -1149,7 +1149,10 @@ tcp_apply() { # PORT|off
     "run the installer again to upgrade, then run:  $SETUP_CMD"
   tcp_read
   ta_old="$TCP_ADV"; ta_old_listen="$TCP_LISTEN"
-  if [ "$1" != off ] && ! tcp_usable "$1"; then
+  # (a port mesh.toml already names is ours, if the running service holds it)
+  ta_ours=0
+  case " $ta_old_listen " in *" $1 "*) ! svc_active "$LH_UNIT" || ta_ours=1 ;; esac
+  if [ "$1" != off ] && [ "$ta_ours" = 0 ] && ! tcp_usable "$1"; then
     ta_who=$(tcp_owner "$1")
     die "TCP port $1 is already in use${ta_who:+ by $ta_who}; nothing was changed" \
       "stop that program, or choose a free port:  $SETUP_CMD --role lighthouse --tcp-port NUMBER"

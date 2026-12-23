@@ -369,3 +369,196 @@ jobs:
       - name: Daemon log on failure
         if: failure()
         run: sudo tail -n 60 /var/log/meshd.log || true
+
+  # An Intel Mac with Homebrew: the user owns /usr/local/bin. The daemon must
+  # not run anything that user can replace, also after upgrading from 0.5.0,
+  # which installed there.
+  real-macos-user-bin:
+    name: real launchd, user-owned /usr/local/bin (macos)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: meshd built from this tree
+        run: |
+          set -eu
+          cargo build --locked
+          mkdir -p "$RUNNER_TEMP/new"
+          cp target/debug/meshd "$RUNNER_TEMP/new/meshd"
+          echo "NEW=$RUNNER_TEMP/new/meshd" >> "$GITHUB_ENV"
+      - name: The previous release and its installer
+        run: |
+          set -eu
+          name="meshd-$MESHD_PREVIOUS_RELEASE-aarch64-apple-darwin"
+          mkdir -p "$RUNNER_TEMP/rel"
+          curl -fsSL -o "$RUNNER_TEMP/rel/$name.tar.gz" "https://github.com/${{ github.repository }}/releases/download/$MESHD_PREVIOUS_RELEASE/$name.tar.gz"
+          tar -xzf "$RUNNER_TEMP/rel/$name.tar.gz" -C "$RUNNER_TEMP/rel"
+          echo "REL=$RUNNER_TEMP/rel/$name" >> "$GITHUB_ENV"
+          curl -fsSL -o "$RUNNER_TEMP/rel/install.sh" "https://raw.githubusercontent.com/${{ github.repository }}/$MESHD_PREVIOUS_RELEASE/install.sh"
+      - name: A lighthouse to join
+        run: |
+          set -eu
+          old="$REL/meshd"; lh="$RUNNER_TEMP/lh"; mkdir -p "$lh"
+          "$old" lighthouse init --network 10.77.0.0/24 --endpoint 127.0.0.1:51820 --dir "$lh" >/dev/null
+          "$old" lighthouse join-string --dir "$lh" | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join.txt"
+          chmod 600 "$RUNNER_TEMP/join.txt"
+          nohup "$old" lighthouse run --dir "$lh" --listen 127.0.0.1:51820 > "$RUNNER_TEMP/lh.log" 2>&1 &
+          nohup sh -c 'for i in $(seq 1 300); do "$0" pending --dir "$1" 2>/dev/null | sed -n "s/^\([a-z0-9-]*\) *code \([0-9A-F-]*\).*/\1 \2/p" | while read -r n c; do "$0" approve "$n" --code "$c" --dir "$1" >/dev/null 2>&1; done; sleep 1; done' "$old" "$lh" > "$RUNNER_TEMP/approver.log" 2>&1 &
+          sleep 2
+      - name: Install with 0.5.0 into a user-owned /usr/local/bin
+        run: |
+          set -eu
+          sudo mkdir -p /usr/local/bin
+          sudo chown "$(id -un)" /usr/local/bin
+          sh "$RUNNER_TEMP/rel/install.sh" --binary "$REL/meshd" --packaging "$REL/packaging" --dir /usr/local/bin \
+            --role node --join-string-file "$RUNNER_TEMP/join.txt" --name ci-mac --yes | tee old.out
+          # the premise: the daemon runs a file this user can replace
+          [ "$(stat -f %Su /usr/local/bin/meshd)" = "$(id -un)" ]
+          grep -q '<string>/usr/local/bin/meshd</string>' /Library/LaunchDaemons/com.meshd.plist
+      - name: Upgrade moves the daemon to a root-only place
+        run: |
+          set -eu
+          sh install.sh --binary "$NEW" --packaging packaging --dir /usr/local/bin --role node --yes | tee new.out
+          dir=$(dirname "$(readlink /usr/local/bin/meshd)")
+          echo "program directory: $dir"
+          [ "$dir" != /usr/local/bin ]
+          echo "DIR=$dir" >> "$GITHUB_ENV"
+          [ "$(readlink /usr/local/bin/meshd-setup)" = "$dir/meshd-setup" ]
+          [ "$(stat -f %Su /usr/local/bin)" = "$(id -un)" ]  # not ours: left alone
+          grep -q "<string>$dir/meshd</string>" /Library/LaunchDaemons/com.meshd.plist
+          sudo test -f /etc/meshd/node.cert
+      - name: The running daemon, its path and every parent
+        run: |
+          set -eu
+          check() {
+            pid=$(sudo launchctl print system/com.meshd | awk '$1 == "pid" { print $3; exit }')
+            exe=$(ps -o comm= -p "$pid")
+            echo "pid $pid runs $exe"
+            [ "$exe" = "$DIR/meshd" ]
+          }
+          sleep 3; check
+          p="$DIR/meshd"
+          while :; do
+            ls -lde "$p"
+            [ "$(stat -f %u "$p")" = 0 ]
+            [ $(( 0$(stat -f %Lp "$p") & 022 )) = 0 ]
+            [ "$p" != / ] || break
+            p=$(dirname "$p")
+          done
+          # as the user, without sudo: replace the link, then restart the daemon
+          ln -sfn /usr/bin/false /usr/local/bin/meshd
+          sudo launchctl kickstart -k system/com.meshd
+          sleep 5; check
+          if ln -sf /usr/bin/false "$DIR/meshd" 2>/dev/null; then echo "the user can replace the program"; exit 1; fi
+          ln -sfn "$DIR/meshd" /usr/local/bin/meshd
+      - name: Uninstall removes both places
+        run: |
+          set -eu
+          sudo "$DIR/meshd-setup" --uninstall
+          if sudo launchctl print system/com.meshd > /dev/null 2>&1; then exit 1; fi
+          [ ! -e "$DIR" ]
+          [ ! -L /usr/local/bin/meshd ] && [ ! -L /usr/local/bin/meshd-setup ]
+          sudo test -f /etc/meshd/node.cert
+      - name: Daemon log on failure
+        if: failure()
+        run: sudo tail -n 60 /var/log/meshd.log || true
+
+  # Turning the TCP fallback on and off on a running lighthouse, with a node
+  # whose UDP is blocked (a network namespace behind a veth pair).
+  real-linux-tcp:
+    name: real systemd, TCP 443 (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: meshd built from this tree
+        run: |
+          set -eu
+          cargo build --locked
+          mkdir -p "$RUNNER_TEMP/new"
+          cp target/debug/meshd "$RUNNER_TEMP/new/meshd"
+          echo "NEW=$RUNNER_TEMP/new/meshd" >> "$GITHUB_ENV"
+      - name: A second "computer" (network namespace)
+        run: |
+          set -eu
+          sudo ip netns add far
+          sudo ip link add veth-h type veth peer name veth-f
+          sudo ip link set veth-f netns far
+          sudo ip addr add 10.200.0.1/24 dev veth-h
+          sudo ip link set veth-h up
+          sudo ip netns exec far ip addr add 10.200.0.2/24 dev veth-f
+          sudo ip netns exec far ip link set veth-f up
+          sudo ip netns exec far ip link set lo up
+          # /usr/local/bin as on a normal server
+          sudo chown root:root /usr/local /usr/local/bin
+          sudo chmod go-w /usr/local /usr/local/bin
+      - name: A lighthouse without TCP
+        run: |
+          set -eu
+          sh install.sh --binary "$NEW" --packaging packaging --role lighthouse --endpoint 10.200.0.1:51820 --yes
+          grep -qx 'CapabilityBoundingSet=' /etc/systemd/system/meshd-lighthouse.service
+          if sudo ss -tlnp | grep -q ':443 '; then echo "something is on 443 already"; exit 1; fi
+      - name: Turn TCP 443 on
+        run: |
+          set -eu
+          sh install.sh --binary "$NEW" --packaging packaging --role lighthouse --tcp-port 443 --yes | tee on.out
+          grep -q 'TCP port 443 is open on this server' on.out
+          grep -q 'a test request over TCP was answered' on.out
+          grep -q 'RUNNING' on.out
+          grep -qx 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' /etc/systemd/system/meshd-lighthouse.service
+          [ "$(systemctl show -p CapabilityBoundingSet --value meshd-lighthouse)" = cap_net_bind_service ]
+          sudo ss -tlnp | grep ':443 ' | grep -q meshd
+      - name: A node with UDP blocked joins and stays connected over TCP
+        run: |
+          set -eu
+          sudo iptables -I INPUT -i veth-h -p udp -j DROP
+          sudo meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join.txt"
+          chmod 600 "$RUNNER_TEMP/join.txt"
+          grep -q '?tcp=443$' "$RUNNER_TEMP/join.txt"
+          ( for i in $(seq 1 90); do
+              sudo meshd pending 2>/dev/null | sed -n 's/^\([a-z0-9-]*\) *code \([0-9A-F-]*\).*/\1 \2/p' | while read -r n c; do
+                sudo meshd approve "$n" --code "$c" >/dev/null 2>&1 && echo "approved $n"
+              done
+              sleep 1
+            done ) &
+          sudo ip netns exec far timeout 90 /usr/local/bin/meshd join - --name farnode --dir /etc/meshd-far < "$RUNNER_TEMP/join.txt"
+          sudo sh -c 'nohup ip netns exec far /usr/local/bin/meshd up --dir /etc/meshd-far > /tmp/far.log 2>&1 &'
+          ok=0
+          for i in $(seq 1 60); do
+            if sudo meshd status --dir /etc/meshd-far 2>/dev/null | grep -Eq '^lighthouse: .* up \(tcp\)'; then ok=1; break; fi
+            sleep 1
+          done
+          sudo meshd status --dir /etc/meshd-far || true
+          [ "$ok" = 1 ] || { cat /tmp/far.log; exit 1; }
+      - name: Turn TCP off again
+        run: |
+          set -eu
+          sh install.sh --binary "$NEW" --packaging packaging --role lighthouse --tcp-port off --yes | tee off.out
+          grep -q 'RUNNING' off.out
+          grep -qx 'CapabilityBoundingSet=' /etc/systemd/system/meshd-lighthouse.service
+          [ -z "$(systemctl show -p CapabilityBoundingSet --value meshd-lighthouse)" ]
+          if sudo ss -tlnp | grep -q ':443 '; then echo "still listening"; exit 1; fi
+          if sudo grep -E 'listen_tcp|tcp_port' /var/lib/meshd/mesh.toml; then exit 1; fi
+      - name: Logs on failure
+        if: failure()
+        run: |
+          sudo journalctl -u meshd-lighthouse -n 60 --no-pager || true
+          sudo tail -n 40 /tmp/far.log || true
