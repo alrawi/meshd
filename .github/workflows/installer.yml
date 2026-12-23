@@ -509,8 +509,14 @@ jobs:
   # Turning the TCP fallback on and off on a running lighthouse, with a node
   # whose UDP is blocked (a network namespace behind a veth pair).
   real-linux-tcp:
-    name: real systemd, TCP 443 (ubuntu)
+    name: real systemd, TCP on a privileged port (ubuntu)
     runs-on: ubuntu-latest
+    env:
+      # Below 1024, so that CAP_NET_BIND_SERVICE is really exercised, and not
+      # 443: on some hosted runners the runner's own network control listens on
+      # 127.0.0.2:443, which these tests must leave alone. That 443 is the
+      # default is tested with the fake tools (tests/install/run.sh).
+      TCP_PORT: '843'
     steps:
       - name: Checkout (SHA-256 repository)
         env:
@@ -548,35 +554,35 @@ jobs:
         run: |
           set -eu
           # before meshd is installed, so that a service of the runner's is told apart
-          if sudo ss -tlnp | grep -q ':443 '; then
-            echo "a service of this runner is on 443, before meshd is installed:"
+          if sudo ss -tlnp | grep -q ":$TCP_PORT "; then
+            echo "a service of this runner is on $TCP_PORT, before meshd is installed:"
             sudo ss -tlnp
             exit 1
           fi
           sh install.sh --binary "$NEW" --packaging packaging --role lighthouse --endpoint 10.200.0.1:51820 --yes
           grep -qx 'CapabilityBoundingSet=' /etc/systemd/system/meshd-lighthouse.service
-          if sudo ss -tlnp | grep -q ':443 '; then
-            echo "something is on 443 after installing a lighthouse without TCP:"
+          if sudo ss -tlnp | grep -qE ":$TCP_PORT |\"meshd\""; then
+            echo "meshd listens on TCP, or something is on $TCP_PORT, after installing a lighthouse without TCP:"
             sudo ss -tlnp
             exit 1
           fi
-      - name: Turn TCP 443 on
+      - name: Turn TCP on
         run: |
           set -eu
-          sh install.sh --binary "$NEW" --packaging packaging --role lighthouse --tcp-port 443 --yes | tee on.out
-          grep -q 'TCP port 443 is open on this server' on.out
+          sh install.sh --binary "$NEW" --packaging packaging --role lighthouse --tcp-port "$TCP_PORT" --yes | tee on.out
+          grep -q "TCP port $TCP_PORT is open on this server" on.out
           grep -q 'a test request over TCP was answered' on.out
           grep -q 'RUNNING' on.out
           grep -qx 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' /etc/systemd/system/meshd-lighthouse.service
           [ "$(systemctl show -p CapabilityBoundingSet --value meshd-lighthouse)" = cap_net_bind_service ]
-          sudo ss -tlnp | grep ':443 ' | grep -q meshd
+          sudo ss -tlnp | grep ":$TCP_PORT " | grep -q meshd
       - name: A node with UDP blocked joins and stays connected over TCP
         run: |
           set -eu
           sudo iptables -I INPUT -i veth-h -p udp -j DROP
           sudo meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*' > "$RUNNER_TEMP/join.txt"
           chmod 600 "$RUNNER_TEMP/join.txt"
-          grep -q '?tcp=443$' "$RUNNER_TEMP/join.txt"
+          grep -q "?tcp=$TCP_PORT\$" "$RUNNER_TEMP/join.txt"
           ( for i in $(seq 1 90); do
               sudo meshd pending 2>/dev/null | sed -n 's/^\([a-z0-9-]*\) *code \([0-9A-F-]*\).*/\1 \2/p' | while read -r n c; do
                 sudo meshd approve "$n" --code "$c" >/dev/null 2>&1 && echo "approved $n"
@@ -599,7 +605,11 @@ jobs:
           grep -q 'RUNNING' off.out
           grep -qx 'CapabilityBoundingSet=' /etc/systemd/system/meshd-lighthouse.service
           [ -z "$(systemctl show -p CapabilityBoundingSet --value meshd-lighthouse)" ]
-          if sudo ss -tlnp | grep -q ':443 '; then echo "still listening"; exit 1; fi
+          if sudo ss -tlnp | grep -qE ":$TCP_PORT |\"meshd\""; then
+            echo "still listening:"
+            sudo ss -tlnp
+            exit 1
+          fi
           if sudo grep -E 'listen_tcp|tcp_port' /var/lib/meshd/mesh.toml; then exit 1; fi
       - name: Logs on failure
         if: failure()
