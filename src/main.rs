@@ -299,6 +299,9 @@ enum LighthouseCommand {
         /// The loopback address the web server connects to
         #[arg(long, value_name = "127.0.0.1:PORT", requires = "set")]
         listen: Option<String>,
+        /// Use this secret path: one that the web server already has
+        #[arg(long, value_name = "/PATH", requires = "set")]
+        path: Option<String>,
         /// Replace the secret path
         #[arg(long)]
         new_path: bool,
@@ -575,6 +578,7 @@ fn run(cli: Cli) -> Result<()> {
             LighthouseCommand::Web {
                 set,
                 listen,
+                path,
                 new_path,
                 hold,
                 announce,
@@ -582,7 +586,11 @@ fn run(cli: Cli) -> Result<()> {
             } => {
                 let change = match set {
                     Some(s) if s == "off" => Some(WebChange::Off),
-                    Some(domain) => Some(WebChange::On { domain, listen }),
+                    Some(domain) => Some(WebChange::On {
+                        domain,
+                        listen,
+                        path,
+                    }),
                     None => new_path.then_some(WebChange::NewPath),
                 };
                 let restart = matches!(change, Some(WebChange::On { .. } | WebChange::Off));

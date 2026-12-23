@@ -1,0 +1,389 @@
+#!/bin/sh
+# shellcheck disable=SC2034,SC2154,SC2329,SC2317,SC2015,SC2086,SC2143,SC2153,SC1091
+# meshd-setup --web against a real Caddy: the Caddyfile edit, the checks and the
+# rollback. Only systemctl is faked (see fakes/systemctl); Caddy, curl, meshd
+# and the lighthouse are real. It listens on TCP 443, so it puts itself into a
+# network and mount namespace of its own. Needs root and caddy in PATH:
+#   sudo env MESHD_REAL=target/debug/meshd sh tests/install/web.sh
+set -u
+if [ "${MESHD_WEB_NS:-}" != 1 ]; then
+  [ "$(id -u)" = 0 ] || { echo "run this as root (it makes a network namespace)"; exit 2; }
+  command -v caddy >/dev/null 2>&1 || { echo "caddy is not in PATH"; exit 2; }
+  mkdir -p /var/www
+  MESHD_WEB_NS=1; export MESHD_WEB_NS
+  exec unshare -n -m sh "$0" "$@"
+fi
+ip link set lo up
+mount -t tmpfs none /var/www
+. "$(dirname "$0")/lib.sh"
+
+# the site of the tests: one site block, as a hand-written Caddyfile has it
+SITE=mesh.example.org
+mkdir -p /var/www/example
+echo "<h1>the website</h1>" > /var/www/example/index.html
+# (the certificate comes from Caddy's own authority: there is no internet here)
+GLOBAL='{
+	local_certs
+	skip_install_trust
+}
+'
+SITE_BLOCK="$SITE {
+	root * /var/www/example
+	encode gzip
+	file_server
+}"
+
+# only systemctl and journalctl are stood in for
+WEBFAKES="$WORK/fakes"
+mkdir -p "$WEBFAKES" "$WORK/bin"
+cp "$HERE/fakes/systemctl" "$HERE/fakes/journalctl" "$WEBFAKES/"
+ln -s "$(command -v caddy)" "$WORK/bin/caddy"
+FAKE_BIN_ALL="$WEBFAKES:$WORK/bin"
+
+web_test() { # name
+  stop_all
+  new_test "$1"
+  FAKE_RUN=1; export FAKE_RUN
+  MESHD_LS="$HERE/fakes/ls-owner"
+  MESHD_CADDYFILE="$T/caddy/Caddyfile"; export MESHD_CADDYFILE
+  mkdir -p "$T/caddy"
+  # (a service has its own environment: what Caddy keeps does not follow the caller's)
+  CADDY_DATA="$WORK/caddydata"; export CADDY_DATA
+  MESHD_WEB_CACERT="$WORK/caddydata/caddy/pki/authorities/local/root.crt"; export MESHD_WEB_CACERT
+  MESHD_WEB_WAIT=2; export MESHD_WEB_WAIT
+}
+stop_all() {
+  [ -n "${T:-}" ] || return 0
+  for sa_f in "$T"/fake/pid.*; do [ ! -f "$sa_f" ] || kill "$(cat "$sa_f")" 2>/dev/null; rm -f "$sa_f"; done
+  sleep 0.3
+}
+trap 'stop_all; for p in $BGPIDS; do kill "$p" 2>/dev/null; done; rm -rf "$WORK"' EXIT
+
+caddyfile() { printf '%s' "$1" > "$MESHD_CADDYFILE"; }
+start_caddy() { "$WEBFAKES/systemctl" start caddy || fail "Caddy did not start" "$(cat "$T/fake/caddy.log")"; sleep 1; }
+setup_cmd() { env PATH="$FAKE_BIN_ALL:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"; }
+web() { RC=0; split_run /dev/null env PATH="$FAKE_BIN_ALL:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"; }
+web_answers() { RC=0; wa_in="$1"; shift; split_run /dev/null env PATH="$FAKE_BIN_ALL:$BASEPATH" MESHD_TTY="$wa_in" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"; }
+lighthouse() { # extra flags of the installer
+  web --role lighthouse --endpoint "127.0.0.1:$P" --yes "$@"
+  [ "$RC" = 0 ] || fail "setting up the lighthouse failed" "$(cat "$T/out")"
+}
+# a lighthouse and a website, both running
+both() { web_test "$1"; lighthouse; caddyfile "$GLOBAL$SITE_BLOCK
+"; start_caddy; snapshot; }
+snapshot() {
+  cp "$MESHD_CADDYFILE" "$T/Caddyfile.before"
+  cp "$T/lh/mesh.toml" "$T/mesh.toml.before"
+  cp "$T/units/meshd-lighthouse.service" "$T/unit.before"
+}
+a_same() { # file copy what
+  if cmp -s "$1" "$2"; then pass "$3"; else fail "$3" "$(diff "$2" "$1")"; fi
+}
+a_untouched() {
+  a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "Caddyfile as before"
+  a_same "$T/lh/mesh.toml" "$T/mesh.toml.before" "mesh.toml as before"
+  a_same "$T/units/meshd-lighthouse.service" "$T/unit.before" "unit as before"
+}
+code() { # path [curl args]
+  c_p=$1; shift
+  command curl -q -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 5 --cacert "$MESHD_WEB_CACERT" \
+    --resolve "$SITE:443:127.0.0.1" "$@" "https://$SITE$c_p" 2>/dev/null || true
+}
+upgrade_code() {
+  code "$1" --http1.1 --max-time 2 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='
+}
+web_path() { sed -n 's/^path = "\(.*\)"/\1/p' "$T/lh/mesh.toml"; }
+a_code() { if [ "$2" = "$1" ]; then pass "$3"; else fail "$3 (status $2, wanted $1)" "$(tail -n 20 "$T/out")"; fi; }
+a_site() { a_code 200 "$(code /)" "the website answers 200"; }
+
+# ---------------------------------------------------------------------------
+both "on: one command adds two lines, checks them and announces the address"
+web --web "$SITE" --yes
+a_rc 0 "exit 0"
+path=$(web_path)
+diff "$T/Caddyfile.before" "$MESHD_CADDYFILE" | grep '^[<>]' > "$T/diff"
+[ "$(grep -c '^>' "$T/diff")" = 2 ] && [ "$(grep -c '^<' "$T/diff")" = 0 ] && pass "two lines added, none changed" || fail "unexpected edit" "$(cat "$T/diff")"
+a_grep "^> 	reverse_proxy $path 127\.0\.0\.1:9446\$" "$T/diff" "the path goes to meshd"
+a_nogrep "announce" "$T/lh/mesh.toml" "announced"
+a_site
+a_code 101 "$(upgrade_code "$path")" "the secret path upgrades"
+a_code 404 "$(code /nothing-here)" "another path is a 404"
+a_code 404 "$(upgrade_code /nothing-here)" "also with upgrade headers"
+a_out "HTTPS fallback is on" "says so"
+a_noout "$path" "the secret path is not printed"
+backup=
+for f in "$MESHD_CADDYFILE".meshd-backup-*; do [ ! -f "$f" ] || backup=$f; done
+a_same "${backup:-/nonexistent}" "$T/Caddyfile.before" "a copy of the old file is kept"
+
+# (the same) again
+snapshot; : > "$FAKE_LOG"
+web --web "$SITE" --yes
+a_rc 0 "again: exit 0"
+a_untouched
+a_nolog "systemctl restart" "again: nothing restarted"
+a_nolog "systemctl reload" "again: nothing reloaded"
+
+# (the same) status
+web --role lighthouse --yes
+a_rc 0 "repair run with web on"
+
+# (the same) a new path: the web server gets it
+"$REAL_MESHD" lighthouse web --new-path --dir "$T/lh" >/dev/null 2>&1
+new=$(web_path)
+web --web "$SITE" --yes
+a_rc 0 "after --new-path: exit 0"
+a_grep "reverse_proxy $new 127" "$MESHD_CADDYFILE" "the new path is in the Caddyfile"
+a_nogrep "reverse_proxy $path " "$MESHD_CADDYFILE" "the old one is gone"
+a_code 101 "$(upgrade_code "$new")" "and works"
+
+# (the same) off
+web --web off --yes
+a_rc 0 "off: exit 0"
+a_nogrep "reverse_proxy" "$MESHD_CADDYFILE" "off: the line is gone"
+a_site
+
+both "off: the Caddyfile is byte for byte as it was, also without a last newline"
+printf '%s%s' "$GLOBAL" "$SITE_BLOCK" > "$MESHD_CADDYFILE"
+"$WEBFAKES/systemctl" reload caddy
+snapshot
+web --web "$SITE" --yes
+a_rc 0 "on"
+path=$(web_path)
+web --web off --yes
+a_rc 0 "off"
+a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "Caddyfile as before, byte for byte"
+a_code 404 "$(upgrade_code "$path")" "the path is gone"
+a_site
+a_grep '^off = true' "$T/lh/mesh.toml" "off in mesh.toml"
+web --web off --yes
+a_rc 0 "off twice"
+a_out "already off" "says so"
+
+both "the reload fails: everything is as before and the website serves"
+echo 1 > "$T/fake/fail-reload"
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_untouched
+a_site
+a_out "Caddy did not accept" "says what failed"
+a_out "as it was before" "says it was put back"
+a_nolog "systemctl restart caddy" "no restart: the old configuration never stopped running"
+
+both "every reload fails: the old file is back and the website serves"
+echo 9 > "$T/fake/fail-reload"
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_untouched
+a_site
+a_nolog "systemctl restart caddy" "no restart while the website answers"
+
+both "a check fails and the reload back fails: Caddy is restarted with the old file"
+caddyfile "$GLOBAL$SITE {
+	handle {
+		root * /var/www/example
+		file_server
+	}
+}
+"
+"$WEBFAKES/systemctl" reload caddy
+snapshot
+# the first reload (to the new file) works, the second (back) does not
+touch "$T/fake/fail-second-reload"
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_untouched
+a_site
+a_log "systemctl restart caddy" "restarted"
+
+both "a catch-all block swallows the path: the check sees it and puts it back"
+caddyfile "$GLOBAL$SITE {
+	handle {
+		root * /var/www/example
+		file_server
+	}
+}
+"
+"$WEBFAKES/systemctl" reload caddy
+snapshot
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_untouched
+a_site
+a_out "did not reach meshd" "says which check failed"
+
+both "stopped half way (a dropped SSH session): put back"
+touch "$T/fake/slow-reload"
+env PATH="$FAKE_BIN_ALL:$BASEPATH" python3 -I -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+  sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" --web "$SITE" --yes >"$T/out" 2>&1 </dev/null &
+rf_pid=$!
+n=0; while ! grep -q 'systemctl reload caddy' "$FAKE_LOG" && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+/bin/kill -HUP -- "-$rf_pid" 2>/dev/null || kill -HUP "-$rf_pid" || fail "could not signal"
+wait "$rf_pid" 2>/dev/null
+grep -q "Putting everything back" "$T/out" && pass "it was interrupted and put back" || fail "not interrupted" "$(cat "$T/out")"
+rm -f "$T/fake/slow-reload"
+sleep 1
+a_untouched
+a_site
+
+both "a Caddyfile that does not validate: nothing is changed"
+printf 'garbage {\n\tno_such_directive\n}\n' >> "$MESHD_CADDYFILE"
+snapshot
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_untouched
+a_out "nothing was changed" "says so"
+a_nolog "systemctl reload" "no reload"
+
+both "a Caddyfile it cannot edit: the line is printed, and adding it by hand works"
+caddyfile "{
+	local_certs
+	skip_install_trust
+}
+import $T/caddy/sites
+"
+printf '%s\n' "$SITE_BLOCK" > "$T/caddy/sites"
+"$WEBFAKES/systemctl" reload caddy
+snapshot
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_untouched
+a_out "nothing was changed" "says so"
+line=$(sed -n 's/^ *\(reverse_proxy \/[0-9a-f]* 127\.0\.0\.1:[0-9]*\)$/\1/p' "$T/out")
+[ -n "$line" ] && pass "prints the line to add" || fail "no line" "$(cat "$T/out")"
+printf '%s {\n\troot * /var/www/example\n\t%s\n\tencode gzip\n\tfile_server\n}\n' "$SITE" "$line" > "$T/caddy/sites"
+"$WEBFAKES/systemctl" reload caddy
+# the printed line is in an imported file, which the wizard does not read: it
+# is told to put it where it can see it
+printf '%s%s {\n\troot * /var/www/example\n\t%s\n\tencode gzip\n\tfile_server\n}\n' "$GLOBAL" "$SITE" "$line" > "$MESHD_CADDYFILE"
+"$WEBFAKES/systemctl" reload caddy
+cp "$MESHD_CADDYFILE" "$T/Caddyfile.hand"
+web --web "$SITE" --yes
+a_rc 0 "second run: exit 0"
+a_same "$MESHD_CADDYFILE" "$T/Caddyfile.hand" "the hand-made file is not edited"
+p=${line#reverse_proxy }; p=${p%% *}
+[ "$(web_path)" = "$p" ] && pass "meshd took the path of the line" || fail "path not adopted"
+a_code 101 "$(upgrade_code "$p")" "works"
+
+both "the domain is not in the Caddyfile: nothing is changed"
+web --web other.example.org --yes
+a_rc 1 "exit 1"
+a_untouched
+a_out "other.example.org" "names the domain"
+
+both "not a domain: refused"
+for bad in 'a b.org' 'x.org;id' '../etc' 'nodot' '1.2.3.4' '-a.org' 'a.org:0' 'a.org:99999'; do
+  web --web "$bad" --yes
+  [ "$RC" != 0 ] || fail "accepted: $bad"
+done
+a_untouched
+pass "all refused"
+
+both "the question answered with n: nothing is changed"
+printf 'n\n' > "$T/answers"
+web_answers "$T/answers" --web "$SITE"
+a_rc 0 "exit 0"
+a_untouched
+a_out "Nothing was changed" "says so"
+
+both "the menu: turn it on and off"
+# (9 entries or so: find the number of the website entry)
+printf '0\n' > "$T/answers"
+web_answers "$T/answers"
+n=$(sed -n 's/^  \([0-9]*\)) HTTPS fallback.*/\1/p' "$T/out")
+[ -n "$n" ] && pass "the menu has the entry" || fail "no menu entry" "$(cat "$T/out")"
+printf '%s\n\n\n' "$n" > "$T/answers"   # enter takes the domain of the Caddyfile
+web_answers "$T/answers"
+a_rc 0 "on through the menu"
+a_code 101 "$(upgrade_code "$(web_path)")" "works"
+printf '%s\n2\n\n' "$n" > "$T/answers"
+web_answers "$T/answers"
+a_rc 0 "off through the menu"
+a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "Caddyfile as before"
+
+both "it says which computers have the address and which need an upgrade"
+"$REAL_MESHD" lighthouse join-string --dir "$T/lh" | grep -o 'meshd://[^ ]*' > "$T/js"
+start_approver "$T/lh"
+"$REAL_MESHD" join - --name laptop --transport udp --dir "$T/laptop" < "$T/js" > "$T/join.log" 2>&1 || fail "join failed" "$(cat "$T/join.log")"
+kill "$APPROVER" 2>/dev/null
+web --web "$SITE" --yes
+a_rc 0 "on"
+a_out "laptop" "names the computer"
+a_out "--upgrade" "and the command to run there"
+
+both "uninstall takes the line out again"
+web --web "$SITE" --yes
+a_rc 0 "on"
+web --uninstall --yes
+a_rc 0 "uninstall"
+a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "Caddyfile as before"
+a_site
+
+web_test "meshd holds 443: the plain listener is turned off and Caddy started"
+lighthouse --tcp-port 443
+caddyfile "$GLOBAL$SITE_BLOCK
+"
+snapshot
+a_grep 'CAP_NET_BIND_SERVICE' "$T/units/meshd-lighthouse.service" "(it has the capability before)"
+web --web "$SITE" --yes
+a_rc 0 "exit 0"
+a_nogrep '^listen_tcp|^tcp_port' "$T/lh/mesh.toml" "plain TCP off"
+a_grep '^CapabilityBoundingSet=$' "$T/units/meshd-lighthouse.service" "the capability is gone"
+a_out "older than 0.7.0" "says what that means"
+a_site
+a_code 101 "$(upgrade_code "$(web_path)")" "works"
+
+web_test "meshd holds 443 and a check fails: meshd gets 443 back"
+lighthouse --tcp-port 443
+caddyfile "$GLOBAL$SITE {
+	handle {
+		file_server
+	}
+}
+"
+snapshot
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_untouched
+sleep 1
+ss -tln | grep -q ':443 ' && pass "meshd listens on 443 again" || fail "443 is not back" "$(ss -tln)"
+[ ! -f "$T/fake/active.caddy" ] && pass "Caddy is stopped again, as before" || fail "Caddy left running"
+
+web_test "no lighthouse here: says so"
+caddyfile "$GLOBAL$SITE_BLOCK
+"
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_out "is not the lighthouse" "says why"
+a_nofile "$T/lh/mesh.toml" "nothing created"
+
+web_test "no Caddy: says so and installs nothing"
+lighthouse
+snapshot_dir=$FAKE_BIN_ALL; FAKE_BIN_ALL="$WEBFAKES"
+web --web "$SITE" --yes
+FAKE_BIN_ALL=$snapshot_dir
+a_rc 1 "exit 1"
+a_out "Caddy" "names it"
+a_nogrep '^\[web\]' "$T/lh/mesh.toml" "nothing changed"
+
+# the owner's kind of file, taken from a path (to run against a real one)
+if [ -n "${MESHD_WEB_CADDYFILE:-}" ]; then
+  web_test "the given Caddyfile: $MESHD_WEB_CADDYFILE"
+  lighthouse
+  SITE=$(sed -n 's/^\([^ {]*\) *{.*/\1/p' "$MESHD_WEB_CADDYFILE" | head -n 1)
+  root=$(sed -n 's/^[[:space:]]*root \* *//p' "$MESHD_WEB_CADDYFILE" | head -n 1)
+  case "$root" in /var/www/*) mkdir -p "$root"; echo site > "$root/index.html" ;; esac
+  { printf '%s' "$GLOBAL"; cat "$MESHD_WEB_CADDYFILE"; } > "$MESHD_CADDYFILE"
+  start_caddy; snapshot
+  a_site
+  web --web "$SITE" --yes
+  a_rc 0 "on"
+  a_site
+  a_code 101 "$(upgrade_code "$(web_path)")" "the secret path upgrades"
+  a_code 404 "$(code /nothing-here)" "another path is a 404"
+  web --web off --yes
+  a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "off: as before"
+fi
+
+printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" = 0 ]

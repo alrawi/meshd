@@ -1167,9 +1167,23 @@ fn lighthouse_web_shows_and_changes_the_https_fallback() {
     assert_ne!(moved, on);
     assert!(said.contains("meshd-setup --web"), "{said}");
 
+    // a path that is already in the web server (added by hand) is adopted
+    let mine = "/0123456789abcdef0123456789abcdef";
+    let (adopted, _) = show(&["lighthouse", "web", "mesh.example.org", "--path", mine]);
+    assert!(adopted.contains(&format!("path: {mine}\n")), "{adopted}");
+
     let before = toml();
     for bad in [
-        &["lighthouse", "web", "no spaces.org"][..],
+        &["lighthouse", "web", "a.org", "--path", "/short"][..],
+        &[
+            "lighthouse",
+            "web",
+            "a.org",
+            "--path",
+            "/0123456789abcdef 123456",
+        ],
+        &["lighthouse", "web", "--path", mine],
+        &["lighthouse", "web", "no spaces.org"],
         &["lighthouse", "web", "a.org", "--listen", "0.0.0.0:9446"],
         &["lighthouse", "web", "--listen", "127.0.0.1:1"],
         &["lighthouse", "web", "a.org", "--new-path"],

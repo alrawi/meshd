@@ -31,6 +31,7 @@ fn web_mesh(limits: TcpLimits) -> (Mesh, SocketAddr, String) {
             WebChange::On {
                 domain: DOMAIN.into(),
                 listen: None,
+                path: None,
             },
         )
         .unwrap();
@@ -159,6 +160,7 @@ impl Front {
                 WebChange::On {
                     domain,
                     listen: None,
+                    path: None,
                 },
             )
             .unwrap();
@@ -565,6 +567,7 @@ fn the_web_listener_has_caps_of_its_own() {
             WebChange::On {
                 domain: DOMAIN.into(),
                 listen: None,
+                path: None,
             },
         )
         .unwrap();
@@ -647,6 +650,7 @@ fn the_web_settings_are_written_shown_and_removed() {
             WebChange::On {
                 domain: domain.into(),
                 listen: listen.map(str::to_string),
+                path: None,
             },
         )
     };

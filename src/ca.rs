@@ -445,6 +445,9 @@ pub enum WebChange {
     On {
         domain: String,
         listen: Option<String>,
+        /// The secret path to use: one that the web server already has
+        /// (added by hand). Default: the current one, else a new one.
+        path: Option<String>,
     },
     /// Whether nodes are told the address (see [`WebConfig::announce`]).
     Announce(bool),
@@ -476,7 +479,11 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
             ..on()?
         }),
         WebChange::Announce(announce) => Some(WebConfig { announce, ..on()? }),
-        WebChange::On { domain, listen } => {
+        WebChange::On {
+            domain,
+            listen,
+            path: given,
+        } => {
             let was = old.web.as_ref();
             let listen = listen
                 .or_else(|| was.map(|w| w.listen.clone()))
@@ -499,10 +506,16 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
             Some(WebConfig {
                 domain: web::check_domain(domain)?,
                 port,
-                path: was
-                    .map(|w| w.path.clone())
-                    .filter(|p| web::check_path(p).is_ok())
-                    .unwrap_or_else(web::new_path),
+                path: match given {
+                    Some(p) => {
+                        web::check_path(&p)?;
+                        p
+                    }
+                    None => was
+                        .map(|w| w.path.clone())
+                        .filter(|p| web::check_path(p).is_ok())
+                        .unwrap_or_else(web::new_path),
+                },
                 listen,
                 announce: was.is_none_or(|w| w.off || w.announce),
                 off: false,

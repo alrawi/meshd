@@ -61,7 +61,7 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install shellcheck
       - name: shellcheck
-        run: shellcheck -s sh install.sh tests/install/run.sh tests/install/lib.sh tests/install/fakes/*
+        run: shellcheck -s sh install.sh tests/install/run.sh tests/install/web.sh tests/install/lib.sh tests/install/fakes/*
       - name: A failing check does fail a step here (controls)
         run: |
           if (set -eo pipefail; false | tee /dev/null); then echo "pipefail is off"; exit 1; fi
@@ -505,6 +505,35 @@ jobs:
       - name: Daemon log on failure
         if: failure()
         run: sudo tail -n 60 /var/log/meshd.log || true
+
+  # meshd-setup --web against the Caddy that Ubuntu ships: the Caddyfile edit,
+  # the checks and the rollback (tests/install/web.sh). It listens on 443 in a
+  # network namespace of its own, not on the runner's.
+  web:
+    name: meshd-setup --web with a real Caddy (ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: meshd built from this tree
+        run: cargo build --locked
+      - name: Ubuntu's Caddy
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y caddy
+          caddy version
+      - name: The web setup
+        run: sudo env MESHD_REAL="$PWD/target/debug/meshd" sh tests/install/web.sh
 
   # Turning the TCP fallback on and off on a running lighthouse, with a node
   # whose UDP is blocked (a network namespace behind a veth pair).

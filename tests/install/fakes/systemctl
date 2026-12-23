@@ -19,7 +19,42 @@ start_unit() {
     sleep 1
   fi
 }
+# Caddy, for the web tests: a real one, started and reloaded as its service
+# would. "fail-reload" fails that many reloads (as Caddy does: the running
+# configuration stays); "slow-reload" makes each take 3 s.
+caddy_start() {
+  XDG_DATA_HOME="${CADDY_DATA:?}" XDG_CONFIG_HOME="$FAKE_STATE/caddyconfig" caddy run --config "$MESHD_CADDYFILE" --adapter caddyfile >> "$FAKE_STATE/caddy.log" 2>&1 </dev/null &
+  echo $! > "$FAKE_STATE/pid.caddy"
+  i=0
+  while [ "$i" -lt 100 ]; do
+    ! command curl -s -o /dev/null http://127.0.0.1:2019/config/ || { touch "$FAKE_STATE/active.caddy"; return 0; }
+    sleep 0.1; i=$((i + 1))
+  done
+  return 1
+}
+caddy_stop() {
+  [ ! -f "$FAKE_STATE/pid.caddy" ] || kill "$(cat "$FAKE_STATE/pid.caddy")" 2>/dev/null
+  rm -f "$FAKE_STATE/pid.caddy" "$FAKE_STATE/active.caddy"
+  sleep 0.3
+}
 cmd="$1"; shift
+case "$cmd ${1:-}" in
+  "cat caddy") echo "ExecStart=/usr/bin/caddy run --environ --config $MESHD_CADDYFILE"; exit 0 ;;
+  "start caddy") caddy_start; exit ;;
+  "restart caddy") caddy_stop; caddy_start; exit ;;
+  "stop caddy") caddy_stop; exit 0 ;;
+  "reload caddy")
+    [ ! -f "$FAKE_STATE/slow-reload" ] || sleep 3
+    if [ -f "$FAKE_STATE/fail-reload" ]; then
+      n=$(cat "$FAKE_STATE/fail-reload"); n=${n:-1}
+      if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE_STATE/fail-reload"; echo "Job for caddy.service failed." >&2; exit 1; fi
+    fi
+    if [ -f "$FAKE_STATE/fail-second-reload" ]; then
+      echo x >> "$FAKE_STATE/reloads"
+      [ "$(wc -l < "$FAKE_STATE/reloads")" != 2 ] || { echo "Job for caddy.service failed." >&2; exit 1; }
+    fi
+    exec caddy reload --config "$MESHD_CADDYFILE" --adapter caddyfile --force >> "$FAKE_STATE/caddy.log" 2>&1 ;;
+esac
 case "$cmd" in
   is-active) while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
              # "flap": a unit that exits: active when first asked, then not
