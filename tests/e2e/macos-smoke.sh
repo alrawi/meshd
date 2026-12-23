@@ -57,6 +57,7 @@ FAILS=0
 LH_PID=""
 UP_PID=""
 GW_PID=""
+GW_IF=""
 WATCHDOG=""
 CAPTURES=""
 REAL_GW=$(route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }')
@@ -92,7 +93,7 @@ cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   [ -n "$UP_PID" ] && kill -TERM "$UP_PID" 2>/dev/null
-  [ -n "$GW_PID" ] && { kill -CONT "$GW_PID"; kill -TERM "$GW_PID"; } 2>/dev/null
+  [ -n "$GW_PID" ] && kill -TERM "$GW_PID" 2>/dev/null
   [ -n "$LH_PID" ] && kill -TERM "$LH_PID" 2>/dev/null
   sleep 2
   [ -n "$UP_PID" ] && kill -KILL "$UP_PID" 2>/dev/null
@@ -331,6 +332,7 @@ start_gw() {
   GW_PID=$!
   eventually "the exit node is up and registered with the lighthouse" 30 \
     grep -q '^lighthouse: .* up' "$WORK/gwrun/status"
+  GW_IF=$(iface_with_ip "$(awk '/^node:/ { sub("/.*", "", $3); print $3 }' "$WORK/gwrun/status")")
 }
 stop_gw() {
   [ -n "$GW_PID" ] || return 0
@@ -369,11 +371,12 @@ arm_watchdog() { # seconds
 disarm_watchdog() {
   pkill -P "$WATCHDOG" 2>/dev/null; kill "$WATCHDOG" 2>/dev/null; wait "$WATCHDOG" 2>/dev/null
   WATCHDOG=""
-  if [ -s "$WORK/watchdog.log" ]; then
+  # (bash may note the killed `sleep` in the log: only the watchdog's own line counts)
+  if grep -q '^WATCHDOG' "$WORK/watchdog.log" 2>/dev/null; then
     fail "the watchdog had to step in"
     cat "$WORK/watchdog.log"
-    : >"$WORK/watchdog.log"
   fi
+  : >"$WORK/watchdog.log"
 }
 capture() { # file interface filter...
   local f=$1 i=$2; shift 2
@@ -381,12 +384,26 @@ capture() { # file interface filter...
   CAPTURES="$CAPTURES $!"
 }
 end_captures() { sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""; }
-same_routes() { # desc snapshot
-  local now
-  now=$(route_snapshot)
-  if [ "$now" = "$2" ]; then pass "$1"; else
+# The routing table without what goes through gw's interface: two meshd on one
+# machine share the mesh prefix, so whether gw's routes to 10.77/24 (and to the
+# subnet the node under test advertises) are there changes as that one comes
+# and goes. What goes through the node under test's own interface is checked
+# separately: nothing may be left there.
+without_gw() { awk -v gw="$GW_IF" '$4 != gw'; }
+same_routes() { # desc snapshot client-interface
+  local now was
+  now=$(route_snapshot | without_gw)
+  was=$(echo "$2" | without_gw)
+  if [ "$now" = "$was" ]; then pass "$1"; else
     fail "$1"
-    diff <(echo "$2") <(echo "$now")
+    diff <(echo "$was") <(echo "$now")
+  fi
+  if [ -z "$3" ] || [ "$3" = "$GW_IF" ]; then
+    fail "$1: cannot tell the client's interface (client '$3', gw '$GW_IF')"
+  elif netstat -rn -f inet | awk -v i="$3" '$4 == i' | grep .; then
+    fail "$1: nothing is left on $3"
+  else
+    pass "$1: nothing is left on $3"
   fi
 }
 # every check of an exit case is about the moment it is made at
@@ -418,31 +435,33 @@ if exit_up "first run" 210 --tcp-fallback-secs 3; then
   netstat -rn -f inet | grep -E '^(default|0/1|128)'
   ok "an unbound lookup of $OFF_HOST leads into the tunnel" test "$(route_iface "$OFF_HOST")" = "$IF"
 
-  # Ordinary traffic goes into the utun and not out of the uplink. gw is on
-  # this machine too, and would send on what reaches it through the tunnel:
-  # first show where the packets go with gw running (for the record), then
-  # stop gw for a moment, so that whatever still left the uplink got past the
-  # tunnel by itself.
-  GW_IF=$(iface_with_ip "$(awk '/^node:/ { sub("/.*", "", $3); print $3 }' "$WORK/gwrun/status")")
-  ping_captured() { # tag
+  # Ordinary traffic goes into the utun and not out of the uplink. It goes no
+  # further: with `forward = false` gw drops what is not for itself, so this is
+  # not a test of forwarding through an exit node. macOS tcpdump writes an empty
+  # line when it is stopped, so look for a packet, not for output. The control
+  # (a ping bound to the uplink, which goes around the exit) shows that the
+  # same capture does see such a packet.
+  ping_captured() { # tag ping-args...
+    local tag=$1; shift
     CAPTURES=""
-    capture "$WORK/cap-tun-$1" "$IF" -v "dst host 1.0.0.1 and icmp"
-    capture "$WORK/cap-gw-$1" "${GW_IF:-lo0}" -v "dst host 1.0.0.1 and icmp"
-    capture "$WORK/cap-up-$1" "$DEFAULT_IF" -v "dst host 1.0.0.1"
+    capture "$WORK/cap-tun-$tag" "$IF" "dst host 1.0.0.1 and icmp"
+    capture "$WORK/cap-up-$tag" "$DEFAULT_IF" "dst host 1.0.0.1 and icmp"
     sleep 2
-    ping -c3 -t3 1.0.0.1 >/dev/null 2>&1
+    ping -c3 -t3 "$@" 1.0.0.1 >/dev/null 2>&1
     end_captures
-    echo "---- ping of 1.0.0.1, $1: client $IF, gw ${GW_IF:-?}, uplink $DEFAULT_IF"
-    local f
-    for f in tun gw up; do echo "[$f]"; head -8 "$WORK/cap-$f-$1"; done
+    echo "---- ping of 1.0.0.1, $tag: [$IF]"; head -3 "$WORK/cap-tun-$tag"
+    echo "[$DEFAULT_IF]"; head -3 "$WORK/cap-up-$tag"
   }
-  ping_captured gw-running
-  kill -STOP "$GW_PID"
-  ping_captured gw-stopped
-  kill -CONT "$GW_PID"
-  ok "ordinary traffic goes into the utun" grep -q "> 1.0.0.1: ICMP" "$WORK/cap-tun-gw-stopped"
-  ok "... and none of it leaves $DEFAULT_IF (gw stopped)" \
-    bash -c "[ -s '$WORK/cap-tun-gw-stopped' ] && [ ! -s '$WORK/cap-up-gw-stopped' ]"
+  saw_ping() { grep -q "> 1.0.0.1: ICMP" "$1"; }
+  ping_captured plain
+  ping_captured bound -b "$DEFAULT_IF"
+  ok "ordinary traffic goes into the utun" saw_ping "$WORK/cap-tun-plain"
+  ok "(control) the capture on $DEFAULT_IF does see a ping that leaves through it" saw_ping "$WORK/cap-up-bound"
+  if saw_ping "$WORK/cap-up-plain"; then
+    fail "ordinary traffic does not leave $DEFAULT_IF"
+  else
+    pass "ordinary traffic does not leave $DEFAULT_IF"
+  fi
 
   # meshd's own sockets get out: the lighthouse moves off this machine (by
   # name) and dies here, so meshd's UDP and, after the fallback, TCP go to
@@ -469,7 +488,7 @@ if exit_up "first run" 210 --tcp-fallback-secs 3; then
   disarm_watchdog
   ok "after a clean stop no 0/1 or 128.0/1 is left" no_halves
   ok "after a clean stop the scoped default is gone" no_scoped
-  same_routes "after a clean stop the routing table is as it was" "$BEFORE_EXIT"
+  same_routes "after a clean stop the routing table is as it was" "$BEFORE_EXIT" "$IF"
 fi
 
 # the lighthouse back on this machine, and gw registered with it again
@@ -498,6 +517,7 @@ ifconfig feth7 create && ifconfig feth8 create && ifconfig feth7 peer feth8 \
 FAKE_GW=${REAL_GW%.*}.250
 moved() { [ "$(scoped_lines | grep "^$1 ")" = "$1 $2" ] && exit_is_on; }
 if exit_up "network changes" 120; then
+  IF=$(iface_with_ip "$MESH_IP")
   # the same interface, another gateway
   route -n delete default >/dev/null; route -n add default "$FAKE_GW"
   eventually "the scoped default follows a new gateway on $DEFAULT_IF" 20 moved "$DEFAULT_IF" "$FAKE_GW"
@@ -513,13 +533,14 @@ if exit_up "network changes" 120; then
   disarm_watchdog
   ok "after the network changes a clean stop leaves no exit route" no_halves
   ok "... and no scoped default" no_scoped
+  same_routes "the routing table is as it was after the network changes" "$BEFORE_EXIT" "$IF"
 fi
 route -n add default "$REAL_GW" >/dev/null 2>&1
 ifconfig feth7 destroy; ifconfig feth8 destroy
-same_routes "the routing table is as it was after the network changes" "$BEFORE_EXIT"
 
 echo "---- kill -9 with the exit on"
 if exit_up "before kill -9" 90; then
+  IF=$(iface_with_ip "$MESH_IP")
   ok "kill -9: the scoped default is in and recorded" bash -c "grep -q '^mac_scoped_if = \"$DEFAULT_IF\"' '$WORK/run/state' && [ -n '$(scoped_lines)' ]"
   kill -KILL "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
   sleep 1
@@ -531,7 +552,7 @@ if exit_up "before kill -9" 90; then
   eventually "meshd up reports it is up (after the kill)" 20 grep -q " is up as " "$WORK/up.log"
   ok "no scoped default is left" no_scoped
   stop_up
-  same_routes "the routing table is as it was after the kill -9 run" "$BEFORE_EXIT"
+  same_routes "the routing table is as it was after the kill -9 run" "$BEFORE_EXIT" "$IF"
 fi
 stop_gw
 fi
