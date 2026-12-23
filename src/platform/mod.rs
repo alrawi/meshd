@@ -15,11 +15,8 @@
 //! * [`cmd`], [`iface`]: running the OS tools, configuring the interface;
 //! * [`signals`], [`teardown`], [`up`]: `meshd up` and clean shutdown.
 //!
-//! * [`tlsext`]: the one TLS library call the HTTPS fallback needs that has no
-//!   safe wrapper.
-//!
-//! `unsafe` is allowed only in [`tun`], `veth`, [`ifaddrs`], [`sys`] and [`tlsext`];
-//! every block there carries a SAFETY comment.
+//! `unsafe` is allowed only in [`tun`], `veth`, [`ifaddrs`] and [`sys`]; every
+//! block there carries a SAFETY comment.
 
 pub mod cmd;
 pub mod devsel;
@@ -34,7 +31,6 @@ pub mod signals;
 pub mod state;
 pub mod sys;
 pub mod teardown;
-pub mod tlsext;
 pub mod tun;
 pub mod up;
 #[cfg(target_os = "linux")]

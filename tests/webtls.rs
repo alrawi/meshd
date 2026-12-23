@@ -301,11 +301,11 @@ fn the_client_hello_has_chromes_extensions() {
     kinds.sort_unstable();
     // server_name, status_request, supported_groups, ec_point_formats,
     // signature_algorithms, ALPN, SCT, extended_master_secret, compress_certificate,
-    // session_ticket, supported_versions, psk_key_exchange_modes, server_padding,
-    // key_share, trust_anchors, encrypted_client_hello (GREASE), renegotiation_info
+    // session_ticket, supported_versions, psk_key_exchange_modes, key_share,
+    // trust_anchors, encrypted_client_hello (GREASE), renegotiation_info
     assert_eq!(
         kinds,
-        [0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 0x12e0, 0xca34, 0xfe0d, 0xff01]
+        [0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 0xca34, 0xfe0d, 0xff01]
     );
     assert_eq!(hello.iter().filter(|e| is_grease(e.0)).count(), 2);
     let value = |k: u16| &hello.iter().find(|e| e.0 == k).unwrap().1;
@@ -315,8 +315,7 @@ fn the_client_hello_has_chromes_extensions() {
         &[2, 0, 2],
         "certificate compression: brotli only"
     );
-    assert_eq!(value(0x12e0), &[0, 0]);
-    // 184 bytes of trust anchor IDs, as Chrome 158 sends them
+    // 184 bytes of trust anchor IDs, as Chrome 159 sends them
     assert_eq!(value(0xca34).len(), 186);
 }
 

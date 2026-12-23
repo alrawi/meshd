@@ -1964,10 +1964,12 @@ someone who connects to the server to see what is there.
   only. BoringSSL through the `boring` 5.7.2 crate reproduces that ClientHello:
   every extension, cipher, group and signature algorithm, and the total size
   (1726 bytes), with the extension order shuffled per connection as Chrome does.
-  **Correction:** that Chrome ran under a managed policy that turns Encrypted
-  Client Hello off. Chrome as people run it also sends a GREASE
-  `encrypted_client_hello` extension, so meshd sends one; its payload length
-  varies from connection to connection, so there is no one total size.
+  **Correction:** that was Chrome for Testing 158, under a managed policy that
+  turns Encrypted Client Hello off. Branded Chrome 159 differs: it sends a
+  GREASE `encrypted_client_hello` extension (payload length drawn per
+  connection, so there is no one total size) and no server padding request
+  (extension 4832, an experiment according to BoringSSL's header). meshd follows
+  the current stable branded Chrome.
 - Caddy 2.6.2 (Ubuntu 24.04's package) passes raw bytes both ways after a
   `101 Switching Protocols`, does not cut an idle connection within 100 s,
   replaces a client's own `X-Forwarded-For`, and answers 404 for a path that
@@ -2046,18 +2048,21 @@ release targets must build and stay static on Linux. Measured: with `musl-gcc` t
 musl build fails (no C++ compiler for musl); with `cargo zigbuild` (Zig as the C and
 C++ compiler) x86_64 musl builds, is static, 2.2 MB for the test client, and sends
 the same ClientHello. arm64 musl and the macOS targets are still to be shown in CI.
-A clean build of BoringSSL takes 4-8 minutes on two cores, so CI caches it. `unsafe` for the one
-call that the crate does not wrap (`SSL_set_server_padding_request`; the crate
-does wrap the trust anchors) is in `src/platform/tlsext.rs`, on the
-confinement list in CI. The other new dependencies are `brotli-decompressor`
+A clean build of BoringSSL takes 4-8 minutes on two cores, so CI caches it. The crate wraps everything the handshake needs, so there
+is no new `unsafe`. The other new dependencies are `brotli-decompressor`
 (certificate compression, bounded to 128 KiB) and `webpki-root-certs` (the
 built-in web roots).
 
 ### Keeping up with Chrome
 
-The handshake is right for one Chrome version, and it ages. A CI job captures the
-ClientHello of current Chrome for Testing and of meshd and compares them field by
-field: blocking in a release, a warning on a weekly schedule.
+The handshake is right for one Chrome version, and it ages. A CI job
+(`tests/e2e/fingerprint.py`, `.github/workflows/fingerprint.yml`) captures the
+ClientHello of the current stable Chrome on the runner, over several launches
+with fresh profiles and with a used one, and of meshd, and compares them field
+by field; meshd must send one of the variants Chrome sent. A difference blocks a
+release and a pull request that changes `src/webtls.rs`; on other pull requests
+and on the weekly run it is a warning. A field trial that only a small share of
+Chrome users are in may not show in such a sample.
 
 ### What this does not hide
 

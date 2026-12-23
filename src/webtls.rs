@@ -15,10 +15,8 @@ use boring::ssl::{
 use boring::x509::store::X509StoreBuilder;
 use boring::x509::{X509VerifyError, X509};
 
-use crate::platform::tlsext;
-
 /// The Chrome whose handshake this is.
-pub const CHROME_VERSION: u32 = 158;
+pub const CHROME_VERSION: u32 = 159;
 
 /// Chrome's cipher suites for TLS 1.2, in its order (those of TLS 1.3 are BoringSSL's).
 const CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
@@ -172,9 +170,8 @@ impl Connector {
     /// Runs the handshake on `stream` for `domain`, which is sent as SNI and which the
     /// certificate must name. The caller bounds the time, with the stream's timeouts.
     pub fn connect<S: Read + Write>(&self, domain: &str, stream: S) -> Result<TlsStream<S>, Error> {
-        let mut config = self.0.configure().map_err(setup)?;
+        let config = self.0.configure().map_err(setup)?;
         config.set_enable_ech_grease(true);
-        tlsext::request_server_padding(&mut config, 0);
         config.connect(domain, stream).map_err(|e| match e {
             HandshakeError::SetupFailure(e) => setup(e),
             HandshakeError::Failure(mid) | HandshakeError::WouldBlock(mid) => {

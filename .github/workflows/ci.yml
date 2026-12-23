@@ -30,14 +30,14 @@ jobs:
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
             fetch --no-tags --depth=1 origin "${{ github.ref }}"
           git checkout --detach FETCH_HEAD
-      # `unsafe` is confined to five modules (the crate denies it everywhere
+      # `unsafe` is confined to four modules (the crate denies it everywhere
       # else); this fails if it shows up, or is allowed, in any other file.
-      - name: unsafe is confined to src/platform/{tun,veth,ifaddrs,sys,tlsext}.rs
+      - name: unsafe is confined to src/platform/{tun,veth,ifaddrs,sys}.rs
         run: |
           pattern='unsafe[[:space:]]*(\{|fn|impl|trait|extern)|(allow|expect)\(unsafe_code\)'
           found=$(grep -rlE "$pattern" --include='*.rs' . --exclude-dir=target --exclude-dir=.git || true)
           echo "files with unsafe code or allow(unsafe_code):"; echo "$found"
-          bad=$(echo "$found" | grep -vE '^\./src/platform/(tun|veth|ifaddrs|sys|tlsext)\.rs$' || true)
+          bad=$(echo "$found" | grep -vE '^\./src/platform/(tun|veth|ifaddrs|sys)\.rs$' || true)
           if [ -n "$bad" ]; then echo "unsafe outside the allowed modules:"; echo "$bad"; exit 1; fi
           [ -n "$found" ] || { echo "the check found nothing at all: the pattern is broken"; exit 1; }
       # Daemon threads must never die on a closed stderr or stdout: every

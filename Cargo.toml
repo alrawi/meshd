@@ -30,9 +30,6 @@ zeroize = "1"
 # The HTTPS fallback (src/webtls.rs): Chrome's TLS handshake, which only BoringSSL can
 # produce. This is what brings cmake, a C++ compiler and libclang into the build.
 boring = "5.7.2"
-# The one call `boring` does not wrap (src/platform/tlsext.rs).
-boring-sys = "5.7.2"
-foreign-types = "0.5.0"
 # Certificate compression: Chrome offers brotli, so a server may use it.
 brotli-decompressor = "6"
 # The web's root certificates, built in: no dependence on what the machine has.
