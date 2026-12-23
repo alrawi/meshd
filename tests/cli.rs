@@ -1033,3 +1033,159 @@ fn revoke_refuses_a_missing_revocation_list_unless_told() {
     let out = meshd(&["revoke", "c", "--accept-missing-crl"], &d);
     assert!(out.status.success(), "{}", text(&out));
 }
+
+fn mode(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+/// Every file of a state directory except mesh.toml and the lock.
+fn other_files(d: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![d.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if !p.ends_with("mesh.toml") && !p.ends_with("ca.lock") {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn lighthouse_tcp_turns_the_fallback_on_changes_the_port_and_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp();
+    init_lighthouse(&d);
+    let toml = d.join("mesh.toml");
+    let text_of = || std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, format!("# mine\n{}pad_data = 256\n", text_of())).unwrap();
+    std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let before = (text_of(), other_files(&d));
+    let join = ca::join_string(&d).unwrap();
+
+    let show = |args: &[&str]| {
+        let out = meshd(args, &d);
+        assert!(out.status.success(), "{}", text(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(show(&["lighthouse", "tcp"]), "tcp: off\n");
+
+    let on = "tcp: on\nlisten: 0.0.0.0:443\nadvertise: 443\n";
+    assert_eq!(show(&["lighthouse", "tcp", "443"]), on);
+    assert_eq!(ca::join_string(&d).unwrap(), format!("{join}?tcp=443"));
+    assert_eq!(mode(&toml), 0o640, "the mode is kept");
+    assert!(text_of().starts_with("# mine\n"), "{}", text_of());
+    assert!(text_of().contains("pad_data = 256"), "{}", text_of());
+    assert!(before.1 == other_files(&d), "keys and secrets changed");
+
+    // the same setting again does not rewrite the file
+    let inode = || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&toml).unwrap());
+    let first = inode();
+    assert_eq!(show(&["lighthouse", "tcp", "443"]), on);
+    assert_eq!(first, inode());
+
+    assert_eq!(
+        show(&["lighthouse", "tcp", "8443"]),
+        "tcp: on\nlisten: 0.0.0.0:8443\nadvertise: 8443\n"
+    );
+    assert_eq!(show(&["lighthouse", "tcp", "off"]), "tcp: off\n");
+    assert_eq!(text_of(), before.0, "off restores the file");
+    assert_eq!(mode(&toml), 0o640);
+    assert_eq!(ca::join_string(&d).unwrap(), join);
+}
+
+#[test]
+fn lighthouse_tcp_keeps_a_chosen_address_and_refuses_bad_input() {
+    let d = tmp();
+    init_lighthouse(&d);
+    let toml = d.join("mesh.toml");
+    let base = std::fs::read_to_string(&toml).unwrap();
+    for bad in ["0", "65536", "-1", "443x", "", "on"] {
+        let out = meshd(&["lighthouse", "tcp", bad], &d);
+        assert!(!out.status.success(), "{bad:?} was accepted");
+        assert_eq!(std::fs::read_to_string(&toml).unwrap(), base);
+    }
+
+    // a specific address stays; a port mapping and further entries go, said so
+    let custom =
+        format!("{base}listen_tcp = [\"192.0.2.5:443\", \"192.0.2.6:443\"]\ntcp_port = 8443\n");
+    std::fs::write(&toml, custom).unwrap();
+    let out = meshd(&["lighthouse", "tcp", "9443"], &d);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("192.0.2.6:443"), "{}", text(&out));
+    let mesh = ca::load_mesh(&d).unwrap();
+    assert_eq!(mesh.listen_tcp, ["192.0.2.5:9443"]);
+    assert_eq!(mesh.tcp_port, None);
+
+    // a broken mesh.toml is left as it is
+    std::fs::write(&toml, "network = 1\n").unwrap();
+    let out = meshd(&["lighthouse", "tcp", "443"], &d);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("mesh.toml"), "{}", text(&out));
+    assert_eq!(std::fs::read_to_string(&toml).unwrap(), "network = 1\n");
+
+    // not a lighthouse: nothing is created
+    let empty = tmp();
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(!meshd(&["lighthouse", "tcp", "443"], &empty)
+        .status
+        .success());
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+}
+
+#[test]
+fn node_lighthouse_tcp_sets_the_port_and_keeps_the_rest() {
+    let d = tmp();
+    std::fs::create_dir_all(&d).unwrap();
+    let toml = d.join("config.toml");
+    let cfg = meshd::config::Config::new("vps.example.com:51820", &[1; 32]);
+    cfg.save(&toml).unwrap();
+    let read = || std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, format!("# mine\n{}", read())).unwrap();
+    let base = read();
+    let run = |args: &[&str]| {
+        let out = meshd(args, &d);
+        assert!(out.status.success(), "{}", text(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        run(&["lighthouse-tcp"]),
+        "lighthouse tcp: vps.example.com:443\n"
+    );
+    assert_eq!(
+        run(&["lighthouse-tcp", "8443"]),
+        "lighthouse tcp: vps.example.com:8443\n"
+    );
+    assert!(read().starts_with("# mine\n"));
+    assert_eq!(mode(&toml), 0o644);
+    let load = || meshd::config::Config::load(&toml).unwrap();
+    assert_eq!(
+        load().lighthouse_tcp.as_deref(),
+        Some("vps.example.com:8443")
+    );
+    run(&["lighthouse-tcp", "443"]);
+    assert_eq!(read(), base, "443 is the default: the line is gone");
+
+    // another TCP host keeps its host, also at 443
+    std::fs::write(
+        &toml,
+        format!("{base}lighthouse_tcp = \"other.example:1\"\n"),
+    )
+    .unwrap();
+    run(&["lighthouse-tcp", "443"]);
+    assert_eq!(load().lighthouse_tcp.as_deref(), Some("other.example:443"));
+
+    for bad in ["0", "70000", "off"] {
+        assert!(!meshd(&["lighthouse-tcp", bad], &d).status.success());
+    }
+    let empty = tmp();
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(!meshd(&["lighthouse-tcp", "443"], &empty).status.success());
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+}

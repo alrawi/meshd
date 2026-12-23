@@ -82,6 +82,19 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     sync_parent(path)
 }
 
+/// [`atomic_write`] for a file that exists: the new one gets the permissions
+/// of the old, whatever the umask of this process is.
+pub fn atomic_replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let perms = fs::metadata(path)?.permissions();
+    let tmp = write_temp(path, data, MODE_PRIVATE)?;
+    fs::set_permissions(&tmp, perms)
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
+    sync_parent(path)
+}
+
 /// Atomically create `path` with `data`; fails with `AlreadyExists` if the
 /// file is already there (first writer wins, even across processes).
 pub fn write_new(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
@@ -295,6 +308,21 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(sync_dir(&d).is_ok());
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_its_mode() {
+        let d = tmp();
+        let f = d.join("a");
+        fs::write(&f, "one").unwrap();
+        for mode in [0o600, 0o640, 0o644] {
+            fs::set_permissions(&f, fs::Permissions::from_mode(mode)).unwrap();
+            atomic_replace(&f, b"two").unwrap();
+            assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, mode);
+        }
+        assert_eq!(fs::read(&f).unwrap(), b"two");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        assert!(atomic_replace(&d.join("missing"), b"x").is_err());
     }
 
     #[test]

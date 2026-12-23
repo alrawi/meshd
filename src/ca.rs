@@ -51,8 +51,8 @@ use crate::cert::{
 };
 use crate::error::{Error, Result};
 use crate::fsutil::{
-    atomic_write, ensure_dir, lock_exclusive, remove_durable, rename_durable, sync_dir, write_new,
-    FileLock, MODE_PRIVATE, MODE_PUBLIC,
+    atomic_replace, atomic_write, ensure_dir, lock_exclusive, remove_durable, rename_durable,
+    sync_dir, write_new, FileLock, MODE_PRIVATE, MODE_PUBLIC,
 };
 use crate::pad::PadData;
 use crate::secrets::{self, SecretSet};
@@ -335,6 +335,82 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
         ca_pub: decode_key_part(ca, "CA key")?,
         secret: decode_key_part(secret, "mesh secret")?,
         epoch,
+    })
+}
+
+// ---------- changing the TCP fallback ----------
+
+/// What [`set_tcp`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TcpChange {
+    /// Whether `mesh.toml` was rewritten.
+    pub changed: bool,
+    /// `listen_tcp` entries that are gone apart from the one that was kept.
+    pub dropped: Vec<String>,
+}
+
+/// Turn the TCP fallback on at `port`, or off (`None`), in the `mesh.toml` of
+/// `dir`. Keys, secrets and every other setting (comments included) stay. A
+/// `listen_tcp` address of the file is kept with the new port; a `tcp_port`
+/// (a port mapping) is removed, so that what the lighthouse listens on and
+/// what join strings advertise are the same again. Holds the CA lock, and the
+/// file is replaced atomically with its mode.
+///
+/// The daemon reads `mesh.toml` when it starts: restart it to apply.
+pub fn set_tcp(dir: &Path, port: Option<u16>) -> Result<TcpChange> {
+    if port == Some(0) {
+        return Err(Error::invalid("the TCP port must be 1-65535"));
+    }
+    let path = p(dir, "mesh.toml");
+    // before the lock: that would create ca.lock in any directory named here
+    read_file(&path)?;
+    let _lock = lock_ca(dir)?;
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let bad = |e: &dyn std::fmt::Display| Error::state(format!("bad mesh.toml: {e}"));
+    let old: MeshConfig = toml::from_str(&text).map_err(|e| bad(&e))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| bad(&e))?;
+    let first = old
+        .listen_tcp
+        .first()
+        .and_then(|a| a.parse::<SocketAddrV4>().ok());
+    let address = first.map_or(Ipv4Addr::UNSPECIFIED, |a| *a.ip());
+    let want = port.map(|n| SocketAddrV4::new(address, n).to_string());
+    let unchanged = match &want {
+        None => old.listen_tcp.is_empty() && old.tcp_port.is_none(),
+        Some(w) => old.listen_tcp.as_slice() == std::slice::from_ref(w) && old.tcp_port.is_none(),
+    };
+    if unchanged {
+        return Ok(TcpChange {
+            changed: false,
+            dropped: Vec::new(),
+        });
+    }
+    let dropped = match port {
+        Some(_) => old.listen_tcp.iter().skip(1).cloned().collect(),
+        None => Vec::new(),
+    };
+    doc.remove("tcp_port");
+    match &want {
+        None => {
+            doc.remove("listen_tcp");
+        }
+        Some(w) => {
+            let mut list = toml_edit::Array::new();
+            list.push(w.as_str());
+            doc["listen_tcp"] = toml_edit::value(list);
+        }
+    }
+    let new_text = doc.to_string();
+    // never write a file the lighthouse could not start from
+    let new: MeshConfig = toml::from_str(&new_text).map_err(|e| bad(&e))?;
+    new.listen_tcp_default()?;
+    if new.advertised_tcp() != port {
+        return Err(Error::state("mesh.toml: could not change the TCP setting"));
+    }
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(TcpChange {
+        changed: true,
+        dropped,
     })
 }
 
