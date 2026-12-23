@@ -539,6 +539,208 @@ a_file "$T/node/node.key" "node key kept"
 stop_bg "$LH_PID"
 fi
 
+# ---------------------------------------------------------------- safe program location
+# shellcheck disable=SC2119  # (lh_install takes optional arguments)
+if want safe; then
+unit() { printf '%s' "$T/units/meshd-lighthouse.service"; }
+# shellcheck disable=SC2120  # extra arguments are optional
+lh_install() { run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes "$@"; }
+moved_checks() { # what
+  S="$T/safe/meshd/bin"
+  a_file "$S/meshd" "$1: the program is in the safe directory"
+  [ ! -L "$S/meshd" ] && pass "$1: as a real file" || fail "$1: a link in the safe directory"
+  a_link "$T/bin/meshd" "$S/meshd" "$1: meshd in --dir links to it"
+  a_link "$T/bin/meshd-setup" "$S/meshd-setup" "$1: meshd-setup too"
+  a_grep "^ExecStart=$S/meshd lighthouse run " "$(unit)" "$1: the service runs the safe file"
+  a_grep "^ExecStartPre=\\+$S/meshd lighthouse migrate " "$(unit)" "$1: ExecStartPre too"
+  a_nogrep "^Exec[A-Za-z]*=\+?$T/bin/" "$(unit)" "$1: nothing in the unit runs from --dir"
+}
+
+new_test "safe: a --dir another user owns: real files elsewhere, links in --dir, hints by full path"
+mkdir -p "$T/bin"; chmod 751 "$T/bin"; mark_user "$T/bin"
+lh_install
+a_rc 0 "exit 0"
+moved_checks "new install"
+a_out "$T/bin can be changed without root" "says why"
+a_out "sudo $T/safe/meshd/bin/meshd-setup" "meshd-setup by its full path"
+a_out "sudo $T/safe/meshd/bin/meshd lighthouse join-string" "meshd by its full path"
+a_noout "sudo meshd-setup" "not by a name that --dir decides"
+[ "$(mode_of "$T/bin")" = 751 ] && pass "--dir keeps its mode" || fail "mode of --dir changed"
+a_nolog "chown" "nothing is chowned"
+grep -qx "$T/bin" "$T/safe/meshd/bin/.linkdir" && pass "the link directory is remembered" || fail "no .linkdir"
+[ "$(mode_of "$T/safe/meshd")" = 755 ] && pass "the new directories are 755" || fail "mode $(mode_of "$T/safe/meshd")"
+
+new_test "safe: every parent counts, links are followed, group-writable is not safe"
+mkdir -p "$T/h/usr/bin"; mark_user "$T/h"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/h/usr/bin" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "parent owned by a user: exit 0"
+a_grep "^ExecStart=$T/safe/meshd/bin/meshd " "$(unit)" "moved although the directory itself is root's"
+rm -rf "$T/lh" "$T/units"/* "$T/safe" "$T/fake/bound" "$T"/fake/active.* "$T/h"; mark_clear
+# a link in a directory others can change, pointing into a safe one
+mkdir -p "$T/open" "$T/fine"; ln -s "$T/fine" "$T/open/bin"; mark_group "$T/open"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/open/bin" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "a repointable link: exit 0"
+a_grep "^ExecStart=$T/safe/meshd/bin/meshd " "$(unit)" "moved: the link could be repointed"
+a_out "others than root may write to it" "group-writable is named"
+rm -rf "$T/lh" "$T/units"/* "$T/safe" "$T/fake/bound" "$T"/fake/active.* "$T/open" "$T/fine"; mark_clear
+# a link in a safe directory, to a directory another user owns
+mkdir -p "$T/theirs"; ln -s "$T/theirs" "$T/l"; mark_user "$T/theirs"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/l" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "a link to a user's directory: exit 0"
+a_grep "^ExecStart=$T/safe/meshd/bin/meshd " "$(unit)" "moved: the target is theirs"
+
+new_test "safe: a safe --dir keeps the usual place"
+lh_install
+a_rc 0 "exit 0"
+a_grep "^ExecStart=$T/bin/meshd " "$(unit)" "unit points at --dir"
+a_nofile "$T/safe" "no second location"
+[ ! -L "$T/bin/meshd" ] && pass "a real file" || fail "a link"
+
+new_test "safe: nowhere safe: stops, installs nothing"
+mark_user "$T/bin"; mark_user "$T"
+lh_install
+a_rc 1 "exit 1"
+a_out "nowhere safe to put the program" "says so"
+a_nofile "$T/bin/meshd" "nothing installed"
+a_nofile "$T/lh" "no lighthouse created"
+
+new_test "safe: a user-owned binary in a safe directory is installed again"
+lh_install; mark_user_file "$T/bin/meshd"; : > "$FAKE_LOG"
+lh_install
+a_rc 0 "exit 0"
+a_noout "already installed in" "not left as it is"
+a_out "installed meshd" "replaced"
+
+new_test "safe: a service file and state others can change are taken back"
+lh_install
+mark_user "$(unit)"; mark_user "$T/lh/mesh.toml"; : > "$FAKE_LOG"
+lh_install
+a_rc 0 "exit 0"
+a_log "chown 0 $(unit)" "the unit"
+a_log "chown 0 $T/lh/mesh.toml" "mesh.toml"
+a_nolog "chown 0 $T/lh/ca.key" "only what needs it"
+
+new_test "safe: a unit directory others can write to: refused"
+mark_group "$T/units"
+lh_install
+a_rc 1 "exit 1"
+a_out "a service file there would not be safe" "says why"
+a_nofile "$(unit)" "no unit written"
+
+new_test "safe: tools in a PATH directory others can change are not run"
+mkdir -p "$T/evil"; mark_user "$T/evil"
+for c in ufw id uname awk systemctl; do printf '#!/bin/sh\necho ran-%s >> "%s/evil.log"\nexit 1\n' "$c" "$T" > "$T/evil/$c"; chmod 755 "$T/evil/$c"; done
+RC=0; env PATH="$T/evil:$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_nofile "$T/evil.log" "none of them ran"
+
+new_test "safe: root's scratch directory is not under \$TMPDIR"
+FAKE_UID=0; export FAKE_UID
+mkdir -p "$T/usertmp"
+RC=0; env TMPDIR="$T/usertmp" PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_log "--dir /tmp/meshd-install." "the self-test ran from /tmp"
+a_nolog "--dir $T/usertmp" "not from \$TMPDIR"
+
+new_test "safe: by hand only (--role binary --dir): installed as asked, and said what it is not"
+mark_user "$T/bin"
+run_installer --role binary --yes
+a_rc 0 "exit 0"
+a_file "$T/bin/meshd" "installed where asked"
+[ ! -L "$T/bin/meshd" ] && pass "a real file" || fail "a link"
+a_out "NOT meant for a service" "says so"
+a_nofile "$T/bin/meshd-setup" "no meshd-setup there (it is run with sudo)"
+a_nofile "$T/safe" "nothing elsewhere"
+a_nolog "sudo" "no sudo"
+lh_install
+a_rc 0 "a service afterwards: exit 0"
+moved_checks "service after binary"
+
+new_test "safe: uninstall removes both places; meshd-setup from the safe place knows --dir"
+mark_user "$T/bin"; lh_install
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$T/safe/meshd/bin/meshd-setup" --uninstall >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_nofile "$T/safe/meshd" "safe directory gone"
+if [ -L "$T/bin/meshd" ] || [ -e "$T/bin/meshd" ] || [ -L "$T/bin/meshd-setup" ]; then fail "links left" "$(ls -l "$T/bin")"; else pass "links gone"; fi
+a_nofile "$(unit)" "unit gone"
+a_file "$T/lh/ca.key" "keys kept"
+[ -d "$T/bin" ] && pass "--dir itself stays" || fail "--dir removed"
+lh_install; run_installer --uninstall
+a_nofile "$T/safe/meshd" "the one-liner's --uninstall finds it too"
+
+# --- an installation made before, moved
+: "${MESHD_OLD:?set MESHD_OLD to the v0.5.0 release binary (the version installed before)}"
+MESHD_NEW="${MESHD_NEW:-$ROOT/target/debug/meshd}"
+[ -x "$MESHD_NEW" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+old_install() { # as 0.5.0 left it: everything in --dir, which is the user's
+  start_release_server; make_real_release v0.5.0 "$MESHD_OLD"; serve_raw main "$SCRIPT"
+  echo v0.5.0 > "$T/srv/latest"
+  FAKE_RUN=1; export FAKE_RUN
+  run_dl --role lighthouse --endpoint "127.0.0.1:$P" --yes
+  a_rc 0 "set up with v0.5.0"
+  sed -i.tmp "s/^ExecStart=.*lighthouse run.*/& --pad-data 256/" "$(unit)"; rm -f "$(unit).tmp"
+  tree_sum "$T/lh" | grep -v ca.lock > "$T/keys.before"
+  mark_user "$T/bin"; : > "$FAKE_LOG"
+}
+old_stop() { stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"; }
+upgraded_checks() { # version
+  moved_checks "moved"
+  a_grep "^ExecStart=.* --listen 0.0.0.0:$P --pad-data 256\$" "$(unit)" "moved: added options kept"
+  "$T/safe/meshd/bin/meshd" --version > "$T/v"; a_grep "meshd $(printf '%s' "$1" | sed 's/\./\\./g')" "$T/v" "moved: version $1"
+  tree_sum "$T/lh" | grep -v ca.lock > "$T/keys.after"
+  if cmp -s "$T/keys.before" "$T/keys.after"; then pass "moved: keys and settings untouched"; else fail "state changed" "$(diff "$T/keys.before" "$T/keys.after")"; fi
+  a_nolog "lighthouse init" "moved: no new setup"
+  a_log "systemctl restart meshd-lighthouse" "moved: restarted"
+  a_out "can be replaced without being root" "moved: explained"
+}
+
+new_test "safe: repair moves a 0.5.0 layout without upgrading or enrolling again"
+old_install
+printf '4\n\n\nn\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+upgraded_checks 0.5.0
+a_grep '^HEAD|^GET /releases/download/v0.5.0/' "$T/srv/requests.log" "the program is downloaded again, not copied"
+a_noout "a service runs a file that can be replaced" "nothing left to flag"
+old_stop
+
+new_test "safe: the menu alone moves it too (and quits)"
+old_install
+printf '0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+upgraded_checks 0.5.0
+old_stop
+
+new_test "safe: upgrading a 0.5.0 layout moves it"
+old_install; make_real_release v0.6.0 "$MESHD_NEW"
+run_dl --role lighthouse --version v0.6.0 --yes
+a_rc 0 "exit 0"
+upgraded_checks 0.6.0
+a_out "upgraded meshd 0.5.0 -> 0.6.0" "upgraded"
+a_out "is running the new version" "verified"
+old_stop
+
+new_test "safe: moving never runs the old, replaceable file as root"
+old_install; FAKE_UID=0; export FAKE_UID
+run_dl --role lighthouse --yes
+a_rc 0 "exit 0"
+a_log "sudo -n -u nobody $T/bin/meshd --version" "its version is asked as nobody"
+moved_checks "moved"
+old_stop
+
+new_test "safe: a drop-in that still runs the old file is flagged, also in the status"
+old_install
+mkdir -p "$(unit).d"; printf '[Service]\nExecStartPost=%s/bin/meshd --version\n' "$T" > "$(unit).d/x.conf"
+run_dl --role lighthouse --yes
+a_out "a service still runs a file that can be replaced" "warned"
+printf '2\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_out "a service runs a file that can be replaced without being root" "status flags it"
+a_out "needs attention" "and the verdict"
+old_stop
+fi
+
 # ---------------------------------------------------------------- real terminal
 if want pty; then
 new_test "pty: lighthouse wizard end to end with bare Enter"

@@ -157,3 +157,26 @@ make_release() { # tag
 run_dl() { # args: the installer as a user runs it, downloading
   RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" "$@" >"$T/out" 2>&1 </dev/null || RC=$?
 }
+
+# who owns what, as the fake ls tells it
+mark_user() { printf '%s 501 rwxr-xr-x\n' "$1" >> "$T/fake/unsafe"; }   # someone else's
+mark_group() { printf '%s 0 rwxrwxr-x\n' "$1" >> "$T/fake/unsafe"; }    # group-writable
+mark_user_file() { # until it is replaced
+  # shellcheck disable=SC2012  # (only the inode number is read)
+  printf '%s 501 rwxr-xr-x %s\n' "$1" "$(PATH=/bin:/usr/bin ls -di "$1" | awk '{print $1}')" >> "$T/fake/unsafe"
+}
+mark_clear() { rm -f "$T/fake/unsafe"; }
+a_link() { # LINK TARGET WHAT
+  if [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; then pass "$3"; else fail "$3 ($1 is not a link to $2)" "$(ls -l "$1" 2>&1; tail -n 25 "$T/out")"; fi
+}
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+owner_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
+
+# a release with a REAL meshd in it (the tag it reports is its own)
+make_real_release() { # tag binary
+  target=x86_64-unknown-linux-musl; n="meshd-$1-$target"; d="$T/build/$n"
+  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/com.meshd.plist "$d/packaging/"
+  cp "$2" "$d/meshd"; chmod 755 "$d/meshd"
+  (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
+  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
+}

@@ -1034,7 +1034,8 @@ secure_files() {
   for sf_d in "$STATE_DIR" "$NODE_DIR"; do
     test_p -d "$sf_d" || continue
     deletable_state "$sf_d" || continue
-    for sf_n in . ca.pub ca.key lighthouse.key lighthouse.cert mesh.toml crl issued revoked pending \
+    own_back "$sf_d"
+    for sf_n in ca.pub ca.key lighthouse.key lighthouse.cert mesh.toml crl issued revoked pending \
       config.toml node.key node.cert secrets secrets/mesh.secrets; do
       own_back "$sf_d/$sf_n"
     done
