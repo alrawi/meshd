@@ -74,6 +74,19 @@ jobs:
           sudo apt-get install -y iproute2 nftables iputils-ping curl iptables python3 tcpdump
           sudo -E env "PATH=$PATH" tests/e2e/netns.sh
       # A real utun interface on a real macOS: `meshd up`, routes, pf, SIGTERM.
+      - name: TEMPORARY, the new smoke test against main (expected to fail)
+        if: runner.os == 'macOS'
+        timeout-minutes: 12
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin main
+          git worktree add "$RUNNER_TEMP/main" FETCH_HEAD
+          (cd "$RUNNER_TEMP/main" && cargo build --locked)
+          sudo MESHD="$RUNNER_TEMP/main/target/debug/meshd" tests/e2e/macos-smoke.sh > main.log 2>&1
+          echo "exit status on main: $?"
+          grep -E '^(PASS|FAIL|WATCHDOG)|passed, |TCP:|unreachable' main.log
       - name: End-to-end, macOS smoke test
         if: runner.os == 'macOS'
         # the exit node cases take the runner's own route away for a while
