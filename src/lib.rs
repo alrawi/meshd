@@ -34,6 +34,7 @@ pub mod tcp;
 pub mod tcp_client;
 pub mod transport;
 pub mod web;
+pub mod weblink;
 pub mod webtls;
 pub mod wire;
 

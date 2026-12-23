@@ -32,16 +32,94 @@ pub struct WebConfig {
     /// The name of the website in front of the lighthouse.
     #[serde(default)]
     pub domain: String,
+    /// The port the web server is reached on, when it is not 443.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     /// The secret path: `/` and 128 random bits in base64url.
     #[serde(default)]
     pub path: String,
     /// The loopback address the web server hands that path to.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Whether nodes are told the address. `meshd-setup` turns the listener
+    /// on without, checks from outside that the web server passes the path
+    /// on, and only then turns this on: nodes take up only an address that
+    /// works.
+    #[serde(default = "default_announce", skip_serializing_if = "is_true")]
+    pub announce: bool,
+    /// Turned off again. The section stays so that the lighthouse goes on
+    /// telling nodes that had the address to forget it; a mesh that never had
+    /// one is told nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+}
+
+fn default_announce() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 fn default_listen() -> String {
     DEFAULT_LISTEN.into()
+}
+
+/// Where a node finds the HTTPS fallback: `lighthouse_web` in `config.toml`,
+/// the `web=` part of a join string, and what the lighthouse sends over the
+/// node's session. Written `DOMAIN[:PORT]/PATH`; the port is 443 unless said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebAddr {
+    pub domain: String,
+    pub port: u16,
+    pub path: String,
+}
+
+/// The longest written form of a [`WebAddr`]: domain, port and path.
+pub const MAX_ADDR: usize = 253 + 6 + 65;
+
+impl WebAddr {
+    pub fn parse(s: &str) -> Result<WebAddr> {
+        if s.len() > MAX_ADDR {
+            return Err(Error::invalid("the web address is too long"));
+        }
+        let at = s
+            .find('/')
+            .ok_or_else(|| Error::invalid("the web address must be DOMAIN/PATH"))?;
+        let (host, path) = s.split_at(at);
+        let (domain, port) = match host.split_once(':') {
+            None => (host, 443),
+            Some((d, p)) => (
+                d,
+                p.parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0 && p.to_string() == host[d.len() + 1..])
+                    .ok_or_else(|| Error::invalid("the web address has a bad port"))?,
+            ),
+        };
+        check_path(path)?;
+        Ok(WebAddr {
+            domain: check_domain(domain)?,
+            port,
+            path: path.to_owned(),
+        })
+    }
+
+    /// `domain`, or `domain:port`: the `Host` header.
+    pub fn authority(&self) -> String {
+        if self.port == 443 {
+            self.domain.clone()
+        } else {
+            format!("{}:{}", self.domain, self.port)
+        }
+    }
+}
+
+impl std::fmt::Display for WebAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.authority(), self.path)
+    }
 }
 
 /// The request the listener accepts.
@@ -120,8 +198,20 @@ impl WebConfig {
     /// Check every field; returns the address to listen on.
     pub fn check(&self) -> Result<SocketAddrV4> {
         check_domain(&self.domain)?;
+        if self.port == Some(0) {
+            return Err(Error::invalid("the web server's port must be 1-65535"));
+        }
         check_path(&self.path)?;
         check_listen(&self.listen)
+    }
+
+    /// Where nodes find it.
+    pub fn address(&self) -> WebAddr {
+        WebAddr {
+            domain: self.domain.to_ascii_lowercase(),
+            port: self.port.unwrap_or(443),
+            path: self.path.clone(),
+        }
     }
 }
 
@@ -371,6 +461,37 @@ mod tests {
     }
 
     #[test]
+    fn a_web_address_is_read_and_written() {
+        let p = new_path();
+        let a = WebAddr::parse(&format!("Example.org{p}")).unwrap();
+        assert_eq!((a.domain.as_str(), a.port), ("example.org", 443));
+        assert_eq!(a.path, p);
+        assert_eq!(a.to_string(), format!("example.org{p}"));
+        let a = WebAddr::parse(&format!("example.org:8443{p}")).unwrap();
+        assert_eq!(a.to_string(), format!("example.org:8443{p}"));
+        assert_eq!(a.authority(), "example.org:8443");
+        // 443 written out is not written back
+        let a = WebAddr::parse(&format!("example.org:443{p}")).unwrap();
+        assert_eq!(a.authority(), "example.org");
+        for bad in [
+            "".to_string(),
+            "example.org".into(),
+            p.clone(),
+            format!("example.org:0{p}"),
+            format!("example.org:{p}"),
+            format!("example.org:+1{p}"),
+            format!("example.org:65536{p}"),
+            format!("https://example.org{p}"),
+            format!("user@example.org{p}"),
+            format!("example.org{p}?x"),
+            format!("example.org{p}\n"),
+            format!("{}.org{p}", "a.".repeat(200)),
+        ] {
+            assert!(WebAddr::parse(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn domains_paths_and_listen_addresses_are_strict() {
         for (good, want) in [
             ("example.org", "example.org"),
@@ -435,8 +556,11 @@ mod tests {
         }
         let c = WebConfig {
             domain: "example.org".into(),
+            port: None,
             path: new_path(),
             listen: DEFAULT_LISTEN.into(),
+            announce: true,
+            off: false,
         };
         c.check().unwrap();
         assert!(WebConfig {

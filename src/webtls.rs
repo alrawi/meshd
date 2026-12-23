@@ -8,6 +8,12 @@
 
 use std::io::{self, Read, Write};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use rand::RngCore;
+
+use crate::web::{accept_key, WebAddr};
+
 use boring::ssl::{
     CertificateCompressionAlgorithm, CertificateCompressor, HandshakeError, SslConnector,
     SslMethod, SslSignatureAlgorithm, SslVersion,
@@ -186,9 +192,121 @@ impl Connector {
     }
 }
 
+/// The `User-Agent` of the Chrome whose ClientHello is sent: the reduced form
+/// Chrome sends, which names the system and the major version only.
+pub fn user_agent() -> String {
+    let system = if cfg!(target_os = "macos") {
+        "Macintosh; Intel Mac OS X 10_15_7"
+    } else {
+        "X11; Linux x86_64"
+    };
+    format!(
+        "Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) \
+         Chrome/{CHROME_VERSION}.0.0.0 Safari/537.36"
+    )
+}
+
+/// The request that opens a WebSocket on `addr`, with Chrome's headers in
+/// Chrome's order, as if a page of the site opened it.
+pub fn upgrade_request(addr: &WebAddr, key: &str) -> String {
+    let (host, path, agent) = (addr.authority(), &addr.path, user_agent());
+    format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         Connection: Upgrade\r\n\
+         Pragma: no-cache\r\n\
+         Cache-Control: no-cache\r\n\
+         User-Agent: {agent}\r\n\
+         Upgrade: websocket\r\n\
+         Origin: https://{host}\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Accept-Encoding: gzip, deflate, br, zstd\r\n\
+         Accept-Language: en-US,en;q=0.9\r\n\
+         Sec-WebSocket-Key: {key}\r\n\
+         Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+    )
+}
+
+/// A new `Sec-WebSocket-Key`.
+pub fn new_websocket_key() -> String {
+    let mut bits = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bits);
+    STANDARD.encode(bits)
+}
+
+/// Whether the response head `head` accepts the upgrade asked for with `key`.
+/// The error says what the server answered instead.
+pub fn check_upgrade(head: &[u8], key: &str) -> Result<(), String> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    if status != "HTTP/1.1 101" && !status.starts_with("HTTP/1.1 101 ") {
+        let shown: String = status
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(60)
+            .collect();
+        return Err(format!(
+            "the server did not upgrade the connection (it answered {shown:?}): the path is \
+             not, or no longer, the lighthouse's"
+        ));
+    }
+    let want = accept_key(key);
+    let accepted = lines
+        .filter_map(|l| l.split_once(':'))
+        .any(|(n, v)| n.eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == want);
+    if accepted {
+        Ok(())
+    } else {
+        Err("the server's upgrade does not answer our request".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_upgrade_request_is_chromes() {
+        let addr = WebAddr::parse("example.org/AAAAAAAAAAAAAAAAAAAAAA").unwrap();
+        let key = new_websocket_key();
+        let request = upgrade_request(&addr, &key);
+        let names: Vec<&str> = request
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':').map(|(n, _)| n))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Host",
+                "Connection",
+                "Pragma",
+                "Cache-Control",
+                "User-Agent",
+                "Upgrade",
+                "Origin",
+                "Sec-WebSocket-Version",
+                "Accept-Encoding",
+                "Accept-Language",
+                "Sec-WebSocket-Key",
+                "Sec-WebSocket-Extensions",
+            ]
+        );
+        assert!(request.contains(&format!("Chrome/{CHROME_VERSION}.0.0.0 Safari")));
+        assert!(request.ends_with("\r\n\r\n"));
+        // the lighthouse's side takes it, once the web server has added its line
+        let forwarded = request.replace("\r\n\r\n", "\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n");
+        let head =
+            crate::web::parse_request(forwarded.as_bytes(), std::slice::from_ref(&addr.path))
+                .unwrap();
+        assert_eq!(head.key, key);
+        let answer = crate::web::switching_protocols(&key);
+        check_upgrade(answer.as_bytes(), &key).unwrap();
+        assert!(check_upgrade(answer.as_bytes(), &new_websocket_key()).is_err());
+        let e = check_upgrade(crate::web::NOT_FOUND, &key).unwrap_err();
+        assert!(e.contains("404"), "{e}");
+    }
 
     fn pack(data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

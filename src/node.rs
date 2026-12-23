@@ -48,6 +48,7 @@ use crate::secrets::{self, SecretSet};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
 use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
 use crate::transport::{AutoTiming, Route, Transport, TransportCtl, TransportMode};
+use crate::web::WebAddr;
 use crate::wire::{Message, Packet, MAX_ENDPOINTS};
 
 pub use crate::routing::{ExitInfo, RouteEntry};
@@ -490,6 +491,12 @@ pub struct Status {
     pub lighthouse: LighthouseState,
     /// How the lighthouse is reached right now (once it has been heard).
     pub lighthouse_transport: Option<Transport>,
+    /// The domain of the HTTPS fallback, if this node knows one; TCP is
+    /// HTTPS then. `tcp_used` is false with `transport = "udp"`.
+    pub web: Option<String>,
+    pub tcp_used: bool,
+    /// Why the last HTTPS connection was not made.
+    pub web_error: Option<String>,
     pub lighthouse_heard_secs: Option<u64>,
     pub peers: Vec<PeerStatus>,
     pub routes: Vec<RouteEntry>,
@@ -533,6 +540,9 @@ impl Status {
             .lighthouse_addr
             .map_or_else(|| "unresolved".to_owned(), |a| a.to_string());
         let lh = match (self.lighthouse, self.lighthouse_transport) {
+            (LighthouseState::Up, Some(Transport::Tcp)) if self.web.is_some() => {
+                format!("{lh} (https)")
+            }
             (LighthouseState::Up, Some(t)) => format!("{lh} ({t})"),
             _ => lh.to_owned(),
         };
@@ -540,6 +550,24 @@ impl Status {
             .lighthouse_heard_secs
             .map_or_else(String::new, |h| format!(", heard {h}s ago"));
         let _ = writeln!(s, "lighthouse: {addr} {lh}{heard}");
+        let down = self.lighthouse != LighthouseState::Up;
+        match &self.web {
+            _ if !self.tcp_used => {}
+            Some(domain) => {
+                let _ = writeln!(s, "https fallback: ready ({domain})");
+                if let Some(e) = self.web_error.as_ref().filter(|_| down) {
+                    let _ = writeln!(s, "https fallback: the last attempt failed: {e}");
+                }
+            }
+            None if down => {
+                let _ = writeln!(
+                    s,
+                    "https fallback: no address yet (the lighthouse sends one over UDP if it \
+                     has one; a new join string carries it too)"
+                );
+            }
+            None => {}
+        }
         match &self.exit {
             Some(e) => {
                 let _ = writeln!(s, "exit node: {} ({})", e.name, e.ip);
@@ -642,6 +670,9 @@ struct Out {
     /// A newer CRL to save (version, encoded). The engine never does I/O; the
     /// caller writes it once the lock is released.
     persist_crl: Option<(u64, Vec<u8>)>,
+    /// A new HTTPS address to write to `config.toml` (`None` inside: remove
+    /// it).
+    persist_web: Option<Option<WebAddr>>,
     /// New mesh secrets for the key ring, and whether they are to be
     /// written to `mesh.secrets` (not when they were read from it). Applied
     /// by the caller before anything in `udp` is sealed.
@@ -876,8 +907,11 @@ struct LhState {
     /// "no reply" hint was last given.
     waiting_since: Instant,
     last_hint: Option<Instant>,
-    /// The resolved TCP endpoint (see [`TcpSpec`]).
+    /// Where the TCP connection goes (see [`Engine::update_tcp_addr`]).
     tcp_addr: Option<SocketAddrV4>,
+    /// The resolved TCP endpoint when it is on another host than the
+    /// lighthouse.
+    tcp_named: Option<SocketAddrV4>,
     /// The first frame of the current TCP connection (an HS1) has been
     /// queued: nothing else may go before it.
     tcp_hello: bool,
@@ -902,6 +936,11 @@ struct Engine {
     /// [`TransportCtl`].
     ctl: TransportCtl,
     tcp: Option<TcpSpec>,
+    /// The HTTPS fallback's address: the configuration's, then whatever the
+    /// lighthouse says. While set, the TCP connection is HTTPS.
+    web: Option<WebAddr>,
+    /// A web address of the lighthouse that was not one has been logged.
+    web_refused: bool,
     sessions: HashMap<u32, Sess>,
     inits: HashMap<u32, PendingInit>,
     /// Half-open handshakes by how the HS1 arrived: over UDP, or relayed by
@@ -1026,6 +1065,7 @@ impl Engine {
                 waiting_since: now,
                 last_hint: None,
                 tcp_addr: None,
+                tcp_named: None,
                 tcp_hello: false,
             },
             ctl: TransportCtl::new(
@@ -1042,6 +1082,11 @@ impl Engine {
                 now,
             ),
             tcp: tcp_spec(config),
+            web: config
+                .lighthouse_web
+                .as_deref()
+                .and_then(|w| WebAddr::parse(w).ok()),
+            web_refused: false,
             sessions: HashMap::new(),
             inits: HashMap::new(),
             half_direct: HalfOpenTable::new(
@@ -1369,13 +1414,51 @@ impl Engine {
     }
 
     /// Where the TCP endpoint is, once the lighthouse address is known (or
-    /// it was resolved on its own).
+    /// it was resolved on its own). The HTTPS fallback is always on the
+    /// lighthouse's own address: its domain is only SNI and `Host`.
     fn update_tcp_addr(&mut self) {
-        if let Some(spec) = &self.tcp {
-            if spec.same_host {
-                self.lh.tcp_addr = self.lh.addr.map(|a| SocketAddrV4::new(*a.ip(), spec.port));
+        let Some(spec) = &self.tcp else { return };
+        let on_lighthouse = match &self.web {
+            Some(web) => Some(web.port),
+            None => spec.same_host.then_some(spec.port),
+        };
+        self.lh.tcp_addr = match on_lighthouse {
+            Some(port) => self.lh.addr.map(|a| SocketAddrV4::new(*a.ip(), port)),
+            None => self.lh.tcp_named,
+        };
+    }
+
+    /// The lighthouse said where its HTTPS fallback is (empty: it is off).
+    /// Only the lighthouse session leads here. A value that is not a web
+    /// address changes nothing.
+    fn on_web(&mut self, address: &str, out: &mut Out) -> bool {
+        let web = match address {
+            "" => None,
+            a => match WebAddr::parse(a) {
+                Ok(web) => Some(web),
+                Err(e) => {
+                    if !std::mem::replace(&mut self.web_refused, true) {
+                        crate::errln!(
+                            "meshd: ignored an unusable HTTPS address from the lighthouse: {e}"
+                        );
+                    }
+                    return false;
+                }
+            },
+        };
+        if web != self.web {
+            match &web {
+                Some(w) => crate::errln!(
+                    "meshd: the lighthouse gave the address of its HTTPS fallback ({})",
+                    w.authority()
+                ),
+                None => crate::errln!("meshd: the lighthouse turned its HTTPS fallback off"),
             }
+            self.web = web.clone();
+            self.update_tcp_addr();
+            out.persist_web = Some(web);
         }
+        true
     }
 
     /// The name to resolve for the TCP endpoint when it is not on the
@@ -1389,7 +1472,8 @@ impl Engine {
 
     fn lh_tcp_resolved(&mut self, addr: Option<SocketAddrV4>) {
         if self.tcp.as_ref().is_some_and(|t| !t.same_host) && addr.is_some() {
-            self.lh.tcp_addr = addr;
+            self.lh.tcp_named = addr;
+            self.update_tcp_addr();
         }
     }
 
@@ -2055,6 +2139,11 @@ impl Engine {
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
             Message::Crl(bytes) => self.on_crl(&bytes, out),
             Message::PadData(p) => self.pad.advertised = Some(p),
+            Message::Web(address) => {
+                if self.on_web(&address, out) {
+                    self.send_msg(idx, path, &Message::WebAck, out);
+                }
+            }
             // On the lighthouse session only: `lh_rx` is reached through a
             // session that was set up with a lighthouse certificate, never
             // through a relayed packet (see `on_data`).
@@ -2934,6 +3023,13 @@ impl Engine {
             .last_rx
             .map(|t| now.saturating_duration_since(t).as_secs());
         Status {
+            web: self
+                .web
+                .as_ref()
+                .filter(|_| self.tcp.is_some())
+                .map(WebAddr::authority),
+            tcp_used: self.tcp.is_some(),
+            web_error: None,
             name: self.name.clone(),
             ip: self.policy.ip,
             prefix: self.policy.prefix,
@@ -3048,7 +3144,7 @@ impl Shared {
     fn locked<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> (R, Vec<Hs1Job>) {
         let mut out = Out::default();
         let now = Instant::now();
-        let (r, pad, lighthouse, tcp_want) = {
+        let (r, pad, lighthouse, tcp_want, web) = {
             let mut e = lock(&self.state);
             let r = f(&mut e, now, &mut out);
             e.finish(now);
@@ -3057,9 +3153,11 @@ impl Shared {
                 e.pad.effective().0,
                 e.lh.addr,
                 (e.ctl.tcp_wanted(), e.lh.tcp_addr),
+                e.web.clone(),
             )
         };
         if let Some(c) = &self.tcp {
+            c.set_web(web);
             c.set_target(tcp_want.1);
             c.set_wanted(tcp_want.0);
             if out.tcp_reset {
@@ -3141,6 +3239,11 @@ impl Shared {
                 self.save_crl(version, &bytes);
             }
         }
+        if let Some(web) = out.persist_web.take() {
+            if !self.ephemeral {
+                self.save_web(web.as_ref());
+            }
+        }
         (r, out.jobs)
     }
 
@@ -3220,6 +3323,24 @@ impl Shared {
 
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    fn status(&self) -> Status {
+        let mut status = lock(&self.state).status(Instant::now());
+        status.web_error = self.tcp.as_ref().and_then(TcpClient::last_error);
+        status
+    }
+
+    /// Keep the lighthouse's HTTPS address for the next start.
+    fn save_web(&self, web: Option<&WebAddr>) {
+        let value = web.map(WebAddr::to_string);
+        if let Err(e) = config::set_lighthouse_web(&self.dir, value.as_deref()) {
+            crate::errln!(
+                "meshd: cannot save the HTTPS address in {}: {e}; it is in use until meshd \
+                 restarts (the lighthouse sends it again)",
+                config::config_path(&self.dir).display()
+            );
+        }
     }
 }
 
@@ -3751,7 +3872,7 @@ pub struct NodeHandle {
 impl NodeHandle {
     /// A snapshot of the node's state.
     pub fn status(&self) -> Status {
-        lock(&self.shared.state).status(Instant::now())
+        self.shared.status()
     }
 
     /// The machine's interface addresses or subnets changed (a laptop moved
@@ -3911,6 +4032,9 @@ mod tests {
     #[test]
     fn an_active_exit_says_when_the_lighthouse_is_out_of_reach() {
         let mut s = Status {
+            web: None,
+            tcp_used: false,
+            web_error: None,
             name: "n".into(),
             ip: Ipv4Addr::new(10, 77, 0, 2),
             prefix: 24,
@@ -4530,6 +4654,35 @@ mod tests {
             out.secrets.as_ref().map(|(s, p)| (s.epoch(), *p)),
             Some((5, false))
         );
+    }
+
+    #[test]
+    fn a_web_address_is_taken_only_if_it_is_one() {
+        let mut n = net();
+        let now = n.w.at(10);
+        let good = format!("example.org/{}", "A".repeat(22));
+        let told = |n: &mut Net, address: &str| {
+            let w = n.lh.seal(&Message::Web(address.into()));
+            let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
+            let acked = n.lh.read(&out).contains(&Message::WebAck);
+            (out.persist_web.map(|w| w.map(|w| w.to_string())), acked)
+        };
+        assert_eq!(told(&mut n, &good), (Some(Some(good.clone())), true));
+        // said again: acknowledged, nothing to write
+        assert_eq!(told(&mut n, &good), (None, true));
+        for bad in [
+            "example.org",
+            "example.org/short",
+            "a b/AAAAAAAAAAAAAAAAAAAAAA",
+            "http://example.org/AAAAAAAAAAAAAAAAAAAAAA",
+            "example.org/AAAAAAAAAAAAAAAAAAAAAA\nexit_node = \"x\"",
+        ] {
+            assert_eq!(told(&mut n, bad), (None, false), "{bad:?}");
+            assert_eq!(n.f.e.web.as_ref().unwrap().to_string(), good);
+        }
+        // empty: the lighthouse turned it off
+        assert_eq!(told(&mut n, ""), (Some(None), true));
+        assert_eq!(n.f.e.web, None);
     }
 
     #[test]

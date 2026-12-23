@@ -13,7 +13,7 @@ on:
     tags: ['v*']
   workflow_dispatch:
   pull_request:
-    paths: ['.github/workflows/release.yml', 'Cargo.toml', 'Cargo.lock', 'src/**', 'tests/webtls.rs']
+    paths: ['.github/workflows/release.yml', 'Cargo.toml', 'Cargo.lock', 'src/**', 'tests/webtls.rs', 'tests/common/tls.rs']
 
 permissions:
   contents: read
@@ -157,26 +157,6 @@ jobs:
           cat "$name.tar.gz.sha256"
           ls -l "$name.tar.gz"
           tar -tzf "$name.tar.gz"
-
-      # TEMPORARY, until the node itself uses src/webtls.rs: nothing in the program
-      # refers to it yet, so the linker drops it. Link it in (after packaging, so the
-      # artifact is untouched) to see what it adds to the program's size.
-      - name: Size with and without the TLS client linked in
-        run: |
-          bin="target/$TARGET/release/meshd"
-          without=$(wc -c < "$bin")
-          sed -i.bak 's/^fn main() -> ExitCode {$/& let _ = meshd::webtls::Connector::web().and_then(|c| c.connect("x.invalid", std::net::TcpStream::connect("127.0.0.1:9").expect("probe")).map(drop));/' src/main.rs
-          grep -q 'x.invalid' src/main.rs
-          if [ "$RUNNER_OS" = Linux ]; then
-            cargo zigbuild --release --locked --target "$TARGET"
-          else
-            cargo build --release --locked --target "$TARGET"
-          fi
-          strip "$bin"
-          with=$(wc -c < "$bin")
-          mv src/main.rs.bak src/main.rs
-          echo "$TARGET: $without bytes without, $with bytes with the TLS client" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "::notice::$TARGET: $without bytes without, $with bytes with the TLS client"
 
       - uses: actions/upload-artifact@v4
         with:

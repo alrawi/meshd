@@ -21,11 +21,14 @@
 //!
 //! The socket keeps off the tunnel like the UDP socket does: `SO_MARK` on
 //! Linux, `IP_BOUND_IF` on macOS, both set before `connect`.
+//!
+//! With the HTTPS fallback ([`TcpClient::set_web`]) the same stream runs
+//! inside [`crate::weblink`]: TLS and a WebSocket upgrade first.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +38,9 @@ use crate::obfs::StreamKey;
 use crate::stream::{Dir, FrameReader, FrameWriter, LenMask};
 use crate::tcp::{SendQueue, DEFAULT_QUEUE_BYTES};
 use crate::transport::Backoff;
+use crate::web::WebAddr;
+use crate::weblink::{self, WebLink};
+use crate::webtls::Connector;
 
 const NONCE_LEN: usize = 24;
 /// How often the threads look at the stop and reconnect flags.
@@ -60,6 +66,9 @@ pub struct ClientTiming {
     /// How long a connection that is being replaced is given to write out
     /// what is queued.
     pub drain: Duration,
+    /// For tests: trust these root certificates (DER) for the HTTPS
+    /// fallback instead of the web's.
+    pub web_roots: Option<Arc<Vec<Vec<u8>>>>,
 }
 
 impl Default for ClientTiming {
@@ -74,6 +83,7 @@ impl Default for ClientTiming {
             queue_bytes: DEFAULT_QUEUE_BYTES,
             rekey_delay: (Duration::from_millis(500), Duration::from_secs(5)),
             drain: Duration::from_secs(2),
+            web_roots: None,
         }
     }
 }
@@ -106,6 +116,12 @@ struct State {
     target: Option<SocketAddrV4>,
     fwmark: Option<u32>,
     bound_if: Option<u32>,
+    /// The HTTPS fallback: connections are TLS and an upgrade of this.
+    web: Option<WebAddr>,
+    /// Why the last attempt to connect failed; cleared by a connection.
+    last_error: Option<String>,
+    /// The socket of an attempt in progress, so that it can be cut short.
+    connecting: Option<TcpStream>,
     /// Bumped by `reconnect` and by changes the current connection cannot
     /// keep (target, interface).
     generation: u64,
@@ -130,6 +146,7 @@ struct Inner {
     key: Box<dyn Fn() -> Option<StreamKey> + Send + Sync>,
     on_event: Box<dyn Fn(ClientEvent) + Send + Sync>,
     cover: Mutex<Option<Cover>>,
+    connector: OnceLock<Result<Connector, String>>,
 }
 
 /// Makes a sealed datagram that carries nothing (see
@@ -169,6 +186,7 @@ impl TcpClient {
             key: Box::new(key),
             on_event: Box::new(on_event),
             cover: Mutex::new(None),
+            connector: OnceLock::new(),
         });
         let t = {
             let inner = inner.clone();
@@ -220,6 +238,25 @@ impl TcpClient {
         }
         drop(st);
         self.inner.cv.notify_all();
+    }
+
+    /// Connect by HTTPS to `web` (its port and address are the target's). A
+    /// change between plain and HTTPS, or of the name, drops the current
+    /// connection; a new path is used from the next one on.
+    pub fn set_web(&self, web: Option<WebAddr>) {
+        let mut st = self.inner.lock();
+        let name = |w: &Option<WebAddr>| w.as_ref().map(WebAddr::authority);
+        if name(&st.web) != name(&web) {
+            st.generation += 1;
+        }
+        st.web = web;
+        drop(st);
+        self.inner.cv.notify_all();
+    }
+
+    /// Why the last attempt to connect failed, if it did.
+    pub fn last_error(&self) -> Option<String> {
+        self.inner.lock().last_error.clone()
     }
 
     /// Should there be a connection? `false` closes it.
@@ -304,6 +341,9 @@ impl TcpClient {
 
     pub fn shutdown(&self) {
         self.inner.stop.store(true, Ordering::Relaxed);
+        if let Some(s) = self.inner.lock().connecting.take() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
         self.inner.cv.notify_all();
         let t = self
             .thread
@@ -368,29 +408,43 @@ fn manager(inner: &Arc<Inner>) {
     );
     let mut last_err_log: Option<Instant> = None;
     while !inner.stop.load(Ordering::Relaxed) {
-        let (wanted, target, fwmark, bound_if, generation) = {
+        let (wanted, target, web, fwmark, bound_if, generation) = {
             let st = inner.lock();
-            (st.wanted, st.target, st.fwmark, st.bound_if, st.generation)
+            let web = st.web.clone();
+            (
+                st.wanted,
+                st.target,
+                web,
+                st.fwmark,
+                st.bound_if,
+                st.generation,
+            )
         };
         let (true, Some(target)) = (wanted, target) else {
             inner.wait(POLL);
             continue;
         };
         let started = Instant::now();
-        let res = connect(target, fwmark, bound_if, inner.timing.connect_timeout);
+        let res = connect(target, fwmark, bound_if, inner.timing.connect_timeout)
+            .and_then(|stream| link(inner, stream, web.as_ref()));
+        inner.lock().connecting = None;
         let lived = match res {
-            Ok(stream) => {
+            Ok((link, early)) => {
                 inner.stats.connects.fetch_add(1, Ordering::Relaxed);
-                session(inner, stream, generation);
+                inner.lock().last_error = None;
+                session(inner, link, early, generation);
                 started.elapsed()
             }
             Err(e) => {
                 inner.stats.connect_failures.fetch_add(1, Ordering::Relaxed);
+                inner.lock().last_error = Some(e.to_string());
                 if last_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                     last_err_log = Some(Instant::now());
-                    crate::errln!(
-                        "meshd: cannot connect to the lighthouse over TCP ({target}): {e}"
-                    );
+                    let how = match &web {
+                        Some(w) => format!("HTTPS ({target}, {})", w.domain),
+                        None => format!("TCP ({target})"),
+                    };
+                    crate::errln!("meshd: cannot connect to the lighthouse over {how}: {e}");
                 }
                 Duration::ZERO
             }
@@ -420,32 +474,92 @@ fn manager(inner: &Arc<Inner>) {
     }
 }
 
+/// An established connection, plain or inside TLS.
+#[derive(Clone)]
+enum Link {
+    Plain(Arc<TcpStream>),
+    Web(WebLink),
+}
+
+impl Link {
+    /// A read that waits [`POLL`] at most. For one thread only.
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Link::Plain(s) => (&**s).read(buf),
+            Link::Web(w) => w.read(buf),
+        }
+    }
+
+    fn write_all(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Link::Plain(s) => (&**s).write_all(data),
+            Link::Web(w) => w.write_all(data),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Link::Plain(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            Link::Web(w) => w.shutdown(),
+        }
+    }
+}
+
+/// Make a connected socket a [`Link`]; also returns what the server already
+/// sent of the stream.
+fn link(inner: &Inner, stream: TcpStream, web: Option<&WebAddr>) -> io::Result<(Link, Vec<u8>)> {
+    let Some(web) = web else {
+        stream.set_write_timeout(Some(inner.timing.write_stall))?;
+        stream.set_read_timeout(Some(POLL))?;
+        return Ok((Link::Plain(Arc::new(stream)), Vec::new()));
+    };
+    let connector = inner
+        .connector
+        .get_or_init(|| {
+            match &inner.timing.web_roots {
+                Some(roots) => {
+                    let roots: Vec<&[u8]> = roots.iter().map(Vec::as_slice).collect();
+                    Connector::with_roots(&roots)
+                }
+                None => Connector::web(),
+            }
+            .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| io::Error::other(e.clone()))?;
+    inner.lock().connecting = stream.try_clone().ok();
+    if inner.stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let (link, early) = weblink::open(
+        connector,
+        web,
+        stream,
+        inner.timing.connect_timeout * 2,
+        POLL,
+        inner.timing.write_stall,
+    )?;
+    Ok((Link::Web(link), early))
+}
+
 /// One connection, until it ends.
-fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
+fn session(inner: &Arc<Inner>, stream: Link, early: Vec<u8>, generation: u64) {
     let Some(key) = (inner.key)() else {
         return;
     };
     let q = Arc::new(SendQueue::new(inner.timing.queue_bytes));
-    let Ok(wstream) = stream.try_clone() else {
-        return;
-    };
-    let mut rstream = stream;
-    let _ = wstream.set_write_timeout(Some(inner.timing.write_stall));
-    let _ = rstream.set_read_timeout(Some(POLL));
     let dead = Arc::new(AtomicBool::new(false));
     let mut nonce = [0u8; NONCE_LEN];
     rand::thread_rng().fill(&mut nonce[..]);
     let writer = {
         let (inner, q, dead, key) = (inner.clone(), q.clone(), dead.clone(), key.clone());
-        let w = wstream.try_clone();
+        let w = stream.clone();
         thread::Builder::new()
             .name("meshd-tcp-write".into())
             .stack_size(256 * 1024)
-            .spawn(move || {
-                if let Ok(w) = w {
-                    write_loop(&inner, &q, w, &key, &nonce, &dead);
-                }
-            })
+            .spawn(move || write_loop(&inner, &q, w, &key, &nonce, &dead))
     };
     let Ok(writer) = writer else {
         return;
@@ -457,7 +571,7 @@ fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
         st.up = true;
     }
     (inner.on_event)(ClientEvent::Up);
-    read_loop(inner, &mut rstream, &key, generation, &dead, &q);
+    read_loop(inner, &stream, early, &key, generation, &dead, &q);
     // gone
     dead.store(true, Ordering::Relaxed);
     {
@@ -466,7 +580,7 @@ fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
         st.up = false;
     }
     q.close();
-    let _ = rstream.shutdown(Shutdown::Both);
+    stream.shutdown();
     let _ = writer.join();
     (inner.on_event)(ClientEvent::Down);
 }
@@ -500,7 +614,8 @@ fn should_stop(inner: &Inner, generation: u64, dead: &AtomicBool) -> bool {
 
 fn read_loop(
     inner: &Arc<Inner>,
-    stream: &mut TcpStream,
+    stream: &Link,
+    mut early: Vec<u8>,
     key: &StreamKey,
     generation: u64,
     dead: &AtomicBool,
@@ -532,9 +647,14 @@ fn read_loop(
             st.no_backoff = true;
             return;
         }
-        let n = match stream.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(n) => n,
+        let got = if early.is_empty() {
+            stream.read(&mut chunk).map(|n| &chunk[..n])
+        } else {
+            Ok(&early[..])
+        };
+        let mut data = match got {
+            Ok([]) => return,
+            Ok(data) => data,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -547,7 +667,6 @@ fn read_loop(
             }
             Err(_) => return,
         };
-        let mut data = &chunk[..n];
         if reader.is_none() {
             let need = NONCE_LEN - head.len();
             let take = need.min(data.len());
@@ -579,20 +698,21 @@ fn read_loop(
                 Err(_) => return,
             }
         }
+        early.clear();
     }
 }
 
 fn write_loop(
     inner: &Arc<Inner>,
     q: &Arc<SendQueue>,
-    mut stream: TcpStream,
+    stream: Link,
     key: &StreamKey,
     nonce: &[u8; NONCE_LEN],
     dead: &AtomicBool,
 ) {
-    let fail = |stream: &TcpStream| {
+    let fail = |stream: &Link| {
         dead.store(true, Ordering::Relaxed);
-        let _ = stream.shutdown(Shutdown::Both);
+        stream.shutdown();
     };
     let mut frames = FrameWriter::new(LenMask::new(key, Dir::ClientToServer, nonce));
     let mut out: Vec<u8> = Vec::new();

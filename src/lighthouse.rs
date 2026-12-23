@@ -17,7 +17,7 @@
 //! busy `ca.lock` can never stall relaying. State lives in the socket thread
 //! alone, so there is no locking; [`Stats`] are atomics.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -275,6 +275,7 @@ impl LighthouseOpts {
 
 #[derive(Default)]
 struct Counters {
+    web_nodes: Mutex<BTreeSet<String>>,
     enroll_accepted: AtomicU64,
     enroll_limited: AtomicU64,
     enroll_queue_full: AtomicU64,
@@ -377,8 +378,14 @@ impl Stats {
                 ),
                 (None, Some(a)) => format!(
                     "\x20 https: listening on {a} for the web server; requests refused {}, \
-                     connections closed to make room {}\n",
-                    self.web_refused, self.web_evicted
+                     connections closed to make room {}; nodes that have the address: {}\n",
+                    self.web_refused,
+                    self.web_evicted,
+                    if self.web_nodes.is_empty() {
+                        "none yet".to_owned()
+                    } else {
+                        self.web_nodes.join(", ")
+                    }
                 ),
                 (None, None) => String::new(),
             },
@@ -516,6 +523,8 @@ pub struct Stats {
     pub web_error: Option<String>,
     pub web_refused: u64,
     pub web_evicted: u64,
+    /// The names of the nodes that have the announced HTTPS address.
+    pub web_nodes: Vec<String>,
     /// Connections closed because their node was revoked (or timed out), and
     /// because a node opened more than its share.
     pub tcp_closed_revoked: u64,
@@ -713,6 +722,13 @@ impl LighthouseHandle {
             tcp_closed_over_cap: get(&c.tcp_closed_over_cap),
             tcp_queue_full: get(&c.tcp_queue_full),
             tcp_fell_back_to_alt: get(&c.tcp_fell_back_to_alt),
+            web_nodes: c
+                .web_nodes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect(),
             ..self.tcp_stats()
         }
     }
@@ -970,9 +986,11 @@ struct Core {
     secrets_key: Option<FileKey>,
     secrets_err_key: Option<FileKey>,
     next_secrets_check: Instant,
-    /// The HTTPS fallback is on: `mesh.toml` is watched for its `[web]`.
-    web_watched: bool,
+    /// `mesh.toml` and the web listener as last looked at, and what nodes are
+    /// told about the HTTPS fallback.
     mesh_key: Option<FileKey>,
+    web_listening: bool,
+    web_msg: Option<String>,
     /// An expired previous secret must still be removed from the file (the
     /// CA lock was busy).
     scrub_pending: bool,
@@ -1211,8 +1229,9 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         tcp: hub.clone(),
         conn_nodes: HashMap::new(),
         per_node_conns: opts.tcp.per_node.max(1),
-        web_watched: opts.web.is_some(),
         mesh_key: None,
+        web_listening: false,
+        web_msg: None,
         secrets_key: file_key(&secrets::path(&dir)),
         secrets_err_key: None,
         next_secrets_check: now + t.secrets_check,
@@ -1259,6 +1278,8 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         ctr: ctr.clone(),
         dir: dir.clone(),
     };
+    let mut core = core;
+    core.check_web();
     let worker_sock = sock.try_clone()?;
     let worker_ctr = ctr.clone();
     let worker_obfs = obfs.clone();
@@ -1978,8 +1999,78 @@ impl Core {
                 inner,
                 pad,
             } => self.on_relay(now, ip, dst, inner, pad),
+            Message::WebAck => self.on_web_ack(ip),
             // PONG just proves liveness; nodes may not send anything else.
             _ => {}
+        }
+    }
+
+    // ---------- the HTTPS fallback's address ----------
+
+    /// What nodes are to be told: the address, the empty string when the
+    /// fallback is off, or nothing (not yet announced, not listening, or a
+    /// `mesh.toml` that cannot be read: a node keeps what it has then).
+    fn web_announcement(&self) -> Option<String> {
+        match ca::load_mesh(&self.dir).ok()?.web {
+            None => None,
+            Some(w) if w.off => Some(String::new()),
+            Some(w) => {
+                let listening = self.tcp.get().is_some_and(|h| h.web_listening());
+                (w.announce && listening && w.check().is_ok()).then(|| w.address().to_string())
+            }
+        }
+    }
+
+    /// Follow `mesh.toml`: a new web path (`meshd lighthouse web --new-path`)
+    /// takes effect without a restart, and online nodes are told at once.
+    fn check_web(&mut self) {
+        let key = file_key(&self.dir.join("mesh.toml"));
+        let listening = self.tcp.get().is_some_and(|h| h.web_listening());
+        if key == self.mesh_key && listening == self.web_listening {
+            return;
+        }
+        (self.mesh_key, self.web_listening) = (key, listening);
+        let web = ca::load_mesh(&self.dir).ok().and_then(|m| m.web);
+        if let (Some(w), Some(h)) = (web.filter(|w| !w.off && w.check().is_ok()), self.tcp.get()) {
+            h.set_web_path(&w.path);
+        }
+        let now = self.web_announcement();
+        if now == self.web_msg {
+            return;
+        }
+        self.web_msg = now;
+        self.ctr
+            .web_nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let Some(address) = self.web_msg.clone() else {
+            return;
+        };
+        let msg = Message::Web(address);
+        let nodes: Vec<Ipv4Addr> = self.nodes.keys().copied().collect();
+        for ip in nodes {
+            self.send_msg(ip, &msg);
+        }
+    }
+
+    /// Node `ip` has the announced address: say so once, so that whoever set
+    /// this up knows which nodes still run an older meshd.
+    fn on_web_ack(&mut self, ip: Ipv4Addr) {
+        if self.web_msg.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        let Some(name) = self.nodes.get(&ip).map(|r| r.cert.name.clone()) else {
+            return;
+        };
+        if self
+            .ctr
+            .web_nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.clone())
+        {
+            crate::errln!("meshd: lighthouse: node {name} has the HTTPS address now");
         }
     }
 
@@ -2054,6 +2145,9 @@ impl Core {
             replies.push(Message::Crl(crl.clone()));
         }
         replies.push(Message::PadData(self.pad));
+        if let Some(address) = &self.web_msg {
+            replies.push(Message::Web(address.clone()));
+        }
         replies.push(Message::Pong(0));
         // The new mesh secret goes last: a node that has not got it yet
         // reads everything above under the key it still has, and once it
@@ -2298,25 +2392,6 @@ impl Core {
 
     /// Look for a rotation in `mesh.secrets`, retire an expired previous
     /// secret (memory first, then the file).
-    /// A new web path (`meshd lighthouse web --new-path`) takes effect
-    /// without a restart.
-    fn check_web(&mut self) {
-        if !self.web_watched {
-            return;
-        }
-        let key = file_key(&self.dir.join("mesh.toml"));
-        if key == self.mesh_key {
-            return;
-        }
-        self.mesh_key = key;
-        let web = ca::load_mesh(&self.dir).ok().and_then(|m| m.web);
-        if let Some(w) = web.filter(|w| w.check().is_ok()) {
-            if let Some(h) = self.tcp.get() {
-                h.set_web_path(&w.path);
-            }
-        }
-    }
-
     fn check_secrets(&mut self, now: Instant) {
         if now < self.next_secrets_check {
             return;

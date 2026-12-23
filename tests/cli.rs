@@ -1156,7 +1156,9 @@ fn lighthouse_web_shows_and_changes_the_https_fallback() {
     let path = ca::load_mesh(&d).unwrap().web.unwrap().path;
     assert_eq!(
         on,
-        format!("web: on\ndomain: mesh.example.org\npath: {path}\nlisten: 127.0.0.1:9446\n")
+        format!(
+            "web: on\ndomain: mesh.example.org\npath: {path}\nlisten: 127.0.0.1:9446\nannounce: yes\n"
+        )
     );
     assert!(said.contains("restart"), "{said}");
     assert_eq!(show(&["lighthouse", "web"]).0, on);
@@ -1176,7 +1178,8 @@ fn lighthouse_web_shows_and_changes_the_https_fallback() {
         assert_eq!(toml(), before);
     }
     assert_eq!(show(&["lighthouse", "web", "off"]).0, "web: off\n");
-    assert_eq!(toml(), base, "off restores the file");
+    assert!(ca::load_mesh(&d).unwrap().web.unwrap().off);
+    assert!(toml().starts_with(base.trim_end()), "{}", toml());
 }
 
 #[test]

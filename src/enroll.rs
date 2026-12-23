@@ -20,6 +20,7 @@ use crate::secrets::{self, SecretSet};
 use crate::session::generate_static_keypair;
 use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
 use crate::transport::{AutoTiming, Transport, TransportCtl, TransportMode};
+use crate::web::WebAddr;
 use crate::wire::Packet;
 
 /// How often the request is repeated.
@@ -224,7 +225,13 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     let tcp = if mode == TransportMode::Udp {
         None
     } else {
-        let target = resolve_v4(&crate::enroll::tcp_endpoint_of(&info));
+        // the HTTPS fallback, when the string has one, is on the lighthouse's
+        // own address and is the only TCP way in
+        let web = info.web.as_deref().map(WebAddr::parse).transpose()?;
+        let target = match &web {
+            Some(w) => Ok(SocketAddr::new(lighthouse.ip(), w.port)),
+            None => resolve_v4(&crate::enroll::tcp_endpoint_of(&info)),
+        };
         let key_obfs = obfs.clone();
         let tx = Mutex::new(tcp_tx);
         let c = TcpClient::start(
@@ -234,6 +241,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                 let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(ev);
             },
         )?;
+        c.set_web(web);
         let cover_obfs = obfs.clone();
         c.set_cover(move || cover_obfs.cover_datagram());
         match target {
@@ -465,6 +473,7 @@ fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> 
             if c.lighthouse != endpoint {
                 // a TCP endpoint kept for another lighthouse is no use
                 c.lighthouse_tcp = None;
+                c.lighthouse_web = None;
             }
             c.lighthouse = endpoint.to_owned();
             c.ca_pubkey = Config::new(endpoint, ca_pub).ca_pubkey;
@@ -478,6 +487,9 @@ fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> 
     // lighthouse's host stays the default); `--transport` is kept
     if info.tcp.is_some() {
         cfg.lighthouse_tcp = Some(tcp_endpoint_of(info));
+    }
+    if info.web.is_some() {
+        cfg.lighthouse_web = info.web.clone();
     }
     if let Some(t) = opts.transport {
         cfg.transport = t;
@@ -543,6 +555,15 @@ fn prepare_rekey(
     Ok((info, cfg, note))
 }
 
+/// A join string that carries the HTTPS address is how a node that could not
+/// be told (it was off when the path changed) gets it.
+fn keep_web(dir: &std::path::Path, info: &crate::ca::JoinInfo) -> Result<()> {
+    if let Some(web) = &info.web {
+        config::set_lighthouse_web(dir, Some(web))?;
+    }
+    Ok(())
+}
+
 /// Install the mesh secret of a join string **without asking the
 /// lighthouse** (`meshd rekey --offline`), on a machine that is already
 /// enrolled, without touching its key, certificate or settings. The string
@@ -555,6 +576,7 @@ pub fn rekey_offline(
     join_string: &str,
 ) -> Result<(RekeyOutcome, Option<String>)> {
     let (info, _cfg, lh_note) = prepare_rekey(dir, join_string)?;
+    keep_web(dir, &info)?;
     let _lock = config::lock_node(dir)?;
     secrets::migrate(dir)?;
     let have = config::load_secrets_any(dir)?;
@@ -641,6 +663,11 @@ pub fn rekey_online(
     } else if cfg.lighthouse != info.endpoint {
         cfg.lighthouse_tcp = None;
     }
+    if info.web.is_some() {
+        cfg.lighthouse_web = info.web.clone();
+    } else if cfg.lighthouse != info.endpoint {
+        cfg.lighthouse_web = None;
+    }
     cfg.lighthouse = info.endpoint.clone();
     if let Some(t) = transport {
         cfg.transport = t;
@@ -711,6 +738,7 @@ pub fn rekey_online(
             )
         }));
     };
+    keep_web(dir, &info)?;
     let _lock = config::lock_node(dir)?;
     let have = secrets::load_any(dir).ok();
     if have

@@ -285,6 +285,8 @@ pub struct NodeCfg {
     /// meshes fill in the lighthouse's TCP address when it is `None` and
     /// the transport is not `udp`.
     pub lighthouse_tcp: Option<String>,
+    /// `lighthouse_web` of the node's configuration.
+    pub lighthouse_web: Option<String>,
 }
 
 impl NodeCfg {
@@ -588,6 +590,7 @@ impl Mesh {
                 .map(|p| format!("127.0.0.1:{p}"))
                 .filter(|_| config.transport != meshd::transport::TransportMode::Udp)
         });
+        config.lighthouse_web = cfg.lighthouse_web.clone();
         let (dev, os) = mem_pair(&format!("mem-{name}"));
         let secrets = cfg
             .secrets

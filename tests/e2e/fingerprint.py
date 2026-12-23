@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Compare meshd's ClientHello with Chrome's, field by field.
+"""Compare meshd's ClientHello and WebSocket request with Chrome's, field by field.
 
     fingerprint.py [--warn] CHROME WEB_HELLO
     fingerprint.py selftest
+
+The request (the headers of the HTTPS fallback's upgrade, order included) is
+read by a second server that completes the handshake with a certificate made on
+the spot, which Chrome is told to accept.
 
 CHROME is a Chrome or Chrome for Testing binary, WEB_HELLO the built
 examples/web_hello. Both connect to a capture server on localhost that reads the
@@ -19,6 +23,7 @@ import json
 import os
 import pathlib
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -150,6 +155,94 @@ def capture(start_client, ech_lengths, count=HELLOS_PER_LAUNCH, seconds=45):
     return found[:count]
 
 
+def request_server(start_client, scratch, seconds=45):
+    """The lines of the WebSocket request the client sends over TLS, or none."""
+    cert, key = f"{scratch}/cert.pem", f"{scratch}/key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+         "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+         "-keyout", key, "-out", cert, "-subj", f"/CN={DOMAIN}",
+         "-addext", f"subjectAltName=DNS:{DOMAIN}"],
+        check=True, capture_output=True,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    context.set_alpn_protocols(["http/1.1"])
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(16)
+    server.settimeout(0.5)
+    client = start_client(server.getsockname()[1])
+    deadline = time.monotonic() + seconds
+    try:
+        while time.monotonic() < deadline:
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
+            try:
+                conn.settimeout(5)
+                with context.wrap_socket(conn, server_side=True) as tls:
+                    data = b""
+                    while b"\r\n\r\n" not in data and len(data) < 16384:
+                        chunk = tls.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                if data.startswith(b"GET /x "):
+                    return data.decode("latin-1").split("\r\n\r\n")[0].split("\r\n")
+            except OSError:
+                conn.close()
+    finally:
+        client.kill()
+        client.wait()
+        server.close()
+    return []
+
+
+def chrome_request(chrome, scratch):
+    def start(port):
+        page = pathlib.Path(scratch, "request.html")
+        page.write_text(
+            f'<script>new WebSocket("wss://{DOMAIN}:{port}/x");</script>'
+        )
+        return chrome_command(
+            chrome,
+            f"{scratch}/request-profile",
+            "--ignore-certificate-errors",
+            f"--host-resolver-rules=MAP {DOMAIN} 127.0.0.1",
+            page.as_uri(),
+        )
+
+    return request_server(start, scratch)
+
+
+def request_fields(lines):
+    """The request without what differs from one connection to the next."""
+    out = [lines[0]]
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        value = value.strip()
+        # ours is the site's own page asking; the capture's is a local file
+        if name in ("Host", "Origin", "Sec-WebSocket-Key"):
+            value = "..."
+        # only the headless mode the capture runs in says so
+        out.append(f"{name}: {value.replace('HeadlessChrome/', 'Chrome/')}")
+    return out
+
+
+def request_differences(chrome, meshd):
+    a, b = request_fields(chrome), request_fields(meshd)
+    if a == b:
+        return []
+    names = [[line.partition(":")[0] for line in r[1:]] for r in (a, b)]
+    out = []
+    if names[0] != names[1]:
+        out.append(f"request headers: Chrome {names[0]}, meshd {names[1]}")
+    out += [f"request: Chrome sends {line!r}, meshd does not" for line in a if line not in b]
+    return out
+
+
 def chrome_command(chrome, profile, *arguments):
     return subprocess.Popen(
         [
@@ -257,6 +350,13 @@ def selftest():
     assert unmatched([base, padded], [base]) == []
     assert unmatched([base], [padded]) == [padded]
     assert unmatched([base], [base, other]) == [other]
+    request = ["GET /x HTTP/1.1", "Host: a:1", "User-Agent: HeadlessChrome/1", "Sec-WebSocket-Key: a"]
+    ours = ["GET /x HTTP/1.1", "Host: b", "User-Agent: Chrome/1", "Sec-WebSocket-Key: b"]
+    assert request_differences(request, ours) == []
+    assert request_differences(request, ours[:1] + ours[:0:-1]) != []
+    assert request_differences(request, ours[:2] + ["User-Agent: Chrome/2"] + ours[3:]) == [
+        "request: Chrome sends 'User-Agent: Chrome/1', meshd does not"
+    ]
     assert differences(base, padded) == [
         'extension 4832: Chrome null, meshd "0000"',
         "size: Chrome 9, meshd 15",
@@ -293,6 +393,12 @@ def compare(chrome, program):
             got = chrome_hellos(chrome, used, scratch, their_ech)
             print(f"used profile, launch {n + 2}: {len(got)} hellos, {len(variants(got))} variants")
             theirs += got
+        request = chrome_request(chrome, scratch)
+    mine = subprocess.run(
+        [program, "--request", f"{DOMAIN}:443"], capture_output=True, text=True, check=True
+    ).stdout.strip().splitlines()
+    if mine:
+        mine[0] = mine[0].replace(" /AAAAAAAAAAAAAAAAAAAAAA ", " /x ")
     our_ech = set()
     ours = meshd_hellos(program, our_ech)
     if len(theirs) < HELLOS_PER_LAUNCH or len(ours) < HELLOS_PER_LAUNCH:
@@ -307,6 +413,11 @@ def compare(chrome, program):
     print("ECH payload lengths: Chrome", sorted(their_ech), "meshd", sorted(our_ech))
 
     out = []
+    if not request:
+        out.append(f"capture failed: {version} sent no WebSocket request")
+    else:
+        print("Chrome's request:", request_fields(request))
+        out += [f"{version}: {line}" for line in request_differences(request, mine)]
     for hello in unmatched(theirs, ours):
         closest = min(seen, key=lambda c: len(differences(c, hello)))
         out += [f"{version}: {line}" for line in differences(closest, hello)]
@@ -327,7 +438,7 @@ def main():
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         found = [f"the comparison could not run: {e}"]
     if not found:
-        print("the ClientHellos agree")
+        print("the ClientHellos and the requests agree")
         return
     report(found, warn)
     if not warn:

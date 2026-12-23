@@ -2,18 +2,23 @@
 //! loopback sockets. A small proxy stands in for the web server.
 
 mod common;
+#[path = "common/tls.rs"]
+mod tls;
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use boring::ssl::{SslAcceptor, SslMethod};
 use common::*;
 use meshd::ca::{self, WebChange};
-use meshd::node::LighthouseState;
+use meshd::config;
+use meshd::enroll::{self, JoinOpts};
+use meshd::node::{LighthouseState, Timing};
 use meshd::tcp::TcpLimits;
-use meshd::transport::Transport;
 use meshd::web;
 
 const DOMAIN: &str = "mesh.example.org";
@@ -100,79 +105,342 @@ fn upgraded(addr: SocketAddr, path: &str, client: &str) -> TcpStream {
     s
 }
 
-/// What Caddy does, without the TLS: takes a connection, asks the listener to
-/// upgrade on the node's behalf, then copies bytes both ways.
-struct Proxy {
+/// What Caddy does: ends the TLS, says who the client is, hands the request
+/// to the web listener and then copies bytes both ways.
+struct Front {
     addr: SocketAddr,
-    socks: Arc<Mutex<Vec<TcpStream>>>,
+    root: Vec<u8>,
+    web: Arc<Mutex<Option<SocketAddr>>>,
+    stop: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
-impl Proxy {
-    fn start(web: SocketAddr, path: &str) -> Proxy {
+impl Front {
+    fn start() -> Front {
+        let ca = tls::new_ca();
+        let key = tls::new_key();
+        let leaf = tls::certificate(DOMAIN, &key, Some(&ca));
+        let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        b.set_private_key(&key).unwrap();
+        b.set_certificate(&leaf).unwrap();
+        let acceptor = Arc::new(b.build());
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        let socks: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
-        let (path, kept) = (path.to_string(), socks.clone());
+        let front = Front {
+            addr: l.local_addr().unwrap(),
+            root: ca.cert.to_der().unwrap(),
+            web: Arc::default(),
+            stop: Arc::default(),
+            requests: Arc::default(),
+        };
+        let (web, stop, requests) = (
+            front.web.clone(),
+            front.stop.clone(),
+            front.requests.clone(),
+        );
         thread::spawn(move || {
             for client in l.incoming() {
                 let Ok(client) = client else { return };
-                let server = upgraded(web, &path, "203.0.113.7");
-                server.set_read_timeout(None).unwrap();
-                kept.lock()
-                    .unwrap()
-                    .extend([client.try_clone().unwrap(), server.try_clone().unwrap()]);
-                for (mut from, mut to) in [
-                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
-                    (server, client),
-                ] {
-                    thread::spawn(move || {
-                        let _ = io::copy(&mut from, &mut to);
-                        let _ = to.shutdown(Shutdown::Both);
-                    });
-                }
+                let (acceptor, stop, requests) = (acceptor.clone(), stop.clone(), requests.clone());
+                let web = web.lock().unwrap().expect("the listener's address");
+                thread::spawn(move || {
+                    let _ = relay(&acceptor, client, web, &stop, &requests);
+                });
             }
         });
-        Proxy { addr, socks }
+        front
+    }
+
+    /// A lighthouse whose web listener is behind this.
+    fn mesh(&self) -> Mesh {
+        let domain = format!("{DOMAIN}:{}", self.addr.port());
+        let mesh = Mesh::with_lh_opts(move |o| {
+            ca::set_web(
+                &o.dir,
+                WebChange::On {
+                    domain,
+                    listen: None,
+                },
+            )
+            .unwrap();
+            let mut w = ca::load_mesh(&o.dir).unwrap().web.unwrap();
+            w.listen = "127.0.0.1:0".into();
+            o.web = Some(w);
+        });
+        *self.web.lock().unwrap() = mesh.lh().web_addr();
+        mesh
+    }
+
+    fn address(&self, mesh: &Mesh) -> String {
+        let web = ca::load_mesh(&mesh.ca_dir).unwrap().web.unwrap();
+        web.address().to_string()
+    }
+
+    /// Timers of a node that trusts this front's certificate.
+    fn timing(&self) -> Timing {
+        let mut t = fast_timing();
+        t.tcp_client.backoff_min = Duration::from_millis(100);
+        t.tcp_client.backoff_max = Duration::from_millis(400);
+        t.tcp_client.web_roots = Some(Arc::new(vec![self.root.clone()]));
+        t
     }
 }
 
-impl Drop for Proxy {
+impl Drop for Front {
     fn drop(&mut self) {
-        for s in self.socks.lock().unwrap().iter() {
-            let _ = s.shutdown(Shutdown::Both);
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn relay(
+    acceptor: &SslAcceptor,
+    client: TcpStream,
+    web: SocketAddr,
+    stop: &AtomicBool,
+    requests: &Mutex<Vec<String>>,
+) -> io::Result<()> {
+    client.set_read_timeout(Some(WAIT))?;
+    let mut tls = acceptor
+        .accept(client)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 4096];
+    while web::head_end(&head).is_none() {
+        match tls.read(&mut buf)? {
+            0 => return Ok(()),
+            n => head.extend_from_slice(&buf[..n]),
         }
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    requests.lock().unwrap().push(text.clone());
+    let forwarded = text.replacen("\r\n\r\n", "\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n", 1);
+    let mut server = TcpStream::connect(web)?;
+    server.write_all(forwarded.as_bytes())?;
+    let turn = Some(Duration::from_millis(2));
+    tls.get_ref().set_read_timeout(turn)?;
+    server.set_read_timeout(turn)?;
+    let idle = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    };
+    while !stop.load(Ordering::Relaxed) {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => server.write_all(&buf[..n])?,
+            Err(e) if idle(&e) => {}
+            Err(e) => return Err(e),
+        }
+        match server.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => tls.write_all(&buf[..n])?,
+            Err(e) if idle(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn up(n: &TestNode) -> bool {
+    n.status().lighthouse == LighthouseState::Up
+}
+
+fn saved_web(n: &TestNode) -> Option<String> {
+    config::Config::load(&config::config_path(&n.dir))
+        .unwrap()
+        .lighthouse_web
+}
+
+/// A node that uses HTTPS only, and already knows where.
+fn https_node(front: &Front, mesh: &Mesh) -> NodeCfg {
+    NodeCfg {
+        timing: Some(front.timing()),
+        lighthouse_web: Some(front.address(mesh)),
+        ..NodeCfg::tcp()
     }
 }
 
 #[test]
-fn a_node_behind_the_web_listener_joins_the_mesh() {
-    let (mesh, addr, path) = web_mesh(TcpLimits::default());
-    let proxy = Proxy::start(addr, &path);
-    let mut cfg = NodeCfg::tcp();
-    cfg.lighthouse_tcp = Some(proxy.addr.to_string());
+fn a_node_on_https_and_a_node_on_udp_exchange_packets() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let a = mesh.node("a", https_node(&front, &mesh));
+    let b = mesh.node("b", NodeCfg::default());
+    wait_until("a is up", WAIT, || up(&a));
+    wait_until("b is up", WAIT, || up(&b));
+    let text = a.status().render();
+    assert!(text.contains(" up (https)"), "{text}");
+    assert!(
+        text.contains(&format!("https fallback: ready ({DOMAIN}:")),
+        "{text}"
+    );
+    mesh.wait_peers(&[&a, &b]);
+    for (i, size) in [60usize, 600, 1200].into_iter().enumerate() {
+        let p = sized_packet(a.ip(), b.ip(), size, 10 + i as u32);
+        deliver_eventually(&a.os, &b.os, &p, WAIT);
+        let q = sized_packet(b.ip(), a.ip(), size, 20 + i as u32);
+        deliver_eventually(&b.os, &a.os, &q, WAIT);
+    }
+    let stats = mesh.lh().stats();
+    assert_eq!(stats.tcp_connections, 1, "{stats:?}");
+    assert_eq!(stats.web_refused, 0);
+    let report = stats.report();
+    assert!(report.contains("https: listening"), "{report}");
+    let path = ca::load_mesh(&mesh.ca_dir).unwrap().web.unwrap().path;
+    assert!(!report.contains(&path), "the path is a secret");
+    // what went through the web server is Chrome's request, for that name
+    let requests = front.requests.lock().unwrap();
+    assert!(
+        requests[0].starts_with(&format!("GET {path} HTTP/1.1\r\nHost: {DOMAIN}:")),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
+fn a_joined_node_is_given_the_address_and_keeps_up_with_it() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let cfg = NodeCfg {
+        timing: Some(front.timing()),
+        ..NodeCfg::default()
+    };
+    let a = mesh.node("a", cfg);
+    assert_eq!(saved_web(&a), None);
+    let first = front.address(&mesh);
+    wait_until("a saved the address", WAIT, || {
+        saved_web(&a).as_deref() == Some(first.as_str())
+    });
+    wait_until("the lighthouse knows that a has it", WAIT, || {
+        mesh.lh().stats().web_nodes == ["a"]
+    });
+    assert!(mesh.lh().stats().report().contains("have the address: a"));
+    assert!(a.status().render().contains("https fallback: ready ("));
+
+    // a new path reaches it within seconds, without a restart
+    ca::set_web(&mesh.ca_dir, WebChange::NewPath).unwrap();
+    let second = front.address(&mesh);
+    wait_until("a saved the new one", WAIT, || {
+        saved_web(&a).as_deref() == Some(second.as_str())
+    });
+    // held back: the node keeps what works
+    ca::set_web(&mesh.ca_dir, WebChange::Announce(false)).unwrap();
+    ca::set_web(&mesh.ca_dir, WebChange::NewPath).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(saved_web(&a).as_deref(), Some(second.as_str()));
+    ca::set_web(&mesh.ca_dir, WebChange::Announce(true)).unwrap();
+    let third = front.address(&mesh);
+    wait_until("announced again", WAIT, || {
+        saved_web(&a).as_deref() == Some(third.as_str())
+    });
+    // turned off: the line goes, so that the plain stream is used again
+    ca::set_web(&mesh.ca_dir, WebChange::Off).unwrap();
+    wait_until("a removed it", WAIT, || saved_web(&a).is_none());
+    assert!(up(&a));
+}
+
+#[test]
+fn an_address_learned_over_udp_is_used_when_udp_is_dropped() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let tap = Tap::start(mesh.lh_addr);
+    let mut t = front.timing();
+    t.tcp_fallback_after = Duration::from_millis(800);
+    t.tcp_reprobe_every = Duration::from_millis(1500);
+    t.tcp_reprobe_cap = Duration::from_secs(6);
+    let cfg = NodeCfg {
+        timing: Some(t),
+        lighthouse_host: Some(tap.addr.to_string()),
+        ..NodeCfg::auto()
+    };
     let a = mesh.node("a", cfg);
     let b = mesh.node("b", NodeCfg::default());
-    wait_until("a is up", WAIT, || {
-        a.status().lighthouse == LighthouseState::Up
-    });
-    wait_until("b is up", WAIT, || {
-        b.status().lighthouse == LighthouseState::Up
-    });
-    assert_eq!(a.handle.lighthouse_transport(), Some(Transport::Tcp));
+    wait_until("a saved the address", WAIT, || saved_web(&a).is_some());
     mesh.wait_peers(&[&a, &b]);
+    tap.set_blocked(true);
+    wait_until("a moved to https", WAIT, || {
+        a.status().render().contains(" up (https)")
+    });
     let p = packet(a.ip(), b.ip(), 1);
     deliver_eventually(&a.os, &b.os, &p, WAIT);
     let q = packet(b.ip(), a.ip(), 2);
     deliver_eventually(&b.os, &a.os, &q, WAIT);
-    let stats = mesh.lh().stats();
-    assert_eq!(stats.tcp_connections, 1, "{stats:?}");
-    assert_eq!(stats.web_refused, 0);
-    assert!(
-        stats.report().contains("https: listening"),
-        "{}",
-        stats.report()
+}
+
+#[test]
+fn a_node_that_lost_udp_before_it_learned_the_address_says_so() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let tap = Tap::start(mesh.lh_addr);
+    tap.set_blocked(true);
+    let mut t = front.timing();
+    t.tcp_fallback_after = Duration::from_millis(500);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(t),
+            lighthouse_host: Some(tap.addr.to_string()),
+            ..NodeCfg::auto()
+        },
     );
-    assert!(!stats.report().contains(&path), "the path is a secret");
+    thread::sleep(Duration::from_millis(1500));
+    let text = a.status().render();
+    assert!(text.contains("https fallback: no address yet"), "{text}");
+    assert!(front.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_certificate_that_is_not_trusted_is_refused_and_reported() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    // the built-in web roots know nothing of the test's authority
+    let mut t = front.timing();
+    t.tcp_client.web_roots = None;
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(t),
+            ..https_node(&front, &mesh)
+        },
+    );
+    wait_until("the failure is in the status", WAIT, || {
+        a.status()
+            .render()
+            .contains("last attempt failed: the server's certificate was refused")
+    });
+    assert!(!up(&a));
+    assert!(front.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn join_over_https_with_udp_dropped() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let tap = Tap::start(mesh.lh_addr);
+    tap.set_blocked(true);
+    let s = ca::join_string(&mesh.ca_dir).unwrap();
+    assert!(s.contains("?web=mesh.example.org:"), "{s}");
+    let at = s.find("127.0.0.1:").unwrap();
+    let rest = &s[at + s[at..].find('/').unwrap()..];
+    // the mesh's join string, with a UDP address that answers nothing
+    let s = format!("meshd://{}{rest}", tap.addr);
+    let mut o = JoinOpts::new(&s, "phone", mesh.tmp.join("join-phone"));
+    o.poll_interval = Duration::from_millis(100);
+    o.timeout = Duration::from_secs(20);
+    o.tcp_fallback_after = Duration::from_millis(500);
+    o.tcp_timing = front.timing().tcp_client;
+    let ca_dir = mesh.ca_dir.clone();
+    let approver = thread::spawn(move || {
+        wait_until("a request", WAIT, || {
+            !ca::list_pending(&ca_dir).unwrap().is_empty()
+        });
+        ca::approve(&ca_dir, "phone", ca::ApproveOpts::default()).unwrap();
+    });
+    let cert = enroll::join(&o, |_| {}).unwrap();
+    approver.join().unwrap();
+    assert_eq!(cert.name, "phone");
+    let cfg = config::Config::load(&config::config_path(&o.dir)).unwrap();
+    assert_eq!(cfg.lighthouse_web, Some(front.address(&mesh)));
 }
 
 #[test]
@@ -347,6 +615,9 @@ fn a_listener_that_is_not_loopback_is_refused_and_udp_goes_on() {
     let mesh = Mesh::with_lh_opts(|o| {
         o.web = Some(web::WebConfig {
             domain: DOMAIN.into(),
+            port: None,
+            announce: true,
+            off: false,
             path: web::new_path(),
             listen: "0.0.0.0:0".into(),
         });
@@ -405,6 +676,13 @@ fn the_web_settings_are_written_shown_and_removed() {
     ca::set_tcp(&dir, None).unwrap();
     assert_eq!(ca::load_mesh(&dir).unwrap().web, Some(w2));
     assert!(ca::set_web(&dir, WebChange::Off).unwrap());
-    assert!(ca::load_mesh(&dir).unwrap().web.is_none());
+    assert!(!ca::set_web(&dir, WebChange::Off).unwrap());
+    let off = ca::load_mesh(&dir).unwrap().web.unwrap();
+    assert!(off.off);
+    assert!(ca::set_web(&dir, WebChange::NewPath).is_err());
     assert!(toml().starts_with(before.trim_end()), "{}", toml());
+    // on again: the same path
+    assert!(on(DOMAIN, None).unwrap());
+    let again = ca::load_mesh(&dir).unwrap().web.unwrap();
+    assert_eq!((again.off, again.path), (false, off.path));
 }

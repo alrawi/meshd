@@ -532,6 +532,7 @@ struct Inner {
     web_caps: Mutex<Caps>,
     /// The web listener's path, and the one before it.
     web_paths: Mutex<Vec<String>>,
+    web_listening: AtomicBool,
 }
 
 /// The listeners and the table of connections.
@@ -594,6 +595,7 @@ impl TcpServer {
             deliver: Arc::new(deliver),
             waiting: Mutex::default(),
             web_paths: Mutex::default(),
+            web_listening: AtomicBool::new(false),
         });
         TcpServer {
             inner,
@@ -628,6 +630,7 @@ impl TcpServer {
         let addr = l.local_addr()?;
         self.spawn_accept(l, accept_web_loop)?;
         *lock(&self.web_addr) = Some(addr);
+        self.inner.web_listening.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -813,6 +816,10 @@ impl TcpHub {
             paths.insert(0, path.to_owned());
             paths.truncate(2);
         }
+    }
+
+    pub fn web_listening(&self) -> bool {
+        self.inner.web_listening.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> &TcpStats {

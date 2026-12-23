@@ -178,6 +178,9 @@ pub struct JoinInfo {
     /// (`?tcp=PORT` or `?tcp=host:port`): a port, or `host:port`. `None`:
     /// port 443 on the host of `endpoint`.
     pub tcp: Option<String>,
+    /// The HTTPS fallback (`?web=DOMAIN/PATH`, after any `tcp=` with `&`).
+    /// meshd older than 0.7.0 refuses a string with it.
+    pub web: Option<String>,
     pub ca_pub: [u8; 32],
     /// The mesh secret of the obfuscation layer (see `obfs`). Whoever holds
     /// the join string holds it.
@@ -192,6 +195,7 @@ impl std::fmt::Debug for JoinInfo {
         f.debug_struct("JoinInfo")
             .field("endpoint", &self.endpoint)
             .field("tcp", &self.tcp)
+            .field("web", &self.web.as_ref().map(|_| "<redacted>"))
             .field("ca_pub", &self.ca_pub)
             .field("secret", &"<redacted>")
             .field("epoch", &self.epoch)
@@ -290,17 +294,30 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     let rest = s
         .strip_prefix("meshd://")
         .ok_or_else(|| Error::invalid("join string must start with meshd://"))?;
-    let (rest, tcp) = match rest.split_once('?') {
-        None => (rest, None),
-        Some((path, query)) => match query.strip_prefix("tcp=") {
-            Some(v) => (path, Some(parse_tcp_hint(v)?)),
-            None => {
+    let (rest, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(r, q)| (r, Some(q)));
+    let (mut tcp, mut web) = (None, None);
+    // `tcp=` first, then `web=`, each once
+    for (n, part) in query.into_iter().flat_map(|q| q.split('&')).enumerate() {
+        match (part.split_once('='), n) {
+            (Some(("tcp", v)), 0) => tcp = Some(parse_tcp_hint(v)?),
+            (Some(("web", v)), _) if web.is_none() => {
+                web = Some(
+                    web::WebAddr::parse(v)
+                        .map_err(|e| {
+                            Error::invalid(format!("the web= part of the join string: {e}"))
+                        })?
+                        .to_string(),
+                );
+            }
+            _ => {
                 return Err(Error::invalid(
-                    "the join string has a query part other than ?tcp=PORT",
+                    "the join string has a query part other than ?tcp=PORT and web=ADDRESS",
                 ))
             }
-        },
-    };
+        }
+    }
     let mut parts = rest.split('/');
     let endpoint = parts.next().unwrap_or_default();
     let ca = parts
@@ -337,6 +354,7 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     Ok(JoinInfo {
         endpoint: endpoint.to_owned(),
         tcp,
+        web,
         ca_pub: decode_key_part(ca, "CA key")?,
         secret: decode_key_part(secret, "mesh secret")?,
         epoch,
@@ -428,6 +446,8 @@ pub enum WebChange {
         domain: String,
         listen: Option<String>,
     },
+    /// Whether nodes are told the address (see [`WebConfig::announce`]).
+    Announce(bool),
     /// Replace the secret path.
     NewPath,
     Off,
@@ -443,15 +463,19 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
     let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
     let bad = |e: &dyn std::fmt::Display| Error::state(format!("bad mesh.toml: {e}"));
     let old: MeshConfig = toml::from_str(&text).map_err(|e| bad(&e))?;
+    let on = || {
+        old.web
+            .clone()
+            .filter(|w| !w.off)
+            .ok_or_else(|| Error::state("the HTTPS fallback is off: turn it on first"))
+    };
     let want = match change {
-        WebChange::Off => None,
-        WebChange::NewPath => {
-            let mut w = old.web.clone().ok_or_else(|| {
-                Error::state("the HTTPS fallback is off: turn it on before changing its path")
-            })?;
-            w.path = web::new_path();
-            Some(w)
-        }
+        WebChange::Off => old.web.clone().map(|w| WebConfig { off: true, ..w }),
+        WebChange::NewPath => Some(WebConfig {
+            path: web::new_path(),
+            ..on()?
+        }),
+        WebChange::Announce(announce) => Some(WebConfig { announce, ..on()? }),
         WebChange::On { domain, listen } => {
             let was = old.web.as_ref();
             let listen = listen
@@ -460,13 +484,28 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
             if web::check_listen(&listen)?.port() == 0 {
                 return Err(Error::invalid("the web listener's port must be 1-65535"));
             }
+            // `DOMAIN:PORT` for a web server that is not on 443
+            let (domain, port) = match domain.split_once(':') {
+                None => (domain.as_str(), None),
+                Some((d, p)) => {
+                    let port = p
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .ok_or_else(|| Error::invalid(format!("{p:?} is not a port")))?;
+                    (d, Some(port).filter(|p| *p != 443))
+                }
+            };
             Some(WebConfig {
-                domain: web::check_domain(&domain)?,
+                domain: web::check_domain(domain)?,
+                port,
                 path: was
                     .map(|w| w.path.clone())
                     .filter(|p| web::check_path(p).is_ok())
                     .unwrap_or_else(web::new_path),
                 listen,
+                announce: was.is_none_or(|w| w.off || w.announce),
+                off: false,
             })
         }
     };
@@ -474,18 +513,38 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
         return Ok(false);
     }
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| bad(&e))?;
-    match &want {
-        None => {
-            doc.remove("web");
-        }
-        Some(w) => {
-            w.check()?;
-            if !doc.get("web").is_some_and(toml_edit::Item::is_table) {
-                doc["web"] = toml_edit::table();
+    let Some(w) = &want else {
+        return Ok(false);
+    };
+    if !w.off {
+        w.check()?;
+    }
+    if !doc.get("web").is_some_and(toml_edit::Item::is_table) {
+        doc["web"] = toml_edit::table();
+    }
+    let t = doc["web"]
+        .as_table_mut()
+        .ok_or_else(|| Error::state("mesh.toml: [web] is not a table"))?;
+    for (key, value) in [
+        ("domain", &w.domain),
+        ("path", &w.path),
+        ("listen", &w.listen),
+    ] {
+        t.insert(key, toml_edit::value(value.as_str()));
+    }
+    // the rest only when it is not the default
+    for (key, value) in [
+        ("port", w.port.map(|p| toml_edit::value(i64::from(p)))),
+        ("announce", (!w.announce).then(|| toml_edit::value(false))),
+        ("off", w.off.then(|| toml_edit::value(true))),
+    ] {
+        match value {
+            Some(v) => {
+                t.insert(key, v);
             }
-            doc["web"]["domain"] = toml_edit::value(w.domain.as_str());
-            doc["web"]["path"] = toml_edit::value(w.path.as_str());
-            doc["web"]["listen"] = toml_edit::value(w.listen.as_str());
+            None => {
+                t.remove(key);
+            }
         }
     }
     let new_text = doc.to_string();
@@ -623,18 +682,18 @@ pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
 /// `ca.pub` ([`verified_ca_pub`]); a secret in a legacy place is moved first
 /// ([`migrate_secrets`]).
 pub fn join_string(dir: &Path) -> Result<String> {
-    join_string_with(dir, true)
+    join_string_with(dir, true, true)
 }
 
 /// [`join_string`], with or without the `?tcp=` suffix (a 0.3 node rejects a
 /// join string that has one).
-pub fn join_string_with(dir: &Path, with_tcp: bool) -> Result<String> {
+pub fn join_string_with(dir: &Path, with_tcp: bool, with_web: bool) -> Result<String> {
     let _lock = lock_ca(dir)?;
     secrets::migrate(dir)?;
     let ca_pub = verified_ca_pub(dir)?;
     let mesh = load_mesh(dir)?;
     let set = load_secrets(dir)?;
-    Ok(make_join_string_tcp(
+    let mut s = make_join_string_tcp(
         &mesh.endpoint,
         &ca_pub,
         set.current(),
@@ -643,7 +702,17 @@ pub fn join_string_with(dir: &Path, with_tcp: bool) -> Result<String> {
             .filter(|_| with_tcp)
             .map(|p| p.to_string())
             .as_deref(),
-    ))
+    );
+    if let Some(w) = mesh
+        .web
+        .as_ref()
+        .filter(|w| with_web && w.announce && !w.off && w.check().is_ok())
+    {
+        s.push(if s.contains('?') { '&' } else { '?' });
+        s.push_str("web=");
+        s.push_str(&w.address().to_string());
+    }
+    Ok(s)
 }
 
 pub fn load_ca_pub(dir: &Path) -> Result<[u8; 32]> {
@@ -1766,6 +1835,7 @@ mod tests {
             JoinInfo {
                 endpoint: "1.2.3.4:99".into(),
                 tcp: None,
+                web: None,
                 ca_pub: key,
                 secret,
                 epoch: 1,
