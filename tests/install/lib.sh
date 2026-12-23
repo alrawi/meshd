@@ -13,7 +13,8 @@ PKG="${PKG:-$ROOT/packaging}"
 BASEPATH="$PATH"
 # the script under test (another copy can be named, to see a test fail on it)
 SCRIPT="${MESHD_TEST_SCRIPT:-$ROOT/install.sh}"
-WORK=$(mktemp -d)
+# (resolved: on a Mac $TMPDIR is behind a link, and the tests name exact paths)
+WORK=$(cd "$(mktemp -d)" && pwd -P)
 BGPIDS=""
 trap 'for p in $BGPIDS; do kill "$p" 2>/dev/null; done; rm -rf "$WORK"' EXIT
 
@@ -50,6 +51,9 @@ new_test() { # name
   MESHD_LOG_FILE="$T/meshd.log"; mkdir -p "$T/proc/1" "$T/proc/sys/kernel"
   MESHD_RAW_BASE="http://127.0.0.1:1/raw"; export MESHD_RAW_BASE
   export MESHD_TUN_DEV MESHD_MODULES_DIR MESHD_PROC MESHD_DOCKERENV MESHD_LOG_FILE
+  # who owns what is the fake ls's say; the safe directory is a test one
+  MESHD_LS="$FAKE_BIN/ls-owner"; MESHD_SAFE_DIR="$T/safe/meshd/bin"
+  export MESHD_LS MESHD_SAFE_DIR
   unset FAKE_PROBE FAKE_LEFTOVER FAKE_DUMP_ENV MESHD_BASE_URL FAKE_VIRT FAKE_RUN FAKE_JOIN FAKE_SUDO_CLOUD FAKE_SUDO_DENY FAKE_UID FAKE_UNAME_S FAKE_UNAME_M FAKE_DNS_FAIL FAKE_NTP FAKE_SKEW FAKE_SRC FAKE_HOSTNAME FAKE_PUBLIC_IP NO_COLOR
   LANG=C.UTF-8; export LANG
   next_port

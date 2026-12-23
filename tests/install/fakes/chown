@@ -1,0 +1,10 @@
+#!/bin/sh
+# fake chown: the tests do not run as root (or must not depend on it). What it
+# is given is root's from then on: take it off the list of unsafe paths.
+echo "chown $*" >> "${FAKE_LOG:-/dev/null}"
+shift
+for p in "$@"; do
+  [ -f "$FAKE_STATE/unsafe" ] || break
+  awk -v p="$p" '$1 != p' "$FAKE_STATE/unsafe" > "$FAKE_STATE/unsafe.n" && mv "$FAKE_STATE/unsafe.n" "$FAKE_STATE/unsafe"
+done
+exit 0

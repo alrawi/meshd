@@ -14,6 +14,7 @@
 #
 # meshd-setup: the guided installer. A copy of this script is installed beside
 # the program under that name. (That line is how a copy is recognised.)
+# meshd-setup-layout: root-owned
 
 # shellcheck disable=SC2317,SC2329
 # (functions called through trap and poll look unreachable to shellcheck)
@@ -28,6 +29,8 @@ BASE_URL="${MESHD_BASE_URL:-https://github.com/$REPO}"
 RAW_URL="https://raw.githubusercontent.com/$REPO/main/install.sh"
 RAW_BASE="${MESHD_RAW_BASE:-https://raw.githubusercontent.com/$REPO}"
 SELF_MARK='^# meshd-setup: the guided installer'
+# a downloaded copy of a release's own wizard must know where to put the files
+LAYOUT_MARK='^# meshd-setup-layout: root-owned'
 
 VERSION="${MESHD_VERSION:-}"
 INSTALL_DIR="${MESHD_INSTALL_DIR:-/usr/local/bin}"
@@ -58,6 +61,10 @@ MODULES_DIR="${MESHD_MODULES_DIR:-/etc/modules-load.d}"
 PROC_DIR="${MESHD_PROC:-/proc}"
 DOCKERENV="${MESHD_DOCKERENV:-/.dockerenv}"
 MAC_LOG="${MESHD_LOG_FILE:-/var/log/meshd.log}"
+LS="${MESHD_LS:-/bin/ls}"
+# where the program goes when --dir can be changed without root (first usable)
+SAFE_DIR_GIVEN="${MESHD_SAFE_DIR:-}"
+DIR_GIVEN=${MESHD_INSTALL_DIR:+1}
 
 LH_UNIT="meshd-lighthouse"
 NODE_UNIT="meshd"
@@ -66,7 +73,7 @@ MAC_LABEL="com.meshd"
 # runtime state
 INTERACTIVE=0
 ROOT_OK=0
-MY_UID=$(id -u)
+MY_UID=""
 JOIN_STRING=""
 STTY_SAVED=""
 POLLER_PID=""
@@ -88,6 +95,15 @@ CURL_CMD="curl -fsSL $RAW_URL | sh"
 SETUP_CMD="$CURL_CMD"
 UNINSTALL_CMD="$CURL_CMD -s -- --uninstall"
 HELPER=""
+# The program: real files in BIN_DIR, which only root can change when a service
+# runs it; "meshd" and "meshd-setup" in LINK_DIR (--dir) link there when the two
+# differ. UNSAFE_PLACE: a by-hand copy in a place others can change.
+LINK_DIR=""
+BIN_DIR=""
+UNSAFE_PLACE=0
+UNSAFE_AT=""
+UNSAFE_WHY=""
+ORIG_PATH=""
 # how it ended, printed in the last box: running | stopped | failed
 SETUP_STARTED=0
 END_STATE=""
@@ -184,6 +200,10 @@ Scripting (no questions are asked when every answer is given):
 Other:
   --version vX.Y.Z   release to install (default: the latest)   [MESHD_VERSION]
   --dir DIR          where to put the binary (/usr/local/bin)   [MESHD_INSTALL_DIR]
+                     If others than root can change DIR, a service gets the
+                     files in /opt/meshd/bin (Mac: /Library/meshd/bin) and DIR
+                     gets links. --role binary --dir DIR installs into DIR as
+                     it is, which is not meant for a service or for sudo.
   --keep             keep the unpacked archive in ./meshd-<tag>-<target>
   --binary PATH      use this meshd binary instead of downloading (testing)
   --packaging DIR    use the service files in DIR instead of the archive's
@@ -213,7 +233,7 @@ parse_args() {
     esac
     case "$pa_opt" in
       --version) VERSION="$pa_val" ;;
-      --dir) INSTALL_DIR="$pa_val" ;;
+      --dir) INSTALL_DIR="$pa_val"; DIR_GIVEN=1 ;;
       --binary) LOCAL_BIN="$pa_val" ;;
       --packaging) PKG_DIR="$pa_val" ;;
       --role) ROLE="$pa_val" ;;
@@ -395,6 +415,140 @@ priv() {
   if [ "$MY_UID" = 0 ]; then "$@"; else sudo "$@"; fi
 }
 
+# --- who can replace a file -------------------------------------------------------
+# A service runs meshd as root: whoever can replace that file, or rename a
+# directory above it, becomes root.
+test_p() { # -e|-L PATH, asked as root when a closed directory hides it
+  test "$1" "$2" && return 0
+  [ "$ROOT_OK" = 1 ] && [ "$MY_UID" != 0 ] && priv test "$1" "$2"
+}
+long_list() { # PATH -> its `ls -ld` line, with the owner's number
+  LC_ALL=C "$LS" -ldn "$1" 2>/dev/null ||
+    { [ "$ROOT_OK" = 1 ] && [ "$MY_UID" != 0 ] && priv env LC_ALL=C "$LS" -ldn "$1" 2>/dev/null; }
+}
+# Is PATH itself root's and closed to group and others? (No tools from PATH
+# here: this is what decides which PATH directories are used.)
+root_only() { # PATH
+  UNSAFE_AT=$1
+  ro_line=$(long_list "$1") || ro_line=""
+  [ -n "$ro_line" ] || { UNSAFE_WHY="it cannot be examined"; return 1; }
+  set -f
+  # shellcheck disable=SC2086
+  set -- $ro_line
+  set +f
+  [ "$3" = 0 ] || { UNSAFE_WHY="it belongs to user number $3, not to root"; return 1; }
+  case "$1" in
+    ?????w*|????????w*) UNSAFE_WHY="others than root may write to it"; return 1 ;;
+  esac
+  # an access list on a Mac does not show in the mode
+  if [ "$OS" = Darwin ] && "$LS" -lde "$UNSAFE_AT" 2>/dev/null |
+    command -p grep -Eq ' allow .*(write|add_file|add_subdirectory|delete|append|chown)'; then
+    UNSAFE_WHY="an access list lets others change it"; return 1
+  fi
+  UNSAFE_AT=""
+}
+# PATH and everything above it, links followed one by one, is root's alone.
+# What does not exist yet will be made by root. Sets UNSAFE_AT and UNSAFE_WHY.
+safe_path() { # absolute PATH
+  UNSAFE_AT=""; UNSAFE_WHY=""
+  sp_rest=${1#/}; sp_cur=""; sp_links=0
+  root_only / || return 1
+  while [ -n "$sp_rest" ]; do
+    case "$sp_rest" in
+      */*) sp_part=${sp_rest%%/*}; sp_rest=${sp_rest#*/} ;;
+      *) sp_part=$sp_rest; sp_rest="" ;;
+    esac
+    case "$sp_part" in
+      ''|.) continue ;;
+      ..) sp_cur=${sp_cur%/*}; continue ;;
+    esac
+    sp_next="$sp_cur/$sp_part"
+    if test_p -L "$sp_next"; then
+      # the link is as safe as the directory it is in (just checked)
+      sp_links=$((sp_links + 1))
+      sp_to=$(command -p readlink "$sp_next" 2>/dev/null || priv readlink "$sp_next" 2>/dev/null) || sp_to=""
+      if [ -z "$sp_to" ] || [ "$sp_links" -gt 32 ]; then
+        UNSAFE_AT=$sp_next; UNSAFE_WHY="its link cannot be followed"; return 1
+      fi
+      case "$sp_to" in /*) sp_cur=""; sp_to=${sp_to#/} ;; esac
+      sp_rest="$sp_to${sp_rest:+/$sp_rest}"
+      continue
+    fi
+    test_p -e "$sp_next" || return 0
+    root_only "$sp_next" || return 1
+    sp_cur=$sp_next
+  done
+}
+# What this script runs as root (ufw, ip, curl, ...) must not come from a
+# directory that others can change either (macOS: Homebrew's /usr/local/bin is
+# first in the PATH that sudo keeps).
+safe_search_path() {
+  ORIG_PATH=$PATH
+  ss_new=""
+  ss_ifs=$IFS; IFS=:; set -f
+  # shellcheck disable=SC2086
+  set -- $PATH
+  IFS=$ss_ifs; set +f
+  for ss_d in "$@"; do
+    case "$ss_d" in /*) if safe_path "$ss_d"; then ss_new="$ss_new${ss_new:+:}$ss_d"; fi ;; esac
+  done
+  for ss_d in /usr/sbin /usr/bin /sbin /bin; do
+    case ":$ss_new:" in *":$ss_d:"*) ;; *) ss_new="$ss_new${ss_new:+:}$ss_d" ;; esac
+  done
+  PATH=$ss_new
+}
+
+safe_dirs() {
+  if [ -n "$SAFE_DIR_GIVEN" ]; then printf '%s\n' "$SAFE_DIR_GIVEN"
+  elif [ "$OS" = Darwin ]; then printf '%s\n' /Library/meshd/bin /opt/meshd/bin
+  else printf '%s\n' /opt/meshd/bin /usr/local/lib/meshd /usr/lib/meshd; fi
+}
+# the safe directory that already holds the program, if any
+relocated_dir() {
+  for rd_d in $(safe_dirs); do
+    if { test_p -e "$rd_d/meshd" || test_p -e "$rd_d/.linkdir"; } && safe_path "$rd_d"; then
+      printf '%s' "$rd_d"; return 0
+    fi
+  done
+  return 1
+}
+
+# --- what the installed services run ------------------------------------------------
+service_files() {
+  if [ "$OS" = Darwin ]; then printf '%s\n' "$UNIT_DIR/$MAC_LABEL.plist"
+  else printf '%s\n' "$UNIT_DIR/$LH_UNIT.service" "$UNIT_DIR/$NODE_UNIT.service"; fi
+}
+services_exist() {
+  for se_f in $(service_files); do [ ! -f "$se_f" ] || return 0; done
+  return 1
+}
+# the programs a service file (and its drop-ins) starts
+service_programs() { # FILE
+  if [ "$OS" = Darwin ]; then plist_args "$1" | head -n 1
+  else
+    cat "$1" "$1".d/*.conf 2>/dev/null |
+      sed -n 's/^Exec[A-Za-z]*=[-+!@:]*\(\/[^[:space:]]*\).*/\1/p' | sort -u
+  fi
+}
+# A line for every program that can be replaced without being root.
+unsafe_programs() {
+  for up_f in $(service_files); do
+    [ -f "$up_f" ] || continue
+    for up_p in $(service_programs "$up_f"); do
+      safe_path "$up_p" || printf '%s (%s: %s)\n' "$up_p" "$UNSAFE_AT" "$UNSAFE_WHY"
+    done
+  done
+}
+# for the status screens; returns 1 when something is wrong
+layout_status() {
+  ly_list=$(unsafe_programs)
+  [ -n "$ly_list" ] || return 0
+  bad "a service runs a file that can be replaced without being root:"
+  printf '%s\n' "$ly_list" | sed 's/^/        /'
+  say "      fix: run  $CURL_CMD  (it moves the service; keys and settings stay)"
+  return 1
+}
+
 # --- polling --------------------------------------------------------------------
 poll() {
   po_n=$1; shift
@@ -557,13 +711,91 @@ ensure_packaging() {
 }
 
 # --- step a: the binary ---------------------------------------------------------------
+# Never run as root a file that others can replace, not even for its version.
+version_of() { # FILE
+  [ -x "$1" ] || return 1
+  if [ "$MY_UID" != 0 ] || safe_path "$1"; then "$1" --version 2>/dev/null
+  elif have sudo; then sudo -n -u nobody "$1" --version 2>/dev/null
+  fi | awk 'NR==1{print $2}'
+}
+# the installed program: ours, else the one in --dir, else what a service runs
+installed_program() {
+  for ip_f in "$MESHD" "$LINK_DIR/meshd" \
+    $(for ip_s in $(service_files); do [ ! -f "$ip_s" ] || service_programs "$ip_s"; done); do
+    case "$ip_f" in */meshd) if [ -x "$ip_f" ]; then printf '%s' "$ip_f"; return 0; fi ;; esac
+  done
+  return 1
+}
 installed_version() {
-  [ -x "$MESHD" ] || return 1
-  "$MESHD" --version 2>/dev/null | awk 'NR==1{print $2}'
+  iv_f=$(installed_program) || return 1
+  iv_v=$(version_of "$iv_f") || return 1
+  [ -n "$iv_v" ] && printf '%s\n' "$iv_v"
+}
+
+can_be_root() {
+  [ "$MY_UID" = 0 ] || [ "$ROOT_OK" = 1 ] || [ "$INTERACTIVE" = 1 ] || sudo -n true 2>/dev/null
+}
+# the program only, to be run by hand
+binary_only() {
+  [ "$ROLE" = binary ] || { [ -z "$ROLE" ] && [ "$INTERACTIVE" != 1 ] && ! join_given; }
+}
+links_to() { # LINK TARGET
+  [ -L "$1" ] && [ "$(command -p readlink "$1")" = "$2" ]
+}
+# Sets LINK_DIR, BIN_DIR, MESHD: where the program belongs on this machine.
+choose_bin_dir() {
+  case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
+  LINK_DIR="$INSTALL_DIR"; BIN_DIR="$INSTALL_DIR"; UNSAFE_PLACE=0
+  cb_moved=$(relocated_dir) || cb_moved=""
+  if [ -n "$cb_moved" ] && [ "$cb_moved" != "$LINK_DIR" ] &&
+    { links_to "$LINK_DIR/meshd" "$cb_moved/meshd" || ! safe_path "$LINK_DIR"; }; then
+    BIN_DIR="$cb_moved"
+  elif ! safe_path "$LINK_DIR"; then
+    cb_why="$UNSAFE_AT: $UNSAFE_WHY"
+    if binary_only && ! services_exist && { [ -n "$DIR_GIVEN" ] || ! can_be_root; }; then
+      UNSAFE_PLACE=1
+    else
+      cb_to=""
+      for cb_d in $(safe_dirs); do
+        if safe_path "$cb_d"; then cb_to="$cb_d"; break; fi
+      done
+      [ -n "$cb_to" ] || die "nowhere safe to put the program: $LINK_DIR can be changed without root ($cb_why), and so can $UNSAFE_AT" \
+        "make one of these root's alone (owner root, no group/other write): $(safe_dirs | tr '\n' ' ')"
+      BIN_DIR="$cb_to"
+      say "  $LINK_DIR can be changed without root ($cb_why)."
+      say "  meshd runs as root, so its files go to $BIN_DIR; $LINK_DIR gets links."
+    fi
+  fi
+  MESHD="$BIN_DIR/meshd"
+}
+# is the installed file the one to keep?
+in_place() { # FILE
+  [ -x "$1" ] && [ ! -L "$1" ] && { [ "$UNSAFE_PLACE" = 1 ] || safe_path "$1"; }
+}
+
+make_link() { # TARGET LINK
+  links_to "$2" "$1" && return 0
+  [ ! -d "$2" ] || die "$2 is a directory; move it away, then run this again"
+  if [ -d "$LINK_DIR" ] && [ -w "$LINK_DIR" ]; then
+    ln -s "$1" "$2.new.$$" && mv -f "$2.new.$$" "$2"
+  else
+    ensure_root
+    priv mkdir -p "$LINK_DIR" && priv ln -s "$1" "$2.new.$$" && priv mv -f "$2.new.$$" "$2"
+  fi || die "could not link $2 to $1"
+  did "linked $2 -> $1"
+}
+# The names people type. Never chown or chmod LINK_DIR: it is not ours.
+link_programs() {
+  [ "$BIN_DIR" != "$LINK_DIR" ] || return 0
+  for lp_n in meshd meshd-setup; do
+    [ ! -e "$BIN_DIR/$lp_n" ] || make_link "$BIN_DIR/$lp_n" "$LINK_DIR/$lp_n"
+  done
+  printf '%s\n' "$LINK_DIR" > "$tmp/linkdir"
+  put_file "$tmp/linkdir" "$BIN_DIR/.linkdir" || die "could not write $BIN_DIR/.linkdir"
 }
 
 install_bin() { # SRC [NAME]: atomic, so that a running copy is not overwritten
-  ib_dir="$INSTALL_DIR"
+  ib_dir="$BIN_DIR"
   ib_dst="$ib_dir/${2:-meshd}"
   if [ -d "$ib_dir" ] && [ -w "$ib_dir" ]; then
     install -m 0755 "$1" "$ib_dst.new.$$" && mv -f "$ib_dst.new.$$" "$ib_dst"
@@ -590,33 +822,37 @@ whole_script() { # FILE: this script, complete
 download_self() { # OUT
   ds_v=$(installed_version || true)
   for ds_ref in ${ds_v:+"v$ds_v"} main; do
-    if fetch "$RAW_BASE/$ds_ref/install.sh" "$1" 2>/dev/null && whole_script "$1"; then return 0; fi
+    if fetch "$RAW_BASE/$ds_ref/install.sh" "$1" 2>/dev/null && whole_script "$1" &&
+      { [ "$ds_ref" = main ] || grep -q "$LAYOUT_MARK" "$1"; }; then return 0; fi
   done
   return 1
 }
 can_write_dir() {
-  { [ -d "$INSTALL_DIR" ] && [ -w "$INSTALL_DIR" ]; } || [ "$MY_UID" = 0 ] ||
-    [ "$ROOT_OK" = 1 ] || [ "$INTERACTIVE" = 1 ] || sudo -n true 2>/dev/null
+  { [ -d "$BIN_DIR" ] && [ -w "$BIN_DIR" ]; } || can_be_root
 }
 use_helper() {
-  HELPER="$INSTALL_DIR/meshd-setup"
-  # sudo finds it by name only in the usual directories
-  case "$INSTALL_DIR" in
-    /usr/local/bin|/usr/bin|/usr/sbin|/usr/local/sbin) SETUP_CMD="sudo meshd-setup" ;;
+  HELPER="$BIN_DIR/meshd-setup"
+  # sudo finds it by name only in the usual directories, and a name in a
+  # directory others can change is not one to give to sudo
+  case "$BIN_DIR:$LINK_DIR" in
+    "$LINK_DIR:/usr/local/bin"|"$LINK_DIR:/usr/bin"|"$LINK_DIR:/usr/sbin"|"$LINK_DIR:/usr/local/sbin") SETUP_CMD="sudo meshd-setup" ;;
     *) SETUP_CMD="sudo $HELPER" ;;
   esac
   UNINSTALL_CMD="$SETUP_CMD --uninstall"
 }
 install_helper() {
-  ih_dst="$INSTALL_DIR/meshd-setup"
+  if [ "$UNSAFE_PLACE" = 1 ]; then return 0; fi  # it is for sudo: not here
+  ih_dst="$BIN_DIR/meshd-setup"
   ih_src=""
-  if self_file; then ih_src="$0"
+  # a meshd-setup that others can change is not copied: download instead
+  if self_file && { [ "${0##*/}" != meshd-setup ] || safe_path "$(cd "$(dirname "$0")" && pwd)/meshd-setup"; }; then
+    ih_src="$0"
   elif download_self "$tmp/meshd-setup"; then ih_src="$tmp/meshd-setup"
   fi
-  if [ -n "$ih_src" ] && ! cmp -s "$ih_src" "$ih_dst"; then
+  if [ -n "$ih_src" ] && { ! cmp -s "$ih_src" "$ih_dst" || ! in_place "$ih_dst"; }; then
     if can_write_dir && install_bin "$ih_src" meshd-setup; then did "installed $ih_dst"; fi
   fi
-  if [ -x "$ih_dst" ]; then use_helper
+  if [ -x "$ih_dst" ] && safe_path "$ih_dst"; then use_helper
   else note "  (could not install meshd-setup; to run this again use:  $CURL_CMD)"; fi
 }
 
@@ -656,46 +892,162 @@ offer_upgrade() { # INSTALLED
 }
 
 step_binary() {
-  case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
-  MESHD="$INSTALL_DIR/meshd"
   head1 "1. The program"
-  sb_old=$(installed_version || true)
+  choose_bin_dir
+  sb_prog=$(installed_program) || sb_prog=""
+  sb_old=""
+  [ -z "$sb_prog" ] || sb_old=$(version_of "$sb_prog") || sb_old=""
   if [ -n "$LOCAL_BIN" ]; then
     [ -f "$LOCAL_BIN" ] || die "--binary: no such file: $LOCAL_BIN"
     sb_new=$("$LOCAL_BIN" --version 2>/dev/null | awk 'NR==1{print $2}') || die "--binary does not run here"
-    if [ -x "$MESHD" ] && cmp -s "$LOCAL_BIN" "$MESHD"; then
-      ok "meshd $sb_new is already installed in $INSTALL_DIR"
+    if in_place "$MESHD" && cmp -s "$LOCAL_BIN" "$MESHD"; then
+      ok "meshd $sb_new is already installed in $BIN_DIR"
     else
+      [ -z "$sb_old" ] || cmp -s "$LOCAL_BIN" "$sb_prog" || BIN_CHANGED_FROM="$sb_old"
       install_bin "$LOCAL_BIN"
       ok "installed meshd $sb_new to $MESHD"
       did "installed $MESHD"
-      [ -z "$sb_old" ] || BIN_CHANGED_FROM="$sb_old"
     fi
+    binary_notes
     return 0
   fi
+  # never replace a version that cannot be told by "the latest" unasked
+  [ -z "$sb_prog" ] || [ -n "$sb_old" ] || [ -n "$VERSION" ] || ! setup_exists ||
+    die "cannot tell the version of $sb_prog" "say which release to install:  $CURL_CMD -s -- --version vX.Y.Z"
   if [ -n "$sb_old" ] && [ -z "$VERSION" ] && setup_exists && [ "$ROLE" != binary ] &&
     { [ "$INTERACTIVE" = 1 ] || [ -n "$ROLE" ]; }; then
     offer_upgrade "$sb_old"
   fi
   resolve_version
-  if [ -n "$sb_old" ] && [ "$sb_old" = "${VERSION#v}" ] && [ -z "$KEEP" ]; then
-    ok "meshd $VERSION is already installed in $INSTALL_DIR"
+  if [ -n "$sb_old" ] && [ "$sb_old" = "${VERSION#v}" ] && [ -z "$KEEP" ] &&
+    in_place "$MESHD" && [ "$(version_of "$MESHD")" = "$sb_old" ]; then
+    ok "meshd $VERSION is already installed in $BIN_DIR"
+    binary_notes
     return 0
   fi
   say "meshd $VERSION"
+  # downloaded and checked again, never copied from where it could be changed
   fetch_archive
   install_bin "$ARCHIVE_BIN"
-  if [ -n "$sb_old" ]; then
+  if [ -z "$sb_old" ]; then
+    ok "installed $("$MESHD" --version) to $MESHD"
+  elif [ "$sb_old" = "${VERSION#v}" ]; then
+    ok "installed meshd $sb_old again, to $MESHD"
+  else
     ok "upgraded meshd $sb_old -> ${VERSION#v}"
     BIN_CHANGED_FROM="$sb_old"
-  else
-    ok "installed $("$MESHD" --version) to $MESHD"
   fi
   did "installed $MESHD"
-  case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
-    *) say "  note: $INSTALL_DIR is not on your PATH" ;;
+  binary_notes
+}
+binary_notes() {
+  if [ "$UNSAFE_PLACE" = 1 ]; then
+    warn "$LINK_DIR can be changed without root."
+    say "  This copy is for running by hand as yourself. It is NOT meant for a service,"
+    say "  and do not run it with sudo. To set up a service:  $CURL_CMD"
+  fi
+  case ":$ORIG_PATH:" in
+    *":$LINK_DIR:"*) ;;
+    *) say "  note: $LINK_DIR is not on your PATH" ;;
   esac
+}
+
+# --- services that run a file others can replace -----------------------------------
+# Change only the program's path in the installed service file: options,
+# drop-ins and everything else stay. Restarts what was running.
+secure_services() {
+  [ "$UNSAFE_PLACE" = 0 ] || return 0
+  services_exist || return 0
+  for mv_f in $(service_files); do
+    [ -f "$mv_f" ] || continue
+    mv_new="$tmp/secure.unit"
+    cp "$mv_f" "$mv_new"
+    mv_from=""
+    for mv_p in $(service_programs "$mv_f"); do
+      if [ "${mv_p##*/}" != meshd ] || [ "$mv_p" = "$MESHD" ] || safe_path "$mv_p"; then continue; fi
+      mv_from="$mv_p"
+      OLD="$mv_p" NEW="$MESHD" awk '
+        /^Exec[A-Za-z]*=/ || /<string>/ {
+          out = ""; rest = $0
+          while (i = index(rest, ENVIRON["OLD"])) {
+            after = substr(rest, i + length(ENVIRON["OLD"]), 1)
+            word = (after == "" || after == " " || after == "<") ? ENVIRON["NEW"] : ENVIRON["OLD"]
+            out = out substr(rest, 1, i - 1) word
+            rest = substr(rest, i + length(ENVIRON["OLD"]))
+          }
+          $0 = out rest
+        }
+        { print }' "$mv_new" > "$mv_new.n" && mv "$mv_new.n" "$mv_new"
+    done
+    if [ -z "$mv_from" ] || cmp -s "$mv_f" "$mv_new"; then continue; fi
+    ensure_root
+    say "  The service ran $mv_from, which can be replaced without being root."
+    say "  It now runs $MESHD (your options stay; nothing to enroll again)."
+    mv_bak="$mv_f.bak-$(date +%Y%m%d-%H%M%S)"
+    priv cp -p "$mv_f" "$mv_bak" || die "could not back up $mv_f"
+    put_file "$mv_new" "$mv_f" || die "could not write $mv_f"
+    did "moved the service in $mv_f to $MESHD (old file: $mv_bak)"
+    restart_moved "$mv_f"
+  done
+  mv_left=$(unsafe_programs)
+  [ -z "$mv_left" ] || {
+    warn "a service still runs a file that can be replaced without being root:"
+    printf '%s\n' "$mv_left" | sed 's/^/        /'
+    say "      fix it (a drop-in: sudo systemctl edit NAME), then run:  $SETUP_CMD"
+  }
+}
+restart_moved() { # FILE
+  if [ "$OS" = Darwin ]; then
+    mac_loaded || return 0
+    mark_start; FRESH=1
+    mac_load "$1" 1
+    check_restarted "$MAC_LABEL" "from its new place"
+    return 0
+  fi
+  [ "$HAVE_SYSTEMD" = 1 ] || return 0
+  priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+  rm_u=${1##*/}; rm_u=${rm_u%.service}
+  svc_active "$rm_u" || return 0
+  [ -z "$BIN_CHANGED_FROM" ] || return 0  # restarted by the upgrade step
+  mark_start
+  priv systemctl restart "$rm_u" || warn "could not restart $rm_u"
+  check_restarted "$rm_u" "from its new place"
+}
+
+# --- files meshd trusts as root ------------------------------------------------------
+own_back() { # PATH (one of ours)
+  test_p -e "$1" || return 0
+  ! root_only "$1" || return 0
+  say "  $1: $UNSAFE_WHY; making it root's alone"
+  { priv chown 0 "$1" && priv chmod go-w "$1"; } || die "could not change $1" "sudo chown root $1 && sudo chmod go-w $1"
+  did "made $1 root's alone"
+}
+# The service file and the state directories, when they are ours to fix.
+secure_files() {
+  [ "$ROOT_OK" = 1 ] || return 0
+  for sf_f in $(service_files); do
+    [ -f "$sf_f" ] || continue
+    own_back "$sf_f"
+    # a service that was told to run as another user keeps its files
+    ! grep -q '^User=' "$sf_f" || return 0
+  done
+  for sf_d in "$STATE_DIR" "$NODE_DIR"; do
+    test_p -d "$sf_d" || continue
+    deletable_state "$sf_d" || continue
+    for sf_n in . ca.pub ca.key lighthouse.key lighthouse.cert mesh.toml crl issued revoked pending \
+      config.toml node.key node.cert secrets secrets/mesh.secrets; do
+      own_back "$sf_d/$sf_n"
+    done
+    if ! safe_path "${DEL_DIR%/*}"; then
+      warn "$sf_d is under $UNSAFE_AT ($UNSAFE_WHY): whoever controls that can swap it out."
+      say "      The default place (/var/lib/meshd, /etc/meshd) has no such problem."
+    fi
+  done
+}
+# a service file goes only into a directory only root can change
+check_unit_dir() {
+  safe_path "$UNIT_DIR" || die "$UNSAFE_AT: $UNSAFE_WHY, so a service file there would not be safe" \
+    "sudo chown root $UNSAFE_AT && sudo chmod go-w $UNSAFE_AT"
 }
 
 # --- service files ---------------------------------------------------------------------
@@ -752,6 +1104,7 @@ unit_port() { sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' "
 # user may keep theirs. Sets CHANGED.
 put_unit() { # NEW DEST
   CHANGED=0
+  check_unit_dir
   if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
     say "  $2 is different from the one this release ships"
     say "  (your extra options on its start line are carried over):"
@@ -1436,6 +1789,7 @@ lh_service_step() { # port
     return 0
   fi
   ensure_packaging
+  secure_files
   make_lh_unit "$tmp/lh.service"
   mark_start
   lu_dest="$UNIT_DIR/$LH_UNIT.service"
@@ -1486,6 +1840,7 @@ lh_status() {
   valid_port "$ls_port" || ls_port=51820
   say "  mesh $ls_net, address others use: $ls_ep"
   ls_bad=0
+  layout_status || ls_bad=1
   if [ "$HAVE_SYSTEMD" = 1 ]; then
     if svc_active "$LH_UNIT"; then ok "the service is running"
     else bad "the service is not running"; say "      fix: choose 'check / repair the service' in this menu, or: sudo systemctl start $LH_UNIT"; ls_bad=1; fi
@@ -1562,7 +1917,7 @@ EOF
   say ""
   note "  Look at the screen of that computer. Does it show this exact code?"
   if [ "$INTERACTIVE" = 1 ]; then
-    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo meshd deny $ap_name)"; return 0; }
+    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny $ap_name)"; return 0; }
   fi
   priv "$MESHD" approve "$ap_name" --code "$ap_code" --dir "$STATE_DIR" || die "approving failed (see the message above)"
   ok "approved $ap_name; it finishes joining by itself within a few seconds"
@@ -1808,6 +2163,7 @@ node_service_step() {
     return 0
   fi
   ensure_packaging
+  secure_files
   if [ "$OS" = Darwin ]; then
     make_plist "$tmp/meshd.plist"
     mark_start
@@ -1955,22 +2311,41 @@ do_uninstall() {
     [ "$HAVE_SYSTEMD" != 1 ] || { [ "$un_any" = 0 ] || priv systemctl daemon-reload || true; }
   fi
   if [ -f "$MODULES_DIR/meshd.conf" ]; then priv rm -f "$MODULES_DIR/meshd.conf"; ok "removed $MODULES_DIR/meshd.conf"; un_any=1; fi
-  INSTALL_DIR_RESOLVED="$INSTALL_DIR"
-  case "$INSTALL_DIR_RESOLVED" in /*) ;; *) INSTALL_DIR_RESOLVED="$(pwd)/$INSTALL_DIR_RESOLVED" ;; esac
-  un_bin="$INSTALL_DIR_RESOLVED/meshd"
+  case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
+  # the real files may be in a safe directory, with links in --dir
+  un_dirs="$INSTALL_DIR"
+  for un_s in $(safe_dirs); do
+    { test_p -e "$un_s/meshd" || test_p -e "$un_s/.linkdir"; } || continue
+    un_dirs="$un_dirs $un_s"
+    un_l=$(cat "$un_s/.linkdir" 2>/dev/null) || un_l=""
+    [ -z "$un_l" ] || ! valid_unit_path "$un_l" || [ "$un_l" = "$INSTALL_DIR" ] || un_dirs="$un_dirs $un_l"
+  done
   # a veth pair (no TUN) that a killed meshd left; only the program can tell
-  if [ "$OS" = Linux ] && [ -x "$un_bin" ]; then
-    un_rc=0
-    un_said=$(priv "$un_bin" remove-device --dir "$NODE_DIR" 2>&1) || un_rc=$?
-    case "$un_rc:$un_said" in
-      0:*"removed the veth pair"*) ok "removed the veth pair that meshd had left"; un_any=1 ;;
-      0:*|2:*"unrecognized subcommand"*) ;;
-      *) warn "could not look for a leftover veth pair; see:  ip link" ;;
-    esac
+  if [ "$OS" = Linux ]; then
+    for un_d in $un_dirs; do
+      # never run as root a file that others can replace
+      if [ ! -x "$un_d/meshd" ] || ! safe_path "$un_d/meshd"; then continue; fi
+      un_rc=0
+      un_said=$(priv "$un_d/meshd" remove-device --dir "$NODE_DIR" 2>&1) || un_rc=$?
+      case "$un_rc:$un_said" in
+        0:*"removed the veth pair"*) ok "removed the veth pair that meshd had left"; un_any=1 ;;
+        0:*|2:*"unrecognized subcommand"*) ;;
+        *) warn "could not look for a leftover veth pair; see:  ip link" ;;
+      esac
+      break
+    done
   fi
-  if [ -e "$un_bin" ]; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
-  un_helper="$INSTALL_DIR_RESOLVED/meshd-setup"
-  if [ -e "$un_helper" ]; then priv rm -f "$un_helper"; ok "removed $un_helper"; un_any=1; fi
+  for un_d in $un_dirs; do
+    for un_bin in "$un_d/meshd" "$un_d/meshd-setup"; do
+      if test_p -e "$un_bin" || test_p -L "$un_bin"; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
+    done
+  done
+  for un_s in $(safe_dirs); do
+    test_p -e "$un_s/.linkdir" || continue
+    priv rm -f "$un_s/.linkdir"
+    priv rmdir "$un_s" 2>/dev/null || true
+    case "$un_s" in */meshd/bin) priv rmdir "${un_s%/bin}" 2>/dev/null || true ;; esac
+  done
   for un_d in "$STATE_DIR" "$NODE_DIR"; do
     [ -d "$un_d" ] || { priv test -d "$un_d" 2>/dev/null || continue; }
     un_any=1
@@ -2009,6 +2384,7 @@ main_menu() {
   lh_exists && mm_lh=1
   node_exists && mm_nd=1
   head1 "What would you like to do?"
+  layout_status || true
   [ "$mm_lh" = 1 ] && ok "this machine is already a lighthouse"
   if [ "$mm_nd" = 1 ]; then
     mm_n=$(cert_name); ok "this machine already joined as ${mm_n:-a node}"
@@ -2086,6 +2462,7 @@ run_action() {
     repair) ensure_root; do_lighthouse ;;
     nodestatus)
       ensure_root; head1 "This computer's status"
+      layout_status || true
       node_status_line || say "meshd is not running (no status). Try: choose 'check / repair'."
       ND_SERVICE=0 ;;
     noderepair|rekey) ensure_root; do_node ;;
@@ -2138,8 +2515,8 @@ restart_after_upgrade() {
     PORT=""
   fi
 }
-check_restarted() { # unit
-  if stays_up "$1"; then ok "$1 is running the new version"
+check_restarted() { # unit [how]
+  if stays_up "$1"; then ok "$1 is running ${2:-the new version}"
   else
     bad "$1 does not stay running after the upgrade"
     explain_failure "$1"
@@ -2150,8 +2527,16 @@ check_restarted() { # unit
 
 # --- main --------------------------------------------------------------------------------------------------
 main() {
+  # directories and files made here are never writable by others
+  umask 022
+  # before anything from PATH runs
+  safe_search_path
+  MY_UID=$(id -u)
   if [ "${0##*/}" = meshd-setup ] && [ -z "${MESHD_INSTALL_DIR:-}" ]; then
     INSTALL_DIR=$(cd "$(dirname "$0")" && pwd)
+    # run from the safe directory: --dir is where its links are
+    mn_link=$(cat "$INSTALL_DIR/.linkdir" 2>/dev/null) || mn_link=""
+    [ -z "$mn_link" ] || ! valid_unit_path "$mn_link" || INSTALL_DIR="$mn_link"
   fi
   parse_args "$@"
   setup_ui
@@ -2167,7 +2552,9 @@ main() {
     die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"
   fi
 
-  tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install)
+  # as root never under $TMPDIR: its owner could swap the directory out
+  if [ "$MY_UID" = 0 ]; then tmp=$(mktemp -d /tmp/meshd-install.XXXXXX)
+  else tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install); fi
   trap on_exit EXIT
   trap 'exit 130' INT TERM
   trap 'exit 129' HUP
@@ -2181,8 +2568,6 @@ main() {
 
   setup_fetch
   if [ -n "$UNINSTALL" ]; then
-    case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
-    MESHD="$INSTALL_DIR/meshd"
     do_uninstall
     exit 0
   fi
@@ -2191,6 +2576,9 @@ main() {
   SETUP_STARTED=1
   step_binary
   install_helper
+  link_programs
+  secure_services
+  if services_exist && can_be_root; then ensure_root; secure_files; fi
   restart_after_upgrade
 
   if join_given; then
