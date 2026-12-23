@@ -10,7 +10,7 @@
 # route in its certificate, so the node is a router and the forwarding and
 # `pf` code runs too. There is no second machine, so there is no peer-to-peer
 # traffic and no real exit node here; the exit client is tried with an exit node
-# that is enrolled and not running (see below).
+# that is a second meshd on the same machine (see below).
 #
 # Asserts: the utun interface carries the mesh address, the mesh network is
 # routed through it, pinging our own mesh address works, `meshd status` is a
@@ -56,6 +56,7 @@ PASSES=0
 FAILS=0
 LH_PID=""
 UP_PID=""
+GW_PID=""
 WATCHDOG=""
 CAPTURES=""
 REAL_GW=$(route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }')
@@ -91,9 +92,11 @@ cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   [ -n "$UP_PID" ] && kill -TERM "$UP_PID" 2>/dev/null
+  [ -n "$GW_PID" ] && kill -TERM "$GW_PID" 2>/dev/null
   [ -n "$LH_PID" ] && kill -TERM "$LH_PID" 2>/dev/null
   sleep 2
   [ -n "$UP_PID" ] && kill -KILL "$UP_PID" 2>/dev/null
+  [ -n "$GW_PID" ] && kill -KILL "$GW_PID" 2>/dev/null
   [ -n "$LH_PID" ] && kill -KILL "$LH_PID" 2>/dev/null
   [ -n "$WATCHDOG" ] && { pkill -P "$WATCHDOG"; kill "$WATCHDOG"; } 2>/dev/null
   [ -n "$CAPTURES" ] && kill $CAPTURES 2>/dev/null
@@ -298,15 +301,19 @@ stop_up
 ok "the routing table is as it was after the exit-node run" test "$(route_snapshot)" = "$BASE_ROUTES"
 
 # ---- an exit node on this machine (the bug of 0.6.0) ---------------------------
-# A node "gw" with exit permission is enrolled and never started: the node under
-# test installs the whole exit route (0/1, 128/1 and the scoped default) for
-# it, and only gw's end of the tunnel is missing. What can be shown with one
-# machine: meshd's own sockets (bound to the uplink) still get something off
+# A second meshd, "gw", with exit permission, runs beside the node under test.
+# It has to be online: the lighthouse only introduces nodes it heard from in the
+# last minute, and a node that never saw its exit node leaves the routes alone.
+# gw has `forward = false`, so that it leaves pf and the forwarding sysctl to
+# the node under test, its own runtime directory, and its own utun (its mesh
+# network route is skipped by whoever comes second). Traffic cannot make the
+# round trip through it on one machine (the kernel has one routing table, so
+# what gw receives would come back into the tunnel). What can be shown: meshd's own sockets (bound to the uplink) still get something off
 # this runner through the real gateway and the answer back; everything else
 # goes into the utun; nothing is left behind. No traffic round trip through an
 # exit node. While the route is in, this runner is cut off from the internet,
 # so a watchdog takes it out again whatever happens.
-echo "---- an exit node (enrolled, not running)"
+echo "---- an exit node (a second meshd on this machine)"
 "$MESHD" join "$JOIN" --name gw --dir "$WORK/gw" --poll-ms 500 >"$WORK/join-gw.log" 2>&1 &
 JOIN_PID=$!
 gw_code() { "$MESHD" pending --dir "$WORK/lh" | awk '$1 == "gw" { print $3 }'; }
@@ -314,6 +321,24 @@ has_gw() { [ -n "$(gw_code)" ]; }
 eventually "the exit node's join request is pending" 20 has_gw
 ok "approve --exit succeeded" "$MESHD" approve gw --code "$(gw_code)" --exit --dir "$WORK/lh"
 if wait "$JOIN_PID"; then pass "the exit node's join completed"; else fail "the exit node's join failed"; fi
+
+sed -i.bak "s|^runtime_dir = .*|runtime_dir = \"$WORK/gwrun\"|" "$WORK/gw/config.toml"
+{ echo 'forward = false'; grep -v '^forward *=' "$WORK/gw/config.toml"; } >"$WORK/gw.toml"
+cp "$WORK/gw.toml" "$WORK/gw/config.toml"
+start_gw() {
+  rm -f "$WORK/gwrun/status"
+  "$MESHD" up --dir "$WORK/gw" >"$WORK/gw.log" 2>&1 &
+  GW_PID=$!
+  eventually "the exit node is up and registered with the lighthouse" 30 \
+    grep -q '^lighthouse: .* up' "$WORK/gwrun/status"
+}
+stop_gw() {
+  [ -n "$GW_PID" ] || return 0
+  kill -TERM "$GW_PID" 2>/dev/null
+  for _ in $(seq 1 10); do kill -0 "$GW_PID" 2>/dev/null || break; sleep 1; done
+  kill -KILL "$GW_PID" 2>/dev/null; wait "$GW_PID" 2>/dev/null
+  GW_PID=""
+}
 
 # the lighthouse by a name (so that it can be moved off this machine later),
 # TCP to a server that is off it, and a short refresh
@@ -352,113 +377,135 @@ capture() { # file interface filter...
   CAPTURES="$CAPTURES $!"
 }
 end_captures() { sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""; }
+# every check of an exit case is about the moment it is made at
+exit_is_on() { status_has '^exit: ACTIVE' && [ "$(halves)" = 2 ]; }
+# start meshd with the exit node; if the exit does not come up, say so once and
+# let the case be skipped
+exit_up() { # what watchdog-seconds args...
+  local what=$1 secs=$2; shift 2
+  arm_watchdog "$secs"
+  start_up --exit-node gw "$@"
+  eventually "$what: the exit becomes active (the rest of this case is skipped if not)" 45 exit_is_on && return 0
+  grep -E '^(exit|lighthouse|peers|  gw)' "$WORK/run/status"
+  tail -n 20 "$WORK/up.log"
+  stop_up
+  disarm_watchdog
+  return 1
+}
 
 if [ -z "$REAL_GW" ] || [ "$LH_BIND" = 127.0.0.1 ]; then
   fail "no default gateway or primary address here: the exit node cases cannot run"
 else
 ok "setup: no scoped default on $DEFAULT_IF before" no_scoped
+start_gw
 BEFORE_EXIT=$(route_snapshot)
-arm_watchdog 150
-start_up --exit-node gw --tcp-fallback-secs 3
-eventually "the exit becomes active" 30 status_has '^exit: ACTIVE'
-IF=$(iface_with_ip "$MESH_IP")
-ok "meshd installed 0/1 and 128.0/1 through $IF" test "$(halves)" = 2
-ok "meshd installed the default route scoped to $DEFAULT_IF via $REAL_GW" has_scoped
-netstat -rn -f inet | grep -E '^(default|0/1|128)'
-ok "an unbound lookup of $OFF_HOST leads into the tunnel" test "$(route_iface "$OFF_HOST")" = "$IF"
+if exit_up "first run" 210 --tcp-fallback-secs 3; then
+  IF=$(iface_with_ip "$MESH_IP")
+  ok "meshd installed 0/1 and 128.0/1 through $IF" test "$(netstat -rn -f inet | awk -v i="$IF" '($1 == "0/1" || $1 == "128.0/1") && $4 == i' | wc -l | tr -d ' ')" = 2
+  ok "meshd installed the default route scoped to $DEFAULT_IF via $REAL_GW" has_scoped
+  netstat -rn -f inet | grep -E '^(default|0/1|128)'
+  ok "an unbound lookup of $OFF_HOST leads into the tunnel" test "$(route_iface "$OFF_HOST")" = "$IF"
 
-# ordinary traffic goes into the utun and not out of the uplink
-CAPTURES=""
-capture "$WORK/cap-tun" "$IF" "dst host 1.0.0.1 and icmp"
-capture "$WORK/cap-up" "$DEFAULT_IF" "dst host 1.0.0.1"
-sleep 2
-ping -c3 -t3 1.0.0.1 >/dev/null 2>&1
-end_captures
-ok "ordinary traffic goes into the utun" grep -q "> 1.0.0.1: ICMP" "$WORK/cap-tun"
-ok "... and not out of $DEFAULT_IF" test ! -s "$WORK/cap-up"
+  # ordinary traffic goes into the utun and not out of the uplink
+  CAPTURES=""
+  capture "$WORK/cap-tun" "$IF" "dst host 1.0.0.1 and icmp"
+  capture "$WORK/cap-up" "$DEFAULT_IF" "dst host 1.0.0.1"
+  sleep 2
+  ping -c3 -t3 1.0.0.1 >/dev/null 2>&1
+  end_captures
+  ok "ordinary traffic goes into the utun" grep -q "> 1.0.0.1: ICMP" "$WORK/cap-tun"
+  ok "... and not out of $DEFAULT_IF" bash -c "[ -s '$WORK/cap-tun' ] && [ ! -s '$WORK/cap-up' ]"
 
-# meshd's own sockets get out: the lighthouse moves off this machine (by name)
-# and dies here, so meshd's UDP and, after the fallback, TCP go to $OFF_HOST
-capture "$WORK/cap-udp" "$DEFAULT_IF" "udp and dst host $OFF_HOST and dst port $PORT"
-capture "$WORK/cap-synack" "$DEFAULT_IF" \
-  "tcp and src host $OFF_HOST and src port 443 and tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack)"
-sleep 2
-sed -i.smoke "s|^.* lh.meshd-smoke.test # meshd-smoke\$|$OFF_HOST lh.meshd-smoke.test # meshd-smoke|" /etc/hosts
-dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null
-kill -TERM "$LH_PID"; wait "$LH_PID" 2>/dev/null; LH_PID=""
-eventually "status says what is wrong once the lighthouse is gone" 60 status_has '^exit: ACTIVE .*, BUT '
-grep '^exit:\|^lighthouse:' "$WORK/run/status"
-eventually "meshd's UDP datagrams leave through $DEFAULT_IF with the exit on" 30 test -s "$WORK/cap-udp"
-eventually "meshd's TCP connection is answered from $OFF_HOST through the real gateway" 30 test -s "$WORK/cap-synack"
-end_captures
-head -3 "$WORK/cap-udp" "$WORK/cap-synack"
-ok "... while the exit route was in" test "$(halves)" = 2
-ok "no send to the lighthouse was refused as unreachable" bash -c "! grep -q 'Network is unreachable' '$WORK/up.log'"
-stop_up
-disarm_watchdog
-cp "$WORK/up.log" "$WORK/up-exit.log"
-ok "after a clean stop no 0/1 or 128.0/1 is left" no_halves
-ok "after a clean stop the scoped default is gone" no_scoped
-ok "after a clean stop the routing table is as it was" test "$(route_snapshot)" = "$BEFORE_EXIT"
+  # meshd's own sockets get out: the lighthouse moves off this machine (by
+  # name) and dies here, so meshd's UDP and, after the fallback, TCP go to
+  # $OFF_HOST. gw stays known to the node (a peer is kept for 5 minutes).
+  capture "$WORK/cap-udp" "$DEFAULT_IF" "udp and dst host $OFF_HOST and dst port $PORT"
+  capture "$WORK/cap-synack" "$DEFAULT_IF" \
+    "tcp and src host $OFF_HOST and src port 443 and tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack)"
+  sleep 2
+  sed -i.smoke "s|^.* lh.meshd-smoke.test # meshd-smoke\$|$OFF_HOST lh.meshd-smoke.test # meshd-smoke|" /etc/hosts
+  dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null
+  kill -TERM "$LH_PID"; wait "$LH_PID" 2>/dev/null; LH_PID=""
+  eventually "status says what is wrong once the lighthouse is gone" 60 status_has '^exit: ACTIVE .*, BUT '
+  grep '^exit:\|^lighthouse:' "$WORK/run/status"
+  udp_out() { [ -s "$WORK/cap-udp" ] && exit_is_on; }
+  tcp_answered() { [ -s "$WORK/cap-synack" ] && exit_is_on; }
+  eventually "meshd's UDP datagrams leave through $DEFAULT_IF while the exit is on" 30 udp_out
+  eventually "meshd's TCP connection is answered from $OFF_HOST through the real gateway while the exit is on" 30 tcp_answered
+  end_captures
+  head -3 "$WORK/cap-udp" "$WORK/cap-synack"
+  grep -E 'unreachable|No route to host' "$WORK/up.log" | head -5
+  ok "no send of meshd's was refused as unreachable" bash -c "! grep -Eq 'Network is unreachable|No route to host' '$WORK/up.log'"
+  ok "just before the stop the exit route and the scoped default are in" bash -c "[ $(halves) = 2 ] && [ -n '$(scoped_lines)' ]"
+  stop_up
+  disarm_watchdog
+  ok "after a clean stop no 0/1 or 128.0/1 is left" no_halves
+  ok "after a clean stop the scoped default is gone" no_scoped
+  ok "after a clean stop the routing table is as it was" test "$(route_snapshot)" = "$BEFORE_EXIT"
+fi
 
-# the lighthouse back on this machine
+# the lighthouse back on this machine, and gw registered with it again
 sed -i.smoke "s|^.* lh.meshd-smoke.test # meshd-smoke\$|$LH_BIND lh.meshd-smoke.test # meshd-smoke|" /etc/hosts
 dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null
+[ -n "$LH_PID" ] && { kill -TERM "$LH_PID"; wait "$LH_PID" 2>/dev/null; }
+stop_gw
 start_lighthouse
+start_gw
+BEFORE_EXIT=$(route_snapshot)
 
 echo "---- a scoped default that is already there (added by hand)"
 route -n add -ifscope "$DEFAULT_IF" -net default "$REAL_GW"
-arm_watchdog 60
-start_up --exit-node gw
-eventually "the exit becomes active beside it" 30 status_has '^exit: ACTIVE'
-ok "0/1 and 128.0/1 are in" test "$(halves)" = 2
-ok "meshd does not record it as its own" bash -c "! grep -q mac_scoped '$WORK/run/state'"
-stop_up
-disarm_watchdog
-ok "it is still there after meshd stopped" has_scoped
-ok "... and 0/1, 128.0/1 are not" no_halves
+if exit_up "beside a scoped default" 90; then
+  ok "meshd does not record it as its own" bash -c "! grep -q mac_scoped '$WORK/run/state'"
+  stop_up
+  disarm_watchdog
+  ok "it is still there after meshd stopped" has_scoped
+  ok "... and 0/1, 128.0/1 are not" no_halves
+fi
 route -n delete -ifscope "$DEFAULT_IF" -net default "$REAL_GW"
 
 echo "---- the network changes under an active exit"
 ifconfig feth7 create && ifconfig feth8 create && ifconfig feth7 peer feth8 \
   && ifconfig feth7 inet 10.200.0.1/24 up && ifconfig feth8 up
 FAKE_GW=${REAL_GW%.*}.250
-arm_watchdog 90
-start_up --exit-node gw
-eventually "the exit is active" 30 status_has '^exit: ACTIVE'
-# the same interface, another gateway
-route -n delete default >/dev/null; route -n add default "$FAKE_GW"
-moved() { [ "$(scoped_lines | grep "^$1 ")" = "$1 $2" ]; }
-eventually "the scoped default follows a new gateway on $DEFAULT_IF" 20 moved "$DEFAULT_IF" "$FAKE_GW"
-# another interface takes over
-route -n delete default >/dev/null; route -n add default 10.200.0.2
-eventually "... and a new default interface" 20 moved feth7 10.200.0.2
-eventually "... and leaves the old one" 10 no_scoped
-ok "0/1 and 128.0/1 are still in" test "$(halves)" = 2
-route -n delete default >/dev/null; route -n add default "$REAL_GW"
-eventually "... and back again" 20 moved "$DEFAULT_IF" "$REAL_GW"
-ok "nothing is left on feth7" bash -c "! netstat -rn -f inet | awk '\$1 == \"default\" && \$4 == \"feth7\"' | grep -q ."
-stop_up
-disarm_watchdog
+moved() { [ "$(scoped_lines | grep "^$1 ")" = "$1 $2" ] && exit_is_on; }
+if exit_up "network changes" 120; then
+  # the same interface, another gateway
+  route -n delete default >/dev/null; route -n add default "$FAKE_GW"
+  eventually "the scoped default follows a new gateway on $DEFAULT_IF" 20 moved "$DEFAULT_IF" "$FAKE_GW"
+  # another interface takes over
+  route -n delete default >/dev/null; route -n add default 10.200.0.2
+  eventually "... and a new default interface, with the exit still on" 20 moved feth7 10.200.0.2
+  eventually "... and leaves the old one" 10 no_scoped
+  route -n delete default >/dev/null; route -n add default "$REAL_GW"
+  eventually "... and back again" 20 moved "$DEFAULT_IF" "$REAL_GW"
+  ok "nothing is left on feth7" bash -c "! netstat -rn -f inet | awk '\$1 == \"default\" && \$4 == \"feth7\"' | grep -q ."
+  netstat -rn -f inet | grep -E '^(default|0/1|128)'
+  stop_up
+  disarm_watchdog
+  ok "after the network changes a clean stop leaves no exit route" no_halves
+  ok "... and no scoped default" no_scoped
+fi
+route -n add default "$REAL_GW" >/dev/null 2>&1
 ifconfig feth7 destroy; ifconfig feth8 destroy
 ok "the routing table is as it was after the network changes" test "$(route_snapshot)" = "$BEFORE_EXIT"
 
 echo "---- kill -9 with the exit on"
-arm_watchdog 60
-start_up --exit-node gw
-eventually "the exit is active (to be killed)" 30 status_has '^exit: ACTIVE'
-kill -KILL "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
-sleep 1
-disarm_watchdog
-ok "kill -9: 0/1 and 128.0/1 went with the interface" no_halves
-ok "kill -9: the scoped default is left (and recorded)" bash -c "grep -q '^mac_scoped_if = \"$DEFAULT_IF\"' '$WORK/run/state'"
-ok "kill -9: ... it is in the table" has_scoped
-start_up
-eventually "the next start removes it" 20 log_has "removed the scoped default route of an earlier run"
-eventually "meshd up reports it is up (after the kill)" 20 grep -q " is up as " "$WORK/up.log"
-ok "no scoped default is left" no_scoped
-stop_up
-ok "the routing table is as it was after the kill -9 run" test "$(route_snapshot)" = "$BEFORE_EXIT"
+if exit_up "before kill -9" 90; then
+  ok "kill -9: the scoped default is in and recorded" bash -c "grep -q '^mac_scoped_if = \"$DEFAULT_IF\"' '$WORK/run/state' && [ -n '$(scoped_lines)' ]"
+  kill -KILL "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
+  sleep 1
+  disarm_watchdog
+  ok "kill -9: 0/1 and 128.0/1 went with the interface" no_halves
+  ok "kill -9: the scoped default is left in the table" has_scoped
+  start_up
+  eventually "the next start removes it" 20 log_has "removed the scoped default route of an earlier run"
+  eventually "meshd up reports it is up (after the kill)" 20 grep -q " is up as " "$WORK/up.log"
+  ok "no scoped default is left" no_scoped
+  stop_up
+  ok "the routing table is as it was after the kill -9 run" test "$(route_snapshot)" = "$BEFORE_EXIT"
+fi
+stop_gw
 fi
 cp "$WORK/config.toml.plain" "$WORK/node/config.toml"
 

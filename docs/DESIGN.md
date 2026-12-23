@@ -1774,7 +1774,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   a restart that restores from the state file, and a clean SIGTERM after which
   everything is as before. A DNS query with a mesh source address, sent in
   through a `utun` of the test's own (`macos_nat.py`), comes back through the
-  pf NAT. Then an exit node that is enrolled but not running: meshd installs
+  pf NAT. Then an exit node, a second `meshd up` on the same machine: meshd installs
   the halves and the scoped default, ordinary traffic goes into the `utun`,
   meshd's own UDP datagrams leave the uplink and its TCP connection to a server
   off the runner is answered; a scoped default added by hand is used and kept;
@@ -1863,7 +1863,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   turn IPv6 off). Dual-stack needs a wire change (16-byte addresses in the
   certificate and PEER) and a second family in every routing step.
 - **What has not run on macOS.** CI runs `meshd up` with an exit node on one
-  runner: meshd installs the routes, its own sockets still get out through the
+  runner (the exit node is a second meshd there): meshd installs the routes, its own sockets still get out through the
   real gateway and other traffic goes into the `utun`. There is no full round
   trip through an exit node there, no real Wi-Fi change, sleep/wake or PPP
   uplink, and a Mac as the exit node has had only its pf rules tried, not mesh

@@ -80,7 +80,7 @@ jobs:
         timeout-minutes: 10
         run: sudo tests/e2e/macos-smoke.sh
       - name: TEMPORARY, the new smoke test against main (expected to fail)
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         timeout-minutes: 12
         env:
           TOKEN: ${{ github.token }}
