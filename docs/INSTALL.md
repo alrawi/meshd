@@ -137,6 +137,30 @@ would not help, because those entries come after `/usr/local/bin`. Running the
 installer as `curl ... | sudo sh` also avoids keeping its temporary files under
 your user.
 
+**What runs as root takes nothing from your home directory or environment.** On a
+Mac (and on some Linux setups) `sudo` keeps `HOME`, so a program running as you
+could plant a `~/.curlrc` or `~/.wgetrc` for root's downloads to obey. The
+wizard therefore never reads a curlrc or wgetrc (the system's `wgetrc` neither),
+uses `sudo -H`, and when it runs as root replaces `HOME` and `TMPDIR` with a
+fresh directory of root's own and drops variables such as `CURL_CA_BUNDLE`,
+`SSL_CERT_FILE`, `SSLKEYLOGFILE` and `TAR_OPTIONS`. So a private certificate
+authority has to be in the system's trust store.
+
+Proxy variables (`https_proxy`, `ALL_PROXY`, `no_proxy`) **are** honoured, since
+some networks have no other way out; `sudo` usually drops them unless you pass
+them (`sudo https_proxy=http://proxy:3128 meshd-setup`, by its full path). A
+proxy set only in a curlrc or wgetrc is not used. A proxy sees which hosts you
+contact and can block the download, but cannot read or alter it: curl and GNU
+wget check the server's certificate. The `.sha256` file comes from the same
+server as the archive, so it catches a damaged download, not a forged one; TLS
+is what protects against that. (BusyBox `wget`, used only where there is no
+`curl`, may not check certificates at all: install `curl` there.)
+
+One thing the wizard does not cover: `meshd` finds `ip`, `nft`, `ifconfig`,
+`route` and `pfctl` through `PATH`. The services start with a system `PATH`; if
+you run `sudo meshd up` by hand on a Mac, `sudo` keeps your `PATH`, so use
+`sudo env PATH=/usr/bin:/bin:/usr/sbin:/sbin /Library/meshd/bin/meshd up`.
+
 **An existing installation** with a replaceable program (for example a Mac set
 up with 0.5 or older) is moved when you run the installer again, choose *check /
 repair*, upgrade, or just open `sudo meshd-setup`: the wizard says so, copies
@@ -174,7 +198,8 @@ What it means for the computers:
 - **Port 443:** nothing to do. A node with the default `transport = "auto"` tries
   the lighthouse's host on port 443 when UDP gets no answer (0.4 and later).
 - **Another port:** new computers get it from the join string (`?tcp=8443`). On
-  each computer already joined, run `sudo meshd-setup` and choose *set the TCP
+  each computer already joined, run the one-line installer (or `meshd-setup`
+  with `sudo`, by its full path) and choose *set the TCP
   port* (or `--role node --tcp-port 8443`).
 - A 0.3 computer rejects a join string with `?tcp=`; print one without it with
   `meshd lighthouse join-string --no-tcp`.
@@ -796,12 +821,12 @@ program may live (see [Where the program is](#where-the-program-is)) and adds th
 [TCP fallback](#the-tcp-fallback) to the wizard. Run the wizard to upgrade:
 `curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`.
 
-In general, **the lighthouse and every node must run the same release** unless
+In general, **run the same release on the lighthouse and every node** unless
 this section says that two work together. The wire format
 changes between some releases (0.2.0 added a field to the relay message), and a
 release that changes it also changes the names the packets are keyed with, so
-machines on different releases do not talk to each other at all, not even
-directly. They are refused, not misread: nothing half-works.
+machines whose releases differ in wire format do not talk to each other at all,
+not even directly. They are refused, not misread: nothing half-works.
 
 To upgrade, replace the binary on every machine and restart the service,
 **the lighthouse first**, then each node:

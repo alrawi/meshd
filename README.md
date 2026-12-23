@@ -162,8 +162,9 @@ changes on the machine, and the manual steps it automates are in
 Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
 macOS (Apple Silicon and Intel), each with a `.sha256` file. To install only the
 program with the script, add `--role binary`; a specific release is
-`... | sh -s -- --version vX.Y.Z`. Every machine must run the same release
-(0.5 and 0.6 work together, see [docs/INSTALL.md](docs/INSTALL.md#upgrading)).
+`... | sh -s -- --version vX.Y.Z`. Run the same release on every machine unless
+[docs/INSTALL.md](docs/INSTALL.md#upgrading) says two work together (0.5 and
+0.6 do).
 
 The repository is public, so plain `curl` works, with no GitHub
 account or tools needed:
@@ -186,10 +187,10 @@ machine, and the macOS note for downloads made in a browser, are in
 [docs/INSTALL.md](docs/INSTALL.md#install-from-a-prebuilt-binary-by-hand). Maintainers:
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
-**The lighthouse and every node must run the same release** (0.5 and 0.6, whose
-wire format is the same, are an exception). The wire format
-changes between releases (0.2.0 changed it), and machines on different
-releases refuse each other's datagrams. To upgrade, replace the binary on
+**Run the same release on the lighthouse and every node** unless the upgrade
+notes say that two work together (0.5 and 0.6 do). The wire format changes
+between some releases (0.2.0 changed it), and machines whose releases differ in
+it refuse each other's datagrams. To upgrade, replace the binary on
 every machine and restart, lighthouse first; keys, certificates and the join
 string stay as they are, so nobody re-enrolls. See
 [docs/INSTALL.md](docs/INSTALL.md#upgrading).

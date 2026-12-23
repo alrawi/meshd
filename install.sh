@@ -187,8 +187,9 @@ meshd installer: installs the program, then walks you through setting it up.
   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 
 Run it on the always-on server first (choose "lighthouse"), then on each of
-your computers (choose "node"). Afterwards "sudo meshd-setup" is this same
-program: status, approving a computer, repair, uninstall.
+your computers (choose "node"). Afterwards "sudo meshd-setup" (or the full
+path that the wizard prints) is this same program: status, approving a computer,
+repair, uninstall.
 
 Scripting (no questions are asked when every answer is given):
   --role lighthouse|node|binary   what this machine is   [MESHD_ROLE]
@@ -410,6 +411,21 @@ EOF
 need_flag() { die "$1 is required here ($2); there is no terminal to ask on"; }
 
 # --- privileges -------------------------------------------------------------------
+SUDO_H=""
+# Run as root, take nothing from the caller's home or environment. sudo keeps
+# HOME on a Mac (and on some Linux setups): without this, ~/.curlrc, ~/.wgetrc
+# or the user's Python packages (ufw is Python) would steer programs that run as
+# root. Proxy variables stay (networks need them; TLS is still checked).
+scrub_env() {
+  unset CURL_HOME XDG_CONFIG_HOME XDG_DATA_HOME WGETRC SYSTEM_WGETRC \
+    CURL_CA_BUNDLE CURL_SSL_BACKEND SSL_CERT_FILE SSL_CERT_DIR SSLKEYLOGFILE \
+    OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES \
+    TAR_OPTIONS TAR_READER_OPTIONS TAR_WRITER_OPTIONS GZIP GREP_OPTIONS \
+    PERL5LIB PERL5OPT PERL5DB PERLLIB PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE \
+    MODPROBE_OPTIONS XTABLES_LIBDIR IPTABLES_LIBDIR SYSTEMD_PAGER PAGER BASH_ENV ENV
+  HOME="$1"; TMPDIR="$1"; PYTHONNOUSERSITE=1
+  export HOME TMPDIR PYTHONNOUSERSITE
+}
 ensure_root() {
   [ "$ROOT_OK" = 1 ] && return 0
   if [ "$MY_UID" = 0 ]; then ROOT_OK=1; return 0; fi
@@ -420,11 +436,14 @@ ensure_root() {
   # NOPASSWD, and the default user of a cloud server has no password. Run a
   # command instead: without a prompt when sudo allows it, else with one.
   sudo -n true 2>/dev/null || sudo true || die "sudo did not work" "run it again as root, or as a user that may use sudo"
+  # (not every sudo knows -H; the ones that do not set HOME themselves)
+  ! sudo -n -H true 2>/dev/null || SUDO_H=1
   ROOT_OK=1
 }
 # priv CMD ARGS...: run as root. Call ensure_root first (never in a $(...)).
 priv() {
-  if [ "$MY_UID" = 0 ]; then "$@"; else sudo "$@"; fi
+  # -H: programs run through sudo get root's HOME, not the caller's
+  if [ "$MY_UID" = 0 ]; then "$@"; else sudo ${SUDO_H:+-H} "$@"; fi
 }
 
 # --- who can replace a file -------------------------------------------------------
@@ -610,13 +629,21 @@ detect_platform() {
 }
 
 # --- fetch tools and the download -------------------------------------------------
+# No curlrc or wgetrc, the system's neither: -q must be curl's first argument.
+# Proxies come from the usual environment variables only. (An empty file, not
+# /dev/null, which GNU wget refuses as WGETRC.)
+wget_clean() { WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget ${WGET_NOCONF:+"$WGET_NOCONF"} "$@"; }
 setup_fetch() {
   if have curl; then
-    fetch() { curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
-    final_url() { curl -fsSLI --max-time 15 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
+    fetch() { curl -q -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
+    final_url() { curl -q -fsSLI --max-time 15 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
   elif have wget; then
-    fetch() { wget -q -O "$2" "$1"; }
-    final_url() { wget -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
+    # (BusyBox wget has no --no-config, and reads no wgetrc)
+    : > "$tmp/wgetrc"
+    WGET_NOCONF=""
+    ! WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget --no-config --version >/dev/null 2>&1 || WGET_NOCONF=--no-config
+    fetch() { wget_clean -q -O "$2" "$1"; }
+    final_url() { wget_clean -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
   else
     die "need curl or wget"
   fi
@@ -624,8 +651,8 @@ setup_fetch() {
   case "$BASE_URL $RAW_BASE" in
     *http://*)
       if have curl; then
-        fetch() { curl -fsSL -o "$2" "$1"; }
-        final_url() { curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "$1"; }
+        fetch() { curl -q -fsSL -o "$2" "$1"; }
+        final_url() { curl -q -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "$1"; }
       fi ;;
   esac
   if have sha256sum; then
@@ -1201,7 +1228,9 @@ tcp_node_note() {
     say "  TCP port 443 by themselves (0.4 and later, unless set to UDP only)."
   else
     say "  Computers already joined only try TCP port 443. On each one, run"
-    say "    sudo meshd-setup      and choose 'set the TCP port': $TCP_ADV"
+    # (not "sudo meshd-setup": on some computers that name is not safe to trust)
+    say "    $CURL_CMD"
+    say "  and choose 'set the TCP port': $TCP_ADV"
     say "  New computers get the port from the join string."
   fi
   note "  (A 0.3 computer rejects the new join string; give it: sudo $MESHD lighthouse join-string --no-tcp)"
@@ -1443,7 +1472,8 @@ mac_load() { # PLIST CHANGED
   # a disabled label cannot be bootstrapped, so enable first
   priv launchctl enable "system/$MAC_LABEL" || die "launchctl enable failed"
   if ! mac_loaded; then
-    if ! priv launchctl bootstrap system "$1"; then
+    # (the first try may fail just after a bootout; only the second one's words count)
+    if ! priv launchctl bootstrap system "$1" 2>/dev/null; then
       sleep "$POLL_SLEEP"
       priv launchctl bootstrap system "$1" || die "launchctl could not load $1" "sudo launchctl bootstrap system $1"
     fi
@@ -1736,7 +1766,7 @@ ask_endpoint_host() { # sets EP_HOST
     say "sit behind a NAT, so the public address is a different one)."
     note "  Your provider's console shows the public address."
     if ask_yn "Look it up with a web service (api.ipify.org)? That contacts a third party." n; then
-      ep_ip=$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]') || ep_ip=""
+      ep_ip=$(curl -q -fsS --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]') || ep_ip=""
       if valid_ipv4 "$ep_ip"; then ep_def="$ep_ip"; say "  found: $ep_ip"; else say "  could not look it up; please type it"; fi
     fi
   fi
@@ -1868,6 +1898,7 @@ self_test_probe() { # JOIN_STRING in $1, transport in $2 (empty: as usual)
   # The join string goes in through a named pipe (never an argument), so that $!
   # is the join itself and can be killed, also by cleanup on Ctrl-C.
   st_fifo="$tmp/probe.fifo"
+  rm -f "$st_fifo"
   mkfifo "$st_fifo"
   # shellcheck disable=SC2086
   "$MESHD" join - --name meshd-selftest ${2:+--transport $2} --dir "$st_dir" <"$st_fifo" >"$st_log" 2>&1 &
@@ -2207,7 +2238,7 @@ lh_status() {
         [ "$1" = 0 ] || say "      $1 datagrams without a valid tag (usually internet scans; also an old join string)"
         [ "$2" = 0 ] || say "      $2 datagrams from another meshd version"
         [ "$3" = 0 ] || say "      $3 stale datagrams (a clock that is off, or an old recording)"
-        say "      If one of your computers cannot connect, run 'sudo meshd-setup' on it."
+        say "      If one of your computers cannot connect, run the installer there: $CURL_CMD"
       fi
     fi
   fi
@@ -2321,7 +2352,7 @@ dns_ok() { # host
 
 # seconds this clock is ahead (+) or behind (-) a web server's Date header
 web_clock_skew() {
-  wc_hdr=$(curl -fsSI --max-time 8 https://www.google.com 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -n 1) || wc_hdr=""
+  wc_hdr=$(curl -q -fsSI --max-time 8 https://www.google.com 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -n 1) || wc_hdr=""
   [ -n "$wc_hdr" ] || return 1
   wc_then=$(date -u -d "$wc_hdr" +%s 2>/dev/null || date -j -u -f '%a, %d %b %Y %H:%M:%S GMT' "$wc_hdr" +%s 2>/dev/null) || return 1
   printf '%s' $(( $(date +%s) - wc_then ))
@@ -2618,8 +2649,11 @@ deletable_state() {
   case "$DEL_DIR" in
     /|//*|/etc|/usr|/var|/var/lib|/home|/root|/opt|/private/etc|/private/var|/private/var/lib|/usr/local) return 1 ;;
   esac
-  ds_home=$( (cd "${HOME:-/}" 2>/dev/null && pwd -P) || true)
-  [ "$DEL_DIR" != "$ds_home" ] || return 1
+  # (root's, and the one the caller had: as root HOME is a scratch directory)
+  for ds_h in "${CALLER_HOME:-}" /root /var/root; do
+    ds_home=$( (cd "${ds_h:-/}" 2>/dev/null && pwd -P) || true)
+    [ "$DEL_DIR" != "$ds_home" ] || return 1
+  done
   state_file "$DEL_DIR/ca.pub" || state_file "$DEL_DIR/node.key" || state_file "$DEL_DIR/node.cert"
 }
 
@@ -2885,6 +2919,7 @@ main() {
   # directories and files made here are never writable by others
   umask 022
   # before anything from PATH runs
+  unset CDPATH
   safe_search_path
   MY_UID=$(id -u)
   if [ "${0##*/}" = meshd-setup ] && [ -z "${MESHD_INSTALL_DIR:-}" ]; then
@@ -2918,6 +2953,9 @@ main() {
   trap on_exit EXIT
   trap 'exit 130' INT TERM
   trap 'exit 129' HUP
+  # (a fresh directory of root's own serves as HOME)
+  CALLER_HOME="${HOME:-}"
+  [ "$MY_UID" != 0 ] || scrub_env "$tmp"
 
   if [ "$YES" != 1 ] && tty_usable; then
     INTERACTIVE=1

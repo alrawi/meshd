@@ -22,7 +22,16 @@ pass() { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf '  FAIL %s\n' "$1"; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/       | /' | head -n 40; }
 
 # assertions look at $OUT (installer output), $RC, $T (test dir)
-a_rc() { if [ "$RC" = "$1" ]; then pass "$2"; else fail "$2 (exit $RC, wanted $1)" "$(tail -n 25 "$T/out")"; fi; }
+a_rc() {
+  if [ "$RC" != "$1" ]; then fail "$2 (exit $RC, wanted $1)" "$(tail -n 25 "$T/out")"; return; fi
+  if [ "$1" = 0 ] && ar_bad=$(stray_stderr); then fail "$2 (unexpected lines on stderr)" "$ar_bad"; return; fi
+  pass "$2"
+}
+# lines on stderr of the last run that are not the installer's own messages
+stray_stderr() {
+  [ -s "$T/err" ] || return 1
+  grep -Ev '^(warning:|  |$)' "$T/err"
+}
 a_out() { if grep -Fq -- "$1" "$T/out"; then pass "$2"; else fail "$2 (output lacks: $1)" "$(tail -n 25 "$T/out")"; fi; }
 a_noout() { if grep -Fq -- "$1" "$T/out"; then fail "$2 (output has: $1)" "$(grep -F -- "$1" "$T/out")"; else pass "$2"; fi; }
 a_log() { if grep -Fq -- "$1" "$FAKE_LOG"; then pass "$2"; else fail "$2 (tool log lacks: $1)" "$(cat "$FAKE_LOG")"; fi; }
@@ -38,7 +47,7 @@ next_port() { PORTN=$((PORTN + 1)); P=$((21000 + ($$ % 4000) * 5 + PORTN)); }
 new_test() { # name
   TESTNO=$((TESTNO + 1))
   printf '\n[%s] %s\n' "$TESTNO" "$1"
-  T="$WORK/t$TESTNO"; mkdir -p "$T/bin" "$T/units" "$T/fake"
+  T="$WORK/t$TESTNO"; mkdir -p "$T/bin" "$T/units" "$T/fake"; : > "$T/err"
   FAKE_STATE="$T/fake"; FAKE_LOG="$T/fake/calls.log"; : > "$FAKE_LOG"
   export FAKE_STATE FAKE_LOG
   MESHD_STATE_DIR="$T/lh"; MESHD_NODE_DIR="$T/node"; MESHD_UNIT_DIR="$T/units"
@@ -60,23 +69,28 @@ new_test() { # name
   BGPIDS_T=""
 }
 
+# stderr is kept apart too: a run that succeeds prints nothing on it but its own
+# warnings (a_rc 0 checks), so a failing command inside it cannot go unnoticed.
+# The output file has stdout first, then stderr.
+split_run() { # stdinfile command...
+  sr_in="$1"; shift
+  "$@" >"$T/out" 2>"$T/err" <"$sr_in" || RC=$?
+  cat "$T/err" >>"$T/out"
+}
 # run the installer: --binary/--packaging/--dir point at test doubles
 run_installer() {
   RC=0
-  env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
-    >"$T/out" 2>&1 </dev/null || RC=$?
+  split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"
 }
 # with stdin from a file (for --join-string -)
 run_installer_in() { # stdinfile args...
   RC=0; ri_in="$1"; shift
-  env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
-    >"$T/out" 2>&1 <"$ri_in" || RC=$?
+  split_run "$ri_in" env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"
 }
 # TTY from an answers file: one answer per line
 run_answers() { # answersfile args...
   RC=0; ra_in="$1"; shift
-  env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$ra_in" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
-    >"$T/out" 2>&1 </dev/null || RC=$?
+  split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$ra_in" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"
 }
 # on a pseudo-terminal: SCRIPTFILE then args
 run_pty() {
@@ -155,7 +169,7 @@ make_release() { # tag
   (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
 }
 run_dl() { # args: the installer as a user runs it, downloading
-  RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" "$@" >"$T/out" 2>&1 </dev/null || RC=$?
+  RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" "$@"
 }
 
 # who owns what, as the fake ls tells it

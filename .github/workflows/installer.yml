@@ -468,6 +468,21 @@ jobs:
           [ ! -e "$DIR" ]
           [ ! -L /usr/local/bin/meshd ] && [ ! -L /usr/local/bin/meshd-setup ]
           sudo test -f /etc/meshd/node.cert
+      # sudo keeps HOME on a Mac: root's downloads must not obey the user's file
+      - name: A planted .curlrc does not steer root's curl
+        run: |
+          set -eu
+          [ "$(sudo sh -c 'echo "$HOME"')" = "$HOME" ]  # the premise
+          printf 'output = "/tmp/meshd-pwned"\nproxy = "http://127.0.0.1:1"\ninsecure\n' > "$HOME/.curlrc"
+          # control: without -q, root's curl does obey it
+          sudo curl -sS file:///etc/hosts
+          [ -f /tmp/meshd-pwned ]
+          sudo rm /tmp/meshd-pwned
+          sudo sh install.sh --role binary --version "$MESHD_PREVIOUS_RELEASE" --yes | tee curlrc.out
+          [ ! -e /tmp/meshd-pwned ]
+          grep -q 'checksum ok' curlrc.out
+          sudo sh install.sh --uninstall
+          rm "$HOME/.curlrc"
       - name: Daemon log on failure
         if: failure()
         run: sudo tail -n 60 /var/log/meshd.log || true

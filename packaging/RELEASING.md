@@ -22,8 +22,13 @@ release` job only runs for tags. A pull request that edits `release.yml` builds
 the same matrix with the version `0.0.0-<short sha>` and uploads workflow
 artifacts without publishing.
 
-**Same release everywhere.** The lighthouse and all nodes must run the same
-release: a release that changes the wire format (a packet layout, a field)
+**The installer.** `meshd-setup` is the `install.sh` of the release's tag; keep
+its `# meshd-setup-layout:` line, without which a newer wizard does not accept
+the copy. Say in `docs/INSTALL.md`, "Upgrading", that two releases work together
+only after checking it (0.5 and 0.6 do: the wire format is the same).
+
+**Same release everywhere.** Unless that section says otherwise, the lighthouse
+and all nodes run the same release: a release that changes the wire format (a packet layout, a field)
 must also bump the wire version, that is the labels `meshd-obfs-vN` in
 `src/obfs.rs` (keep the old tag label as `DOMAIN_TAG_PREVIOUS`, so the new
 release can name its predecessor in its log) and the Noise prologue

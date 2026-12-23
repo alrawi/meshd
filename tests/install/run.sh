@@ -235,7 +235,7 @@ run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea -
 a_out "contacts a third party" "asks before contacting a third party"
 a_grep "off by about 3[0-9][0-9] seconds \\(behind" "$T/out" "reports the skew"
 a_noout "not answering on" "only that cause"
-a_log "curl -fsSI" "contacted the web server only after consent"
+a_log "curl -q -fsSI" "contacted the web server only after consent"
 
 new_test "diagnosis: consent refused -> no third party is contacted"
 FAKE_JOIN=noreply; export FAKE_JOIN
@@ -489,8 +489,8 @@ run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
 a_rc 0 "exit 0"
 a_out "I will run those steps with sudo" "explains before using sudo"
 a_log "sudo -n true" "asks for sudo up front"
-a_log "sudo $T/bin/meshd lighthouse init" "init runs through sudo"
-a_log "sudo systemctl enable --now meshd-lighthouse" "service control through sudo"
+a_log "sudo -H $T/bin/meshd lighthouse init" "init runs through sudo"
+a_log "sudo -H systemctl enable --now meshd-lighthouse" "service control through sudo"
 stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
 
 new_test "--help"
@@ -739,6 +739,88 @@ RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/b
 a_out "a service runs a file that can be replaced without being root" "status flags it"
 a_out "needs attention" "and the verdict"
 old_stop
+fi
+
+# ---------------------------------------------------------------- nothing of the caller's runs as root
+if want rootenv; then
+# The caller's home, as sudo on a Mac leaves it for root: rc files that would
+# write a file of their choosing and send requests elsewhere.
+planted_home() {
+  H="$T/home"; mkdir -p "$H/.config" "$H/xdg"
+  printf 'output = "%s/pwned-curl"\nproxy = "http://127.0.0.1:1"\ninsecure\n' "$T" > "$H/.curlrc"
+  cp "$H/.curlrc" "$H/xdg/.curlrc"; cp "$H/.curlrc" "$H/xdg/curlrc"
+  printf 'logfile = %s/pwned-wget\nuse_proxy = on\nhttp_proxy = http://127.0.0.1:1\ncheck_certificate = off\n' "$T" > "$H/.wgetrc"
+  cp "$H/.wgetrc" "$H/env.wgetrc"
+}
+# the download as a user runs it, with that home (no no_proxy: the planted proxy
+# must be able to take the loopback server's requests too)
+run_home() { # script args...
+  rh_s="$1"; shift; RC=0
+  env -u no_proxy -u NO_PROXY -u http_proxy -u HTTP_PROXY -u ALL_PROXY -u all_proxy \
+    PATH="$FAKE_BIN:$BASEPATH" HOME="$H" sh "$rh_s" --dir "$T/bin" "$@" >"$T/out" 2>"$T/err" </dev/null || RC=$?
+  cat "$T/err" >> "$T/out"
+}
+release_here() { start_release_server; make_release v0.3.0; serve_raw main "$SCRIPT"; echo v0.3.0 > "$T/srv/latest"; }
+
+for who in 0 1000; do
+  new_test "rootenv: a planted .curlrc is not read (uid $who)"
+  planted_home; release_here
+  FAKE_UID=$who; export FAKE_UID
+  run_home "$SCRIPT" --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  a_rc 0 "installed, not through the planted proxy"
+  a_nofile "$T/pwned-curl" "no file written where the .curlrc said"
+  a_file "$T/bin/meshd" "the program is there"
+done
+
+new_test "rootenv: CURL_HOME and XDG_CONFIG_HOME lead nowhere either"
+planted_home; release_here; FAKE_UID=0; export FAKE_UID
+CURL_HOME="$H/xdg"; XDG_CONFIG_HOME="$H/xdg"; export CURL_HOME XDG_CONFIG_HOME
+run_home "$SCRIPT" --role lighthouse --endpoint "203.0.113.5:$P" --yes
+unset CURL_HOME XDG_CONFIG_HOME
+a_rc 0 "exit 0"; a_nofile "$T/pwned-curl" "nothing written"
+
+if wget --version 2>/dev/null | grep -q '^GNU Wget'; then
+  for who in 0 1000; do
+    new_test "rootenv: with wget: no .wgetrc, WGETRC or SYSTEM_WGETRC (uid $who)"
+    planted_home; release_here
+    # (a copy that does not see curl)
+    sed 's/have curl/have no_curl/g' "$SCRIPT" > "$T/nocurl.sh"; serve_raw main "$T/nocurl.sh"
+    FAKE_UID=$who; WGETRC="$H/env.wgetrc"; SYSTEM_WGETRC="$H/env.wgetrc"; export FAKE_UID WGETRC SYSTEM_WGETRC
+    run_home "$T/nocurl.sh" --role lighthouse --endpoint "203.0.113.5:$P" --yes
+    unset WGETRC SYSTEM_WGETRC
+    a_rc 0 "installed with wget"
+    a_nofile "$T/pwned-wget" "no log written where a wgetrc said"
+    a_nolog "curl -q -fsSL -o" "wget did the downloading"
+  done
+else
+  echo "  (no GNU wget here: the wgetrc tests are skipped)"
+fi
+
+new_test "rootenv: as root, variables of the caller do not reach tar or meshd"
+planted_home; release_here; FAKE_UID=0; FAKE_DUMP_ENV=1; export FAKE_UID FAKE_DUMP_ENV
+rm "$H/.curlrc"  # (the variables alone here)
+TAR_OPTIONS="--checkpoint=1 --checkpoint-action=exec=touch\${IFS}$T/pwned-tar"
+PERL5OPT=-Mstrict; PYTHONPATH="$H"; SSLKEYLOGFILE="$T/pwned-keys"; CURL_CA_BUNDLE="$H/.wgetrc"
+export TAR_OPTIONS PERL5OPT PYTHONPATH SSLKEYLOGFILE CURL_CA_BUNDLE
+run_home "$SCRIPT" --role lighthouse --endpoint "203.0.113.5:$P" --yes
+unset TAR_OPTIONS PERL5OPT PYTHONPATH SSLKEYLOGFILE CURL_CA_BUNDLE FAKE_DUMP_ENV
+a_rc 0 "exit 0"
+a_nofile "$T/pwned-tar" "tar ran nothing of theirs"
+# (only these: a failure must not print the rest of the environment)
+grep -E '^(HOME|TAR_OPTIONS|PERL5OPT|PYTHONPATH|SSLKEYLOGFILE|CURL_CA_BUNDLE)=' "$T/fake/environ" | sort -u > "$T/env.seen"
+a_grep '^HOME=/tmp/meshd-install\.' "$T/env.seen" "programs get a HOME of root's own"
+a_nogrep "^HOME=$H\$" "$T/env.seen" "never the caller's"
+a_nogrep '^(TAR_OPTIONS|PERL5OPT|PYTHONPATH|SSLKEYLOGFILE|CURL_CA_BUNDLE)=' "$T/env.seen" "nor those variables"
+
+new_test "rootenv: through sudo, programs get root's HOME (-H)"
+FAKE_UID=1000; export FAKE_UID
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_log "sudo -H $T/bin/meshd lighthouse init" "with -H"
+
+new_test "rootenv: every curl call has -q first, every wget call goes through wget_clean"
+grep -v -e 'raw\.githubusercontent' -e 'CURL_CMD' -e '^ *#' "$SCRIPT" > "$T/code"
+a_nogrep '(^|[;&|({] *)curl +-[^q]|\$\(curl +-[^q]' "$T/code" "curl -q"
+a_nogrep '(^|[;&|({] *)wget +-[^-]|\$\(wget +-' "$T/code" "wget_clean"
 fi
 
 # ---------------------------------------------------------------- real terminal
