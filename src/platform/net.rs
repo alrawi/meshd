@@ -130,6 +130,8 @@ pub struct MacDefault {
     /// Interface-scoped (flag `I`): consulted only for sockets bound to the
     /// interface. The one without the flag is the machine's default route.
     pub scoped: bool,
+    /// Flag `1` (`route add -proto1`): how meshd marks the one it adds.
+    pub proto1: bool,
 }
 
 /// The `default` lines of `netstat -rn -f inet` (`Destination Gateway Flags
@@ -151,6 +153,50 @@ pub fn parse_macos_defaults(text: &str) -> Vec<MacDefault> {
                     iface: iface.to_owned(),
                 },
                 scoped: flags.contains('I'),
+                proto1: flags.contains('1'),
+            })
+        })
+        .collect()
+}
+
+/// An unscoped route of `netstat -rn -f inet` other than a default one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacRoute {
+    pub net: Ipv4Addr,
+    pub prefix: u8,
+    pub iface: String,
+}
+
+/// `a[.b[.c[.d]]][/len]`. `netstat` drops trailing zero octets, and the
+/// length too where it is the one the number of octets says: `4` is
+/// `4.0.0.0/8`, `150.1` is `150.1.0.0/16`, four octets alone are a host.
+fn macos_destination(s: &str) -> Option<(Ipv4Addr, u8)> {
+    let (addr, len) = match s.split_once('/') {
+        Some((a, l)) => (a, Some(l.parse::<u8>().ok().filter(|l| *l <= 32)?)),
+        None => (s, None),
+    };
+    let mut octets = [0u8; 4];
+    let mut n = 0;
+    for part in addr.split('.') {
+        *octets.get_mut(n)? = part.parse().ok()?;
+        n += 1;
+    }
+    Some((Ipv4Addr::from(octets), len.unwrap_or(8 * n as u8)))
+}
+
+/// The routes that decide where an unbound socket's packets go: not the
+/// scoped ones (`I`), and not the entries the kernel clones for single hosts
+/// (`W`).
+pub fn parse_macos_routes(text: &str) -> Vec<MacRoute> {
+    text.lines()
+        .filter_map(|line| {
+            let mut w = line.split_whitespace();
+            let (net, prefix) = macos_destination(w.next()?)?;
+            let (_gateway, flags, iface) = (w.next()?, w.next()?, w.next()?);
+            (!flags.contains(['I', 'W'])).then(|| MacRoute {
+                net,
+                prefix,
+                iface: iface.to_owned(),
             })
         })
         .collect()
@@ -430,5 +476,47 @@ default            link#22            UCSIg           bridge100      !\n\
         let n = local_nets(&v, "mesh0");
         assert_eq!(n.ips, vec![ip("10.1.1.1")]);
         assert!(n.subnets.is_empty(), "a /0 would hide every peer route");
+    }
+
+    /// Lines as a macOS 15 runner printed them.
+    #[test]
+    fn macos_netstat_destinations_are_read_back() {
+        let text = "Destination        Gateway            Flags               Netif Expire\n\
+                    0/1                utun4              UScg                utun4\n\
+                    default            192.168.64.1       UGScg                 en0\n\
+                    default            192.168.64.1       UGS1cIg               en0\n\
+                    4                  utun4              USc                 utun4\n\
+                    9.9.9.9/32         utun4              USc                 utun4\n\
+                    10/24              utun4              USc                 utun4\n\
+                    10                 utun4              USc                 utun4\n\
+                    100.64/10          utun4              USc                 utun4\n\
+                    150.1              utun4              USc                 utun4\n\
+                    192.0.0/2          utun4              USc                 utun4\n\
+                    192.168.64         link#7             UCS                   en0      !\n\
+                    192.168.64.1       a6:77:f3:10:73:64  UHLWIir               en0   1150\n\
+                    200.1.0            utun4              USc                 utun4\n";
+        let got: Vec<String> = parse_macos_routes(text)
+            .iter()
+            .map(|r| format!("{}/{} {}", r.net, r.prefix, r.iface))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "0.0.0.0/1 utun4",
+                "4.0.0.0/8 utun4",
+                "9.9.9.9/32 utun4",
+                "10.0.0.0/24 utun4",
+                "10.0.0.0/8 utun4",
+                "100.64.0.0/10 utun4",
+                "150.1.0.0/16 utun4",
+                "192.0.0.0/2 utun4",
+                "192.168.64.0/24 en0",
+                "200.1.0.0/24 utun4",
+            ]
+        );
+        let d = parse_macos_defaults(text);
+        assert_eq!(d.len(), 2);
+        assert!(!d[0].proto1 && !d[0].scoped);
+        assert!(d[1].proto1 && d[1].scoped);
     }
 }

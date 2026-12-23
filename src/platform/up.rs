@@ -23,6 +23,7 @@ use crate::platform::nat::{
     release_saved_pf, remove_stale_firewall, restore_saved_forwarding, Forwarding, Os,
     LINUX_IP_FORWARD,
 };
+use crate::platform::net::Gateway;
 use crate::platform::net::{local_nets, network_of, LocalNets};
 use crate::platform::routes::{ExitConfig, LinuxNet, MacNet, OsRoutes, RouteNet};
 use crate::platform::signals::Shutdown;
@@ -222,6 +223,23 @@ pub fn run_up(dir: &Path, exit_node: Option<String>, relay_only: bool) -> Result
 }
 
 /// The interface index of the default route (macOS binds the socket to it).
+/// The interface index to be bound to, after looking at the default route
+/// again. One that could not be read changes nothing: unbinding takes the
+/// exit route out, and `netstat` failing once says nothing about the network.
+fn followed_if_index(
+    read: Result<Option<Gateway>>,
+    index: impl Fn(&str) -> Option<u32>,
+    bound: Option<u32>,
+) -> Option<u32> {
+    match read {
+        Ok(gw) => gw.and_then(|g| index(&g.iface)),
+        Err(e) => {
+            crate::errln!("meshd: cannot read the default gateway: {e}");
+            bound
+        }
+    }
+}
+
 fn default_if_index(net: &dyn RouteNet) -> Option<u32> {
     net.default_gateway()
         .ok()
@@ -259,12 +277,20 @@ fn run_node(
                     "meshd: kept it as {}. meshd cannot tell what that run changed, so it \
                      removes what it can recognise as its own (its nft tables, tagged iptables \
                      rules and policy rules) and cannot put sysctl values back: if the earlier \
-                     run was a router or an exit client, check {} yourself",
+                     run was a router or an exit client, check {} yourself{}",
                     to.display(),
                     if os == Os::MacOs {
                         "net.inet.ip.forwarding"
                     } else {
                         "net.ipv4.ip_forward and net.ipv4.conf.all.src_valid_mark"
+                    },
+                    if os == Os::MacOs {
+                        ". It may also have left a default route scoped to one interface \
+                         (`netstat -rn -f inet` shows it as `default` with the flags `I` and \
+                         `1`): remove it with `sudo route -n delete -ifscope <interface> -net \
+                         default`"
+                    } else {
+                        ""
                     }
                 ),
                 Err(e2) => {
@@ -353,7 +379,11 @@ fn run_node(
     if opened.kind() == "veth" {
         saved.update(|c| c.veth = Some(ifname.clone()))?;
     } else if prev.is_some() {
-        let _ = std::fs::remove_file(&state_path);
+        // unless it already is the new run's, with a route that could not be
+        // removed carried over
+        if saved.snapshot().mac_scoped_if.is_none() {
+            let _ = std::fs::remove_file(&state_path);
+        }
     }
     if let Some(forget) = forget {
         td.push("state file", forget);
@@ -515,9 +545,10 @@ fn run_node(
         let mut due = Instant::now() >= next;
         // macOS: the socket is bound to one interface; a failing send
         // usually means the default route moved
+        // (and the routes may have asked to be looked at again)
         if os == Os::MacOs
-            && handle.take_network_error()
             && last_rebind.elapsed() >= Duration::from_secs(1)
+            && (handle.take_network_error() || routes.retry_soon())
         {
             last_rebind = Instant::now();
             due = true;
@@ -544,7 +575,7 @@ fn run_node(
         // *before* the socket is unbound and comes back only after it is
         // bound again.
         if os == Os::MacOs {
-            let idx = default_if_index(&*net);
+            let idx = followed_if_index(net.default_gateway(), sys::if_index, bound_if);
             if idx != bound_if {
                 if idx.is_none() {
                     routes.set_bound(false);
@@ -653,6 +684,22 @@ mod tests {
             routes,
             signature: [0; 64],
         }
+    }
+
+    #[test]
+    fn a_default_route_that_cannot_be_read_does_not_unbind() {
+        let index = |i: &str| (i == "en0").then_some(4);
+        let gw = |iface: &str| {
+            Ok(Some(Gateway {
+                ip: None,
+                iface: iface.into(),
+            }))
+        };
+        assert_eq!(followed_if_index(gw("en0"), index, None), Some(4));
+        assert_eq!(followed_if_index(gw("en9"), index, Some(4)), None, "gone");
+        assert_eq!(followed_if_index(Ok(None), index, Some(4)), None);
+        let err = Err(Error::state("netstat failed"));
+        assert_eq!(followed_if_index(err, index, Some(4)), Some(4));
     }
 
     #[test]

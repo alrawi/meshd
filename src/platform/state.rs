@@ -241,11 +241,20 @@ impl StateFile {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
-    /// After a clean shutdown: forget everything, unless some step failed.
+    /// After a clean shutdown: forget everything, unless some step failed or
+    /// a scoped default route of ours is still recorded (it outlives the
+    /// interface, so somebody has to remember it).
     /// Returns whether the file was removed (or never existed).
     pub fn finish(&self) -> bool {
         if self.dirty.load(Ordering::SeqCst) {
             crate::errln!("meshd: leaving the state file for the next start to finish the cleanup");
+            return false;
+        }
+        if self.lock().mac_scoped_if.is_some() {
+            crate::errln!(
+                "meshd: the scoped default route could not be removed; leaving the state file \
+                 for the next start"
+            );
             return false;
         }
         if let Some(path) = &self.path {
