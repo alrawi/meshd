@@ -1792,8 +1792,8 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   pf NAT. Then an exit node, a second `meshd up` on the same machine: meshd installs
   the halves and the scoped default, ordinary traffic goes into the `utun`,
   meshd's own UDP datagrams leave the uplink and its TCP connection to a server
-  off the runner is answered; a connection opened before the exit and one
-  bound to the uplink's address still leave through the uplink; an exit route
+  off the runner is answered; where a connection opened before the exit and one
+  bound to the uplink's address go, with forwarding on and off; an exit route
   that another interface holds is refused and left there; a scoped default
   added by hand is used and kept;
   the gateway and the default interface change (a `feth` pair); kill -9 and the
@@ -1881,11 +1881,18 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   turn IPv6 off). Dual-stack needs a wire change (16-byte addresses in the
   certificate and PEER) and a second family in every routing step.
 - **What goes around an exit node on macOS.** New sockets bound to nothing go
-  into the tunnel. TCP connections and connected UDP sockets that were open
-  before the exit came up, and programs bound to the uplink or to its address,
-  use the scoped default and keep going out directly (seen on a macos-latest
-  runner). That matters to anyone who uses an exit for privacy: reconnect
-  once the exit is active; a program that binds stays outside regardless.
+  into the tunnel. For TCP connections open before the exit came up, and
+  sockets bound to the uplink's address, it depends on
+  `net.inet.ip.forwarding` (seen on macOS 26.7.3 runners; `pf` made no
+  difference; other versions may differ). Off, the usual state of a client:
+  they keep leaving through the uplink, outside the exit. On (a Mac that
+  routes, or Internet Sharing): their packets go into the `utun` with the
+  uplink's address as source, and the exit node drops them (`check_inbound`
+  takes only the client's mesh address or one in its certified routes,
+  `drop_inbound_src`), so they stall rather than leak. Sockets bound to the
+  interface itself (`IP_BOUND_IF`, as meshd's are) always use the scoped
+  default. Connected UDP sockets were not checked separately with forwarding
+  on.
 - **What has not run on macOS.** CI runs `meshd up` with an exit node on one
   runner (the exit node is a second meshd there): meshd installs the routes,
   its own sockets still get out through the real gateway and other traffic

@@ -394,12 +394,14 @@ end_captures() { sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null
 # of gw's is compared: meshd must not take another process's route out. What
 # goes through the node under test's own interface is checked separately:
 # nothing may be left there.
-comparable() { awk -v gw="$GW_IF" -v sub="${ROUTE_NET%.0/24}/24" '!($4 == gw && $1 == sub)'; }
+# (`sub` is a function of awk's, not a name for a variable)
+comparable() { awk -v gw="$GW_IF" -v theirs="${ROUTE_NET%.0.0/24}/24" '!($4 == gw && $1 == theirs)'; }
 same_routes() { # desc snapshot client-interface
   local now was
   now=$(route_snapshot | comparable)
   was=$(echo "$2" | comparable)
-  if [ "$now" = "$was" ]; then pass "$1"; else
+  # two empty lists are equal: that must not count
+  if [ -n "$was" ] && [ "$now" = "$was" ]; then pass "$1"; else
     fail "$1"
     diff <(echo "$was") <(echo "$now")
   fi
@@ -433,19 +435,51 @@ else
 ok "setup: no scoped default on $DEFAULT_IF before" no_scoped
 start_gw
 BEFORE_EXIT=$(route_snapshot)
-# a TCP connection that is open before the exit comes up
-python3 -I -c '
+# What a socket that does not look for the tunnel does under an exit: a TCP
+# connection that was open before it, and a program bound to the uplink's
+# address. Which way those go depends on net.inet.ip.forwarding (seen on macOS
+# 26.7.3; other versions may differ).
+OLD_DST=104.16.132.229
+open_old_connection() {
+  rm -f "$WORK/old.ready" "$WORK/old.go"
+  python3 -I -u -c '
 import os, socket, sys, time
-s = socket.create_connection(("1.0.0.1", 80), 10)
+s = socket.create_connection((sys.argv[2], 80), 10)
 open(sys.argv[1] + ".ready", "w").close()
 for _ in range(600):
     if os.path.exists(sys.argv[1] + ".go"):
-        s.send(b"GET / HTTP/1.0\r\n\r\n")
+        try:
+            print("old connection: wrote %d bytes" % s.send(b"GET / HTTP/1.0\r\n\r\n"))
+        except OSError as e:
+            print("old connection: errno %s %s" % (e.errno, e))
+        time.sleep(3)
         break
     time.sleep(0.2)
-' "$WORK/old" >"$WORK/old.log" 2>&1 &
-OLD_PID=$!
-eventually "a TCP connection is open before the exit" 15 test -e "$WORK/old.ready"
+' "$WORK/old" "$OLD_DST" >"$WORK/old.log" 2>&1 &
+  OLD_PID=$!
+  eventually "a TCP connection is open before the exit" 15 test -e "$WORK/old.ready"
+}
+# send on the old connection and open one from the uplink's address, watching
+# both the uplink and the tunnel
+send_around() { # client-interface
+  CAPTURES=""
+  capture "$WORK/cap-old-up" "$DEFAULT_IF" "tcp and dst host $OLD_DST and dst port 80"
+  capture "$WORK/cap-old-tun" "$1" "tcp and dst host $OLD_DST and dst port 80"
+  capture "$WORK/cap-addr-up" "$DEFAULT_IF" "tcp and dst host $OLD_DST and dst port 443"
+  capture "$WORK/cap-addr-tun" "$1" "tcp and dst host $OLD_DST and dst port 443"
+  sleep 2
+  touch "$WORK/old.go"
+  nc -v -z -G 4 -s "$LH_BIND" "$OLD_DST" 443; echo "nc exit status $?"
+  end_captures
+  wait "$OLD_PID" 2>/dev/null; OLD_PID=""
+  cat "$WORK/old.log"
+  local f
+  for f in old-up old-tun addr-up addr-tun; do echo "---- $f"; head -3 "$WORK/cap-$f"; done
+}
+sent_to() { grep -q "IP $LH_BIND\.[0-9]* > $OLD_DST\.$2:" "$WORK/cap-$1"; }
+not_sent() { ! grep -q " > $OLD_DST\." "$WORK/cap-$1"; }
+sw_vers
+open_old_connection
 if exit_up "first run" 210 --tcp-fallback-secs 3; then
   IF=$(iface_with_ip "$MESH_IP")
   ok "meshd installed 0/1 and 128.0/1 through $IF" test "$(netstat -rn -f inet | awk -v i="$IF" '($1 == "0/1" || $1 == "128.0/1") && $4 == i' | wc -l | tr -d ' ')" = 2
@@ -482,19 +516,15 @@ if exit_up "first run" 210 --tcp-fallback-secs 3; then
     pass "ordinary traffic does not leave $DEFAULT_IF"
   fi
 
-  # What goes around the exit, as INSTALL.md says: a connection that was open
-  # before it, and a program bound to the uplink's address.
-  CAPTURES=""
-  capture "$WORK/cap-old" "$DEFAULT_IF" "dst host 1.0.0.1 and tcp dst port 80"
-  capture "$WORK/cap-bound-addr" "$DEFAULT_IF" "dst host 1.0.0.1 and tcp dst port 443"
-  sleep 2
-  touch "$WORK/old.go"
-  nc -z -G 4 -s "$LH_BIND" 1.0.0.1 443 >/dev/null 2>&1
-  end_captures
-  wait "$OLD_PID" 2>/dev/null; OLD_PID=""
-  head -3 "$WORK/cap-old" "$WORK/cap-bound-addr"
-  ok "a connection opened before the exit still leaves through $DEFAULT_IF" grep -q "> 1.0.0.1.80:" "$WORK/cap-old"
-  ok "a socket bound to the address of $DEFAULT_IF goes around the exit" grep -q "> 1.0.0.1.443:" "$WORK/cap-bound-addr"
+  # This node is a router, so forwarding is on: the two flows go into the
+  # tunnel with the uplink's address as their source (the exit node refuses
+  # that), and nothing of them leaves through the uplink.
+  ok "forwarding is on in this case" test "$(sysctl -n net.inet.ip.forwarding)" = 1
+  send_around "$IF"
+  ok "forwarding on: an old connection goes into the tunnel" sent_to old-tun 80
+  ok "forwarding on: ... and nothing of it leaves through $DEFAULT_IF" not_sent old-up
+  ok "forwarding on: a socket bound to the uplink's address goes into the tunnel" sent_to addr-tun 443
+  ok "forwarding on: ... and nothing of it leaves through $DEFAULT_IF" not_sent addr-up
 
   # meshd's own sockets get out: the lighthouse moves off this machine (by
   # name) and dies here, so meshd's UDP and, after the fallback, TCP go to
@@ -533,6 +563,24 @@ stop_gw
 start_lighthouse
 start_gw
 BEFORE_EXIT=$(route_snapshot)
+
+echo "---- what goes around the exit on a node that does not forward"
+cp "$WORK/node/config.toml" "$WORK/config.toml.router"
+{ echo 'forward = false'; grep -v '^forward *=' "$WORK/config.toml.router"; } >"$WORK/node/config.toml"
+ok "setup: forwarding is off" test "$(sysctl -n net.inet.ip.forwarding)" = 0
+open_old_connection
+if exit_up "not forwarding" 90; then
+  IF=$(iface_with_ip "$MESH_IP")
+  ok "forwarding stays off" test "$(sysctl -n net.inet.ip.forwarding)" = 0
+  send_around "$IF"
+  ok "forwarding off: an old connection still leaves through $DEFAULT_IF" sent_to old-up 80
+  ok "forwarding off: ... and does not go into the tunnel" not_sent old-tun
+  ok "forwarding off: a socket bound to the uplink's address leaves through $DEFAULT_IF" sent_to addr-up 443
+  ok "forwarding off: ... and does not go into the tunnel" not_sent addr-tun
+  stop_up
+  disarm_watchdog
+fi
+cp "$WORK/config.toml.router" "$WORK/node/config.toml"
 
 echo "---- an exit route that another interface holds"
 # (gw's utun stands for another VPN's; gw drops what arrives there)

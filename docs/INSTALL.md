@@ -790,15 +790,22 @@ is in, `meshd status` adds `BUT ...` to `exit: ACTIVE` if the lighthouse is not
 answering or sends to it fail.
 
 **What goes around the exit on macOS.** New connections go into the tunnel.
-These do not, and keep going out directly with your own address:
+Programs that bind their socket to the network interface itself, as some VPN
+clients do, always go out directly with your own address. For TCP connections
+that were open before the exit came up, and programs that bind to the
+interface's address (`nc -s 192.168.1.20 ...`), it depends on whether the Mac
+forwards IP (`sysctl net.inet.ip.forwarding`), as seen on macOS 26.7.3 (other
+versions may differ):
 
-- TCP connections and connected UDP sockets that were open before the exit came
-  up;
-- programs that bind their socket to the interface, or to its address (`nc -s
-  192.168.1.20 ...`), as VPN clients and some others do.
+- `0`, the usual state of a Mac that only uses an exit: they **keep going out
+  directly**, with your own address;
+- `1` (the Mac is a mesh router or exit node, or shares its connection): they
+  are sent into the tunnel with your own address as source, which the exit
+  node refuses, so they stop working until reopened.
 
 If you use the exit for privacy, restart or reconnect programs once `meshd
-status` says `exit: ACTIVE`; a program that binds stays outside regardless.
+status` says `exit: ACTIVE`; a program that binds to the interface or its
+address stays outside regardless while forwarding is off.
 
 Other limits: IPv4 only; DNS is not managed, so lookups go wherever the
 machine's resolver is reachable (through the exit node, if the resolver is on
