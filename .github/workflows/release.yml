@@ -1,20 +1,27 @@
 name: release
 
 # Prebuilt binaries. Pushing a tag `vX.Y.Z` builds every target and publishes a
-# GitHub Release. Pull requests that touch this file (and manual runs) build the
-# whole matrix and upload workflow artifacts, but never publish anything.
+# GitHub Release. Pull requests that touch the code or this file (and manual runs)
+# build the whole matrix the same way and upload workflow artifacts, but never
+# publish anything.
+#
+# BoringSSL (the `boring` crate) brings C and C++ into the build: cmake, a C++
+# compiler and libclang. musl has no C++ compiler of its own, so the Linux targets
+# are built with Zig's (cargo-zigbuild).
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
   pull_request:
-    paths: ['.github/workflows/release.yml']
+    paths: ['.github/workflows/release.yml', 'Cargo.toml', 'Cargo.lock', 'src/**', 'tests/webtls.rs']
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  ZIGLANG_VERSION: '0.17.1'
+  CARGO_ZIGBUILD_VERSION: '0.25.1'
 
 jobs:
   build:
@@ -72,14 +79,36 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Install musl tools
-        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl'
+      - name: Install the build tools (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools file
+          sudo apt-get install -y cmake libclang-dev file
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install "ziglang==$ZIGLANG_VERSION" "cargo-zigbuild==$CARGO_ZIGBUILD_VERSION"
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
 
       - name: Build
-        run: cargo build --release --locked --target "$TARGET"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo zigbuild --release --locked --target "$TARGET"
+          else
+            cargo build --release --locked --target "$TARGET"
+          fi
+
+      # The TLS client of the HTTPS fallback on the target itself: handshakes,
+      # certificate checks, brotli, the ClientHello.
+      - name: TLS tests on this target
+        run: |
+          if [ "$TARGET" = x86_64-apple-darwin ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Rosetta is not available here; the x86_64 tests are not run"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo-zigbuild test --release --locked --target "$TARGET" --test webtls
+          else
+            cargo test --release --locked --target "$TARGET" --test webtls
+          fi
 
       - name: Strip
         run: strip "target/$TARGET/release/meshd"
@@ -128,6 +157,26 @@ jobs:
           cat "$name.tar.gz.sha256"
           ls -l "$name.tar.gz"
           tar -tzf "$name.tar.gz"
+
+      # TEMPORARY, until the node itself uses src/webtls.rs: nothing in the program
+      # refers to it yet, so the linker drops it. Link it in (after packaging, so the
+      # artifact is untouched) to see what it adds to the program's size.
+      - name: Size with and without the TLS client linked in
+        run: |
+          bin="target/$TARGET/release/meshd"
+          without=$(wc -c < "$bin")
+          sed -i.bak 's/^fn main() -> ExitCode {$/& let _ = meshd::webtls::Connector::web().and_then(|c| c.connect("x.invalid", std::net::TcpStream::connect("127.0.0.1:9").expect("probe")).map(drop));/' src/main.rs
+          grep -q 'x.invalid' src/main.rs
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo zigbuild --release --locked --target "$TARGET"
+          else
+            cargo build --release --locked --target "$TARGET"
+          fi
+          strip "$bin"
+          with=$(wc -c < "$bin")
+          mv src/main.rs.bak src/main.rs
+          echo "$TARGET: $without bytes without, $with bytes with the TLS client" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice::$TARGET: $without bytes without, $with bytes with the TLS client"
 
       - uses: actions/upload-artifact@v4
         with:

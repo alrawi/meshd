@@ -33,6 +33,7 @@ pub mod stream;
 pub mod tcp;
 pub mod tcp_client;
 pub mod transport;
+pub mod webtls;
 pub mod wire;
 
 pub use error::{Error, Result};

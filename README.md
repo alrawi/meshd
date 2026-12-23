@@ -204,13 +204,28 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-All dependencies are pure Rust (plus `libc`), so macOS can be checked from Linux:
+Building needs a C and C++ toolchain besides Rust: the HTTPS fallback uses
+BoringSSL (the `boring` crate), which needs **cmake, a C++ compiler and
+libclang**.
 
 ```sh
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-cargo check --target aarch64-apple-darwin
-cargo check --target x86_64-apple-darwin
+sudo apt-get install cmake g++ libclang-dev   # Ubuntu
+xcode-select --install && brew install cmake  # macOS
 ```
+
+The first build compiles BoringSSL, which takes several minutes.
+
+The release binaries for Linux are static (musl), and musl has no C++ compiler of
+its own, so plain `cargo build --target ...-musl` fails. Use Zig's:
+
+```sh
+pip install ziglang cargo-zigbuild
+rustup target add x86_64-unknown-linux-musl
+cargo zigbuild --release --target x86_64-unknown-linux-musl
+```
+
+macOS targets can no longer be checked from Linux (BoringSSL needs Apple's SDK);
+CI builds all four release targets on every pull request.
 
 The end-to-end scripts need root: `sudo -E env "PATH=$PATH" tests/e2e/netns.sh`
 on Linux (needs `ip`, `nft`, `ping`, `curl`, `python3`), `sudo
