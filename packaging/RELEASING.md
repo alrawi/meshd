@@ -25,7 +25,7 @@ artifacts without publishing.
 **The installer.** `meshd-setup` is the `install.sh` of the release's tag; keep
 its `# meshd-setup-layout:` line, without which a newer wizard does not accept
 the copy. Say in `docs/INSTALL.md`, "Upgrading", that two releases work together
-only after checking it (0.5 and 0.6 do: the wire format is the same).
+only after checking it (0.5, 0.6 and 0.7 do: the wire format is the same).
 
 **Same release everywhere.** Unless that section says otherwise, the lighthouse
 and all nodes run the same release: a release that changes the wire format (a packet layout, a field)

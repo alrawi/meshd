@@ -690,6 +690,11 @@ On macOS the socket is bound to the default interface (`IP_BOUND_IF`) instead of
 marked, and meshd adds `0.0.0.0/1` and `128.0.0.0/1` through the mesh interface
 with `route add` (never `route change`; a route that already exists and is not
 meshd's is left alone with a warning), recording each in its state file.
+Before those two it adds a default route that is *scoped to the interface*
+(`route add -ifscope en0 -net default <gateway>`; in `netstat -rn -f inet` the
+`default` line with the `I` flag), and removes it after them. Only sockets bound
+to that interface use it, and without it meshd's own could not send at all once
+the exit route is in.
 
 The settings, all in `config.toml`: `route_table`, `fwmark` and `rule_priority`
 (defaults 51900, 51900 and 31900; change them if something else on the machine
@@ -766,7 +771,22 @@ needs the name to resolve once, before the exit routes go in.
 On macOS the exit routes are only installed while the UDP socket is bound to a
 default interface. With no network at all `meshd status` says `exit: waiting for
 network`, and meshd installs them when there is one; if the bound interface is
-lost, they are removed until the socket is bound again.
+lost, they are removed until the socket is bound again. meshd follows a change
+of network or gateway at its next refresh (30 s), or at once when a send fails.
+
+If a scoped default for the interface is already there (macOS makes them for
+secondary interfaces, other VPNs add them, or you added one by hand), meshd uses
+it and never removes it. If it points at another gateway than the network's, or
+meshd cannot add its own, or a bound socket still cannot send, meshd does not
+install the exit route: traffic goes out directly and `meshd status` says
+`exit: NOT ACTIVE (refused: ...)` with the reason. A scoped default you added by
+hand to make an older release work is not needed any more; remove it, with meshd
+stopped, with `sudo route -n delete -ifscope en0 -net default`. While the exit
+is in, `meshd status` adds `BUT ...` to `exit: ACTIVE` if the lighthouse is not
+answering or sends to it fail.
+
+On macOS, a program that binds its socket to the interface itself (as meshd
+does) uses the scoped default and so goes around the exit node.
 
 Other limits: IPv4 only; DNS is not managed, so lookups go wherever the
 machine's resolver is reachable (through the exit node, if the resolver is on
@@ -819,8 +839,10 @@ certificate is returned to the machine unchanged by `join`.
 
 ## Upgrading
 
-**0.5 and 0.6 work together** (the wire format is the same), so upgrade the
-lighthouse and the computers in any order. 0.6 changes where the service's
+**0.5, 0.6 and 0.7 work together** (the wire format is the same), so upgrade
+the lighthouse and the computers in any order. 0.7.0 fixes exit nodes on macOS:
+with an earlier release a Mac that used an exit node lost all connectivity (see
+[An exit node](#an-exit-node)). 0.6 changes where the service's
 program may live (see [Where the program is](#where-the-program-is)) and adds the
 [TCP fallback](#the-tcp-fallback) to the wizard. Run the wizard to upgrade:
 `curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`.
@@ -1107,8 +1129,8 @@ the next start:
   on a router; `net.ipv4.ip_forward = 1` if meshd had turned it on.
 - macOS: the pf anchor rules and meshd's reference on pf (pf stays enabled),
   `net.inet.ip.forwarding = 1` if meshd had turned it on, and, with an exit
-  node, the `0/1` and `128.0/1` routes if they were not removed with the
-  interface.
+  node, the scoped default route on the uplink (and the `0/1` and `128.0/1`
+  routes if they were not removed with the interface).
 
 meshd writes what it is about to change to a state file in its runtime directory
 (`/run/meshd/state`, or `runtime_dir` in `config.toml`) before it changes it,
@@ -1143,6 +1165,7 @@ sudo sysctl -w net.ipv4.conf.all.src_valid_mark=0                   # if it was 
 sudo nft delete table ip meshd-mesh0                                # router
 sudo sysctl -w net.ipv4.ip_forward=0                                # if it was 0 before
 sudo pfctl -a com.apple/meshd -F all; sudo sysctl -w net.inet.ip.forwarding=0   # macOS router
+sudo route -n delete -ifscope en0 -net default                      # macOS exit client
 ```
 
 With `exit_strict` the machine is blocked after a crash until you do this (or

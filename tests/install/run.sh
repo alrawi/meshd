@@ -713,11 +713,11 @@ upgraded_checks 0.5.0
 old_stop
 
 new_test "safe: upgrading a 0.5.0 layout moves it"
-old_install; make_real_release v0.6.0 "$MESHD_NEW"
-run_dl --role lighthouse --version v0.6.0 --yes
+old_install; make_real_release v0.7.0 "$MESHD_NEW"
+run_dl --role lighthouse --version v0.7.0 --yes
 a_rc 0 "exit 0"
-upgraded_checks 0.6.0
-a_out "upgraded meshd 0.5.0 -> 0.6.0" "upgraded"
+upgraded_checks 0.7.0
+a_out "upgraded meshd 0.5.0 -> 0.7.0" "upgraded"
 a_out "is running the new version" "verified"
 old_stop
 

@@ -1303,6 +1303,23 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     (`exit: waiting for network`, retried at every refresh), and when the bound
     interface is lost the halves are removed until the socket is bound again.
     `exit_strict` is refused on macOS.
+  - **macOS: the scoped default.** Binding is not enough. With only the
+    unscoped default route, a socket bound to `en0` cannot send at all once
+    `0/1` and `128/1` are in: `connect` and `sendto` fail with `ENETUNREACH`,
+    for UDP and TCP (seen on a macos-latest runner and on real hardware). So
+    before the halves meshd adds `route add -ifscope <if> -net default
+    <gateway>` (`-interface <if>` for a link without a next hop, PPP or another
+    `utun`), removes it after them, and checks with a UDP `connect` on a bound
+    socket that sending works, taking the halves out again if not (fail open,
+    `exit: NOT ACTIVE (refused: ...)`). A scoped default that is there already
+    is used and never removed; if its next hop differs from the network's, the
+    exit is refused. Only an exit needs this: a subnet route (/2 to /32) that
+    covers a destination leaves a bound socket working. The default route is
+    read from `netstat -rn -f inet`, the line without the `I` flag, because with
+    a scoped default present `route -n get default` answers with the scoped one
+    whatever has become of the real one. macOS ignores the gateway in a
+    `route delete -ifscope`, so meshd reads the table first and deletes only if
+    interface and gateway are still the ones it recorded in the state file.
   - A peer's route that contains the lighthouse's resolved address or the
     default gateway (it would cut the node off the mesh) is refused: not
     installed, logged once and listed in `meshd status` (`skipped route`).
@@ -1354,7 +1371,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   what a run has changed: the original forwarding and `src_valid_mark` values
   (only if meshd changed them), the nft tables, iptables rules and pf anchor
   and token, the policy-routing table and mark, the macOS routes (with the
-  interface and its address), and the interface. It is written *before*
+  interface and its address) and scoped default (its interface and next hop),
+  and the interface. It is written *before*
   each change and removed by a clean shutdown (last, so that a failed cleanup
   leaves it for the next start). At start, meshd first undoes what a dead run's
   state file lists: restores forwarding to the recorded value if it is still
@@ -1754,9 +1772,16 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   node whose `--exit-node` names a node that does not exist (healthy, `exit: NOT
   ACTIVE`, routes untouched), a second `meshd up` refused, a kill -9 followed by
   a restart that restores from the state file, and a clean SIGTERM after which
-  everything is as before. It has one node, so it does not exercise peer paths
-  or an exit route on macOS (a real one would cut the runner off); those first
-  run on the owner's Mac. `cargo check` for both
+  everything is as before. A DNS query with a mesh source address, sent in
+  through a `utun` of the test's own (`macos_nat.py`), comes back through the
+  pf NAT. Then an exit node that is enrolled but not running: meshd installs
+  the halves and the scoped default, ordinary traffic goes into the `utun`,
+  meshd's own UDP datagrams leave the uplink and its TCP connection to a server
+  off the runner is answered; a scoped default added by hand is used and kept;
+  the gateway and the default interface change (a `feth` pair); kill -9 and the
+  next start. A watchdog takes the routes out if the script gets stuck. It has
+  one machine, so no peer paths and no round trip through an exit node; those
+  first run on the owner's Mac. `cargo check` for both
   `aarch64-apple-darwin` and `x86_64-apple-darwin` runs in CI.
 
 - Without `/dev/net/tun`: `tests/e2e/veth.sh` (root; two nodes in user
@@ -1837,13 +1862,15 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   it activates an exit on a host with global IPv6, and INSTALL.md says how to
   turn IPv6 off). Dual-stack needs a wire change (16-byte addresses in the
   certificate and PEER) and a second family in every routing step.
-- **macOS has not run an exit client or peers.** The routing layer on macOS
-  (`route add` of the exit halves, rebinding after an interface change, pf
-  filter rules) is unit-tested against a fake runner and smoke-tested with one
-  node, but its exit route has never been exercised against a real exit node, a
-  real Wi-Fi change or a kill -9 with the exit on. Whether `route -n get
-  default` still prints the real default while `0/1` and `128/1` exist, and
-  whether macOS keeps its routes across a link loss, are unverified.
+- **What has not run on macOS.** CI runs `meshd up` with an exit node on one
+  runner: meshd installs the routes, its own sockets still get out through the
+  real gateway and other traffic goes into the `utun`. There is no full round
+  trip through an exit node there, no real Wi-Fi change, sleep/wake or PPP
+  uplink, and a Mac as the exit node has had only its pf rules tried, not mesh
+  traffic. Programs that bind to the uplink themselves use the scoped default
+  and go around the exit. If the default route moves to another interface and
+  macOS gives the old one a scoped default of its own at the same gateway as
+  meshd's, meshd cannot tell the two apart and removes it with its own.
 - **DNS under an exit node** is not managed on either OS (a resolver on the LAN
   keeps being used; macOS per-interface scoped resolvers may too).
 - **`rp_filter = 1` and peers never contacted.** With the connmark rules a

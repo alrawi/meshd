@@ -1,5 +1,5 @@
 //! Pure helpers: netmask arithmetic, default-gateway parsers for `ip` and
-//! `route`, and the choice of which interface addresses count as "local".
+//! `netstat`, and the choice of which interface addresses count as "local".
 //! Nothing here touches the OS, so everything is unit tested on any platform.
 
 use std::net::Ipv4Addr;
@@ -121,26 +121,48 @@ pub fn parse_linux_default(text: &str, exclude: &str) -> Option<Gateway> {
     best.map(|(_, g)| g)
 }
 
-/// Parse the output of `route -n get default` on macOS. A `gateway:` that is
-/// not an IPv4 address (`link#14`, or a MAC address) yields a gateway without
-/// a next hop. No `interface:` line (the "not in table" case prints only an
-/// error) or an interface equal to `exclude` yields `None`.
-pub fn parse_macos_default(text: &str, exclude: &str) -> Option<Gateway> {
-    let mut gateway: Option<&str> = None;
-    let mut iface: Option<&str> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(v) = line.strip_prefix("gateway:") {
-            gateway = Some(v.trim());
-        } else if let Some(v) = line.strip_prefix("interface:") {
-            iface = Some(v.trim());
-        }
-    }
-    let iface = iface.filter(|i| !i.is_empty() && *i != exclude)?;
-    Some(Gateway {
-        ip: gateway.and_then(|g| g.parse().ok()),
-        iface: iface.to_owned(),
-    })
+/// One IPv4 default route of the macOS routing table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacDefault {
+    /// A next hop that is not an IPv4 address (`link#14`, a MAC address, an
+    /// interface name) is `None`.
+    pub route: Gateway,
+    /// Interface-scoped (flag `I`): consulted only for sockets bound to the
+    /// interface. The one without the flag is the machine's default route.
+    pub scoped: bool,
+}
+
+/// The `default` lines of `netstat -rn -f inet` (`Destination Gateway Flags
+/// Netif [Expire]`).
+///
+/// `route -n get default` is no use here: with a scoped default in the table
+/// it answers with that one, whatever has become of the real default route.
+pub fn parse_macos_defaults(text: &str) -> Vec<MacDefault> {
+    text.lines()
+        .filter_map(|line| {
+            let mut w = line.split_whitespace();
+            if w.next() != Some("default") {
+                return None;
+            }
+            let (gateway, flags, iface) = (w.next()?, w.next()?, w.next()?);
+            Some(MacDefault {
+                route: Gateway {
+                    ip: gateway.parse().ok(),
+                    iface: iface.to_owned(),
+                },
+                scoped: flags.contains('I'),
+            })
+        })
+        .collect()
+}
+
+/// The machine's default route: the first unscoped one that does not leave
+/// through `exclude` (our own interface).
+pub fn macos_primary(defaults: &[MacDefault], exclude: &str) -> Option<Gateway> {
+    defaults
+        .iter()
+        .find(|d| !d.scoped && d.route.iface != exclude)
+        .map(|d| d.route.clone())
 }
 
 /// One IPv4 address of one interface, as `getifaddrs` reports it.
@@ -308,66 +330,47 @@ mod tests {
         assert_eq!(g.iface, "eth0");
     }
 
-    const MAC_TYPICAL: &str = "   route to: default\n\
-destination: default\n\
-       mask: default\n\
-    gateway: 192.168.1.1\n\
-  interface: en0\n\
-      flags: <UP,GATEWAY,DONE,STATIC,PRIVATE>\n\
- recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire\n\
-       0         0         0         0         0         0      1500         0\n";
+    /// As printed by a macos-latest runner, plus a secondary interface.
+    const NETSTAT: &str = "Routing tables\n\nInternet:\n\
+Destination        Gateway            Flags               Netif Expire\n\
+0/1                utun4              UScg                utun4\n\
+default            192.168.64.1       UGScIg                en0\n\
+default            192.168.64.1       UGScg                 en0\n\
+default            link#22            UCSIg           bridge100      !\n\
+127                127.0.0.1          UCS                   lo0\n";
 
     #[test]
-    fn macos_default_typical() {
+    fn macos_defaults_and_the_primary() {
+        let d = parse_macos_defaults(NETSTAT);
+        let gw = |i: Option<&str>, n: &str| Gateway {
+            ip: i.map(ip),
+            iface: n.into(),
+        };
+        let got: Vec<(Gateway, bool)> = d.iter().map(|d| (d.route.clone(), d.scoped)).collect();
         assert_eq!(
-            parse_macos_default(MAC_TYPICAL, "utun4"),
-            Some(Gateway {
-                ip: Some(ip("192.168.1.1")),
-                iface: "en0".into()
-            })
+            got,
+            vec![
+                (gw(Some("192.168.64.1"), "en0"), true),
+                (gw(Some("192.168.64.1"), "en0"), false),
+                (gw(None, "bridge100"), true),
+            ]
         );
-    }
-
-    #[test]
-    fn macos_default_link_gateway() {
-        for gw in ["link#14", "link#4", "aa:bb:cc:dd:ee:ff"] {
-            let out = format!(
-                "   route to: default\ndestination: default\n       mask: default\n    gateway: {gw}\n  interface: en5\n      flags: <UP,GATEWAY,DONE,STATIC,PRIVATE>\n"
-            );
-            assert_eq!(
-                parse_macos_default(&out, "utun4"),
-                Some(Gateway {
-                    ip: None,
-                    iface: "en5".into()
-                }),
-                "{gw}"
-            );
-        }
-    }
-
-    #[test]
-    fn macos_default_none_and_own_interface() {
-        // `route -n get default` with no default route prints only an error
-        // (on stderr, so the captured text may be empty or just the error)
-        assert_eq!(parse_macos_default("", "utun4"), None);
         assert_eq!(
-            parse_macos_default("route: writing to routing socket: not in table\n", "utun4"),
-            None
+            macos_primary(&d, "utun4"),
+            Some(gw(Some("192.168.64.1"), "en0"))
         );
-        let own = MAC_TYPICAL.replace("en0", "utun4");
-        assert_eq!(parse_macos_default(&own, "utun4"), None);
-        // an interface line with nothing after it
-        assert_eq!(parse_macos_default("  interface:\n", "utun4"), None);
-    }
-
-    #[test]
-    fn macos_default_other_vpn_is_still_a_gateway() {
-        let out = MAC_TYPICAL
-            .replace("192.168.1.1", "10.8.0.5")
-            .replace("en0", "utun2");
-        let g = parse_macos_default(&out, "utun4").unwrap();
-        assert_eq!(g.iface, "utun2");
-        assert_eq!(g.ip, Some(ip("10.8.0.5")));
+        // only scoped ones left (the network is gone): no default route
+        let only = "default 192.168.64.1 UGScIg en0\n";
+        assert_eq!(macos_primary(&parse_macos_defaults(only), "utun4"), None);
+        // another VPN as the default route; our own interface never
+        let vpn = "default utun2 UScg utun2\n";
+        assert_eq!(
+            macos_primary(&parse_macos_defaults(vpn), "utun4"),
+            Some(gw(None, "utun2"))
+        );
+        assert_eq!(macos_primary(&parse_macos_defaults(vpn), "utun2"), None);
+        assert!(parse_macos_defaults("").is_empty());
+        assert!(parse_macos_defaults("default\n").is_empty());
     }
 
     fn entry(name: &str, ip_: &str, mask: &str, up: bool, lo: bool) -> IfEntry {

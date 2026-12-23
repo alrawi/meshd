@@ -3009,6 +3009,9 @@ struct Shared {
     fatal: Mutex<Option<String>>,
     /// A send failed with "network unreachable" and the like since last asked.
     net_error: AtomicBool,
+    /// Why the last UDP send to the lighthouse failed, if it did (for the
+    /// status of an exit node).
+    lh_send_error: Mutex<Option<String>>,
     dev_read_log: LogLimit,
     dev_write_log: LogLimit,
     runtime_dir: PathBuf,
@@ -3092,10 +3095,17 @@ impl Shared {
                 }
                 continue;
             };
-            if let Err(e) = self.sock.send_to(&datagram, to) {
-                if is_network_error(&e) {
+            let sent = self.sock.send_to(&datagram, to);
+            if let Err(e) = &sent {
+                if is_network_error(e) {
                     self.net_error.store(true, Ordering::Relaxed);
                 }
+            }
+            if link == Link::Lighthouse {
+                *self
+                    .lh_send_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = sent.err().map(|e| e.to_string());
             }
         }
         for (pkt, kind) in out.tcp {
@@ -3382,12 +3392,40 @@ pub fn initial_lighthouse(dir: &Path, host: &str, wait: Duration) -> Option<Sock
     }
 }
 
-fn write_status(sh: &Shared, ensured: &mut bool) {
-    let mut text = {
-        let e = lock(&sh.state);
-        e.status(Instant::now()).render()
+/// `exit: ACTIVE` only says that the exit route is in. Add what is wrong if
+/// meshd cannot reach the lighthouse, and so probably nothing gets through.
+fn exit_status_line(line: String, status: &Status, send_error: Option<&str>) -> String {
+    if !line.starts_with("exit: ACTIVE") {
+        return line;
+    }
+    // a failing UDP send says nothing while the session runs over TCP
+    let send_error = send_error.filter(|_| status.lighthouse_transport != Some(Transport::Tcp));
+    let what = match (status.lighthouse, send_error) {
+        (LighthouseState::Up, None) => return line,
+        (LighthouseState::Up, Some(e)) => format!("sends to the lighthouse fail: {e}"),
+        (LighthouseState::Connecting, None) => "the lighthouse is not answering".to_owned(),
+        (LighthouseState::Connecting, Some(e)) => {
+            format!("the lighthouse is not answering, sends to it fail: {e}")
+        }
     };
-    for line in sh.hooks.status_lines() {
+    format!("{line}, BUT {what}; traffic may not be getting through")
+}
+
+fn write_status(sh: &Shared, ensured: &mut bool) {
+    let status = {
+        let e = lock(&sh.state);
+        e.status(Instant::now())
+    };
+    let send_error = sh
+        .lh_send_error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let mut text = status.render();
+    for mut line in sh.hooks.status_lines() {
+        if cfg!(target_os = "macos") {
+            line = exit_status_line(line, &status, send_error.as_deref());
+        }
         text.push_str(&line);
         text.push('\n');
     }
@@ -3641,6 +3679,7 @@ impl Node {
                 stop: AtomicBool::new(false),
                 fatal: Mutex::new(None),
                 net_error: AtomicBool::new(false),
+                lh_send_error: Mutex::new(None),
                 dev_read_log: LogLimit::new(Duration::from_secs(5)),
                 dev_write_log: LogLimit::new(Duration::from_secs(5)),
                 runtime_dir: config.runtime_dir.clone(),
@@ -3867,6 +3906,44 @@ mod tests {
             });
         }
         assert_eq!(shown.get(), 4);
+    }
+
+    #[test]
+    fn an_active_exit_says_when_the_lighthouse_is_out_of_reach() {
+        let mut s = Status {
+            name: "n".into(),
+            ip: Ipv4Addr::new(10, 77, 0, 2),
+            prefix: 24,
+            relay_only: false,
+            lighthouse_addr: None,
+            lighthouse_transport: Some(Transport::Udp),
+            lighthouse: LighthouseState::Up,
+            lighthouse_heard_secs: None,
+            peers: Vec::new(),
+            routes: Vec::new(),
+            exit: None,
+            counters: Default::default(),
+            pad_data: PadData::Off,
+            pad_source: PadSource::Off,
+            secret_epoch: 1,
+            secret_previous_until: None,
+            updated: 0,
+            pid: 1,
+            started: 0,
+        };
+        let line = |s: &Status, l: &str, e| exit_status_line(l.to_owned(), s, e);
+        const ON: &str = "exit: ACTIVE (all IPv4 traffic goes through gw)";
+        assert_eq!(line(&s, ON, None), ON);
+        let l = line(&s, ON, Some("Network is unreachable"));
+        assert!(l.starts_with(ON) && l.contains("BUT sends to the lighthouse fail: Network"));
+        s.lighthouse_transport = Some(Transport::Tcp);
+        assert_eq!(line(&s, ON, Some("x")), ON, "UDP does not matter on TCP");
+        s.lighthouse = LighthouseState::Connecting;
+        s.lighthouse_transport = None;
+        assert!(line(&s, ON, None).contains("BUT the lighthouse is not answering;"));
+        assert!(line(&s, ON, Some("x")).contains("not answering, sends to it fail: x"));
+        const OFF: &str = "exit: NOT ACTIVE (traffic is going out directly)";
+        assert_eq!(line(&s, OFF, Some("x")), OFF);
     }
 
     #[test]
