@@ -17,7 +17,6 @@ Targets: macOS (arm64, x86_64) and Ubuntu Linux (x86_64, arm64). Language: Rust.
 
 ## Non-goals (for now)
 
-- Email-link approval (deferred).
 - IPv6, in the overlay or the underlay.
 - Windows.
 - Automatic certificate renewal (after a certificate expires, re-run `join` and
@@ -1558,6 +1557,8 @@ bug in the daemon cannot leak it.
 meshd lighthouse init|run      meshd pending|approve|deny|revoke|list   (VPS)
 meshd join | up | status                                                 (nodes)
 meshd lighthouse join-string                       (print the join string again)
+meshd lighthouse tcp [PORT|off]                    (show or change the TCP fallback)
+meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 ```
 
 - VPS state dir (default `/var/lib/meshd`): `ca.key` (0600), `ca.pub`,
@@ -1865,20 +1866,55 @@ meshd lighthouse join-string                       (print the join string again)
 
 ## Future work
 
-- **TLS mimicry for the TCP fallback.** The TCP fallback of this release is
-  a plain obfuscated stream: an active prober or entropy classifier can tell
-  it from HTTPS (see "TCP fallback"). A stronger form would terminate real
-  TLS 1.3 on the lighthouse (rustls, a certificate for a real domain) and
-  carry the same frames inside, with a REALITY-style rule: a client that
-  proves knowledge of the mesh secret inside the ClientHello (session id or a
-  key share) gets the meshd stream, and everyone else is transparently
-  proxied to a real website. It needs a TLS dependency and a decoy site and
-  is not implemented.
+- **TLS mimicry for the TCP fallback: planned for 0.7.0**, the next sprint
+  after 0.6 (outline below; nothing of it is implemented).
 - **Cookie exchange** (stateless, before the lighthouse or a node does any
   Diffie-Hellman for an HS1), against spoofing secret-holders; see Open
   questions.
 - **CRL fragmentation**, if a mesh ever needs more than 166 live revocations
   (today `revoke` refuses, see "Padding and overhead").
-- **Email-link approval** of enrollment requests, as an alternative to the
-  operator comparing codes at the lighthouse.
 - **IPv6** (overlay and underlay), see Open questions.
+
+## Planned for 0.7.0: a TCP fallback that looks like HTTPS
+
+The TCP fallback of 0.6 is a plain obfuscated stream: an active prober or an
+entropy classifier can tell it from HTTPS (see "TCP fallback").
+
+### Goals
+
+- The connection is real TLS 1.3, with a certificate for a real domain, and the
+  meshd frames travel inside it.
+- A prober that does not know the mesh secret sees an ordinary web server.
+- A node proves knowledge of the mesh secret early enough that the lighthouse
+  can tell it from a stranger without answering differently (a REALITY-style
+  rule: the proof sits in the ClientHello, in the session id or a key share).
+- UDP stays the primary transport and does not change.
+
+### Open decisions
+
+- **Domain and certificate.** Whether the owner must have a domain; how the
+  certificate is obtained and renewed (ACME in meshd, or files from certbot or
+  similar); what the lighthouse does when it expires.
+- **Decoy site or proxying.** Strangers can get a small static site of the
+  lighthouse's own, or be passed through, byte for byte, to a real website.
+  Passing through needs no content of ours and gives that site's certificate,
+  but then the lighthouse cannot terminate TLS for members with a certificate
+  of its own choosing, so the two choices have different designs.
+- **Sharing port 443 with a web server already on the machine.** meshd in front
+  (route by the proof, forward the rest to the web server), the web server in
+  front (by SNI), or not supported.
+- **Compatibility with 0.6 nodes.** Whether the lighthouse also answers the
+  plain stream during a transition (which keeps it detectable until that is
+  turned off), on which port, and what the join string says.
+- **The TLS library** (rustls is the likely one) and what it does to the size
+  of the binary and the dependency list.
+- **The client's fingerprint.** A rustls ClientHello does not look like a
+  browser's; decide whether that matters and what imitating one would cost.
+
+### What a censor can still see, even then
+
+The server's address and the domain (SNI, and DNS lookups); that a connection
+lasts for days and carries steady keepalives, unlike web browsing; packet sizes
+and timing (TLS inside TCP hides contents, not shape; `pad_data` covers only
+part of it); a TLS fingerprint that is no common browser's; and it can simply
+block the address.

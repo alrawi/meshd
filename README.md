@@ -65,7 +65,8 @@ the terminal even though the script is piped; Enter accepts the answer in
 `[brackets]`.
 
 1. On your always-on server (Ubuntu with a public address), run it first and
-   choose **the lighthouse**. At the end it can show the join string
+   choose **the lighthouse**. It asks whether to also accept TCP on port 443,
+   for networks that block UDP. At the end it can show the join string
    (`meshd://…`, a secret).
 2. On each of your computers (Ubuntu or macOS), run it and choose **a node**.
    Paste the join string (it stays hidden), accept the name. It prints a
@@ -77,7 +78,11 @@ the terminal even though the script is piped; Enter accepts the answer in
 
 **`sudo meshd-setup`** is the installer itself, kept beside the program: run it
 any time for status, approving a computer, a new join string, repair, upgrade
-or uninstall. Every setup ends in one of three boxes:
+or uninstall. Where a normal user can write to `/usr/local/bin` (Homebrew on an
+Intel Mac), the program that the service runs goes to a root-owned directory
+with symlinks there, and `sudo` is best used with the full path that the wizard
+prints ([why](docs/INSTALL.md#where-the-program-is)). Every setup ends in one of
+three boxes:
 
 | Box | Meaning | Exit status |
 | --- | --- | --- |
@@ -91,6 +96,7 @@ The lighthouse (abridged):
 What is this machine? [1]
 Public address of this server (an IP, or a name like vps.example.com): [203.0.113.5]
 UDP port: [51820]
+Also accept connections on TCP port 443, for networks that block UDP? [Y/n]
 Mesh network (the private addresses your computers will get): [10.77.0.0/24]
 Continue? [Y/n]
   ✔ created the mesh 10.77.0.0/24 (keys in /var/lib/meshd)
