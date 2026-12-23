@@ -22,7 +22,7 @@ use snow::Builder;
 use crate::ca::{key_text, read_private_key32};
 use crate::cert::{validate_name, Cert};
 use crate::error::{Error, Result};
-use crate::fsutil::{atomic_write, MODE_PRIVATE, MODE_PUBLIC};
+use crate::fsutil::{atomic_replace, atomic_write, MODE_PRIVATE, MODE_PUBLIC};
 use crate::pad::PadData;
 use crate::secrets::{self, SecretSet};
 use crate::transport::TransportMode;
@@ -301,6 +301,50 @@ impl Config {
         let text = toml::to_string(self).map_err(|e| Error::state(e.to_string()))?;
         atomic_write(path, text.as_bytes(), MODE_PUBLIC).map_err(|e| io_ctx(path, e))
     }
+}
+
+/// Set the TCP port this node uses for the lighthouse's TCP fallback in the
+/// `config.toml` of `dir`. Port 443 is the default: `lighthouse_tcp` is then
+/// removed, unless it names another host. Every other setting (comments
+/// included) stays; the file is replaced atomically with its mode, under the
+/// node lock. Returns whether it changed. A running `meshd up` reads it at its
+/// next start.
+pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
+    if port == 0 {
+        return Err(Error::invalid("the TCP port must be 1-65535"));
+    }
+    let path = config_path(dir);
+    // before the lock: that would create node.lock in any directory named here
+    fs::metadata(&path).map_err(|e| io_ctx(&path, e))?;
+    let _lock = lock_node(dir)?;
+    let old = Config::load(&path)?;
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let host_of = |s: &str| s.rsplit_once(':').map_or(s, |(h, _)| h).to_owned();
+    let lighthouse = host_of(&old.lighthouse);
+    let host = old
+        .lighthouse_tcp
+        .as_deref()
+        .map_or_else(|| lighthouse.clone(), host_of);
+    let want = (port != DEFAULT_TCP_PORT || host != lighthouse).then(|| format!("{host}:{port}"));
+    if want == old.lighthouse_tcp {
+        return Ok(false);
+    }
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    match &want {
+        None => {
+            doc.remove("lighthouse_tcp");
+        }
+        Some(w) => doc["lighthouse_tcp"] = toml_edit::value(w.as_str()),
+    }
+    let new_text = doc.to_string();
+    // never write a file meshd could not start from
+    let new: Config =
+        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    new.validate()?;
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
 }
 
 fn io_ctx(path: &Path, e: io::Error) -> Error {

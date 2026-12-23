@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stands in for `ls -ldn` when the installer asks who may change a path (it is
+# named to it with MESHD_LS). The test directory is the tester's and under
+# /tmp, so every path is reported as root's alone, except those listed in
+# $FAKE_STATE/unsafe as "PATH UID MODE [INODE]" (with INODE: only as long as
+# the file is that one).
+[ "${1:-}" = -ldn ] || exit 0
+p=$2
+t='-'; [ -d "$p" ] && t=d
+if [ -f "${FAKE_STATE:-/nonexistent}/unsafe" ]; then
+  while read -r u_path u_uid u_mode u_ino; do
+    [ "$u_path" = "$p" ] || continue
+    # shellcheck disable=SC2012
+    if [ -n "$u_ino" ] && [ "$(PATH=/bin:/usr/bin ls -di "$p" | awk '{print $1}')" != "$u_ino" ]; then continue; fi
+    printf '%s%s 1 %s 0 0 Jan 1 00:00 %s\n' "$t" "$u_mode" "$u_uid" "$p"
+    exit 0
+  done < "$FAKE_STATE/unsafe"
+fi
+printf '%srwxr-xr-x 1 0 0 0 Jan 1 00:00 %s\n' "$t" "$p"

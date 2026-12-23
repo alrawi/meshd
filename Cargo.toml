@@ -1,6 +1,6 @@
 [package]
 name = "meshd"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Lightweight mesh overlay for personal computers"
 license = "MIT"
@@ -13,6 +13,9 @@ rand = "0.8"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+# Changes one setting of mesh.toml or config.toml and keeps the rest of the file,
+# comments included. Already in the tree through toml.
+toml_edit = "0.22"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 signal-hook = "0.4.6"

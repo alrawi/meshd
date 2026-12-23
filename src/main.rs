@@ -207,6 +207,15 @@ enum Command {
         #[command(flatten)]
         dir: NodeDir,
     },
+    /// Show or set the TCP port this machine uses for the lighthouse when UDP
+    /// gets no answer (443 unless set). Only needed when the lighthouse was
+    /// given another port after this machine joined; restart meshd to apply
+    LighthouseTcp {
+        #[arg(value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        #[command(flatten)]
+        dir: NodeDir,
+    },
     /// Show peers and paths
     Status(NodeDir),
     /// Check that this machine can create the mesh interface: creates one,
@@ -267,6 +276,15 @@ enum LighthouseCommand {
         #[command(flatten)]
         dir: LhDir,
     },
+    /// Show or change the TCP fallback of this lighthouse (mesh.toml):
+    /// a port turns it on, `off` turns it off; keys, secrets and nodes stay.
+    /// Restart the lighthouse to apply
+    Tcp {
+        #[arg(value_name = "PORT|off", value_parser = parse_tcp_arg)]
+        set: Option<TcpArg>,
+        #[command(flatten)]
+        dir: LhDir,
+    },
     /// Run the lighthouse daemon
     Run {
         /// UDP address to listen on
@@ -292,6 +310,38 @@ enum LighthouseCommand {
         #[command(flatten)]
         dir: LhDir,
     },
+}
+
+/// The argument of `lighthouse tcp`.
+#[derive(Clone, Copy, Debug)]
+struct TcpArg(Option<u16>);
+
+fn parse_tcp_arg(s: &str) -> std::result::Result<TcpArg, String> {
+    if s == "off" {
+        return Ok(TcpArg(None));
+    }
+    match s.parse::<u16>() {
+        Ok(n) if n != 0 => Ok(TcpArg(Some(n))),
+        _ => Err("a port from 1 to 65535, or `off`".into()),
+    }
+}
+
+/// `lighthouse tcp`: what mesh.toml says now. The installer reads these lines.
+fn print_tcp(dir: &std::path::Path) -> Result<()> {
+    let mesh = ca::load_mesh(dir)?;
+    let listen = mesh.listen_tcp_default()?;
+    if listen.is_empty() {
+        outln!("tcp: off");
+        return Ok(());
+    }
+    outln!("tcp: on");
+    for a in listen {
+        outln!("listen: {a}");
+    }
+    if let Some(n) = mesh.advertised_tcp() {
+        outln!("advertise: {n}");
+    }
+    Ok(())
 }
 
 fn parse_grace_arg(s: &str) -> std::result::Result<u64, String> {
@@ -455,6 +505,23 @@ fn run(cli: Cli) -> Result<()> {
                         "Moved the mesh secret to {}.",
                         meshd::secrets::path(&dir.dir).display()
                     );
+                }
+                Ok(())
+            }
+            LighthouseCommand::Tcp { set, dir } => {
+                let Some(TcpArg(port)) = set else {
+                    return print_tcp(&dir.dir);
+                };
+                let change = ca::set_tcp(&dir.dir, port)?;
+                if !change.dropped.is_empty() {
+                    errln!(
+                        "meshd: note: removed these other listen_tcp addresses: {}",
+                        change.dropped.join(", ")
+                    );
+                }
+                print_tcp(&dir.dir)?;
+                if change.changed {
+                    errln!("meshd: restart the lighthouse to apply this");
                 }
                 Ok(())
             }
@@ -695,6 +762,16 @@ fn run(cli: Cli) -> Result<()> {
             };
             let kind = probe(mode)?;
             outln!("{kind}");
+            Ok(())
+        }
+        Command::LighthouseTcp { port, dir } => {
+            if let Some(n) = port {
+                if config::set_lighthouse_tcp(&dir.dir, n)? {
+                    errln!("meshd: restart meshd to apply this");
+                }
+            }
+            let cfg = Config::load(&config::config_path(&dir.dir))?;
+            outln!("lighthouse tcp: {}", cfg.tcp_endpoint());
             Ok(())
         }
         Command::Status(d) => {

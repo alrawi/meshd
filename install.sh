@@ -14,6 +14,7 @@
 #
 # meshd-setup: the guided installer. A copy of this script is installed beside
 # the program under that name. (That line is how a copy is recognised.)
+# meshd-setup-layout: root-owned
 
 # shellcheck disable=SC2317,SC2329
 # (functions called through trap and poll look unreachable to shellcheck)
@@ -28,6 +29,8 @@ BASE_URL="${MESHD_BASE_URL:-https://github.com/$REPO}"
 RAW_URL="https://raw.githubusercontent.com/$REPO/main/install.sh"
 RAW_BASE="${MESHD_RAW_BASE:-https://raw.githubusercontent.com/$REPO}"
 SELF_MARK='^# meshd-setup: the guided installer'
+# a downloaded copy of a release's own wizard must know where to put the files
+LAYOUT_MARK='^# meshd-setup-layout: root-owned'
 
 VERSION="${MESHD_VERSION:-}"
 INSTALL_DIR="${MESHD_INSTALL_DIR:-/usr/local/bin}"
@@ -37,6 +40,13 @@ PKG_DIR="${MESHD_PACKAGING:-}"
 ROLE="${MESHD_ROLE:-}"
 ENDPOINT="${MESHD_ENDPOINT:-}"
 PORT="${MESHD_PORT:-}"
+TCP_OPT="${MESHD_TCP_PORT:-}"
+TCP_WANT=off
+TCP_LISTEN=""
+TCP_ADV=""
+TCP_CHANGED=0
+ND_TCP_CHANGED=0
+ND_RESTARTED=0
 NETWORK="${MESHD_NETWORK:-}"
 NAME="${MESHD_NAME:-}"
 JOIN_FILE="${MESHD_JOIN_STRING_FILE:-}"
@@ -58,6 +68,10 @@ MODULES_DIR="${MESHD_MODULES_DIR:-/etc/modules-load.d}"
 PROC_DIR="${MESHD_PROC:-/proc}"
 DOCKERENV="${MESHD_DOCKERENV:-/.dockerenv}"
 MAC_LOG="${MESHD_LOG_FILE:-/var/log/meshd.log}"
+LS="${MESHD_LS:-/bin/ls}"
+# where the program goes when --dir can be changed without root (first usable)
+SAFE_DIR_GIVEN="${MESHD_SAFE_DIR:-}"
+DIR_GIVEN=${MESHD_INSTALL_DIR:+1}
 
 LH_UNIT="meshd-lighthouse"
 NODE_UNIT="meshd"
@@ -66,7 +80,7 @@ MAC_LABEL="com.meshd"
 # runtime state
 INTERACTIVE=0
 ROOT_OK=0
-MY_UID=$(id -u)
+MY_UID=""
 JOIN_STRING=""
 STTY_SAVED=""
 POLLER_PID=""
@@ -88,6 +102,15 @@ CURL_CMD="curl -fsSL $RAW_URL | sh"
 SETUP_CMD="$CURL_CMD"
 UNINSTALL_CMD="$CURL_CMD -s -- --uninstall"
 HELPER=""
+# The program: real files in BIN_DIR, which only root can change when a service
+# runs it; "meshd" and "meshd-setup" in LINK_DIR (--dir) link there when the two
+# differ. UNSAFE_PLACE: a by-hand copy in a place others can change.
+LINK_DIR=""
+BIN_DIR=""
+UNSAFE_PLACE=0
+UNSAFE_AT=""
+UNSAFE_WHY=""
+ORIG_PATH=""
 # how it ended, printed in the last box: running | stopped | failed
 SETUP_STARTED=0
 END_STATE=""
@@ -164,26 +187,35 @@ meshd installer: installs the program, then walks you through setting it up.
   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 
 Run it on the always-on server first (choose "lighthouse"), then on each of
-your computers (choose "node"). Afterwards "sudo meshd-setup" is this same
-program: status, approving a computer, repair, uninstall.
+your computers (choose "node"). Afterwards "sudo meshd-setup" (or the full
+path that the wizard prints) is this same program: status, approving a computer,
+repair, uninstall.
 
 Scripting (no questions are asked when every answer is given):
   --role lighthouse|node|binary   what this machine is   [MESHD_ROLE]
   --endpoint HOST[:PORT]          lighthouse: public address of this server
   --port PORT                     lighthouse: UDP port (default 51820)
+  --tcp-port PORT|off             lighthouse: also accept TCP, for networks that
+                                  block UDP (usually 443). On an existing
+                                  lighthouse: change it; without the flag nothing
+                                  changes. node: the port to try (a number)
   --network CIDR                  lighthouse: mesh network (default 10.77.0.0/24)
   --name NAME                     node: this computer's name (a-z, 0-9, -)
   --join-string-file PATH         node: file that holds the join string
   --join-string -                 node: read the join string from stdin
                                   (not with `curl | sh`: use the file)
   --service yes|no                install and start the service (default yes)
-  --open-firewall yes|no          lighthouse: open the UDP port in ufw/firewalld
+  --open-firewall yes|no          lighthouse: open the port(s) in ufw/firewalld
                                   (default: ask; no when not asking)
   --yes                           never ask; accept every default
   --uninstall                     remove services and the program; keep keys
 Other:
   --version vX.Y.Z   release to install (default: the latest)   [MESHD_VERSION]
   --dir DIR          where to put the binary (/usr/local/bin)   [MESHD_INSTALL_DIR]
+                     If others than root can change DIR, a service gets the
+                     files in /opt/meshd/bin (Mac: /Library/meshd/bin) and DIR
+                     gets links. --role binary --dir DIR installs into DIR as
+                     it is, which is not meant for a service or for sudo.
   --keep             keep the unpacked archive in ./meshd-<tag>-<target>
   --binary PATH      use this meshd binary instead of downloading (testing)
   --packaging DIR    use the service files in DIR instead of the archive's
@@ -200,10 +232,10 @@ USAGE
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--network|--name|--join-string-file|--join-string|--service|--open-firewall)
+      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--network|--name|--join-string-file|--join-string|--service|--open-firewall)
         [ $# -ge 2 ] || die "$1 needs a value"
         pa_opt="$1"; pa_val="$2"; shift 2 ;;
-      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*)
+      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*)
         pa_opt="${1%%=*}"; pa_val="${1#*=}"; shift ;;
       --keep) KEEP=1; shift; continue ;;
       --yes|-y) YES=1; shift; continue ;;
@@ -213,12 +245,13 @@ parse_args() {
     esac
     case "$pa_opt" in
       --version) VERSION="$pa_val" ;;
-      --dir) INSTALL_DIR="$pa_val" ;;
+      --dir) INSTALL_DIR="$pa_val"; DIR_GIVEN=1 ;;
       --binary) LOCAL_BIN="$pa_val" ;;
       --packaging) PKG_DIR="$pa_val" ;;
       --role) ROLE="$pa_val" ;;
       --endpoint) ENDPOINT="$pa_val" ;;
       --port) PORT="$pa_val" ;;
+      --tcp-port) TCP_OPT="$pa_val" ;;
       --network) NETWORK="$pa_val" ;;
       --name) NAME="$pa_val" ;;
       --join-string-file) JOIN_FILE="$pa_val" ;;
@@ -274,7 +307,7 @@ valid_join() {
     meshd://?*/?*) ;;
     *) return 1 ;;
   esac
-  case "$1" in *[!A-Za-z0-9._:/+=-]*) return 1 ;; esac
+  case "$1" in *[!A-Za-z0-9._:/+=?-]*) return 1 ;; esac
   return 0
 }
 # directories that go into service files: a plain absolute path only.
@@ -378,6 +411,23 @@ EOF
 need_flag() { die "$1 is required here ($2); there is no terminal to ask on"; }
 
 # --- privileges -------------------------------------------------------------------
+SUDO_H=""
+# Run as root, take nothing from the caller's home or environment. sudo keeps
+# HOME on a Mac, and on Linux where sudoers says so: without this, ~/.curlrc,
+# ~/.wgetrc or the user's Python packages (ufw is Python) could steer programs
+# that run as root. (Apple's curl, run as root, was seen to ignore the caller's
+# curlrc; other curls obey it.) Proxy variables stay (networks need them; TLS is
+# still checked).
+scrub_env() {
+  unset CURL_HOME XDG_CONFIG_HOME XDG_DATA_HOME WGETRC SYSTEM_WGETRC \
+    CURL_CA_BUNDLE CURL_SSL_BACKEND SSL_CERT_FILE SSL_CERT_DIR SSLKEYLOGFILE \
+    OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES \
+    TAR_OPTIONS TAR_READER_OPTIONS TAR_WRITER_OPTIONS GZIP GREP_OPTIONS \
+    PERL5LIB PERL5OPT PERL5DB PERLLIB PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE \
+    MODPROBE_OPTIONS XTABLES_LIBDIR IPTABLES_LIBDIR SYSTEMD_PAGER PAGER BASH_ENV ENV
+  HOME="$1"; TMPDIR="$1"; PYTHONNOUSERSITE=1
+  export HOME TMPDIR PYTHONNOUSERSITE
+}
 ensure_root() {
   [ "$ROOT_OK" = 1 ] && return 0
   if [ "$MY_UID" = 0 ]; then ROOT_OK=1; return 0; fi
@@ -388,11 +438,148 @@ ensure_root() {
   # NOPASSWD, and the default user of a cloud server has no password. Run a
   # command instead: without a prompt when sudo allows it, else with one.
   sudo -n true 2>/dev/null || sudo true || die "sudo did not work" "run it again as root, or as a user that may use sudo"
+  # (not every sudo knows -H; the ones that do not set HOME themselves)
+  ! sudo -n -H true 2>/dev/null || SUDO_H=1
   ROOT_OK=1
 }
 # priv CMD ARGS...: run as root. Call ensure_root first (never in a $(...)).
 priv() {
-  if [ "$MY_UID" = 0 ]; then "$@"; else sudo "$@"; fi
+  # -H: programs run through sudo get root's HOME, not the caller's
+  if [ "$MY_UID" = 0 ]; then "$@"; else sudo ${SUDO_H:+-H} "$@"; fi
+}
+
+# --- who can replace a file -------------------------------------------------------
+# A service runs meshd as root: whoever can replace that file, or rename a
+# directory above it, becomes root.
+test_p() { # -e|-L PATH, asked as root when a closed directory hides it
+  test "$1" "$2" && return 0
+  [ "$ROOT_OK" = 1 ] && [ "$MY_UID" != 0 ] && priv test "$1" "$2"
+}
+long_list() { # PATH -> its `ls -ld` line, with the owner's number
+  LC_ALL=C "$LS" -ldn "$1" 2>/dev/null ||
+    { [ "$ROOT_OK" = 1 ] && [ "$MY_UID" != 0 ] && priv env LC_ALL=C "$LS" -ldn "$1" 2>/dev/null; }
+}
+# Is PATH itself root's and closed to group and others? (No tools from PATH
+# here: this is what decides which PATH directories are used.)
+root_only() { # PATH
+  UNSAFE_AT=$1
+  ro_line=$(long_list "$1") || ro_line=""
+  [ -n "$ro_line" ] || { UNSAFE_WHY="it cannot be examined"; return 1; }
+  set -f
+  # shellcheck disable=SC2086
+  set -- $ro_line
+  set +f
+  [ "$3" = 0 ] || { UNSAFE_WHY="it belongs to user number $3, not to root"; return 1; }
+  case "$1" in
+    ?????w*|????????w*) UNSAFE_WHY="others than root may write to it"; return 1 ;;
+  esac
+  # an access list on a Mac does not show in the mode
+  if [ "$OS" = Darwin ] && "$LS" -lde "$UNSAFE_AT" 2>/dev/null |
+    command -p grep -Eq ' allow .*(write|add_file|add_subdirectory|delete|append|chown)'; then
+    UNSAFE_WHY="an access list lets others change it"; return 1
+  fi
+  UNSAFE_AT=""
+}
+# PATH and everything above it, links followed one by one, is root's alone.
+# What does not exist yet will be made by root. Sets UNSAFE_AT and UNSAFE_WHY.
+safe_path() { # absolute PATH
+  UNSAFE_AT=""; UNSAFE_WHY=""
+  sp_rest=${1#/}; sp_cur=""; sp_links=0
+  root_only / || return 1
+  while [ -n "$sp_rest" ]; do
+    case "$sp_rest" in
+      */*) sp_part=${sp_rest%%/*}; sp_rest=${sp_rest#*/} ;;
+      *) sp_part=$sp_rest; sp_rest="" ;;
+    esac
+    case "$sp_part" in
+      ''|.) continue ;;
+      ..) sp_cur=${sp_cur%/*}; continue ;;
+    esac
+    sp_next="$sp_cur/$sp_part"
+    if test_p -L "$sp_next"; then
+      # the link is as safe as the directory it is in (just checked)
+      sp_links=$((sp_links + 1))
+      sp_to=$(command -p readlink "$sp_next" 2>/dev/null || priv readlink "$sp_next" 2>/dev/null) || sp_to=""
+      if [ -z "$sp_to" ] || [ "$sp_links" -gt 32 ]; then
+        UNSAFE_AT=$sp_next; UNSAFE_WHY="its link cannot be followed"; return 1
+      fi
+      case "$sp_to" in /*) sp_cur=""; sp_to=${sp_to#/} ;; esac
+      sp_rest="$sp_to${sp_rest:+/$sp_rest}"
+      continue
+    fi
+    test_p -e "$sp_next" || return 0
+    root_only "$sp_next" || return 1
+    sp_cur=$sp_next
+  done
+}
+# What this script runs as root (ufw, ip, curl, ...) must not come from a
+# directory that others can change either (macOS: Homebrew's /usr/local/bin is
+# first in the PATH that sudo keeps).
+safe_search_path() {
+  ORIG_PATH=$PATH
+  ss_new=""
+  ss_ifs=$IFS; IFS=:; set -f
+  # shellcheck disable=SC2086
+  set -- $PATH
+  IFS=$ss_ifs; set +f
+  for ss_d in "$@"; do
+    case "$ss_d" in /*) if safe_path "$ss_d"; then ss_new="$ss_new${ss_new:+:}$ss_d"; fi ;; esac
+  done
+  for ss_d in /usr/sbin /usr/bin /sbin /bin; do
+    case ":$ss_new:" in *":$ss_d:"*) ;; *) ss_new="$ss_new${ss_new:+:}$ss_d" ;; esac
+  done
+  PATH=$ss_new
+}
+
+safe_dirs() {
+  if [ -n "$SAFE_DIR_GIVEN" ]; then printf '%s\n' "$SAFE_DIR_GIVEN"
+  elif [ "$OS" = Darwin ]; then printf '%s\n' /Library/meshd/bin /opt/meshd/bin
+  else printf '%s\n' /opt/meshd/bin /usr/local/lib/meshd /usr/lib/meshd; fi
+}
+# the safe directory that already holds the program, if any
+relocated_dir() {
+  for rd_d in $(safe_dirs); do
+    if { test_p -e "$rd_d/meshd" || test_p -e "$rd_d/.linkdir"; } && safe_path "$rd_d"; then
+      printf '%s' "$rd_d"; return 0
+    fi
+  done
+  return 1
+}
+
+# --- what the installed services run ------------------------------------------------
+service_files() {
+  if [ "$OS" = Darwin ]; then printf '%s\n' "$UNIT_DIR/$MAC_LABEL.plist"
+  else printf '%s\n' "$UNIT_DIR/$LH_UNIT.service" "$UNIT_DIR/$NODE_UNIT.service"; fi
+}
+services_exist() {
+  for se_f in $(service_files); do [ ! -f "$se_f" ] || return 0; done
+  return 1
+}
+# the programs a service file (and its drop-ins) starts
+service_programs() { # FILE
+  if [ "$OS" = Darwin ]; then plist_args "$1" | head -n 1
+  else
+    cat "$1" "$1".d/*.conf 2>/dev/null |
+      sed -n 's/^Exec[A-Za-z]*=[-+!@:]*\(\/[^[:space:]]*\).*/\1/p' | sort -u
+  fi
+}
+# A line for every program that can be replaced without being root.
+unsafe_programs() {
+  for up_f in $(service_files); do
+    [ -f "$up_f" ] || continue
+    for up_p in $(service_programs "$up_f"); do
+      safe_path "$up_p" || printf '%s (%s: %s)\n' "$up_p" "$UNSAFE_AT" "$UNSAFE_WHY"
+    done
+  done
+}
+# for the status screens; returns 1 when something is wrong
+layout_status() {
+  ly_list=$(unsafe_programs)
+  [ -n "$ly_list" ] || return 0
+  bad "a service runs a file that can be replaced without being root:"
+  printf '%s\n' "$ly_list" | sed 's/^/        /'
+  say "      fix: run  $CURL_CMD  (it moves the service; keys and settings stay)"
+  return 1
 }
 
 # --- polling --------------------------------------------------------------------
@@ -444,13 +631,21 @@ detect_platform() {
 }
 
 # --- fetch tools and the download -------------------------------------------------
+# No curlrc or wgetrc, the system's neither: -q must be curl's first argument.
+# Proxies come from the usual environment variables only. (An empty file, not
+# /dev/null, which GNU wget refuses as WGETRC.)
+wget_clean() { WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget ${WGET_NOCONF:+"$WGET_NOCONF"} "$@"; }
 setup_fetch() {
   if have curl; then
-    fetch() { curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
-    final_url() { curl -fsSLI --max-time 15 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
+    fetch() { curl -q -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
+    final_url() { curl -q -fsSLI --max-time 15 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
   elif have wget; then
-    fetch() { wget -q -O "$2" "$1"; }
-    final_url() { wget -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
+    # (BusyBox wget has no --no-config, and reads no wgetrc)
+    : > "$tmp/wgetrc"
+    WGET_NOCONF=""
+    ! WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget --no-config --version >/dev/null 2>&1 || WGET_NOCONF=--no-config
+    fetch() { wget_clean -q -O "$2" "$1"; }
+    final_url() { wget_clean -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
   else
     die "need curl or wget"
   fi
@@ -458,8 +653,8 @@ setup_fetch() {
   case "$BASE_URL $RAW_BASE" in
     *http://*)
       if have curl; then
-        fetch() { curl -fsSL -o "$2" "$1"; }
-        final_url() { curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "$1"; }
+        fetch() { curl -q -fsSL -o "$2" "$1"; }
+        final_url() { curl -q -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "$1"; }
       fi ;;
   esac
   if have sha256sum; then
@@ -557,13 +752,91 @@ ensure_packaging() {
 }
 
 # --- step a: the binary ---------------------------------------------------------------
+# Never run as root a file that others can replace, not even for its version.
+version_of() { # FILE
+  [ -x "$1" ] || return 1
+  if [ "$MY_UID" != 0 ] || safe_path "$1"; then "$1" --version 2>/dev/null
+  elif have sudo; then sudo -n -u nobody "$1" --version 2>/dev/null
+  fi | awk 'NR==1{print $2}'
+}
+# the installed program: ours, else the one in --dir, else what a service runs
+installed_program() {
+  for ip_f in "$MESHD" "$LINK_DIR/meshd" \
+    $(for ip_s in $(service_files); do [ ! -f "$ip_s" ] || service_programs "$ip_s"; done); do
+    case "$ip_f" in */meshd) if [ -x "$ip_f" ]; then printf '%s' "$ip_f"; return 0; fi ;; esac
+  done
+  return 1
+}
 installed_version() {
-  [ -x "$MESHD" ] || return 1
-  "$MESHD" --version 2>/dev/null | awk 'NR==1{print $2}'
+  iv_f=$(installed_program) || return 1
+  iv_v=$(version_of "$iv_f") || return 1
+  [ -n "$iv_v" ] && printf '%s\n' "$iv_v"
+}
+
+can_be_root() {
+  [ "$MY_UID" = 0 ] || [ "$ROOT_OK" = 1 ] || [ "$INTERACTIVE" = 1 ] || sudo -n true 2>/dev/null
+}
+# the program only, to be run by hand
+binary_only() {
+  [ "$ROLE" = binary ] || { [ -z "$ROLE" ] && [ "$INTERACTIVE" != 1 ] && ! join_given; }
+}
+links_to() { # LINK TARGET
+  [ -L "$1" ] && [ "$(command -p readlink "$1")" = "$2" ]
+}
+# Sets LINK_DIR, BIN_DIR, MESHD: where the program belongs on this machine.
+choose_bin_dir() {
+  case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
+  LINK_DIR="$INSTALL_DIR"; BIN_DIR="$INSTALL_DIR"; UNSAFE_PLACE=0
+  cb_moved=$(relocated_dir) || cb_moved=""
+  if [ -n "$cb_moved" ] && [ "$cb_moved" != "$LINK_DIR" ] &&
+    { links_to "$LINK_DIR/meshd" "$cb_moved/meshd" || ! safe_path "$LINK_DIR"; }; then
+    BIN_DIR="$cb_moved"
+  elif ! safe_path "$LINK_DIR"; then
+    cb_why="$UNSAFE_AT: $UNSAFE_WHY"
+    if binary_only && ! services_exist && { [ -n "$DIR_GIVEN" ] || ! can_be_root; }; then
+      UNSAFE_PLACE=1
+    else
+      cb_to=""
+      for cb_d in $(safe_dirs); do
+        if safe_path "$cb_d"; then cb_to="$cb_d"; break; fi
+      done
+      [ -n "$cb_to" ] || die "nowhere safe to put the program: $LINK_DIR can be changed without root ($cb_why), and so can $UNSAFE_AT" \
+        "make one of these root's alone (owner root, no group/other write): $(safe_dirs | tr '\n' ' ')"
+      BIN_DIR="$cb_to"
+      say "  $LINK_DIR can be changed without root ($cb_why)."
+      say "  meshd runs as root, so its files go to $BIN_DIR; $LINK_DIR gets links."
+    fi
+  fi
+  MESHD="$BIN_DIR/meshd"
+}
+# is the installed file the one to keep?
+in_place() { # FILE
+  [ -x "$1" ] && [ ! -L "$1" ] && { [ "$UNSAFE_PLACE" = 1 ] || safe_path "$1"; }
+}
+
+make_link() { # TARGET LINK
+  links_to "$2" "$1" && return 0
+  [ ! -d "$2" ] || die "$2 is a directory; move it away, then run this again"
+  if [ -d "$LINK_DIR" ] && [ -w "$LINK_DIR" ]; then
+    ln -s "$1" "$2.new.$$" && mv -f "$2.new.$$" "$2"
+  else
+    ensure_root
+    priv mkdir -p "$LINK_DIR" && priv ln -s "$1" "$2.new.$$" && priv mv -f "$2.new.$$" "$2"
+  fi || die "could not link $2 to $1"
+  did "linked $2 -> $1"
+}
+# The names people type. Never chown or chmod LINK_DIR: it is not ours.
+link_programs() {
+  [ "$BIN_DIR" != "$LINK_DIR" ] || return 0
+  for lp_n in meshd meshd-setup; do
+    [ ! -e "$BIN_DIR/$lp_n" ] || make_link "$BIN_DIR/$lp_n" "$LINK_DIR/$lp_n"
+  done
+  printf '%s\n' "$LINK_DIR" > "$tmp/linkdir"
+  put_file "$tmp/linkdir" "$BIN_DIR/.linkdir" || die "could not write $BIN_DIR/.linkdir"
 }
 
 install_bin() { # SRC [NAME]: atomic, so that a running copy is not overwritten
-  ib_dir="$INSTALL_DIR"
+  ib_dir="$BIN_DIR"
   ib_dst="$ib_dir/${2:-meshd}"
   if [ -d "$ib_dir" ] && [ -w "$ib_dir" ]; then
     install -m 0755 "$1" "$ib_dst.new.$$" && mv -f "$ib_dst.new.$$" "$ib_dst"
@@ -590,33 +863,37 @@ whole_script() { # FILE: this script, complete
 download_self() { # OUT
   ds_v=$(installed_version || true)
   for ds_ref in ${ds_v:+"v$ds_v"} main; do
-    if fetch "$RAW_BASE/$ds_ref/install.sh" "$1" 2>/dev/null && whole_script "$1"; then return 0; fi
+    if fetch "$RAW_BASE/$ds_ref/install.sh" "$1" 2>/dev/null && whole_script "$1" &&
+      { [ "$ds_ref" = main ] || grep -q "$LAYOUT_MARK" "$1"; }; then return 0; fi
   done
   return 1
 }
 can_write_dir() {
-  { [ -d "$INSTALL_DIR" ] && [ -w "$INSTALL_DIR" ]; } || [ "$MY_UID" = 0 ] ||
-    [ "$ROOT_OK" = 1 ] || [ "$INTERACTIVE" = 1 ] || sudo -n true 2>/dev/null
+  { [ -d "$BIN_DIR" ] && [ -w "$BIN_DIR" ]; } || can_be_root
 }
 use_helper() {
-  HELPER="$INSTALL_DIR/meshd-setup"
-  # sudo finds it by name only in the usual directories
-  case "$INSTALL_DIR" in
-    /usr/local/bin|/usr/bin|/usr/sbin|/usr/local/sbin) SETUP_CMD="sudo meshd-setup" ;;
+  HELPER="$BIN_DIR/meshd-setup"
+  # sudo finds it by name only in the usual directories, and a name in a
+  # directory others can change is not one to give to sudo
+  case "$BIN_DIR:$LINK_DIR" in
+    "$LINK_DIR:/usr/local/bin"|"$LINK_DIR:/usr/bin"|"$LINK_DIR:/usr/sbin"|"$LINK_DIR:/usr/local/sbin") SETUP_CMD="sudo meshd-setup" ;;
     *) SETUP_CMD="sudo $HELPER" ;;
   esac
   UNINSTALL_CMD="$SETUP_CMD --uninstall"
 }
 install_helper() {
-  ih_dst="$INSTALL_DIR/meshd-setup"
+  if [ "$UNSAFE_PLACE" = 1 ]; then return 0; fi  # it is for sudo: not here
+  ih_dst="$BIN_DIR/meshd-setup"
   ih_src=""
-  if self_file; then ih_src="$0"
+  # a meshd-setup that others can change is not copied: download instead
+  if self_file && { [ "${0##*/}" != meshd-setup ] || safe_path "$(cd "$(dirname "$0")" && pwd)/meshd-setup"; }; then
+    ih_src="$0"
   elif download_self "$tmp/meshd-setup"; then ih_src="$tmp/meshd-setup"
   fi
-  if [ -n "$ih_src" ] && ! cmp -s "$ih_src" "$ih_dst"; then
+  if [ -n "$ih_src" ] && { ! cmp -s "$ih_src" "$ih_dst" || ! in_place "$ih_dst"; }; then
     if can_write_dir && install_bin "$ih_src" meshd-setup; then did "installed $ih_dst"; fi
   fi
-  if [ -x "$ih_dst" ]; then use_helper
+  if [ -x "$ih_dst" ] && safe_path "$ih_dst"; then use_helper
   else note "  (could not install meshd-setup; to run this again use:  $CURL_CMD)"; fi
 }
 
@@ -656,46 +933,415 @@ offer_upgrade() { # INSTALLED
 }
 
 step_binary() {
-  case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
-  MESHD="$INSTALL_DIR/meshd"
   head1 "1. The program"
-  sb_old=$(installed_version || true)
+  choose_bin_dir
+  sb_prog=$(installed_program) || sb_prog=""
+  sb_old=""
+  [ -z "$sb_prog" ] || sb_old=$(version_of "$sb_prog") || sb_old=""
   if [ -n "$LOCAL_BIN" ]; then
     [ -f "$LOCAL_BIN" ] || die "--binary: no such file: $LOCAL_BIN"
     sb_new=$("$LOCAL_BIN" --version 2>/dev/null | awk 'NR==1{print $2}') || die "--binary does not run here"
-    if [ -x "$MESHD" ] && cmp -s "$LOCAL_BIN" "$MESHD"; then
-      ok "meshd $sb_new is already installed in $INSTALL_DIR"
+    if in_place "$MESHD" && cmp -s "$LOCAL_BIN" "$MESHD"; then
+      ok "meshd $sb_new is already installed in $BIN_DIR"
     else
+      [ -z "$sb_old" ] || cmp -s "$LOCAL_BIN" "$sb_prog" || BIN_CHANGED_FROM="$sb_old"
       install_bin "$LOCAL_BIN"
       ok "installed meshd $sb_new to $MESHD"
       did "installed $MESHD"
-      [ -z "$sb_old" ] || BIN_CHANGED_FROM="$sb_old"
     fi
+    binary_notes
     return 0
   fi
+  # never replace a version that cannot be told by "the latest" unasked
+  [ -z "$sb_prog" ] || [ -n "$sb_old" ] || [ -n "$VERSION" ] || ! setup_exists ||
+    die "cannot tell the version of $sb_prog" "say which release to install:  $CURL_CMD -s -- --version vX.Y.Z"
   if [ -n "$sb_old" ] && [ -z "$VERSION" ] && setup_exists && [ "$ROLE" != binary ] &&
     { [ "$INTERACTIVE" = 1 ] || [ -n "$ROLE" ]; }; then
     offer_upgrade "$sb_old"
   fi
   resolve_version
-  if [ -n "$sb_old" ] && [ "$sb_old" = "${VERSION#v}" ] && [ -z "$KEEP" ]; then
-    ok "meshd $VERSION is already installed in $INSTALL_DIR"
+  if [ -n "$sb_old" ] && [ "$sb_old" = "${VERSION#v}" ] && [ -z "$KEEP" ] &&
+    in_place "$MESHD" && [ "$(version_of "$MESHD")" = "$sb_old" ]; then
+    ok "meshd $VERSION is already installed in $BIN_DIR"
+    binary_notes
     return 0
   fi
   say "meshd $VERSION"
+  # downloaded and checked again, never copied from where it could be changed
   fetch_archive
   install_bin "$ARCHIVE_BIN"
-  if [ -n "$sb_old" ]; then
+  if [ -z "$sb_old" ]; then
+    ok "installed $("$MESHD" --version) to $MESHD"
+  elif [ "$sb_old" = "${VERSION#v}" ]; then
+    ok "installed meshd $sb_old again, to $MESHD"
+  else
     ok "upgraded meshd $sb_old -> ${VERSION#v}"
     BIN_CHANGED_FROM="$sb_old"
-  else
-    ok "installed $("$MESHD" --version) to $MESHD"
   fi
   did "installed $MESHD"
-  case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
-    *) say "  note: $INSTALL_DIR is not on your PATH" ;;
+  binary_notes
+}
+binary_notes() {
+  if [ "$UNSAFE_PLACE" = 1 ]; then
+    warn "$LINK_DIR can be changed without root."
+    say "  This copy is for running by hand as yourself. It is NOT meant for a service,"
+    say "  and do not run it with sudo. To set up a service:  $CURL_CMD"
+  fi
+  case ":$ORIG_PATH:" in
+    *":$LINK_DIR:"*) ;;
+    *) say "  note: $LINK_DIR is not on your PATH" ;;
   esac
+}
+
+# --- services that run a file others can replace -----------------------------------
+# Change only the program's path in the installed service file: options,
+# drop-ins and everything else stay. Restarts what was running.
+secure_services() {
+  [ "$UNSAFE_PLACE" = 0 ] || return 0
+  services_exist || return 0
+  for mv_f in $(service_files); do
+    [ -f "$mv_f" ] || continue
+    mv_new="$tmp/secure.unit"
+    cp "$mv_f" "$mv_new"
+    mv_from=""
+    for mv_p in $(service_programs "$mv_f"); do
+      if [ "${mv_p##*/}" != meshd ] || [ "$mv_p" = "$MESHD" ] || safe_path "$mv_p"; then continue; fi
+      mv_from="$mv_p"
+      OLD="$mv_p" NEW="$MESHD" awk '
+        /^Exec[A-Za-z]*=/ || /<string>/ {
+          out = ""; rest = $0
+          while (i = index(rest, ENVIRON["OLD"])) {
+            after = substr(rest, i + length(ENVIRON["OLD"]), 1)
+            word = (after == "" || after == " " || after == "<") ? ENVIRON["NEW"] : ENVIRON["OLD"]
+            out = out substr(rest, 1, i - 1) word
+            rest = substr(rest, i + length(ENVIRON["OLD"]))
+          }
+          $0 = out rest
+        }
+        { print }' "$mv_new" > "$mv_new.n" && mv "$mv_new.n" "$mv_new"
+    done
+    if [ -z "$mv_from" ] || cmp -s "$mv_f" "$mv_new"; then continue; fi
+    ensure_root
+    say "  The service ran $mv_from, which can be replaced without being root."
+    say "  It now runs $MESHD (your options stay; nothing to enroll again)."
+    mv_bak="$mv_f.bak-$(date +%Y%m%d-%H%M%S)"
+    priv cp -p "$mv_f" "$mv_bak" || die "could not back up $mv_f"
+    put_file "$mv_new" "$mv_f" || die "could not write $mv_f"
+    did "moved the service in $mv_f to $MESHD (old file: $mv_bak)"
+    restart_moved "$mv_f"
+  done
+  mv_left=$(unsafe_programs)
+  [ -z "$mv_left" ] || {
+    warn "a service still runs a file that can be replaced without being root:"
+    printf '%s\n' "$mv_left" | sed 's/^/        /'
+    say "      fix it (a drop-in: sudo systemctl edit NAME), then run:  $SETUP_CMD"
+  }
+}
+restart_moved() { # FILE
+  if [ "$OS" = Darwin ]; then
+    mac_loaded || return 0
+    mark_start; FRESH=1
+    mac_load "$1" 1
+    check_restarted "$MAC_LABEL" "from its new place"
+    return 0
+  fi
+  [ "$HAVE_SYSTEMD" = 1 ] || return 0
+  priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+  rm_u=${1##*/}; rm_u=${rm_u%.service}
+  svc_active "$rm_u" || return 0
+  [ -z "$BIN_CHANGED_FROM" ] || return 0  # restarted by the upgrade step
+  mark_start
+  priv systemctl restart "$rm_u" || warn "could not restart $rm_u"
+  check_restarted "$rm_u" "from its new place"
+}
+
+# --- files meshd trusts as root ------------------------------------------------------
+own_back() { # PATH (one of ours)
+  test_p -e "$1" || return 0
+  ! root_only "$1" || return 0
+  say "  $1: $UNSAFE_WHY; making it root's alone"
+  { priv chown 0 "$1" && priv chmod go-w "$1"; } || die "could not change $1" "sudo chown root $1 && sudo chmod go-w $1"
+  did "made $1 root's alone"
+}
+# The service file and the state directories, when they are ours to fix.
+secure_files() {
+  [ "$ROOT_OK" = 1 ] || return 0
+  for sf_f in $(service_files); do
+    [ -f "$sf_f" ] || continue
+    own_back "$sf_f"
+    # a service that was told to run as another user keeps its files
+    ! grep -q '^User=' "$sf_f" || return 0
+  done
+  for sf_d in "$STATE_DIR" "$NODE_DIR"; do
+    test_p -d "$sf_d" || continue
+    deletable_state "$sf_d" || continue
+    own_back "$sf_d"
+    for sf_n in ca.pub ca.key lighthouse.key lighthouse.cert mesh.toml crl issued revoked pending \
+      config.toml node.key node.cert secrets secrets/mesh.secrets; do
+      own_back "$sf_d/$sf_n"
+    done
+    if ! safe_path "${DEL_DIR%/*}"; then
+      warn "$sf_d is under $UNSAFE_AT ($UNSAFE_WHY): whoever controls that can swap it out."
+      say "      The default place (/var/lib/meshd, /etc/meshd) has no such problem."
+    fi
+  done
+}
+# a service file goes only into a directory only root can change
+check_unit_dir() {
+  safe_path "$UNIT_DIR" || die "$UNSAFE_AT: $UNSAFE_WHY, so a service file there would not be safe" \
+    "sudo chown root $UNSAFE_AT && sudo chmod go-w $UNSAFE_AT"
+}
+
+# --- TCP fallback ------------------------------------------------------------------------
+tcp_can_init() { "$MESHD" lighthouse init --help 2>/dev/null | grep -q -- '--tcp-port'; }
+tcp_can_set() { "$MESHD" lighthouse tcp --help >/dev/null 2>&1; }
+tcp_can_node() { "$MESHD" lighthouse-tcp --help >/dev/null 2>&1; }
+
+# 0: something listens on the TCP port; 1: nothing does; 2: cannot tell
+tcp_state() {
+  if ts_out=$(ss -tln 2>/dev/null); then
+    printf '%s\n' "$ts_out" | grep -Eq "[:.]$1[[:space:]]"; return
+  fi
+  ts_hex=$(printf ':%04X' "$1")
+  ts_rc=2
+  for ts_f in "$PROC_DIR/net/tcp" "$PROC_DIR/net/tcp6"; do
+    [ -r "$ts_f" ] || continue
+    ts_rc=1
+    # (state 0A: listening)
+    if awk -v p="$ts_hex" 'NR > 1 && $4 == "0A" && substr($2, length($2) - 4) == p { f = 1 } END { exit !f }' "$ts_f"; then return 0; fi
+  done
+  return "$ts_rc"
+}
+tcp_listening() { tcp_state "$1"; }
+tcp_owner() {
+  priv ss -tlnp 2>/dev/null | grep -E "[:.]$1[[:space:]]" |
+    sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/p' | head -n 1
+}
+# may meshd have this port? (it may already be the one holding it)
+tcp_usable() {
+  tu_st=0; tcp_state "$1" || tu_st=$?
+  [ "$tu_st" = 0 ] || return 0
+  tu_who=$(tcp_owner "$1")
+  [ "${tu_who#meshd }" != "$tu_who" ]
+}
+
+tcp_read_file() { # sets the same as tcp_read, without running meshd
+  tr_toml=$( (cat "$STATE_DIR/mesh.toml" 2>/dev/null || priv cat "$STATE_DIR/mesh.toml" 2>/dev/null || true) )
+  TCP_LISTEN=$(printf '%s\n' "$tr_toml" | awk '/^listen_tcp *=/ { f = 1 } f { print } f && /\]/ { exit }' |
+    grep -oE ':[0-9]+"' | tr -cd '0-9\n' | tr '\n' ' ')
+  TCP_LISTEN=${TCP_LISTEN% }
+  TCP_ADV=$(printf '%s\n' "$tr_toml" | sed -n 's/^tcp_port *= *\([0-9]*\).*/\1/p')
+  [ -n "$TCP_LISTEN" ] || TCP_LISTEN="$TCP_ADV"
+  [ -n "$TCP_ADV" ] || TCP_ADV=${TCP_LISTEN%% *}
+}
+# what mesh.toml offers: TCP_LISTEN (ports, space separated) and TCP_ADV (the
+# port in join strings); both empty when TCP is off
+tcp_read() {
+  TCP_LISTEN=""; TCP_ADV=""
+  if tr_out=$(priv "$MESHD" lighthouse tcp --dir "$STATE_DIR" 2>/dev/null); then
+    TCP_LISTEN=$(printf '%s\n' "$tr_out" | sed -n 's/^listen: .*://p' | tr '\n' ' ')
+    TCP_ADV=$(printf '%s\n' "$tr_out" | sed -n 's/^advertise: //p')
+  else
+    # an older meshd without that command: read the file
+    tcp_read_file
+  fi
+  TCP_LISTEN=${TCP_LISTEN% }
+}
+# --listen-tcp / --no-tcp on the service's start line win over mesh.toml
+tcp_override() { # UNIT -> "off", the ports, or nothing
+  to_exec=$(sed -n 's/^ExecStart=//p' "$1" 2>/dev/null | tail -n 1)
+  case " $to_exec " in *" --no-tcp "*) printf 'off'; return 0 ;; esac
+  printf '%s\n' "$to_exec" | grep -oE -- '--listen-tcp[= ]+[^ ]+' | sed 's/.*://' | tr '\n' ' ' | sed 's/ $//'
+}
+# the TCP ports the service will really listen on
+tcp_ports() {
+  tcp_read
+  tp_over=$(tcp_override "$UNIT_DIR/$LH_UNIT.service")
+  case "$tp_over" in
+    '') ;;
+    off) TCP_LISTEN=""; TCP_ADV="" ;;
+    *) TCP_LISTEN="$tp_over" ;;
+  esac
+}
+
+# The service has no capabilities at all, unless a port below 1024 needs one.
+set_bind_cap() { # UNIT PORT...
+  sb_unit="$1"; shift
+  sb_need=0
+  for sb_p in "$@"; do
+    [ "$sb_p" -ge 1024 ] || sb_need=1
+  done
+  [ "$sb_need" = 1 ] || return 0
+  sed 's/^CapabilityBoundingSet=$/CapabilityBoundingSet=CAP_NET_BIND_SERVICE/' "$sb_unit" > "$sb_unit.cap" && mv "$sb_unit.cap" "$sb_unit"
+  grep -q '^CapabilityBoundingSet=CAP_NET_BIND_SERVICE$' "$sb_unit" || die "could not adapt the lighthouse service file (CapabilityBoundingSet)"
+}
+
+# --tcp-port (or the menu) on a lighthouse that exists
+tcp_apply() { # PORT|off
+  tcp_can_set || die "this meshd cannot change the TCP setting" \
+    "run the installer again to upgrade, then run:  $SETUP_CMD"
+  tcp_read
+  ta_old="$TCP_ADV"; ta_old_listen="$TCP_LISTEN"
+  # (a port mesh.toml already names is ours, if the running service holds it)
+  ta_ours=0
+  case " $ta_old_listen " in *" $1 "*) ! svc_active "$LH_UNIT" || ta_ours=1 ;; esac
+  if [ "$1" != off ] && [ "$ta_ours" = 0 ] && ! tcp_usable "$1"; then
+    ta_who=$(tcp_owner "$1")
+    die "TCP port $1 is already in use${ta_who:+ by $ta_who}; nothing was changed" \
+      "stop that program, or choose a free port:  $SETUP_CMD --role lighthouse --tcp-port NUMBER"
+  fi
+  ta_out=$(priv "$MESHD" lighthouse tcp "$1" --dir "$STATE_DIR" 2>&1) || die "could not change the TCP setting: $ta_out"
+  tcp_read
+  if [ "$TCP_LISTEN" = "$ta_old_listen" ] && [ "$TCP_ADV" = "$ta_old" ]; then
+    ok "TCP fallback is already set that way"; return 0
+  fi
+  TCP_CHANGED=1
+  if [ -n "$TCP_ADV" ]; then
+    ok "TCP fallback: on, port $TCP_ADV (in $STATE_DIR/mesh.toml)"
+    did "turned on the TCP fallback on port $TCP_ADV"
+    undo_hint "turn TCP off: $SETUP_CMD --role lighthouse --tcp-port off"
+  else
+    ok "TCP fallback: off (in $STATE_DIR/mesh.toml)"
+    did "turned off the TCP fallback"
+  fi
+  # a port meshd no longer uses is not closed for them: something else may need it
+  for ta_p in $ta_old_listen; do
+    case " $TCP_LISTEN " in *" $ta_p "*) ;; *) tcp_fw_leftover "$ta_p" ;; esac
+  done
+}
+tcp_fw_leftover() { # PORT
+  firewall_kind
+  case "$FW" in
+    ufw) if priv env LC_ALL=C ufw status 2>/dev/null | grep -Eq "^$1/tcp +ALLOW"; then
+        say "  the firewall still allows TCP $1; to close it:  sudo ufw delete allow $1/tcp"; fi ;;
+    firewalld) if priv firewall-cmd --query-port="$1/tcp" 2>/dev/null | grep -q '^yes'; then
+        say "  the firewall still allows TCP $1; to close it:  sudo firewall-cmd --remove-port=$1/tcp && sudo firewall-cmd --permanent --remove-port=$1/tcp"; fi ;;
+  esac
+}
+
+# what the setting means for the computers
+tcp_node_note() {
+  if [ -z "$TCP_ADV" ]; then
+    [ "$TCP_CHANGED" = 0 ] || say "  Computers now reach this lighthouse over UDP only."
+    return 0
+  fi
+  if [ "$TCP_ADV" = 443 ]; then
+    say "  Computers already joined need no change: when UDP gets no answer, they try"
+    say "  TCP port 443 by themselves (0.4 and later, unless set to UDP only)."
+  else
+    say "  Computers already joined only try TCP port 443. On each one, run"
+    # (not "sudo meshd-setup": on some computers that name is not safe to trust)
+    say "    $CURL_CMD"
+    say "  and choose 'set the TCP port': $TCP_ADV"
+    say "  New computers get the port from the join string."
+  fi
+  note "  (A 0.3 computer rejects the new join string; give it: sudo $MESHD lighthouse join-string --no-tcp)"
+}
+
+# the new lighthouse's question. Sets TCP_WANT (a port, or off).
+tcp_question() {
+  TCP_WANT="$TCP_OPT"
+  if ! tcp_can_init; then
+    case "$TCP_WANT" in ''|off) TCP_WANT=off; return 0 ;; esac
+    die "this meshd has no TCP fallback (--tcp-port); use 0.4 or later"
+  fi
+  if [ -n "$TCP_WANT" ]; then
+    if [ "$TCP_WANT" != off ] && ! tcp_usable "$TCP_WANT"; then
+      tq_who=$(tcp_owner "$TCP_WANT")
+      die "TCP port $TCP_WANT is already in use${tq_who:+ by $tq_who}; nothing was created" \
+        "stop that program, or choose another:  $SETUP_CMD --role lighthouse --endpoint $EP_HOST --tcp-port NUMBER|off"
+    fi
+    return 0
+  fi
+  TCP_WANT=off
+  [ "$INTERACTIVE" = 1 ] || return 0
+  say ""
+  if tcp_usable 443; then
+    # port 443 is free and almost every network lets it out
+    if ask_yn "Also accept connections on TCP port 443, for networks that block UDP?" y; then TCP_WANT=443; fi
+    return 0
+  fi
+  tq_who=$(tcp_owner 443)
+  say "  TCP port 443 is already in use${tq_who:+ by $tq_who} (a web server?)."
+  ask_yn "Accept TCP on another port, for networks that block UDP?" n || return 0
+  tcp_ask_port 8443
+  TCP_WANT="$REPLY"
+}
+tcp_ask_port() { # default -> REPLY: a port meshd can have
+  while :; do
+    ask_line "TCP port:" "$1"
+    if ! valid_port "$REPLY"; then say "  a port is a number from 1 to 65535"
+    elif ! tcp_usable "$REPLY"; then say "  TCP port $REPLY is in use"
+    else return 0; fi
+  done
+}
+
+# the menu: turn it on, move it, turn it off
+tcp_menu() {
+  ensure_root
+  head1 "TCP fallback"
+  lh_exists || { say "This machine is not a lighthouse."; return 0; }
+  note "  For computers on networks that block UDP. UDP stays on either way."
+  tcp_read
+  if [ -n "$TCP_ADV" ]; then say "  now: on, port $TCP_ADV"; else say "  now: off"; fi
+  if [ -n "$(tcp_override "$UNIT_DIR/$LH_UNIT.service")" ]; then
+    warn "$UNIT_DIR/$LH_UNIT.service has --listen-tcp or --no-tcp: that wins over this setting"
+  fi
+  if [ -n "$TCP_ADV" ]; then
+    MENU="change:Change the port
+off:Turn it off
+quit:Leave it as it is
+"
+  else
+    MENU="change:Turn it on
+quit:Leave it off
+"
+  fi
+  choose "What next?" ""
+  case "$CHOICE" in
+    off) TCP_OPT=off ;;
+    change)
+      tm_def=443
+      tcp_usable 443 || { tm_def=8443; tm_who=$(tcp_owner 443); say "  TCP port 443 is in use${tm_who:+ by $tm_who}."; }
+      tcp_ask_port "${TCP_ADV:-$tm_def}"
+      TCP_OPT="$REPLY" ;;
+    *) say "Nothing was changed."; return 0 ;;
+  esac
+  [ ! -f "$UNIT_DIR/$LH_UNIT.service" ] || SERVICE=yes
+  do_lighthouse
+}
+
+# a computer: the port it tries when UDP is blocked
+node_tcp_set() { # PORT
+  tcp_can_node || die "this meshd cannot set a TCP port" "run the installer again to upgrade, then run:  $SETUP_CMD"
+  nt_out=$(priv "$MESHD" lighthouse-tcp "$1" --dir "$NODE_DIR" 2>&1) || die "could not set the TCP port: $nt_out"
+  ok "$nt_out"
+  did "set the lighthouse TCP port to $1 in $NODE_DIR/config.toml"
+}
+node_tcp_restart() {
+  if [ "$OS" = Darwin ]; then
+    mac_loaded || return 0
+    mark_start; FRESH=1
+    priv launchctl kickstart -k "system/$MAC_LABEL" || warn "could not restart $MAC_LABEL"
+  elif [ "$HAVE_SYSTEMD" = 1 ] && svc_active "$NODE_UNIT"; then
+    mark_start
+    priv systemctl restart "$NODE_UNIT" || warn "could not restart $NODE_UNIT"
+  fi
+}
+node_tcp_menu() {
+  ensure_root
+  head1 "The TCP port"
+  note "  Used only when the network blocks UDP. The lighthouse's owner knows the port."
+  nm_cur=$(priv "$MESHD" lighthouse-tcp --dir "$NODE_DIR" 2>/dev/null | sed -n 's/^lighthouse tcp: .*://p')
+  while :; do
+    ask_line "TCP port of your lighthouse:" "${nm_cur:-443}"
+    valid_port "$REPLY" && break
+    say "  a port is a number from 1 to 65535"
+  done
+  node_tcp_set "$REPLY"
+  node_tcp_restart
+  ND_SERVICE=0
+  node_finish
 }
 
 # --- service files ---------------------------------------------------------------------
@@ -752,6 +1398,7 @@ unit_port() { sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' "
 # user may keep theirs. Sets CHANGED.
 put_unit() { # NEW DEST
   CHANGED=0
+  check_unit_dir
   if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
     say "  $2 is different from the one this release ships"
     say "  (your extra options on its start line are carried over):"
@@ -781,6 +1428,11 @@ make_lh_unit() { # OUT
   grep -q "^ReadWritePaths=$STATE_DIR/pending $STATE_DIR/ca.lock $STATE_DIR/secrets\$" "$1" || die "could not adapt the lighthouse service file (ReadWritePaths)"
   grep -q "^InaccessiblePaths=-$STATE_DIR/ca.key\$" "$1" || die "could not adapt the lighthouse service file (InaccessiblePaths)"
   grep -q '^ProtectSystem=strict$' "$1" || die "the lighthouse service file lost ProtectSystem=strict"
+  # (the installed file's --listen survives the merge: its port counts)
+  mk_udp=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
+  tcp_ports
+  # shellcheck disable=SC2086
+  set_bind_cap "$1" "${mk_udp:-$PORT}" $TCP_LISTEN
 }
 
 make_node_unit() { # OUT
@@ -822,7 +1474,8 @@ mac_load() { # PLIST CHANGED
   # a disabled label cannot be bootstrapped, so enable first
   priv launchctl enable "system/$MAC_LABEL" || die "launchctl enable failed"
   if ! mac_loaded; then
-    if ! priv launchctl bootstrap system "$1"; then
+    # (the first try may fail just after a bootout; only the second one's words count)
+    if ! priv launchctl bootstrap system "$1" 2>/dev/null; then
       sleep "$POLL_SLEEP"
       priv launchctl bootstrap system "$1" || die "launchctl could not load $1" "sudo launchctl bootstrap system $1"
     fi
@@ -1115,7 +1768,7 @@ ask_endpoint_host() { # sets EP_HOST
     say "sit behind a NAT, so the public address is a different one)."
     note "  Your provider's console shows the public address."
     if ask_yn "Look it up with a web service (api.ipify.org)? That contacts a third party." n; then
-      ep_ip=$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]') || ep_ip=""
+      ep_ip=$(curl -q -fsS --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]') || ep_ip=""
       if valid_ipv4 "$ep_ip"; then ep_def="$ep_ip"; say "  found: $ep_ip"; else say "  could not look it up; please type it"; fi
     fi
   fi
@@ -1182,50 +1835,52 @@ firewall_kind() {
 
 # No ufw or firewalld, but rules that drop incoming packets: say so (we do not
 # edit hand-made rule sets).
-plain_firewall_note() { # port
+plain_firewall_note() { # port proto
   if priv nft list ruleset 2>/dev/null | grep -Eq 'hook input .*policy drop' ||
     priv iptables -S INPUT 2>/dev/null | grep -Eq '^-P INPUT DROP|-j (DROP|REJECT)'; then
     say "  note: this server filters incoming traffic with its own nftables/iptables rules."
-    say "  Make sure they allow UDP $1, for example:  sudo iptables -I INPUT -p udp --dport $1 -j ACCEPT"
+    pf_up=UDP; [ "$2" = udp ] || pf_up=TCP
+    say "  Make sure they allow $pf_up $1, for example:  sudo iptables -I INPUT -p $2 --dport $1 -j ACCEPT"
   fi
 }
-firewall_step() {
-  fs_port="$1"
+firewall_step() { # port udp|tcp
+  fs_port="$1"; fs_proto="$2"
+  fs_up=UDP; [ "$fs_proto" = udp ] || fs_up=TCP
   firewall_kind
   case "$FW" in
     ufw)
       # only an inbound ALLOW from anywhere counts (not ALLOW OUT, one source,
       # or a comment that mentions ALLOW)
       if priv env LC_ALL=C ufw status 2>/dev/null |
-        grep -Eq "^$fs_port(/udp)? +ALLOW( IN)? +Anywhere( *$| +#)"; then
-        ok "the firewall (ufw) already allows UDP $fs_port"; return 0
+        grep -Eq "^$fs_port(/$fs_proto)? +ALLOW( IN)? +Anywhere( *$| +#)"; then
+        ok "the firewall (ufw) already allows $fs_up $fs_port"; return 0
       fi
-      fs_cmd="sudo ufw allow $fs_port/udp" ;;
+      fs_cmd="sudo ufw allow $fs_port/$fs_proto" ;;
     firewalld)
-      if priv firewall-cmd --query-port="$fs_port/udp" 2>/dev/null | grep -q '^yes'; then
-        ok "the firewall (firewalld) already allows UDP $fs_port"; return 0
+      if priv firewall-cmd --query-port="$fs_port/$fs_proto" 2>/dev/null | grep -q '^yes'; then
+        ok "the firewall (firewalld) already allows $fs_up $fs_port"; return 0
       fi
-      fs_cmd="sudo firewall-cmd --add-port=$fs_port/udp && sudo firewall-cmd --permanent --add-port=$fs_port/udp" ;;
-    *) plain_firewall_note "$fs_port"; return 0 ;;
+      fs_cmd="sudo firewall-cmd --add-port=$fs_port/$fs_proto && sudo firewall-cmd --permanent --add-port=$fs_port/$fs_proto" ;;
+    *) plain_firewall_note "$fs_port" "$fs_proto"; return 0 ;;
   esac
   case "$OPEN_FW" in
     yes) fs_go=1 ;;
     no) fs_go=0 ;;
-    *) if [ "$INTERACTIVE" = 1 ] && ask_yn "The firewall on this server ($FW) is on. Open UDP $fs_port with: $fs_cmd ?" y; then fs_go=1; else fs_go=0; fi ;;
+    *) if [ "$INTERACTIVE" = 1 ] && ask_yn "The firewall on this server ($FW) is on. Open $fs_up $fs_port with: $fs_cmd ?" y; then fs_go=1; else fs_go=0; fi ;;
   esac
   if [ "$fs_go" = 1 ]; then
     if [ "$FW" = ufw ]; then
-      priv ufw allow "$fs_port/udp" >/dev/null || die "the firewall command failed: ufw allow $fs_port/udp"
+      priv ufw allow "$fs_port/$fs_proto" >/dev/null || die "the firewall command failed: ufw allow $fs_port/$fs_proto"
     else
       # now and at boot, without --reload, which drops other runtime-only rules
-      priv firewall-cmd --add-port="$fs_port/udp" >/dev/null || die "the firewall command failed: $fs_cmd"
-      priv firewall-cmd --permanent --add-port="$fs_port/udp" >/dev/null || die "the firewall command failed: $fs_cmd"
+      priv firewall-cmd --add-port="$fs_port/$fs_proto" >/dev/null || die "the firewall command failed: $fs_cmd"
+      priv firewall-cmd --permanent --add-port="$fs_port/$fs_proto" >/dev/null || die "the firewall command failed: $fs_cmd"
     fi
-    ok "opened UDP $fs_port in the firewall ($FW)"
-    did "opened UDP $fs_port in $FW"
+    ok "opened $fs_up $fs_port in the firewall ($FW)"
+    did "opened $fs_up $fs_port in $FW"
     case "$FW" in
-      ufw) undo_hint "close the port: sudo ufw delete allow $fs_port/udp" ;;
-      *) undo_hint "close the port: sudo firewall-cmd --remove-port=$fs_port/udp && sudo firewall-cmd --permanent --remove-port=$fs_port/udp" ;;
+      ufw) undo_hint "close the port: sudo ufw delete allow $fs_port/$fs_proto" ;;
+      *) undo_hint "close the port: sudo firewall-cmd --remove-port=$fs_port/$fs_proto && sudo firewall-cmd --permanent --remove-port=$fs_port/$fs_proto" ;;
     esac
   else
     say "  not opened. When you are ready:  $fs_cmd"
@@ -1235,7 +1890,7 @@ firewall_step() {
 # Does a probe through the advertised address reach the lighthouse? Prints a
 # verdict line. Sets PROBE=yes|no|skipped.
 PROBE=skipped
-self_test_probe() { # JOIN_STRING in $1
+self_test_probe() { # JOIN_STRING in $1, transport in $2 (empty: as usual)
   PROBE=skipped
   st_dir="$tmp/probe"
   mkdir -p "$st_dir"
@@ -1245,8 +1900,10 @@ self_test_probe() { # JOIN_STRING in $1
   # The join string goes in through a named pipe (never an argument), so that $!
   # is the join itself and can be killed, also by cleanup on Ctrl-C.
   st_fifo="$tmp/probe.fifo"
+  rm -f "$st_fifo"
   mkfifo "$st_fifo"
-  "$MESHD" join - --name meshd-selftest --dir "$st_dir" <"$st_fifo" >"$st_log" 2>&1 &
+  # shellcheck disable=SC2086
+  "$MESHD" join - --name meshd-selftest ${2:+--transport $2} --dir "$st_dir" <"$st_fifo" >"$st_log" 2>&1 &
   PROBE_PID=$!
   printf '%s\n' "$1" >"$st_fifo"
   st_n=0
@@ -1267,6 +1924,8 @@ self_test_probe() { # JOIN_STRING in $1
 
 lh_verify() { # port
   lv_port="$1"; lv_fail=0
+  tcp_ports
+  lv_tcp="$TCP_LISTEN"
   LH_NEXT="sudo journalctl -u $LH_UNIT -e"
   head1 "Checking that it works"
   say "  watching the service for a few seconds$WAITM"
@@ -1289,6 +1948,21 @@ lh_verify() { # port
     say "      meshd cannot listen there. Stop that program, then run:  $SETUP_CMD"
     LH_NEXT="stop the program on UDP $lv_port, then run:  $SETUP_CMD"; lv_fail=1
   else ok "UDP port $lv_port is open on this server"; fi
+  # the service runs on without TCP when it cannot have the port: look at the port
+  for lv_t in $lv_tcp; do
+    lv_ts=0; poll 8 tcp_listening "$lv_t" || { lv_ts=0; tcp_state "$lv_t" || lv_ts=$?; }
+    lv_who=$(tcp_owner "$lv_t")
+    if [ "$lv_ts" = 2 ]; then say "  ? could not check what listens on TCP $lv_t (no ss, no $PROC_DIR/net/tcp)"
+    elif [ "$lv_ts" = 1 ]; then
+      bad "nothing is listening on TCP $lv_t (computers on networks that block UDP cannot connect)"
+      say "      fix: read why:  sudo journalctl -u $LH_UNIT | grep -i tcp"
+      LH_NEXT="sudo journalctl -u $LH_UNIT | grep -i tcp"; lv_fail=1
+    elif [ "$lv_up" = 0 ] || { [ -n "$lv_who" ] && [ "${lv_who#meshd }" = "$lv_who" ]; }; then
+      bad "TCP port $lv_t is in use by another program${lv_who:+: $lv_who}"
+      say "      meshd cannot listen there. Stop that program, or choose another port:  $SETUP_CMD"
+      LH_NEXT="stop the program on TCP $lv_t, or choose another port:  $SETUP_CMD"; lv_fail=1
+    else ok "TCP port $lv_t is open on this server"; fi
+  done
   if lv_log=$(unit_log "$LH_UNIT"); then
     lv_err=$(printf '%s\n' "$lv_log" | error_lines)
     if [ -z "$lv_err" ]; then ok "no errors in the log"
@@ -1300,16 +1974,41 @@ lh_verify() { # port
     lv_js=$(priv "$MESHD" lighthouse join-string --dir "$STATE_DIR" 2>/dev/null | grep -o 'meshd://[^[:space:]]*' | head -n 1) || lv_js=""
     if [ -n "$lv_js" ]; then
       self_test_probe "$lv_js"
-      lv_js=""
       case "$PROBE" in
         yes) ok "a test request sent to $EP_SHOW was answered by the lighthouse" ;;
         no) say "  ? a test request sent to $EP_SHOW got no answer. Servers often cannot reach"
             say "    their own public address, so this does not prove a fault. Test from a"
             say "    computer: run this installer there and choose 'node'." ;;
       esac
+      [ -z "$lv_tcp" ] || lv_probe_tcp "$lv_js" "$lv_port" "${lv_tcp%% *}"
+      lv_js=""
     fi
   fi
   [ "$lv_fail" = 0 ]
+}
+
+# A test request over TCP only: first to this server itself (it must answer),
+# then to the advertised address (which a server often cannot reach itself).
+lv_probe_tcp() { # JOIN_STRING UDP_PORT TCP_PORT
+  tcp_can_set || { say "  ? did not test a request over TCP (this meshd is too old for it)"; return 0; }
+  # (the string goes from builtin to builtin and pipe: never an argument)
+  pt_js=$(printf '%s' "$1" | sed "s|^meshd://[^/]*/|meshd://127.0.0.1:$2/|; s|[?]tcp=[0-9]*\$||")
+  self_test_probe "$pt_js?tcp=$3" tcp
+  pt_js=""
+  if [ "$PROBE" != yes ]; then
+    bad "a test request over TCP to this server itself (port $3) got no answer"
+    say "      fix: read why:  sudo journalctl -u $LH_UNIT | grep -i tcp"
+    LH_NEXT="sudo journalctl -u $LH_UNIT | grep -i tcp"; lv_fail=1
+    return 0
+  fi
+  ok "a test request over TCP was answered on this server"
+  case "$1" in *"?tcp="*) ;; *) return 0 ;; esac
+  self_test_probe "$1" tcp
+  if [ "$PROBE" = yes ]; then ok "a test request over TCP to ${EP_SHOW%:*}:${1##*=} was answered too"
+  else
+    say "  ? could not check from here that TCP ${1##*=} is reachable from outside (servers"
+    say "    often cannot reach their own public address; see the provider's firewall)."
+  fi
 }
 
 # 0: something listens on the UDP port; 1: nothing does; 2: cannot tell
@@ -1348,11 +2047,12 @@ need_free_port() {
   done
 }
 
-cloud_firewall_box() { # port
+cloud_firewall_box() { # udp-port [tcp-port]
   box "${C_B}One thing only you can check:${C_0}" \
       "your hosting provider's firewall (security group / cloud firewall)" \
-      "must allow inbound UDP $1 from anywhere. The server cannot see that" \
-      "setting. If computers cannot reach it, this is the usual reason."
+      "must allow inbound UDP $1${2:+ and TCP $2} from anywhere. The server" \
+      "cannot see that setting. If computers cannot reach it, this is the" \
+      "usual reason."
 }
 
 show_join_string() {
@@ -1377,6 +2077,7 @@ do_lighthouse() {
     valid_port "$PORT_ST" || die "cannot read the lighthouse's address from $STATE_DIR/mesh.toml" \
       "check that file (sudo cat $STATE_DIR/mesh.toml), then run:  $SETUP_CMD"
     PORT="$PORT_ST"
+    [ -z "$TCP_OPT" ] || tcp_apply "$TCP_OPT"
   else
     if [ "$INTERACTIVE" = 1 ]; then
       say "Answer a few questions. Enter accepts the answer in [brackets]."
@@ -1385,15 +2086,19 @@ do_lighthouse() {
     check_unit_paths "$STATE_DIR"  # before the CA is created there
     lh_questions
     EP_SHOW="$EP_HOST:$PORT"
+    tcp_question
     if [ "$INTERACTIVE" = 1 ]; then
       say ""
       say "${C_B}This is what I will do:${C_0}"
       say "  create the mesh $NETWORK, with this server at $EP_SHOW"
+      [ "$TCP_WANT" = off ] || say "  and accept TCP on port $TCP_WANT too"
       say "  (new keys go in $STATE_DIR; they are kept if you ever uninstall)"
       ask_yn "Continue?" y || { say "Nothing was changed."; exit 0; }
     fi
     "$MESHD" lighthouse --help >/dev/null 2>&1 || die "$MESHD does not run"
-    priv "$MESHD" lighthouse init --network "$NETWORK" --endpoint "$EP_SHOW" --dir "$STATE_DIR" >/dev/null || die "creating the lighthouse failed (see the message above); nothing else was changed"
+    dl_tcp="$TCP_WANT"; [ "$dl_tcp" != off ] || dl_tcp=""
+    # shellcheck disable=SC2086
+    priv "$MESHD" lighthouse init --network "$NETWORK" --endpoint "$EP_SHOW" ${dl_tcp:+--tcp-port $dl_tcp} --dir "$STATE_DIR" >/dev/null || die "creating the lighthouse failed (see the message above); nothing else was changed"
     ok "created the mesh $NETWORK (keys in $STATE_DIR)"
     did "created the certificate authority and keys in $STATE_DIR"
     note "  Keep a backup of $STATE_DIR (ca.key and secrets/) somewhere safe."
@@ -1403,7 +2108,9 @@ do_lighthouse() {
   [ -z "$lh_listen" ] || PORT="$lh_listen"
   # a service that is already running counts, whatever was asked for now
   if [ "$HAVE_SYSTEMD" = 1 ] && { [ "$LH_SERVICE" = yes ] || svc_active "$LH_UNIT"; }; then
-    firewall_step "$PORT"
+    firewall_step "$PORT" udp
+    tcp_ports
+    for dl_t in $TCP_LISTEN; do firewall_step "$dl_t" tcp; done
     if lh_verify "$PORT"; then
       end_state running "The lighthouse is ready at $EP_SHOW." ""
     else
@@ -1413,7 +2120,9 @@ do_lighthouse() {
     end_state stopped "The lighthouse keys exist, but nothing is running." \
       "sudo $MESHD lighthouse run --dir $STATE_DIR --listen 0.0.0.0:$PORT"
   fi
-  cloud_firewall_box "$PORT"
+  tcp_ports
+  cloud_firewall_box "$PORT" "$TCP_ADV"
+  if [ -n "$TCP_ADV" ] || [ "$TCP_CHANGED" = 1 ]; then tcp_node_note; fi
   lh_finish
 }
 
@@ -1433,9 +2142,13 @@ lh_service_step() { # port
   esac
   if [ "$LH_SERVICE" != yes ]; then
     say "  not installed. Start it by hand:  sudo $MESHD lighthouse run --dir $STATE_DIR --listen 0.0.0.0:$1"
+    if [ "$TCP_CHANGED" = 1 ] && svc_active "$LH_UNIT"; then
+      say "  to apply the TCP change to the running service:  sudo systemctl restart $LH_UNIT"
+    fi
     return 0
   fi
   ensure_packaging
+  secure_files
   make_lh_unit "$tmp/lh.service"
   mark_start
   lu_dest="$UNIT_DIR/$LH_UNIT.service"
@@ -1452,7 +2165,8 @@ lh_service_step() { # port
   fi
   priv systemctl daemon-reload || die "systemctl daemon-reload failed"
   priv systemctl enable --now "$LH_UNIT" || say "  systemd reports that it did not start; checking why"
-  if [ "$CHANGED" = 1 ] && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || say "  systemd reports that it did not restart; checking why"; fi
+  # mesh.toml is read when the service starts: a TCP change needs a restart too
+  if { [ "$CHANGED" = 1 ] || [ "$TCP_CHANGED" = 1 ]; } && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || say "  systemd reports that it did not restart; checking why"; fi
   [ "$CHANGED" = 0 ] || did "enabled and started $LH_UNIT"
 }
 
@@ -1486,6 +2200,10 @@ lh_status() {
   valid_port "$ls_port" || ls_port=51820
   say "  mesh $ls_net, address others use: $ls_ep"
   ls_bad=0
+  layout_status || ls_bad=1
+  tcp_ports
+  if [ -z "$TCP_LISTEN" ]; then say "  TCP fallback: off"
+  else say "  TCP fallback: on, port ${TCP_ADV:-$TCP_LISTEN} (for networks that block UDP)"; fi
   if [ "$HAVE_SYSTEMD" = 1 ]; then
     if svc_active "$LH_UNIT"; then ok "the service is running"
     else bad "the service is not running"; say "      fix: choose 'check / repair the service' in this menu, or: sudo systemctl start $LH_UNIT"; ls_bad=1; fi
@@ -1494,6 +2212,14 @@ lh_status() {
     elif [ "$ls_ps" = 1 ]; then bad "nothing listens on UDP $ls_port"; ls_bad=1
     elif svc_active "$LH_UNIT"; then ok "UDP port $ls_port is open on this server"
     else ls_who=$(port_owner "$ls_port"); bad "UDP port $ls_port is in use by another program${ls_who:+: $ls_who}"; ls_bad=1; fi
+    for ls_t in $TCP_LISTEN; do
+      ls_ts=0; tcp_state "$ls_t" || ls_ts=$?
+      ls_who=$(tcp_owner "$ls_t")
+      if [ "$ls_ts" = 2 ]; then say "  ? could not check what listens on TCP $ls_t"
+      elif [ "$ls_ts" = 1 ]; then bad "nothing listens on TCP $ls_t"; say "      fix: choose 'check / repair the lighthouse service' in this menu"; ls_bad=1
+      elif svc_active "$LH_UNIT" && { [ -z "$ls_who" ] || [ "${ls_who#meshd }" != "$ls_who" ]; }; then ok "TCP port $ls_t is open on this server"
+      else bad "TCP port $ls_t is in use by another program${ls_who:+: $ls_who}"; ls_bad=1; fi
+    done
     if svc_active "$LH_UNIT"; then
       priv systemctl kill -s USR1 "$LH_UNIT" >/dev/null 2>&1 || true
       sleep "$POLL_SLEEP"
@@ -1514,7 +2240,7 @@ lh_status() {
         [ "$1" = 0 ] || say "      $1 datagrams without a valid tag (usually internet scans; also an old join string)"
         [ "$2" = 0 ] || say "      $2 datagrams from another meshd version"
         [ "$3" = 0 ] || say "      $3 stale datagrams (a clock that is off, or an old recording)"
-        say "      If one of your computers cannot connect, run 'sudo meshd-setup' on it."
+        say "      If one of your computers cannot connect, run the installer there: $CURL_CMD"
       fi
     fi
   fi
@@ -1525,7 +2251,7 @@ lh_status() {
   else ok "nobody is waiting for approval"; fi
   say "  issued certificates:"
   priv "$MESHD" list --dir "$STATE_DIR" 2>/dev/null | sed 's/^/      /' || true
-  if [ "$ls_bad" = 0 ]; then say ""; say "${C_G}Verdict: healthy.${C_0} Reminder: the provider's firewall must allow UDP $ls_port."
+  if [ "$ls_bad" = 0 ]; then say ""; say "${C_G}Verdict: healthy.${C_0} Reminder: the provider's firewall must allow UDP $ls_port${TCP_ADV:+ and TCP $TCP_ADV}."
   else say ""; say "${C_R}Verdict: needs attention (see ✘ above).${C_0}"; fi
 }
 
@@ -1562,7 +2288,7 @@ EOF
   say ""
   note "  Look at the screen of that computer. Does it show this exact code?"
   if [ "$INTERACTIVE" = 1 ]; then
-    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo meshd deny $ap_name)"; return 0; }
+    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny $ap_name)"; return 0; }
   fi
   priv "$MESHD" approve "$ap_name" --code "$ap_code" --dir "$STATE_DIR" || die "approving failed (see the message above)"
   ok "approved $ap_name; it finishes joining by itself within a few seconds"
@@ -1628,7 +2354,7 @@ dns_ok() { # host
 
 # seconds this clock is ahead (+) or behind (-) a web server's Date header
 web_clock_skew() {
-  wc_hdr=$(curl -fsSI --max-time 8 https://www.google.com 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -n 1) || wc_hdr=""
+  wc_hdr=$(curl -q -fsSI --max-time 8 https://www.google.com 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -n 1) || wc_hdr=""
   [ -n "$wc_hdr" ] || return 1
   wc_then=$(date -u -d "$wc_hdr" +%s 2>/dev/null || date -j -u -f '%a, %d %b %Y %H:%M:%S GMT' "$wc_hdr" +%s 2>/dev/null) || return 1
   printf '%s' $(( $(date +%s) - wc_then ))
@@ -1740,6 +2466,7 @@ do_node() {
   if node_exists; then
     nd_name=$(cert_name)
     ok "this machine already joined the mesh${nd_name:+ as $nd_name}; keeping its keys"
+    if [ -n "$TCP_OPT" ]; then node_tcp_set "$TCP_OPT"; ND_TCP_CHANGED=1; fi
     # a join string given here is never ignored
     if [ "$ACTION" = rekey ] || join_given; then do_rekey; fi
   else
@@ -1784,8 +2511,10 @@ do_node() {
     fi
     ok "$(grep '^Approved' "$nd_log" | head -n 1)"
     did "joined the mesh as $NAME (keys and certificate in $NODE_DIR)"
+    [ -z "$TCP_OPT" ] || node_tcp_set "$TCP_OPT"
   fi
   node_service_step
+  [ "$ND_TCP_CHANGED" = 0 ] || [ "$ND_RESTARTED" = 1 ] || node_tcp_restart
   node_finish
 }
 
@@ -1808,6 +2537,7 @@ node_service_step() {
     return 0
   fi
   ensure_packaging
+  secure_files
   if [ "$OS" = Darwin ]; then
     make_plist "$tmp/meshd.plist"
     mark_start
@@ -1818,6 +2548,7 @@ node_service_step() {
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the launchd file is already up to date"; fi
     [ "$CHANGED" = 0 ] || FRESH=1
     mac_load "$ns_dest" "$CHANGED"
+    [ "$CHANGED" = 0 ] || ND_RESTARTED=1
     undo_hint "stop and remove it: $UNINSTALL_CMD"
   else
     make_node_unit "$tmp/meshd.service"
@@ -1829,7 +2560,7 @@ node_service_step() {
     if [ "$CHANGED" = 1 ]; then ok "wrote $ns_dest"; did "wrote $ns_dest"; else ok "the service file is already up to date"; fi
     priv systemctl daemon-reload || die "systemctl daemon-reload failed"
     priv systemctl enable --now "$NODE_UNIT" || say "  systemd reports that it did not start; checking why"
-    if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then priv systemctl restart "$NODE_UNIT" || say "  systemd reports that it did not restart; checking why"; fi
+    if [ "$CHANGED" = 1 ] && [ "$ns_was" = 1 ]; then ND_RESTARTED=1; priv systemctl restart "$NODE_UNIT" || say "  systemd reports that it did not restart; checking why"; fi
     [ "$CHANGED" = 0 ] || did "enabled and started $NODE_UNIT"
     undo_hint "stop and remove it: $UNINSTALL_CMD"
   fi
@@ -1890,7 +2621,8 @@ node_finish() {
   # a service that is already running counts, whatever was asked for now
   if [ "$ND_SERVICE" = 1 ] || node_active; then
     if node_verify; then
-      end_state running "This computer is on the mesh${ND_IP:+ at $ND_IP}." ""
+      nf_over=$(node_status_line | sed -n 's/^lighthouse: .* up (\([a-z]*\)).*/\1/p' | tr '[:lower:]' '[:upper:]')
+      end_state running "This computer is on the mesh${ND_IP:+ at $ND_IP}${nf_over:+, over $nf_over}." ""
     else
       end_state failed "This computer joined the mesh, but meshd does not work yet: see $BADM above." "$ND_NEXT"
     fi
@@ -1919,8 +2651,11 @@ deletable_state() {
   case "$DEL_DIR" in
     /|//*|/etc|/usr|/var|/var/lib|/home|/root|/opt|/private/etc|/private/var|/private/var/lib|/usr/local) return 1 ;;
   esac
-  ds_home=$( (cd "${HOME:-/}" 2>/dev/null && pwd -P) || true)
-  [ "$DEL_DIR" != "$ds_home" ] || return 1
+  # (root's, and the one the caller had: as root HOME is a scratch directory)
+  for ds_h in "${CALLER_HOME:-}" /root /var/root; do
+    ds_home=$( (cd "${ds_h:-/}" 2>/dev/null && pwd -P) || true)
+    [ "$DEL_DIR" != "$ds_home" ] || return 1
+  done
   state_file "$DEL_DIR/ca.pub" || state_file "$DEL_DIR/node.key" || state_file "$DEL_DIR/node.cert"
 }
 
@@ -1934,6 +2669,10 @@ do_uninstall() {
   un_port=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
   if [ -z "$un_port" ] && lh_exists; then un_port=$(mesh_toml_value endpoint); un_port=${un_port##*:}; fi
   valid_port "$un_port" || un_port=51820
+  TCP_LISTEN=""
+  # (read from the file: nothing is run here)
+  ! lh_exists || tcp_read_file
+  un_tcp="$TCP_LISTEN"
   if [ "$OS" = Darwin ]; then
     un_p="$UNIT_DIR/$MAC_LABEL.plist"
     if [ -f "$un_p" ] || mac_loaded; then
@@ -1955,22 +2694,41 @@ do_uninstall() {
     [ "$HAVE_SYSTEMD" != 1 ] || { [ "$un_any" = 0 ] || priv systemctl daemon-reload || true; }
   fi
   if [ -f "$MODULES_DIR/meshd.conf" ]; then priv rm -f "$MODULES_DIR/meshd.conf"; ok "removed $MODULES_DIR/meshd.conf"; un_any=1; fi
-  INSTALL_DIR_RESOLVED="$INSTALL_DIR"
-  case "$INSTALL_DIR_RESOLVED" in /*) ;; *) INSTALL_DIR_RESOLVED="$(pwd)/$INSTALL_DIR_RESOLVED" ;; esac
-  un_bin="$INSTALL_DIR_RESOLVED/meshd"
+  case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
+  # the real files may be in a safe directory, with links in --dir
+  un_dirs="$INSTALL_DIR"
+  for un_s in $(safe_dirs); do
+    { test_p -e "$un_s/meshd" || test_p -e "$un_s/.linkdir"; } || continue
+    un_dirs="$un_dirs $un_s"
+    un_l=$(cat "$un_s/.linkdir" 2>/dev/null) || un_l=""
+    [ -z "$un_l" ] || ! valid_unit_path "$un_l" || [ "$un_l" = "$INSTALL_DIR" ] || un_dirs="$un_dirs $un_l"
+  done
   # a veth pair (no TUN) that a killed meshd left; only the program can tell
-  if [ "$OS" = Linux ] && [ -x "$un_bin" ]; then
-    un_rc=0
-    un_said=$(priv "$un_bin" remove-device --dir "$NODE_DIR" 2>&1) || un_rc=$?
-    case "$un_rc:$un_said" in
-      0:*"removed the veth pair"*) ok "removed the veth pair that meshd had left"; un_any=1 ;;
-      0:*|2:*"unrecognized subcommand"*) ;;
-      *) warn "could not look for a leftover veth pair; see:  ip link" ;;
-    esac
+  if [ "$OS" = Linux ]; then
+    for un_d in $un_dirs; do
+      # never run as root a file that others can replace
+      if [ ! -x "$un_d/meshd" ] || ! safe_path "$un_d/meshd"; then continue; fi
+      un_rc=0
+      un_said=$(priv "$un_d/meshd" remove-device --dir "$NODE_DIR" 2>&1) || un_rc=$?
+      case "$un_rc:$un_said" in
+        0:*"removed the veth pair"*) ok "removed the veth pair that meshd had left"; un_any=1 ;;
+        0:*|2:*"unrecognized subcommand"*) ;;
+        *) warn "could not look for a leftover veth pair; see:  ip link" ;;
+      esac
+      break
+    done
   fi
-  if [ -e "$un_bin" ]; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
-  un_helper="$INSTALL_DIR_RESOLVED/meshd-setup"
-  if [ -e "$un_helper" ]; then priv rm -f "$un_helper"; ok "removed $un_helper"; un_any=1; fi
+  for un_d in $un_dirs; do
+    for un_bin in "$un_d/meshd" "$un_d/meshd-setup"; do
+      if test_p -e "$un_bin" || test_p -L "$un_bin"; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
+    done
+  done
+  for un_s in $(safe_dirs); do
+    test_p -e "$un_s/.linkdir" || continue
+    priv rm -f "$un_s/.linkdir"
+    priv rmdir "$un_s" 2>/dev/null || true
+    case "$un_s" in */meshd/bin) priv rmdir "${un_s%/bin}" 2>/dev/null || true ;; esac
+  done
   for un_d in "$STATE_DIR" "$NODE_DIR"; do
     [ -d "$un_d" ] || { priv test -d "$un_d" 2>/dev/null || continue; }
     un_any=1
@@ -1990,6 +2748,7 @@ do_uninstall() {
   say ""
   say "If you opened a firewall port for the lighthouse, close it yourself, for example:"
   say "  sudo ufw delete allow $un_port/udp"
+  for un_t in $un_tcp; do say "  sudo ufw delete allow $un_t/tcp"; done
   say "Delete the state later with:  sudo rm -rf $STATE_DIR $NODE_DIR"
 }
 
@@ -2009,6 +2768,7 @@ main_menu() {
   lh_exists && mm_lh=1
   node_exists && mm_nd=1
   head1 "What would you like to do?"
+  layout_status || true
   [ "$mm_lh" = 1 ] && ok "this machine is already a lighthouse"
   if [ "$mm_nd" = 1 ]; then
     mm_n=$(cert_name); ok "this machine already joined as ${mm_n:-a node}"
@@ -2044,6 +2804,8 @@ status:Show the lighthouse status
 joinstring:Show the join string (a secret)
 repair:Check / repair the lighthouse service
 "
+    ! tcp_can_set || MENU="${MENU}tcp:TCP fallback, for networks that block UDP (on, port, off)
+"
     [ "$mm_nd" = 1 ] || MENU="${MENU}addnode:Also join this machine to the mesh as a node
 "
     if svc_active "$LH_UNIT"; then
@@ -2055,6 +2817,9 @@ repair:Check / repair the lighthouse service
 noderepair:Check / repair the meshd service
 rekey:Use a new join string (after the mesh secret was rotated)
 "
+    if [ "$mm_lh" = 0 ] && tcp_can_node; then MENU="${MENU}tcpport:Set the TCP port (tried when a network blocks UDP)
+"
+    fi
     if [ "$mm_lh" = 0 ] && [ "$OS" = Linux ]; then
       MENU="${MENU}addlighthouse:Also make this machine the lighthouse (only an always-on server with a public address)
 "
@@ -2084,8 +2849,11 @@ run_action() {
     joinstring)
       ensure_root; head1 "The join string"; show_join_string ;;
     repair) ensure_root; do_lighthouse ;;
+    tcp) tcp_menu ;;
+    tcpport) node_tcp_menu ;;
     nodestatus)
       ensure_root; head1 "This computer's status"
+      layout_status || true
       node_status_line || say "meshd is not running (no status). Try: choose 'check / repair'."
       ND_SERVICE=0 ;;
     noderepair|rekey) ensure_root; do_node ;;
@@ -2138,8 +2906,8 @@ restart_after_upgrade() {
     PORT=""
   fi
 }
-check_restarted() { # unit
-  if stays_up "$1"; then ok "$1 is running the new version"
+check_restarted() { # unit [how]
+  if stays_up "$1"; then ok "$1 is running ${2:-the new version}"
   else
     bad "$1 does not stay running after the upgrade"
     explain_failure "$1"
@@ -2150,8 +2918,17 @@ check_restarted() { # unit
 
 # --- main --------------------------------------------------------------------------------------------------
 main() {
+  # directories and files made here are never writable by others
+  umask 022
+  # before anything from PATH runs
+  unset CDPATH
+  safe_search_path
+  MY_UID=$(id -u)
   if [ "${0##*/}" = meshd-setup ] && [ -z "${MESHD_INSTALL_DIR:-}" ]; then
     INSTALL_DIR=$(cd "$(dirname "$0")" && pwd)
+    # run from the safe directory: --dir is where its links are
+    mn_link=$(cat "$INSTALL_DIR/.linkdir" 2>/dev/null) || mn_link=""
+    [ -z "$mn_link" ] || ! valid_unit_path "$mn_link" || INSTALL_DIR="$mn_link"
   fi
   parse_args "$@"
   setup_ui
@@ -2162,15 +2939,25 @@ main() {
   [ -z "$OPEN_FW" ] || valid_yesno "$OPEN_FW" || die "--open-firewall must be yes or no"
   [ -z "$NAME" ] || valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -)"
   [ -z "$PORT" ] || valid_port "$PORT" || die "not a valid port: $PORT"
+  case "$TCP_OPT" in
+    ''|off) ;;
+    *) valid_port "$TCP_OPT" || die "--tcp-port must be a port (1 to 65535) or off" ;;
+  esac
+  [ "$TCP_OPT" != off ] || [ "$ROLE" != node ] || die "--tcp-port off is for the lighthouse" "on a computer, leave it out (or set --transport udp by hand)"
   [ -z "$NETWORK" ] || valid_cidr "$NETWORK" || die "not a valid network: $NETWORK (like 10.77.0.0/24)"
   if [ "$YES" = 1 ] && [ -z "$UNINSTALL" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
     die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"
   fi
 
-  tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install)
+  # as root never under $TMPDIR: its owner could swap the directory out
+  if [ "$MY_UID" = 0 ]; then tmp=$(mktemp -d /tmp/meshd-install.XXXXXX)
+  else tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install); fi
   trap on_exit EXIT
   trap 'exit 130' INT TERM
   trap 'exit 129' HUP
+  # (a fresh directory of root's own serves as HOME)
+  CALLER_HOME="${HOME:-}"
+  [ "$MY_UID" != 0 ] || scrub_env "$tmp"
 
   if [ "$YES" != 1 ] && tty_usable; then
     INTERACTIVE=1
@@ -2181,8 +2968,6 @@ main() {
 
   setup_fetch
   if [ -n "$UNINSTALL" ]; then
-    case "$INSTALL_DIR" in /*) ;; *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;; esac
-    MESHD="$INSTALL_DIR/meshd"
     do_uninstall
     exit 0
   fi
@@ -2191,6 +2976,9 @@ main() {
   SETUP_STARTED=1
   step_binary
   install_helper
+  link_programs
+  secure_services
+  if services_exist && can_be_root; then ensure_root; secure_files; fi
   restart_after_upgrade
 
   if join_given; then

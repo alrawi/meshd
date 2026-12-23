@@ -65,7 +65,8 @@ the terminal even though the script is piped; Enter accepts the answer in
 `[brackets]`.
 
 1. On your always-on server (Ubuntu with a public address), run it first and
-   choose **the lighthouse**. At the end it can show the join string
+   choose **the lighthouse**. It asks whether to also accept TCP on port 443,
+   for networks that block UDP. At the end it can show the join string
    (`meshd://…`, a secret).
 2. On each of your computers (Ubuntu or macOS), run it and choose **a node**.
    Paste the join string (it stays hidden), accept the name. It prints a
@@ -77,7 +78,11 @@ the terminal even though the script is piped; Enter accepts the answer in
 
 **`sudo meshd-setup`** is the installer itself, kept beside the program: run it
 any time for status, approving a computer, a new join string, repair, upgrade
-or uninstall. Every setup ends in one of three boxes:
+or uninstall. Where a normal user can write to `/usr/local/bin` (Homebrew on an
+Intel Mac), the program that the service runs goes to a root-owned directory
+with symlinks there, and `sudo` is best used with the full path that the wizard
+prints ([why](docs/INSTALL.md#where-the-program-is)). Every setup ends in one of
+three boxes:
 
 | Box | Meaning | Exit status |
 | --- | --- | --- |
@@ -91,6 +96,7 @@ The lighthouse (abridged):
 What is this machine? [1]
 Public address of this server (an IP, or a name like vps.example.com): [203.0.113.5]
 UDP port: [51820]
+Also accept connections on TCP port 443, for networks that block UDP? [Y/n]
 Mesh network (the private addresses your computers will get): [10.77.0.0/24]
 Continue? [Y/n]
   ✔ created the mesh 10.77.0.0/24 (keys in /var/lib/meshd)
@@ -156,7 +162,9 @@ changes on the machine, and the manual steps it automates are in
 Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
 macOS (Apple Silicon and Intel), each with a `.sha256` file. To install only the
 program with the script, add `--role binary`; a specific release is
-`... | sh -s -- --version vX.Y.Z`. Every machine must run the same release.
+`... | sh -s -- --version vX.Y.Z`. Run the same release on every machine unless
+[docs/INSTALL.md](docs/INSTALL.md#upgrading) says two work together (0.5 and
+0.6 do).
 
 The repository is public, so plain `curl` works, with no GitHub
 account or tools needed:
@@ -179,9 +187,10 @@ machine, and the macOS note for downloads made in a browser, are in
 [docs/INSTALL.md](docs/INSTALL.md#install-from-a-prebuilt-binary-by-hand). Maintainers:
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
-**The lighthouse and every node must run the same release.** The wire format
-changes between releases (0.2.0 changed it), and machines on different
-releases refuse each other's datagrams. To upgrade, replace the binary on
+**Run the same release on the lighthouse and every node** unless the upgrade
+notes say that two work together (0.5 and 0.6 do). The wire format changes
+between some releases (0.2.0 changed it), and machines whose releases differ in
+it refuse each other's datagrams. To upgrade, replace the binary on
 every machine and restart, lighthouse first; keys, certificates and the join
 string stay as they are, so nobody re-enrolls. See
 [docs/INSTALL.md](docs/INSTALL.md#upgrading).

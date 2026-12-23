@@ -235,7 +235,7 @@ run_answers "$T/ans" --role node --join-string-file "$T/join.txt" --name nodea -
 a_out "contacts a third party" "asks before contacting a third party"
 a_grep "off by about 3[0-9][0-9] seconds \\(behind" "$T/out" "reports the skew"
 a_noout "not answering on" "only that cause"
-a_log "curl -fsSI" "contacted the web server only after consent"
+a_log "curl -q -fsSI" "contacted the web server only after consent"
 
 new_test "diagnosis: consent refused -> no third party is contacted"
 FAKE_JOIN=noreply; export FAKE_JOIN
@@ -489,8 +489,8 @@ run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
 a_rc 0 "exit 0"
 a_out "I will run those steps with sudo" "explains before using sudo"
 a_log "sudo -n true" "asks for sudo up front"
-a_log "sudo $T/bin/meshd lighthouse init" "init runs through sudo"
-a_log "sudo systemctl enable --now meshd-lighthouse" "service control through sudo"
+a_log "sudo -H $T/bin/meshd lighthouse init" "init runs through sudo"
+a_log "sudo -H systemctl enable --now meshd-lighthouse" "service control through sudo"
 stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
 
 new_test "--help"
@@ -537,6 +537,290 @@ a_log "launchctl bootout system/com.meshd" "uninstall boots it out"
 a_nofile "$T/units/com.meshd.plist" "plist removed"
 a_file "$T/node/node.key" "node key kept"
 stop_bg "$LH_PID"
+fi
+
+# ---------------------------------------------------------------- safe program location
+# shellcheck disable=SC2119  # (lh_install takes optional arguments)
+if want safe; then
+unit() { printf '%s' "$T/units/meshd-lighthouse.service"; }
+# shellcheck disable=SC2120  # extra arguments are optional
+lh_install() { run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes "$@"; }
+moved_checks() { # what
+  S="$T/safe/meshd/bin"
+  a_file "$S/meshd" "$1: the program is in the safe directory"
+  [ ! -L "$S/meshd" ] && pass "$1: as a real file" || fail "$1: a link in the safe directory"
+  a_link "$T/bin/meshd" "$S/meshd" "$1: meshd in --dir links to it"
+  a_link "$T/bin/meshd-setup" "$S/meshd-setup" "$1: meshd-setup too"
+  a_grep "^ExecStart=$S/meshd lighthouse run " "$(unit)" "$1: the service runs the safe file"
+  a_grep "^ExecStartPre=\\+$S/meshd lighthouse migrate " "$(unit)" "$1: ExecStartPre too"
+  a_nogrep "^Exec[A-Za-z]*=\+?$T/bin/" "$(unit)" "$1: nothing in the unit runs from --dir"
+}
+
+new_test "safe: a --dir another user owns: real files elsewhere, links in --dir, hints by full path"
+mkdir -p "$T/bin"; chmod 751 "$T/bin"; mark_user "$T/bin"
+lh_install
+a_rc 0 "exit 0"
+moved_checks "new install"
+a_out "$T/bin can be changed without root" "says why"
+a_out "sudo $T/safe/meshd/bin/meshd-setup" "meshd-setup by its full path"
+a_out "sudo $T/safe/meshd/bin/meshd lighthouse join-string" "meshd by its full path"
+a_noout "sudo meshd-setup" "not by a name that --dir decides"
+[ "$(mode_of "$T/bin")" = 751 ] && pass "--dir keeps its mode" || fail "mode of --dir changed"
+a_nolog "chown" "nothing is chowned"
+grep -qx "$T/bin" "$T/safe/meshd/bin/.linkdir" && pass "the link directory is remembered" || fail "no .linkdir"
+[ "$(mode_of "$T/safe/meshd")" = 755 ] && pass "the new directories are 755" || fail "mode $(mode_of "$T/safe/meshd")"
+
+new_test "safe: every parent counts, links are followed, group-writable is not safe"
+mkdir -p "$T/h/usr/bin"; mark_user "$T/h"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/h/usr/bin" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "parent owned by a user: exit 0"
+a_grep "^ExecStart=$T/safe/meshd/bin/meshd " "$(unit)" "moved although the directory itself is root's"
+rm -rf "$T/lh" "$T/units"/* "$T/safe" "$T/fake/bound" "$T"/fake/active.* "$T/h"; mark_clear
+# a link in a directory others can change, pointing into a safe one
+mkdir -p "$T/open" "$T/fine"; ln -s "$T/fine" "$T/open/bin"; mark_group "$T/open"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/open/bin" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "a repointable link: exit 0"
+a_grep "^ExecStart=$T/safe/meshd/bin/meshd " "$(unit)" "moved: the link could be repointed"
+a_out "others than root may write to it" "group-writable is named"
+rm -rf "$T/lh" "$T/units"/* "$T/safe" "$T/fake/bound" "$T"/fake/active.* "$T/open" "$T/fine"; mark_clear
+# a link in a safe directory, to a directory another user owns
+mkdir -p "$T/theirs"; ln -s "$T/theirs" "$T/l"; mark_user "$T/theirs"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/l" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "a link to a user's directory: exit 0"
+a_grep "^ExecStart=$T/safe/meshd/bin/meshd " "$(unit)" "moved: the target is theirs"
+
+new_test "safe: a safe --dir keeps the usual place"
+lh_install
+a_rc 0 "exit 0"
+a_grep "^ExecStart=$T/bin/meshd " "$(unit)" "unit points at --dir"
+a_nofile "$T/safe" "no second location"
+[ ! -L "$T/bin/meshd" ] && pass "a real file" || fail "a link"
+
+new_test "safe: nowhere safe: stops, installs nothing"
+mark_user "$T/bin"; mark_user "$T"
+lh_install
+a_rc 1 "exit 1"
+a_out "nowhere safe to put the program" "says so"
+a_nofile "$T/bin/meshd" "nothing installed"
+a_nofile "$T/lh" "no lighthouse created"
+
+new_test "safe: a user-owned binary in a safe directory is installed again"
+lh_install; mark_user_file "$T/bin/meshd"; : > "$FAKE_LOG"
+lh_install
+a_rc 0 "exit 0"
+a_noout "already installed in" "not left as it is"
+a_out "installed meshd" "replaced"
+
+new_test "safe: a service file and state others can change are taken back"
+lh_install
+mark_user "$(unit)"; mark_user "$T/lh/mesh.toml"; : > "$FAKE_LOG"
+lh_install
+a_rc 0 "exit 0"
+a_log "chown 0 $(unit)" "the unit"
+a_log "chown 0 $T/lh/mesh.toml" "mesh.toml"
+a_nolog "chown 0 $T/lh/ca.key" "only what needs it"
+
+new_test "safe: a unit directory others can write to: refused"
+mark_group "$T/units"
+lh_install
+a_rc 1 "exit 1"
+a_out "a service file there would not be safe" "says why"
+a_nofile "$(unit)" "no unit written"
+
+new_test "safe: tools in a PATH directory others can change are not run"
+mkdir -p "$T/evil"; mark_user "$T/evil"
+for c in ufw id uname awk systemctl; do printf '#!/bin/sh\necho ran-%s >> "%s/evil.log"\nexit 1\n' "$c" "$T" > "$T/evil/$c"; chmod 755 "$T/evil/$c"; done
+RC=0; env PATH="$T/evil:$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_nofile "$T/evil.log" "none of them ran"
+
+new_test "safe: root's scratch directory is not under \$TMPDIR"
+FAKE_UID=0; export FAKE_UID
+mkdir -p "$T/usertmp"
+RC=0; env TMPDIR="$T/usertmp" PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" --role lighthouse --endpoint "203.0.113.5:$P" --yes >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_log "--dir /tmp/meshd-install." "the self-test ran from /tmp"
+a_nolog "--dir $T/usertmp" "not from \$TMPDIR"
+
+new_test "safe: by hand only (--role binary --dir): installed as asked, and said what it is not"
+mark_user "$T/bin"
+run_installer --role binary --yes
+a_rc 0 "exit 0"
+a_file "$T/bin/meshd" "installed where asked"
+[ ! -L "$T/bin/meshd" ] && pass "a real file" || fail "a link"
+a_out "NOT meant for a service" "says so"
+a_nofile "$T/bin/meshd-setup" "no meshd-setup there (it is run with sudo)"
+a_nofile "$T/safe" "nothing elsewhere"
+a_nolog "sudo" "no sudo"
+lh_install
+a_rc 0 "a service afterwards: exit 0"
+moved_checks "service after binary"
+
+new_test "safe: uninstall removes both places; meshd-setup from the safe place knows --dir"
+mark_user "$T/bin"; lh_install
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$T/safe/meshd/bin/meshd-setup" --uninstall >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_nofile "$T/safe/meshd" "safe directory gone"
+if [ -L "$T/bin/meshd" ] || [ -e "$T/bin/meshd" ] || [ -L "$T/bin/meshd-setup" ]; then fail "links left" "$(ls -l "$T/bin")"; else pass "links gone"; fi
+a_nofile "$(unit)" "unit gone"
+a_file "$T/lh/ca.key" "keys kept"
+[ -d "$T/bin" ] && pass "--dir itself stays" || fail "--dir removed"
+lh_install; run_installer --uninstall
+a_nofile "$T/safe/meshd" "the one-liner's --uninstall finds it too"
+
+# --- an installation made before, moved
+: "${MESHD_OLD:?set MESHD_OLD to the v0.5.0 release binary (the version installed before)}"
+MESHD_NEW="${MESHD_NEW:-$ROOT/target/debug/meshd}"
+[ -x "$MESHD_NEW" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+old_install() { # as 0.5.0 left it: everything in --dir, which is the user's
+  start_release_server; make_real_release v0.5.0 "$MESHD_OLD"; serve_raw main "$SCRIPT"
+  echo v0.5.0 > "$T/srv/latest"
+  FAKE_RUN=1; export FAKE_RUN
+  run_dl --role lighthouse --endpoint "127.0.0.1:$P" --yes
+  a_rc 0 "set up with v0.5.0"
+  sed -i.tmp "s/^ExecStart=.*lighthouse run.*/& --pad-data 256/" "$(unit)"; rm -f "$(unit).tmp"
+  tree_sum "$T/lh" | grep -v ca.lock > "$T/keys.before"
+  mark_user "$T/bin"; : > "$FAKE_LOG"
+}
+old_stop() { stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"; }
+upgraded_checks() { # version
+  moved_checks "moved"
+  a_grep "^ExecStart=.* --listen 0.0.0.0:$P --pad-data 256\$" "$(unit)" "moved: added options kept"
+  "$T/safe/meshd/bin/meshd" --version > "$T/v"; a_grep "meshd $(printf '%s' "$1" | sed 's/\./\\./g')" "$T/v" "moved: version $1"
+  tree_sum "$T/lh" | grep -v ca.lock > "$T/keys.after"
+  if cmp -s "$T/keys.before" "$T/keys.after"; then pass "moved: keys and settings untouched"; else fail "state changed" "$(diff "$T/keys.before" "$T/keys.after")"; fi
+  a_nolog "lighthouse init" "moved: no new setup"
+  a_log "systemctl restart meshd-lighthouse" "moved: restarted"
+  a_out "can be replaced without being root" "moved: explained"
+}
+
+new_test "safe: repair moves a 0.5.0 layout without upgrading or enrolling again"
+old_install
+printf '4\n\n\nn\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+upgraded_checks 0.5.0
+a_grep '^HEAD|^GET /releases/download/v0.5.0/' "$T/srv/requests.log" "the program is downloaded again, not copied"
+a_noout "a service runs a file that can be replaced" "nothing left to flag"
+old_stop
+
+new_test "safe: the menu alone moves it too (and quits)"
+old_install
+printf '0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+upgraded_checks 0.5.0
+old_stop
+
+new_test "safe: upgrading a 0.5.0 layout moves it"
+old_install; make_real_release v0.6.0 "$MESHD_NEW"
+run_dl --role lighthouse --version v0.6.0 --yes
+a_rc 0 "exit 0"
+upgraded_checks 0.6.0
+a_out "upgraded meshd 0.5.0 -> 0.6.0" "upgraded"
+a_out "is running the new version" "verified"
+old_stop
+
+new_test "safe: moving never runs the old, replaceable file as root"
+old_install; FAKE_UID=0; export FAKE_UID
+run_dl --role lighthouse --yes
+a_rc 0 "exit 0"
+a_log "sudo -n -u nobody $T/bin/meshd --version" "its version is asked as nobody"
+moved_checks "moved"
+old_stop
+
+new_test "safe: a drop-in that still runs the old file is flagged, also in the status"
+old_install
+mkdir -p "$(unit).d"; printf '[Service]\nExecStartPost=%s/bin/meshd --version\n' "$T" > "$(unit).d/x.conf"
+run_dl --role lighthouse --yes
+a_out "a service still runs a file that can be replaced" "warned"
+printf '2\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_out "a service runs a file that can be replaced without being root" "status flags it"
+a_out "needs attention" "and the verdict"
+old_stop
+fi
+
+# ---------------------------------------------------------------- nothing of the caller's runs as root
+if want rootenv; then
+# The caller's home, as a sudo that keeps HOME leaves it for root: rc files that would
+# write a file of their choosing and send requests elsewhere.
+planted_home() {
+  H="$T/home"; mkdir -p "$H/.config" "$H/xdg"
+  printf 'output = "%s/pwned-curl"\nproxy = "http://127.0.0.1:1"\ninsecure\n' "$T" > "$H/.curlrc"
+  cp "$H/.curlrc" "$H/xdg/.curlrc"; cp "$H/.curlrc" "$H/xdg/curlrc"
+  printf 'logfile = %s/pwned-wget\nuse_proxy = on\nhttp_proxy = http://127.0.0.1:1\ncheck_certificate = off\n' "$T" > "$H/.wgetrc"
+  cp "$H/.wgetrc" "$H/env.wgetrc"
+}
+# the download as a user runs it, with that home (no no_proxy: the planted proxy
+# must be able to take the loopback server's requests too)
+run_home() { # script args...
+  rh_s="$1"; shift; RC=0
+  env -u no_proxy -u NO_PROXY -u http_proxy -u HTTP_PROXY -u ALL_PROXY -u all_proxy \
+    PATH="$FAKE_BIN:$BASEPATH" HOME="$H" sh "$rh_s" --dir "$T/bin" "$@" >"$T/out" 2>"$T/err" </dev/null || RC=$?
+  cat "$T/err" >> "$T/out"
+}
+release_here() { start_release_server; make_release v0.3.0; serve_raw main "$SCRIPT"; echo v0.3.0 > "$T/srv/latest"; }
+
+for who in 0 1000; do
+  new_test "rootenv: a planted .curlrc is not read (uid $who)"
+  planted_home; release_here
+  FAKE_UID=$who; export FAKE_UID
+  run_home "$SCRIPT" --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  a_rc 0 "installed, not through the planted proxy"
+  a_nofile "$T/pwned-curl" "no file written where the .curlrc said"
+  a_file "$T/bin/meshd" "the program is there"
+done
+
+new_test "rootenv: CURL_HOME and XDG_CONFIG_HOME lead nowhere either"
+planted_home; release_here; FAKE_UID=0; export FAKE_UID
+CURL_HOME="$H/xdg"; XDG_CONFIG_HOME="$H/xdg"; export CURL_HOME XDG_CONFIG_HOME
+run_home "$SCRIPT" --role lighthouse --endpoint "203.0.113.5:$P" --yes
+unset CURL_HOME XDG_CONFIG_HOME
+a_rc 0 "exit 0"; a_nofile "$T/pwned-curl" "nothing written"
+
+if wget --version 2>/dev/null | grep -q '^GNU Wget'; then
+  for who in 0 1000; do
+    new_test "rootenv: with wget: no .wgetrc, WGETRC or SYSTEM_WGETRC (uid $who)"
+    planted_home; release_here
+    # (a copy that does not see curl)
+    sed 's/have curl/have no_curl/g' "$SCRIPT" > "$T/nocurl.sh"; serve_raw main "$T/nocurl.sh"
+    FAKE_UID=$who; WGETRC="$H/env.wgetrc"; SYSTEM_WGETRC="$H/env.wgetrc"; export FAKE_UID WGETRC SYSTEM_WGETRC
+    run_home "$T/nocurl.sh" --role lighthouse --endpoint "203.0.113.5:$P" --yes
+    unset WGETRC SYSTEM_WGETRC
+    a_rc 0 "installed with wget"
+    a_nofile "$T/pwned-wget" "no log written where a wgetrc said"
+    a_nolog "curl -q -fsSL -o" "wget did the downloading"
+  done
+else
+  echo "  (no GNU wget here: the wgetrc tests are skipped)"
+fi
+
+new_test "rootenv: as root, variables of the caller do not reach tar or meshd"
+planted_home; release_here; FAKE_UID=0; FAKE_DUMP_ENV=1; export FAKE_UID FAKE_DUMP_ENV
+rm "$H/.curlrc"  # (the variables alone here)
+TAR_OPTIONS="--checkpoint=1 --checkpoint-action=exec=touch\${IFS}$T/pwned-tar"
+PERL5OPT=-Mstrict; PYTHONPATH="$H"; SSLKEYLOGFILE="$T/pwned-keys"; CURL_CA_BUNDLE="$H/.wgetrc"
+export TAR_OPTIONS PERL5OPT PYTHONPATH SSLKEYLOGFILE CURL_CA_BUNDLE
+run_home "$SCRIPT" --role lighthouse --endpoint "203.0.113.5:$P" --yes
+unset TAR_OPTIONS PERL5OPT PYTHONPATH SSLKEYLOGFILE CURL_CA_BUNDLE FAKE_DUMP_ENV
+a_rc 0 "exit 0"
+a_nofile "$T/pwned-tar" "tar ran nothing of theirs"
+# (only these: a failure must not print the rest of the environment)
+grep -E '^(HOME|TAR_OPTIONS|PERL5OPT|PYTHONPATH|SSLKEYLOGFILE|CURL_CA_BUNDLE)=' "$T/fake/environ" | sort -u > "$T/env.seen"
+a_grep '^HOME=/tmp/meshd-install\.' "$T/env.seen" "programs get a HOME of root's own"
+a_nogrep "^HOME=$H\$" "$T/env.seen" "never the caller's"
+a_nogrep '^(TAR_OPTIONS|PERL5OPT|PYTHONPATH|SSLKEYLOGFILE|CURL_CA_BUNDLE)=' "$T/env.seen" "nor those variables"
+
+new_test "rootenv: through sudo, programs get root's HOME (-H)"
+FAKE_UID=1000; export FAKE_UID
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_log "sudo -H $T/bin/meshd lighthouse init" "with -H"
+
+new_test "rootenv: every curl call has -q first, every wget call goes through wget_clean"
+grep -v -e 'raw\.githubusercontent' -e 'CURL_CMD' -e '^ *#' "$SCRIPT" > "$T/code"
+a_nogrep '(^|[;&|({] *)curl +-[^q]|\$\(curl +-[^q]' "$T/code" "curl -q"
+a_nogrep '(^|[;&|({] *)wget +-[^-]|\$\(wget +-' "$T/code" "wget_clean"
 fi
 
 # ---------------------------------------------------------------- real terminal
@@ -1325,6 +1609,192 @@ printf 'What is this machine?\t2\nJoin string:\t%%HUP%%\n' > "$T/script"
 run_pty "$T/script"
 a_rc 129 "exit 129 and echo back on (126 otherwise)"
 stop_bg "$LH_PID"
+fi
+
+# ---------------------------------------------------------------- TCP fallback
+if want tcp; then
+REAL_BEFORE="$REAL_MESHD"
+NEW="${MESHD_NEW:-$ROOT/target/debug/meshd}"
+[ -x "$NEW" ] || { echo "the TCP tests need a meshd built from this tree (cargo build, or MESHD_NEW)"; exit 2; }
+: "${MESHD_OLD:?the TCP tests need the v0.5.0 binary in MESHD_OLD}"
+REAL_MESHD="$NEW"
+unit() { printf '%s' "$T/units/meshd-lighthouse.service"; }
+toml() { printf '%s' "$T/lh/mesh.toml"; }
+# the lighthouse on loopback, with port $P (UDP) and $TP (TCP)
+tcp_test() { new_test "$1"; TP=$((P + 20000)); FAKE_RUN=1; export FAKE_RUN; : > "$T/fake/real-tcp"; MESHD_PROBE_TRIES=40; }
+lh_run() { run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes "$@"; }
+lh_stop() { [ ! -f "$T/fake/pid.meshd-lighthouse" ] || { kill "$(cat "$T/fake/pid.meshd-lighthouse")" 2>/dev/null; sleep 0.3; rm -f "$T/fake/pid.meshd-lighthouse"; }; }
+cap_is() { # value, what
+  a_grep "^CapabilityBoundingSet=$1\$" "$(unit)" "$2"
+}
+# a port somebody else holds, as ss would show it
+tcp_taken() { rm -f "$T/fake/real-tcp"; echo "LISTEN 0 128 0.0.0.0:$1 0.0.0.0:* users:((\"nginx\",pid=7,fd=6))" > "$T/fake/tcpbound"; }
+
+tcp_test "tcp: a new lighthouse without --tcp-port does not open one"
+lh_run
+a_rc 0 "exit 0"
+a_nogrep "listen_tcp|tcp_port" "$(toml)" "TCP off"
+cap_is "" "no capability"
+a_noout "TCP fallback: on" "nothing claimed"
+lh_stop
+
+tcp_test "tcp: --tcp-port on a new lighthouse: listening and answering, verified"
+lh_run --tcp-port "$TP"
+a_rc 0 "exit 0"
+a_grep "^listen_tcp = " "$(toml)" "written to mesh.toml"
+cap_is "" "no capability above 1023"
+a_out "TCP port $TP is open on this server" "the port was looked at"
+a_out "a test request over TCP was answered on this server" "and answered over TCP"
+a_out "was answered too" "also at the advertised address"
+a_out "Computers already joined only try TCP port 443" "what the computers need"
+a_out "and TCP $TP from anywhere" "the provider's firewall"
+"$NEW" pending --dir "$T/lh" | grep -q meshd-selftest && fail "a test request was left" || pass "no test request left"
+js=$("$NEW" lighthouse join-string --dir "$T/lh" | grep -o 'meshd://[^ ]*')
+case "$js" in *"?tcp=$TP") pass "the join string carries the port" ;; *) fail "join string has no ?tcp=" ;; esac
+
+# (the same lighthouse) a run without the flag changes nothing
+cp "$(toml)" "$T/toml.before"
+lh_run
+a_rc 0 "again: exit 0"
+cmp -s "$T/toml.before" "$(toml)" && pass "again: mesh.toml untouched" || fail "a run without --tcp-port changed mesh.toml"
+a_out "TCP port $TP is open" "again: still checked"
+# status
+run_answers_status() { printf '2\n' > "$T/ans"; run_answers "$T/ans"; }
+run_answers_status
+a_out "TCP fallback: on, port $TP" "status: on"
+a_out "TCP port $TP is open on this server" "status: listening"
+
+# move it, keeping what else is in mesh.toml and its mode
+echo "# my note" >> "$(toml)"; chmod 640 "$(toml)"
+: > "$FAKE_LOG"
+lh_run --tcp-port $((TP + 1))
+a_rc 0 "moved: exit 0"
+a_log "systemctl restart meshd-lighthouse" "moved: restarted (the unit did not change)"
+a_out "TCP port $((TP + 1)) is open" "moved: listening there"
+a_grep "^# my note$" "$(toml)" "moved: comment kept"
+[ "$(mode_of "$(toml)")" = 640 ] && pass "moved: mode kept" || fail "mode of mesh.toml changed"
+: > "$FAKE_LOG"
+lh_run --tcp-port off
+a_rc 0 "off: exit 0"
+a_nogrep "listen_tcp|tcp_port" "$(toml)" "off: gone from mesh.toml"
+a_log "systemctl restart meshd-lighthouse" "off: restarted"
+a_out "over UDP only" "off: says what it means"
+a_noout "TCP port $((TP + 1)) is open" "off: no TCP claim"
+lh_stop
+
+tcp_test "tcp: port 443 gets the capability, and a port that is not bound is a failure"
+# (nothing here may bind the real port 443: the fake ss sees nothing on it)
+rm -f "$T/fake/real-tcp"; FAKE_RUN=
+lh_run --tcp-port 443
+a_rc 1 "exit 1: the service runs, but TCP does not"
+cap_is "CAP_NET_BIND_SERVICE" "exactly that capability"
+a_out "nothing is listening on TCP 443" "said plainly"
+a_noout "RUNNING" "never claims it works"
+: > "$FAKE_LOG"
+lh_run --tcp-port off
+a_rc 0 "off: exit 0"
+cap_is "" "off: the capability is gone again"
+lh_run --tcp-port 8443
+cap_is "" "8443: none needed"
+
+tcp_test "tcp: a UDP port below 1024 gets the capability too"
+rm -f "$T/fake/real-tcp"; FAKE_RUN=
+run_installer --role lighthouse --endpoint "127.0.0.1:999" --yes
+cap_is "CAP_NET_BIND_SERVICE" "capability for UDP 999"
+
+tcp_test "tcp: 443 taken by a web server: said by whom, nothing created"
+tcp_taken 443; FAKE_RUN=
+lh_run --tcp-port 443
+a_rc 1 "exit 1"
+a_out "TCP port 443 is already in use by nginx" "names it"
+a_nofile "$T/lh/ca.pub" "nothing created"
+
+tcp_test "tcp: interactive, 443 free: offered, and Enter says yes"
+rm -f "$T/fake/real-tcp"; FAKE_RUN=
+printf '\n\ny\ny\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse --endpoint "127.0.0.1:$P"
+a_out "Also accept connections on TCP port 443, for networks that block UDP? [Y/n]" "asked, default yes"
+a_grep '0\.0\.0\.0:443' "$(toml)" "Enter turns it on"
+
+tcp_test "tcp: interactive, 443 taken: another port or no, default no"
+tcp_taken 443; FAKE_RUN=
+printf '\n\ny\ny\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse --endpoint "127.0.0.1:$P"
+a_out "TCP port 443 is already in use by nginx" "says by whom"
+a_out "Accept TCP on another port, for networks that block UDP? [y/N]" "default no"
+a_nogrep "listen_tcp|tcp_port" "$(toml)" "Enter leaves it off"
+
+tcp_test "tcp: on an existing lighthouse, from the menu"
+lh_run; a_rc 0 "set up without TCP"
+# 5: TCP fallback; 1: turn on; then the port
+printf '5\n1\n%s\nn\n' "$TP" > "$T/ans"
+run_answers "$T/ans"
+a_out "TCP fallback, for networks that block UDP" "in the menu"
+a_out "a test request over TCP was answered" "turned on and verified"
+a_grep "listen_tcp = .*:$TP\"" "$(toml)" "written"
+# 2: turn off
+printf '5\n2\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_nogrep "listen_tcp|tcp_port" "$(toml)" "off again"
+lh_stop
+
+tcp_test "tcp: the service file's --no-tcp wins, and is not reported as on"
+FAKE_RUN=; rm -f "$T/fake/real-tcp"
+lh_run --tcp-port 443
+sed 's/^\(ExecStart=.* lighthouse run .*\)$/\1 --no-tcp/' "$(unit)" > "$T/u" && cp "$T/u" "$(unit)"
+lh_run
+a_rc 0 "exit 0"
+a_grep '^ExecStart=.* --no-tcp$' "$(unit)" "the option is kept"
+cap_is "" "and no capability for a port that is not used"
+a_noout "nothing is listening on TCP" "not expected to listen"
+
+tcp_test "tcp: firewall: both ports are opened"
+FAKE_RUN=; rm -f "$T/fake/real-tcp"; touch "$T/fake/ufw-active"
+lh_run --tcp-port "$TP" --open-firewall yes
+a_log "ufw allow $P/udp" "UDP"
+a_log "ufw allow $TP/tcp" "TCP"
+run_installer --uninstall
+a_out "sudo ufw delete allow $TP/tcp" "uninstall names the TCP port too"
+lh_run --tcp-port "$TP"
+lh_run --tcp-port off --open-firewall yes
+a_out "sudo ufw delete allow $TP/tcp" "off: says how to close it (and does not by itself)"
+a_nolog "ufw delete" "nothing closed"
+
+tcp_test "tcp: v0.5.0 with TCP set up by hand keeps its capability on repair"
+REAL_MESHD="$MESHD_OLD"; FAKE_RUN=; rm -f "$T/fake/real-tcp"
+"$MESHD_OLD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$P" --tcp-port 443 --dir "$T/lh" >/dev/null
+echo "LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:((\"meshd\",pid=7,fd=6))" > "$T/fake/tcpbound"
+run_installer --role lighthouse --yes
+cap_is "CAP_NET_BIND_SERVICE" "capability in the written unit"
+a_out "TCP port 443 is open on this server" "and checked"
+run_installer --role lighthouse --tcp-port off --yes
+a_rc 1 "changing it needs 0.6: exit 1"
+a_out "cannot change the TCP setting" "says so"
+a_out "upgrade" "and what to do"
+REAL_MESHD="$NEW"
+
+tcp_test "tcp: a computer: the port can be set, and the join string with ?tcp= is accepted"
+FAKE_RUN=; rm -f "$T/fake/real-tcp"
+start_lighthouse "$T/lh" "$P"; start_approver "$T/lh"
+"$NEW" lighthouse tcp "$TP" --dir "$T/lh" >/dev/null 2>&1
+# pasted at the hidden prompt: join string, name, continue, service
+printf '%s\nnodea\ny\nn\n' "$(join_string "$T/lh")" > "$T/ans"
+run_answers "$T/ans" --role node
+a_rc 0 "joined with a pasted ?tcp= string"
+a_grep "lighthouse_tcp = \"127.0.0.1:$TP\"" "$T/node/config.toml" "the port is saved"
+run_installer --role node --tcp-port 8443 --service no --yes
+a_rc 0 "set: exit 0"
+a_grep 'lighthouse_tcp = "127.0.0.1:8443"' "$T/node/config.toml" "set"
+run_installer --role node --tcp-port off --yes
+a_rc 1 "off is refused for a computer"
+# the box says which transport is in use
+touch "$T/fake/active.meshd"
+printf 'node: nodea 10.77.0.2/24\nlighthouse: 127.0.0.1:%s up (tcp), heard 1s ago\npeers:\n' "$P" > "$T/fake/status.txt"
+echo '3: mesh0 inet 10.77.0.2/24 scope global mesh0' > "$T/fake/ifaddrs"
+stop_bg "$APPROVER"; stop_bg "$LH_PID"
+run_installer --role node --yes --service yes
+a_out "over TCP" "the end says the transport"
+REAL_MESHD="$REAL_BEFORE"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

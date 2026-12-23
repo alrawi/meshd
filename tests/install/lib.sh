@@ -13,7 +13,8 @@ PKG="${PKG:-$ROOT/packaging}"
 BASEPATH="$PATH"
 # the script under test (another copy can be named, to see a test fail on it)
 SCRIPT="${MESHD_TEST_SCRIPT:-$ROOT/install.sh}"
-WORK=$(mktemp -d)
+# (resolved: on a Mac $TMPDIR is behind a link, and the tests name exact paths)
+WORK=$(cd "$(mktemp -d)" && pwd -P)
 BGPIDS=""
 trap 'for p in $BGPIDS; do kill "$p" 2>/dev/null; done; rm -rf "$WORK"' EXIT
 
@@ -21,7 +22,16 @@ pass() { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf '  FAIL %s\n' "$1"; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/       | /' | head -n 40; }
 
 # assertions look at $OUT (installer output), $RC, $T (test dir)
-a_rc() { if [ "$RC" = "$1" ]; then pass "$2"; else fail "$2 (exit $RC, wanted $1)" "$(tail -n 25 "$T/out")"; fi; }
+a_rc() {
+  if [ "$RC" != "$1" ]; then fail "$2 (exit $RC, wanted $1)" "$(tail -n 25 "$T/out")"; return; fi
+  if [ "$1" = 0 ] && ar_bad=$(stray_stderr); then fail "$2 (unexpected lines on stderr)" "$ar_bad"; return; fi
+  pass "$2"
+}
+# lines on stderr of the last run that are not the installer's own messages
+stray_stderr() {
+  [ -s "$T/err" ] || return 1
+  grep -Ev '^(warning:|  |$)' "$T/err"
+}
 a_out() { if grep -Fq -- "$1" "$T/out"; then pass "$2"; else fail "$2 (output lacks: $1)" "$(tail -n 25 "$T/out")"; fi; }
 a_noout() { if grep -Fq -- "$1" "$T/out"; then fail "$2 (output has: $1)" "$(grep -F -- "$1" "$T/out")"; else pass "$2"; fi; }
 a_log() { if grep -Fq -- "$1" "$FAKE_LOG"; then pass "$2"; else fail "$2 (tool log lacks: $1)" "$(cat "$FAKE_LOG")"; fi; }
@@ -37,7 +47,7 @@ next_port() { PORTN=$((PORTN + 1)); P=$((21000 + ($$ % 4000) * 5 + PORTN)); }
 new_test() { # name
   TESTNO=$((TESTNO + 1))
   printf '\n[%s] %s\n' "$TESTNO" "$1"
-  T="$WORK/t$TESTNO"; mkdir -p "$T/bin" "$T/units" "$T/fake"
+  T="$WORK/t$TESTNO"; mkdir -p "$T/bin" "$T/units" "$T/fake"; : > "$T/err"
   FAKE_STATE="$T/fake"; FAKE_LOG="$T/fake/calls.log"; : > "$FAKE_LOG"
   export FAKE_STATE FAKE_LOG
   MESHD_STATE_DIR="$T/lh"; MESHD_NODE_DIR="$T/node"; MESHD_UNIT_DIR="$T/units"
@@ -50,29 +60,37 @@ new_test() { # name
   MESHD_LOG_FILE="$T/meshd.log"; mkdir -p "$T/proc/1" "$T/proc/sys/kernel"
   MESHD_RAW_BASE="http://127.0.0.1:1/raw"; export MESHD_RAW_BASE
   export MESHD_TUN_DEV MESHD_MODULES_DIR MESHD_PROC MESHD_DOCKERENV MESHD_LOG_FILE
+  # who owns what is the fake ls's say; the safe directory is a test one
+  MESHD_LS="$FAKE_BIN/ls-owner"; MESHD_SAFE_DIR="$T/safe/meshd/bin"
+  export MESHD_LS MESHD_SAFE_DIR
   unset FAKE_PROBE FAKE_LEFTOVER FAKE_DUMP_ENV MESHD_BASE_URL FAKE_VIRT FAKE_RUN FAKE_JOIN FAKE_SUDO_CLOUD FAKE_SUDO_DENY FAKE_UID FAKE_UNAME_S FAKE_UNAME_M FAKE_DNS_FAIL FAKE_NTP FAKE_SKEW FAKE_SRC FAKE_HOSTNAME FAKE_PUBLIC_IP NO_COLOR
   LANG=C.UTF-8; export LANG
   next_port
   BGPIDS_T=""
 }
 
+# stderr is kept apart too: a run that succeeds prints nothing on it but its own
+# warnings (a_rc 0 checks), so a failing command inside it cannot go unnoticed.
+# The output file has stdout first, then stderr.
+split_run() { # stdinfile command...
+  sr_in="$1"; shift
+  "$@" >"$T/out" 2>"$T/err" <"$sr_in" || RC=$?
+  cat "$T/err" >>"$T/out"
+}
 # run the installer: --binary/--packaging/--dir point at test doubles
 run_installer() {
   RC=0
-  env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
-    >"$T/out" 2>&1 </dev/null || RC=$?
+  split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"
 }
 # with stdin from a file (for --join-string -)
 run_installer_in() { # stdinfile args...
   RC=0; ri_in="$1"; shift
-  env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
-    >"$T/out" 2>&1 <"$ri_in" || RC=$?
+  split_run "$ri_in" env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"
 }
 # TTY from an answers file: one answer per line
 run_answers() { # answersfile args...
   RC=0; ra_in="$1"; shift
-  env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$ra_in" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@" \
-    >"$T/out" 2>&1 </dev/null || RC=$?
+  split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$ra_in" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" "$@"
 }
 # on a pseudo-terminal: SCRIPTFILE then args
 run_pty() {
@@ -151,5 +169,28 @@ make_release() { # tag
   (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
 }
 run_dl() { # args: the installer as a user runs it, downloading
-  RC=0; env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" "$@" >"$T/out" 2>&1 </dev/null || RC=$?
+  RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" "$@"
+}
+
+# who owns what, as the fake ls tells it
+mark_user() { printf '%s 501 rwxr-xr-x\n' "$1" >> "$T/fake/unsafe"; }   # someone else's
+mark_group() { printf '%s 0 rwxrwxr-x\n' "$1" >> "$T/fake/unsafe"; }    # group-writable
+mark_user_file() { # until it is replaced
+  # shellcheck disable=SC2012  # (only the inode number is read)
+  printf '%s 501 rwxr-xr-x %s\n' "$1" "$(PATH=/bin:/usr/bin ls -di "$1" | awk '{print $1}')" >> "$T/fake/unsafe"
+}
+mark_clear() { rm -f "$T/fake/unsafe"; }
+a_link() { # LINK TARGET WHAT
+  if [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; then pass "$3"; else fail "$3 ($1 is not a link to $2)" "$(ls -l "$1" 2>&1; tail -n 25 "$T/out")"; fi
+}
+mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+owner_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
+
+# a release with a REAL meshd in it (the tag it reports is its own)
+make_real_release() { # tag binary
+  target=x86_64-unknown-linux-musl; n="meshd-$1-$target"; d="$T/build/$n"
+  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/com.meshd.plist "$d/packaging/"
+  cp "$2" "$d/meshd"; chmod 755 "$d/meshd"
+  (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
+  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
 }

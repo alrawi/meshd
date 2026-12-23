@@ -33,7 +33,8 @@ curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 (`wget -qO- … | sh` works where there is no `curl`. To read the script first:
 download it, read it, and run the downloaded file with `sh`.) The script detects the OS and
 CPU, downloads the matching archive of the latest release, verifies its SHA-256
-checksum, installs `meshd` to `/usr/local/bin`, and then sets the machine up.
+checksum, installs `meshd` to `/usr/local/bin` (see
+[Where the program is](#where-the-program-is)), and then sets the machine up.
 It reads your answers from the terminal, so the pipe does not matter; every
 question except "what is this machine?" on an unclear machine has a default in
 `[brackets]` that Enter accepts (a private address suggests *node*, a public one
@@ -56,7 +57,8 @@ exit 1).
    public address (it proposes this server's address when that is public; if it
    is a private one, as on most clouds, it offers to look the public one up with
    a web service, only if you agree; you can always type a name), the UDP port
-   `[51820]` and the mesh network `[10.77.0.0/24]`, shows a summary, creates the
+   `[51820]`, whether to [also accept TCP](#the-tcp-fallback) on port 443, and the
+   mesh network `[10.77.0.0/24]`, shows a summary, creates the
    mesh, installs and starts `meshd-lighthouse.service`, offers to open the port
    in `ufw`/`firewalld`, and checks:
    service active, UDP port bound, no errors in the log, and a test enrollment
@@ -88,12 +90,14 @@ exit 1).
    to ~20 s), the mesh address is on the interface. It prints the peers.
 
 The lighthouse menu also has *show status* (service, port, last log lines,
-who is waiting for approval, and the lighthouse's counters of ignored
-datagrams, which are information only: any internet scan adds to them), *show
-the join string*, *check / repair the service*, *also join this machine as a
-node* and *uninstall* (which asks first; *Quit* is `0`). The node menu has
+who is waiting for approval, whether TCP is on and listening, and the
+lighthouse's counters of ignored datagrams, which are information only: any
+internet scan adds to them), *show the join string*, *check / repair the
+service*, *TCP fallback* (turn it on, change the port, turn it off), *also join
+this machine as a node* and *uninstall* (which asks first; *Quit* is `0`). The node menu has
 *status*, *check / repair*, *use a new join string* (after the mesh secret was
-rotated: it runs `meshd rekey`; key and certificate stay) and *uninstall*.
+rotated: it runs `meshd rekey`; key and certificate stay), *set the TCP port*
+and *uninstall*.
 `--join-string-file` on a machine that has already joined does the same, or
 fails; it is never ignored.
 
@@ -108,6 +112,101 @@ changed `--listen` address are carried over. Anything else that differs from
 the shipped file is shown as a diff, you are asked, and the old file is kept as
 `<file>.bak-<date>` (with `--yes` it is replaced and the backup's path
 printed). Drop-ins made with `systemctl edit` are never touched.
+
+### Where the program is
+
+The service runs as root, so nobody but root may be able to replace the file it
+runs: the file and **every directory above it** must be owned by root and not
+writable by group or others (a user who owns a directory can rename what is in
+it and put something else there). Where `/usr/local/bin` is like that, as on a
+normal Linux server or desktop, the program is installed there.
+
+Where it is not (Homebrew on an Intel Mac gives `/usr/local/bin` to your user),
+the wizard installs `meshd` and `meshd-setup` in a root-owned directory,
+`/Library/meshd/bin` on a Mac, `/opt/meshd/bin` on Linux (or
+`/usr/local/lib/meshd`, `/usr/lib/meshd` if that one is not safe either), points
+the service there, and puts symlinks in `/usr/local/bin`. It does not change the
+owner or mode of `/usr/local/bin`.
+
+**What remains:** the symlinks are in a directory your user can write, so a
+program running as you could repoint them, and the next `sudo meshd ...` typed
+by name would run its file as root. The service is not affected. Use the full
+path with `sudo` (the wizard's messages print it), for example
+`sudo /Library/meshd/bin/meshd-setup`. Adding the directory to `/etc/paths.d`
+would not help, because those entries come after `/usr/local/bin`. Running the
+installer as `curl ... | sudo sh` also avoids keeping its temporary files under
+your user.
+
+**What runs as root takes nothing from your home directory or environment.**
+`sudo` keeps your `HOME` on a Mac, and on a Linux system whose sudoers says so.
+A program running as you could then plant a `~/.curlrc` or `~/.wgetrc` for
+root's downloads to obey. That happens on such a Linux system, and on a Mac with
+a `curl` other than Apple's (Homebrew's, say); Apple's `/usr/bin/curl` run as
+root was seen to ignore the file (curl 8.7.1, on GitHub's macOS runner). The
+wizard therefore never reads a curlrc or wgetrc (the system's `wgetrc` neither),
+uses `sudo -H`, and when it runs as root replaces `HOME` and `TMPDIR` with a
+fresh directory of root's own and drops variables such as `CURL_CA_BUNDLE`,
+`SSL_CERT_FILE`, `SSLKEYLOGFILE` and `TAR_OPTIONS`. So a private certificate
+authority has to be in the system's trust store. (It also runs no program from a
+directory that others than root can write, a Homebrew `curl` included.)
+
+Proxy variables (`https_proxy`, `ALL_PROXY`, `no_proxy`) **are** honoured, since
+some networks have no other way out; `sudo` usually drops them unless you pass
+them (`sudo https_proxy=http://proxy:3128 meshd-setup`, by its full path). A
+proxy set only in a curlrc or wgetrc is not used. A proxy sees which hosts you
+contact and can block the download, but cannot read or alter it: curl and GNU
+wget check the server's certificate. The `.sha256` file comes from the same
+server as the archive, so it catches a damaged download, not a forged one; TLS
+is what protects against that. (BusyBox `wget`, used only where there is no
+`curl`, may not check certificates at all: install `curl` there.)
+
+One thing the wizard does not cover: `meshd` finds `ip`, `nft`, `ifconfig`,
+`route` and `pfctl` through `PATH`. The services start with a system `PATH`; if
+you run `sudo meshd up` by hand on a Mac, `sudo` keeps your `PATH`, so use
+`sudo env PATH=/usr/bin:/bin:/usr/sbin:/sbin /Library/meshd/bin/meshd up`.
+
+**An existing installation** with a replaceable program (for example a Mac set
+up with 0.5 or older) is moved when you run the installer again, choose *check /
+repair*, upgrade, or just open `sudo meshd-setup`: the wizard says so, copies
+the program, changes only the program's path in the service file (your options
+stay, the old file is kept as `<file>.bak-<date>`) and restarts it. Keys and
+certificates stay; nothing is enrolled again. *Show status* flags such an
+installation. A systemd drop-in that names the old path is reported, not edited.
+
+`--role binary --dir DIR` installs into exactly `DIR`, which is fine for trying
+the program but is not meant for a service or for `sudo`; the wizard says so.
+
+### The TCP fallback
+
+Some networks block UDP. The lighthouse can accept TCP as well; UDP stays on and
+stays preferred.
+
+- **A new lighthouse:** the wizard asks *Also accept connections on TCP port
+  443?* The default is yes when the port is free. When something else holds it
+  (a web server), it says what, and offers another port or no (default no).
+  Without a terminal nothing is opened unless you give `--tcp-port N`.
+- **An existing one:** `sudo meshd-setup`, *TCP fallback*; or
+  `sudo meshd-setup --role lighthouse --tcp-port 443` (`off` turns it off). A run
+  without the flag changes nothing. Keys, mesh secret and nodes are untouched.
+
+The wizard writes the setting with `meshd lighthouse tcp`, gives the service
+`CAP_NET_BIND_SERVICE` only while a port below 1024 is in use, offers to open the
+port in `ufw`/`firewalld` (your provider's firewall needs it too), restarts the
+lighthouse, and checks that the port is really listening and answers a test
+request over TCP. The lighthouse keeps serving UDP when it cannot bind TCP, so a
+running service alone says nothing. A test against the public address that gets
+no answer is reported as "could not check", not as a success.
+
+What it means for the computers:
+
+- **Port 443:** nothing to do. A node with the default `transport = "auto"` tries
+  the lighthouse's host on port 443 when UDP gets no answer (0.4 and later).
+- **Another port:** new computers get it from the join string (`?tcp=8443`). On
+  each computer already joined, run the one-line installer (or `meshd-setup`
+  with `sudo`, by its full path) and choose *set the TCP
+  port* (or `--role node --tcp-port 8443`).
+- A 0.3 computer rejects a join string with `?tcp=`; print one without it with
+  `meshd lighthouse join-string --no-tcp`.
 
 ### Containers and TUN
 
@@ -146,6 +245,7 @@ pass options after `sh -s --`.
 | `--role lighthouse\|node\|binary` | what this machine is; `binary` installs the program only |
 | `--endpoint HOST[:PORT]` | lighthouse: the public address (IP or name) others will use |
 | `--port PORT` | lighthouse: UDP port (default 51820) |
+| `--tcp-port PORT\|off` | lighthouse: the TCP fallback's port, or off (not given: unchanged, and off for a new one unless you answer yes); node: the port to try |
 | `--network CIDR` | lighthouse: the mesh network (default `10.77.0.0/24`, prefix 8 to 30) |
 | `--name NAME` | node: name on the mesh (`a-z`, `0-9`, `-`, up to 32) |
 | `--join-string-file PATH` | node: file holding the join string (not readable by others: `chmod 600`); on a joined node, the new one for `rekey` |
@@ -155,7 +255,7 @@ pass options after `sh -s --`.
 | `--yes` | never ask; take every default; a missing required answer is an error that names the flag |
 | `--uninstall` | stop and remove the services and the program; keep the state |
 | `--version vX.Y.Z` | release to install (default: the latest) |
-| `--dir DIR` | where to put the binary (default `/usr/local/bin`) |
+| `--dir DIR` | where to put the binary (default `/usr/local/bin`; see [Where the program is](#where-the-program-is)) |
 | `--keep` | keep the unpacked archive in `./meshd-<tag>-<target>` |
 | `--binary PATH`, `--packaging DIR` | use a local binary and service files instead of downloading (testing) |
 
@@ -170,15 +270,15 @@ you to re-run as root when there is none).
 
 | What | Where |
 | --- | --- |
-| the program | `/usr/local/bin/meshd` (`--dir`) |
+| the program | `/usr/local/bin/meshd` (`--dir`), or a root-owned directory with a symlink there ([above](#where-the-program-is)) |
 | lighthouse state: CA, keys, mesh secret, issued certificates | `/var/lib/meshd` |
 | node state: key, certificate, `config.toml` | `/etc/meshd` |
-| lighthouse service (Linux) | `/etc/systemd/system/meshd-lighthouse.service`, the shipped unit with only `ExecStart` path/port and state dir adapted; hardening unchanged |
+| lighthouse service (Linux) | `/etc/systemd/system/meshd-lighthouse.service`, the shipped unit with only the program path, port and state dir adapted; hardening unchanged, except `CAP_NET_BIND_SERVICE` while a port below 1024 is in use |
 | node service (Linux) | `/etc/systemd/system/meshd.service` |
 | node service (macOS) | `/Library/LaunchDaemons/com.meshd.plist` (root:wheel 0644), loaded with `launchctl bootstrap` |
-| the wizard itself | `meshd-setup` beside the program (`/usr/local/bin/meshd-setup`) |
+| the wizard itself | `meshd-setup` beside the program |
 | TUN module at boot | `/etc/modules-load.d/meshd.conf`, only if it had to load `tun` |
-| firewall | only if you agree: `ufw allow PORT/udp`, or `firewall-cmd --add-port=PORT/udp` now and `--permanent` (no reload). Hand-written nftables/iptables rules are pointed out, not edited |
+| firewall | only if you agree: `ufw allow PORT/udp` (and `PORT/tcp`), or `firewall-cmd --add-port=...` now and `--permanent` (no reload). Hand-written nftables/iptables rules are pointed out, not edited |
 
 Unit files are written atomically, mode 0644, owned by root. Environment
 overrides for tests: `MESHD_STATE_DIR`, `MESHD_NODE_DIR`, `MESHD_UNIT_DIR`.
@@ -188,7 +288,7 @@ overrides for tests: `MESHD_STATE_DIR`, `MESHD_NODE_DIR`, `MESHD_UNIT_DIR`.
 `sudo meshd-setup --uninstall` (or the menu), or without it
 `curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --uninstall`,
 asks, then stops and disables the services and removes the unit files,
-`meshd`, `meshd-setup` and the modules-load file. The state directories are
+`meshd`, `meshd-setup` (both places, where there are two) and the modules-load file. The state directories are
 **kept**; the interactive uninstall deletes one only if it holds meshd's keys,
 is not a system or home directory, and you type its path. A firewall rule the
 wizard added is not removed automatically: `sudo ufw delete allow PORT/udp`.
@@ -338,9 +438,13 @@ Everything below runs as root on the VPS.
    **Optional TCP fallback.** For nodes on networks that block UDP, the
    lighthouse can also listen on a TCP port (443 by default for nodes):
 
+   The wizard does all of this ([The TCP fallback](#the-tcp-fallback)). By hand:
+
    ```sh
    sudo meshd lighthouse init ... --tcp-port 443    # on a new mesh (writes mesh.toml)
+   sudo meshd lighthouse tcp 443                    # on an existing one; `off` turns it off
    sudo ufw allow 443/tcp                           # and the provider's firewall
+   sudo systemctl restart meshd-lighthouse          # mesh.toml is read at start
    ```
 
    Once mesh.toml offers TCP (`init --tcp-port`, or `tcp_port` /
@@ -361,8 +465,8 @@ Everything below runs as root on the VPS.
    the cause, keeps serving UDP, retries the bind every 30 seconds, and says
    `tcp: NOT LISTENING` in the `kill -USR1` statistics until it succeeds.
    Nothing else may already listen on that port: a web server on 443
-   of the same VPS conflicts, so pick another port (`?tcp=host:port` in the
-   join string, or `lighthouse_tcp` in a node's `config.toml`) or another host.
+   of the same VPS conflicts, so pick another port (`sudo meshd lighthouse tcp
+   8443`; on nodes already joined `sudo meshd lighthouse-tcp 8443`) or another host.
    The stream is random-looking, not TLS: it passes a port filter, not a
    censor that probes or classifies traffic (see DESIGN.md, "TCP fallback").
 
@@ -715,11 +819,18 @@ certificate is returned to the machine unchanged by `join`.
 
 ## Upgrading
 
-**The lighthouse and every node must run the same release.** The wire format
-changes between releases (0.2.0 added a field to the relay message), and a
+**0.5 and 0.6 work together** (the wire format is the same), so upgrade the
+lighthouse and the computers in any order. 0.6 changes where the service's
+program may live (see [Where the program is](#where-the-program-is)) and adds the
+[TCP fallback](#the-tcp-fallback) to the wizard. Run the wizard to upgrade:
+`curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`.
+
+In general, **run the same release on the lighthouse and every node** unless
+this section says that two work together. The wire format
+changes between some releases (0.2.0 added a field to the relay message), and a
 release that changes it also changes the names the packets are keyed with, so
-machines on different releases do not talk to each other at all, not even
-directly. They are refused, not misread: nothing half-works.
+machines whose releases differ in wire format do not talk to each other at all,
+not even directly. They are refused, not misread: nothing half-works.
 
 To upgrade, replace the binary on every machine and restart the service,
 **the lighthouse first**, then each node:
@@ -876,7 +987,8 @@ packets: sent 1042 received 977 dropped 0
   packets through does not make it flap. Force
   it with `transport = "tcp"` in `config.toml` or `meshd join --transport tcp`;
   `lighthouse_tcp = "host:port"` sets the address (default: the lighthouse host,
-  port 443). The lighthouse needs `--listen-tcp` and its TCP port open.
+  port 443; `sudo meshd lighthouse-tcp PORT` changes the port). The lighthouse needs
+  the TCP fallback on ([above](#the-tcp-fallback)) and its TCP port open.
 - `meshd status` warns that the status is old: the daemon is not running (or is
   stuck). `systemctl status meshd` / `tail /var/log/meshd.log`.
 - A peer missing from the list: it is not connected to the lighthouse, or its
