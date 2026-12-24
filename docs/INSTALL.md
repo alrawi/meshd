@@ -246,7 +246,7 @@ before you travel. New computers get it from the join string.
 | `ready` | HTTPS has worked from this computer; `lighthouse:` says `up (https)` while it is in use |
 
 Having the address does not show that HTTPS works from where a computer is. To
-see it work, set `transport = "tcp"` in `/etc/meshd/node/config.toml`, restart
+see it work, set `transport = "tcp"` in `/etc/meshd/config.toml`, restart
 meshd, look for `ready`, and set it back.
 
 **Plain TCP and HTTPS.** A computer that was using meshd's plain TCP keeps using
@@ -283,7 +283,7 @@ never taken for meshd's.
   `sudo meshd lighthouse join-string --no-web` prints one without it.
 - **Going back to a release older than 0.7.0** on a computer that has learned the
   address: delete the line `lighthouse_web = "..."` from
-  `/etc/meshd/node/config.toml` first. Older meshd does not start with it.
+  `/etc/meshd/config.toml` first. Older meshd does not start with it.
 - Someone who had the secret path (any member, or anyone who can read the
   Caddyfile) can be shut out of it: `sudo meshd lighthouse web --new-path`, then
   `sudo meshd-setup --web example.org`. The old path works until the second

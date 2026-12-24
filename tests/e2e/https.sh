@@ -141,7 +141,7 @@ start_lighthouse() {
 }
 stop() { kill -TERM "${PID[$1]}" 2>/dev/null; wait "${PID[$1]}" 2>/dev/null; unset "PID[$1]"; }
 echo "the website" >"$WORK/site/index.html"
-caddyfile() { # secret path, or nothing
+caddyfile() { # secret path, or nothing; a second one while the path changes
   cat >"$WORK/Caddyfile" <<CADDY
 {
 	local_certs
@@ -149,6 +149,7 @@ caddyfile() { # secret path, or nothing
 }
 $DOMAIN {
 ${1:+	reverse_proxy $1 127.0.0.1:9446
+}${2:+	reverse_proxy $2 127.0.0.1:9446
 }	root * $WORK/site
 	encode gzip
 	file_server
@@ -212,7 +213,7 @@ caddyfile "$(web_path)"
 start_caddy
 start_lighthouse
 eventually "e saved the address it was sent" 60 grep -q "^lighthouse_web = \"$DOMAIN$(web_path)\"" "$WORK/nodes/e/config.toml"
-eventually "e's status says the fallback is ready" 20 status_has e "^https fallback: ready ($DOMAIN)"
+eventually "e's status says the address is known and not tried" 20 status_has e "^https fallback: address known, not tried yet ($DOMAIN)"
 
 info "UDP is cut: e moves to HTTPS"
 ip netns exec "$P-inet" tcpdump -i i-rt -nn -U -s 0 -w "$WORK/443.pcap" tcp port 443 >"$LOG/tcpdump.log" 2>&1 &
@@ -299,6 +300,14 @@ old=$(web_path)
 "$MESHD" lighthouse web --new-path --dir "$WORK/lh" >"$LOG/new-path.log" 2>&1
 new=$(web_path)
 ok "the path changed" test "$old" != "$new"
+sleep 3
+ok "d is not given the new path while the web server has the old one" grep -q "^lighthouse_web = \"$DOMAIN$old\"" "$WORK/nodes/d/config.toml"
+# as meshd-setup does it: both paths, then the announcement, then the new alone
+stop caddy
+caddyfile "$old" "$new"
+start_caddy
+eventually "d is back through the old path" 90 status_has d '^lighthouse: .* up (https)'
+"$MESHD" lighthouse web --announce --dir "$WORK/lh" >>"$LOG/new-path.log" 2>&1
 eventually "d saved the new path (told over the connection it has)" 30 grep -q "^lighthouse_web = \"$DOMAIN$new\"" "$WORK/nodes/d/config.toml"
 before=$(accepted)
 stop caddy
