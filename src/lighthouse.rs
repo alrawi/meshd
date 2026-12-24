@@ -313,6 +313,9 @@ struct Counters {
     secret_epoch: AtomicU32,
     previous_until: AtomicU64,
     nodes_online: AtomicUsize,
+    web_names: Mutex<Vec<String>>,
+    /// When this run began.
+    since: std::sync::OnceLock<Instant>,
     /// Online nodes whose last REGISTER named the current epoch.
     nodes_current_epoch: AtomicUsize,
     /// Datagrams that opened but found the packet thread's queue full.
@@ -330,6 +333,13 @@ struct Counters {
     limiter_entries: AtomicUsize,
 }
 
+fn names(list: &[String]) -> String {
+    match list {
+        [] => "none".to_owned(),
+        l => l.join(", "),
+    }
+}
+
 fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
@@ -340,6 +350,7 @@ impl Stats {
         format!(
             "meshd: lighthouse statistics\n\
              \x20 nodes online {}, half-open {}, limiter entries {}\n\
+             \x20 nodes connected now: {}; by plain TCP: {}; by HTTPS: {}; up {} s\n\
              \x20 handshakes ok {} rejected {} limited {}\n\
              \x20 enrollment accepted {} limited {} queue full {} errors {}\n\
              \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}, relayed without the lighthouse's own padding (budget used up) {}\n\
@@ -351,6 +362,10 @@ impl Stats {
             self.nodes_online,
             self.half_open,
             self.limiter_entries,
+            names(&self.connected_names),
+            names(&self.plain_tcp_names),
+            names(&self.web_tcp_names),
+            self.up_secs,
             self.handshakes_ok,
             self.handshakes_rejected,
             self.handshakes_limited,
@@ -541,6 +556,9 @@ pub struct Stats {
     /// The nodes connected now, and those of them on the plain TCP stream.
     pub connected_names: Vec<String>,
     pub plain_tcp_names: Vec<String>,
+    pub web_tcp_names: Vec<String>,
+    /// Seconds since this run of the lighthouse began.
+    pub up_secs: u64,
     /// Connections closed because their node was revoked (or timed out), and
     /// because a node opened more than its share.
     pub tcp_closed_revoked: u64,
@@ -751,6 +769,12 @@ impl LighthouseHandle {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
+            web_tcp_names: c
+                .web_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            up_secs: c.since.get().map_or(0, |t| t.elapsed().as_secs()),
             plain_tcp_names: c
                 .plain_tcp_names
                 .lock()
@@ -2658,17 +2682,28 @@ impl Core {
             .filter(|r| self.is_fresh(r, now))
             .count();
         self.ctr.nodes_online.store(n, Ordering::Relaxed);
-        let (mut names, mut plain) = (Vec::new(), Vec::new());
+        self.ctr.since.get_or_init(Instant::now);
+        let (mut names, mut plain, mut web) = (Vec::new(), Vec::new(), Vec::new());
         for rec in self.nodes.values().filter(|r| self.is_fresh(r, now)) {
             names.push(rec.cert.name.clone());
             let path = rec.route.observed;
-            let by_plain = path.is_tcp() && self.tcp.get().is_some_and(|h| !h.is_web(path.conn));
-            if by_plain {
-                plain.push(rec.cert.name.clone());
+            if let (true, Some(h)) = (path.is_tcp(), self.tcp.get()) {
+                let list = if h.is_web(path.conn) {
+                    &mut web
+                } else {
+                    &mut plain
+                };
+                list.push(rec.cert.name.clone());
             }
         }
         names.sort();
         plain.sort();
+        web.sort();
+        *self
+            .ctr
+            .web_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = web;
         *self
             .ctr
             .connected_names

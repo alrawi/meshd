@@ -201,8 +201,10 @@ Scripting (no questions are asked when every answer is given):
                                   lighthouse: change it; without the flag nothing
                                   changes. node: the port to try (a number)
   --web DOMAIN|off                lighthouse: also accept connections through your
-                                  website on this server (Caddy), so that a
-                                  network that blocks UDP sees ordinary HTTPS
+                                  website on this server (Caddy): a network that
+                                  blocks UDP sees HTTPS to your website
+  --path /PATH                    with --web: the path of a reverse_proxy line
+                                  that you added to the Caddyfile by hand
   --network CIDR                  lighthouse: mesh network (default 10.77.0.0/24)
   --name NAME                     node: this computer's name (a-z, 0-9, -)
   --join-string-file PATH         node: file that holds the join string
@@ -238,10 +240,10 @@ USAGE
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--web|--network|--name|--join-string-file|--join-string|--service|--open-firewall)
+      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--web|--path|--network|--name|--join-string-file|--join-string|--service|--open-firewall)
         [ $# -ge 2 ] || die "$1 needs a value"
         pa_opt="$1"; pa_val="$2"; shift 2 ;;
-      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--web=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*)
+      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--web=*|--path=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*)
         pa_opt="${1%%=*}"; pa_val="${1#*=}"; shift ;;
       --keep) KEEP=1; shift; continue ;;
       --upgrade) UPGRADE=1; shift; continue ;;
@@ -260,6 +262,7 @@ parse_args() {
       --port) PORT="$pa_val" ;;
       --tcp-port) TCP_OPT="$pa_val" ;;
       --web) WEB_OPT="$pa_val"; [ -n "$pa_val" ] || die "--web needs a domain, or off" ;;
+      --path) WEB_PATH_OPT="$pa_val"; web_path_ok "$pa_val" || die "--path takes the path of the reverse_proxy line that you added" ;;
       --network) NETWORK="$pa_val" ;;
       --name) NAME="$pa_val" ;;
       --join-string-file) JOIN_FILE="$pa_val" ;;
@@ -1364,6 +1367,7 @@ node_tcp_menu() {
 # the Caddyfile. That website is in use: everything is checked before and after,
 # and on any failure, or if this is interrupted, everything is put back.
 WEB_OPT="${MESHD_WEB:-}"
+WEB_PATH_OPT=""
 WEB_UNDO=0
 WEB_MARK='# meshd: HTTPS fallback (added by meshd-setup; "meshd-setup --web off" removes it)'
 
@@ -1387,7 +1391,7 @@ web_random() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 # what mesh.toml says: WEB_ON (the domain; empty when off), WEB_PORT, WEB_PATH,
 # WEB_LPORT (meshd's port on this server), WEB_ANN
 web_read() {
-  WEB_ON=""; WEB_PORT=443; WEB_PATH=""; WEB_LPORT=""; WEB_ANN=""
+  WEB_ON=""; WEB_PORT=443; WEB_PATH=""; WEB_PREV=""; WEB_LPORT=""; WEB_ANN=""
   wr_out=$(priv "$MESHD" lighthouse web --dir "$STATE_DIR" 2>/dev/null) || return 1
   WEB_ON=$(printf '%s\n' "$wr_out" | sed -n 's/^domain: //p')
   [ -n "$WEB_ON" ] || return 0
@@ -1396,6 +1400,8 @@ web_read() {
   ! valid_port "$wr_p" || WEB_PORT=$wr_p
   wr_p=$(printf '%s\n' "$wr_out" | sed -n 's/^path: //p')
   ! web_path_ok "$wr_p" || WEB_PATH=$wr_p
+  wr_p=$(printf '%s\n' "$wr_out" | sed -n 's/^previous: //p')
+  ! web_path_ok "$wr_p" || WEB_PREV=$wr_p
   wr_p=$(printf '%s\n' "$wr_out" | sed -n 's/^listen: 127\.0\.0\.1://p')
   ! valid_port "$wr_p" || WEB_LPORT=$wr_p
   WEB_ANN=$(printf '%s\n' "$wr_out" | sed -n 's/^announce: //p')
@@ -1443,10 +1449,14 @@ caddy_insert() { # FILE OUT LINE PATH LPORT
     NR == at { print "\t" ENVIRON["MARK"]; print "\t" line }' "$1" > "$2" || return 1
   if [ -n "$(tail -c 1 "$1")" ]; then head -c -1 "$2" > "$2.n" && mv "$2.n" "$2"; fi
 }
-# "PATH LPORT" of the one meshd-like line somebody put there by hand
-caddy_hand_line() { # FILE (without the marked lines)
-  chl=$(sed -n 's/^[[:space:]]*reverse_proxy \(\/[A-Za-z0-9_-]\{22,64\}\) 127\.0\.0\.1:\([0-9]\{1,5\}\)[[:space:]]*$/\1 \2/p' "$1")
-  [ -n "$chl" ] && [ "$(printf '%s\n' "$chl" | wc -l)" = 1 ] && printf '%s' "$chl"
+# "PATH LPORT" of a line "reverse_proxy PATH 127.0.0.1:LPORT" that is in FILE,
+# for this PATH (and LPORT, if given). Only that: any other line is somebody
+# else's, whatever it looks like.
+caddy_line() { # FILE PATH [LPORT]
+  cl=$(sed -n "s|^[[:space:]]*reverse_proxy $2 127\.0\.0\.1:\([0-9]\{1,5\}\)[[:space:]]*\$|\1|p" "$1" | sort -u)
+  [ -n "$cl" ] && [ "$(printf '%s\n' "$cl" | wc -l)" = 1 ] || return 1
+  [ -z "${3:-}" ] || [ "$cl" = "$3" ] || return 1
+  valid_port "$cl" && printf '%s %s' "$2" "$cl"
 }
 # as the user Caddy runs as, where that is possible: validating as root can
 # leave log files behind that Caddy then cannot write
@@ -1491,7 +1501,30 @@ web_restart_lighthouse() {
   stays_up "$LH_UNIT"
 }
 
-# Everything as it was before this run changed it. The website first.
+# Is FILE the same as the copy COPY? (both may be root's)
+web_same() { priv cmp -s "$1" "$2"; }
+# A file could not be put back: keep the copy somewhere that stays, and add the
+# command that restores it.
+web_keep() { # COPY FILE
+  wk_from=$WEB_BACKUP
+  case "$2" in
+    */mesh.toml|*.service)
+      [ -n "$WEB_KEEP" ] || WEB_KEEP=$(priv mktemp -d "${MESHD_WEB_KEEP:-/var/tmp}/meshd-restore.XXXXXX") || WEB_KEEP=""
+      wk_from="$WEB_KEEP/$(basename "$2")"
+      priv cp -p "$1" "$wk_from" || wk_from="(no copy could be kept)" ;;
+  esac
+  warn "could NOT put back $2; the old one is $wk_from"
+  WEB_FIX="${WEB_FIX:+$WEB_FIX && }sudo cp -p $wk_from $2"
+}
+
+# (WEB_OLD: domain, port and path that answered before the change)
+web_old_answers() {
+  # shellcheck disable=SC2086
+  poll 5 web_upgrades $WEB_OLD
+}
+
+# Everything as it was before this run changed it. The website first. Nothing
+# is called restored that was not compared with its copy.
 web_rollback() {
   [ "$WEB_UNDO" = 1 ] || return 0
   WEB_UNDO=0
@@ -1500,8 +1533,10 @@ web_rollback() {
   say ""
   say "Putting everything back as it was..."
   rb_cf=$(caddyfile_path)
-  if ! cmp -s "$tmp/web/Caddyfile" "$rb_cf"; then
-    caddy_put "$tmp/web/Caddyfile" "$rb_cf" || warn "could not restore $rb_cf; the old file is $WEB_BACKUP"
+  WEB_FIX=""; WEB_KEEP=""
+  if ! web_same "$tmp/web/Caddyfile" "$rb_cf"; then
+    caddy_put "$tmp/web/Caddyfile" "$rb_cf"
+    web_same "$tmp/web/Caddyfile" "$rb_cf" || web_keep "$tmp/web/Caddyfile" "$rb_cf"
   fi
   if [ "$WEB_CADDY_WAS" = 0 ]; then
     priv systemctl stop caddy >/dev/null 2>&1
@@ -1511,32 +1546,40 @@ web_rollback() {
       priv systemctl restart caddy >/dev/null 2>&1
     fi
   fi
-  if ! cmp -s "$tmp/web/mesh.toml" "$STATE_DIR/mesh.toml" 2>/dev/null; then
-    if ! { priv cp -p "$tmp/web/mesh.toml" "$STATE_DIR/mesh.toml.meshd-new" &&
-      priv mv -f "$STATE_DIR/mesh.toml.meshd-new" "$STATE_DIR/mesh.toml"; }; then
-      warn "could not restore $STATE_DIR/mesh.toml"
-    fi
-    WEB_TOUCHED_LH=1
+  if ! web_same "$tmp/web/mesh.toml" "$STATE_DIR/mesh.toml"; then
+    priv cp -p "$tmp/web/mesh.toml" "$STATE_DIR/mesh.toml.meshd-new" &&
+      priv mv -f "$STATE_DIR/mesh.toml.meshd-new" "$STATE_DIR/mesh.toml"
+    web_same "$tmp/web/mesh.toml" "$STATE_DIR/mesh.toml" || web_keep "$tmp/web/mesh.toml" "$STATE_DIR/mesh.toml"
   fi
   rb_unit="$UNIT_DIR/$LH_UNIT.service"
-  if ! cmp -s "$tmp/web/unit" "$rb_unit"; then
+  if ! web_same "$tmp/web/unit" "$rb_unit"; then
     put_file "$tmp/web/unit" "$rb_unit"
+    web_same "$tmp/web/unit" "$rb_unit" || web_keep "$tmp/web/unit" "$rb_unit"
     priv systemctl daemon-reload >/dev/null 2>&1
     WEB_TOUCHED_LH=1
   fi
   if [ "$WEB_TOUCHED_LH" = 1 ]; then
     web_restart_lighthouse || warn "the lighthouse did not restart; run:  sudo systemctl restart $LH_UNIT"
   fi
+  rb_site=1
   if [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
     if ! poll 5 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE"; then
       priv systemctl restart caddy >/dev/null 2>&1
     fi
-    if poll 10 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE"; then
-      ok "everything is as it was before; your website answers"
-    else
-      bad "YOUR WEBSITE DOES NOT ANSWER. Run this now:  sudo systemctl restart caddy"
-      END_NEXT="sudo systemctl restart caddy"
-    fi
+    poll 10 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE" || rb_site=0
+  fi
+  if [ "$rb_site" = 0 ]; then
+    bad "YOUR WEBSITE DOES NOT ANSWER. Run this now:  ${WEB_FIX:+$WEB_FIX && }sudo systemctl restart caddy"
+    END_NEXT="${WEB_FIX:+$WEB_FIX && }sudo systemctl restart caddy"
+  elif [ -n "$WEB_FIX" ]; then
+    bad "NOT everything is as it was. Restore it with this one command:"
+    say "      $WEB_FIX && sudo systemctl restart $LH_UNIT caddy"
+    END_NEXT="$WEB_FIX && sudo systemctl restart $LH_UNIT caddy"
+  elif [ -n "$WEB_OLD" ] && ! web_old_answers; then
+    bad "the files are as they were and your website answers, but the HTTPS fallback, which worked before, does not answer now"
+    END_NEXT="sudo systemctl restart $LH_UNIT caddy"
+  elif [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
+    ok "everything is as it was before; your website answers"
   else
     ok "everything is as it was before"
   fi
@@ -1549,7 +1592,7 @@ web_fail() { # MESSAGE
 
 # start a change: copies of all three files, and from here on any exit undoes
 web_begin() {
-  WEB_TOUCHED_CADDY=0; WEB_RELOADED=0; WEB_TOUCHED_LH=0; WEB_BACKUP=""
+  WEB_TOUCHED_CADDY=0; WEB_RELOADED=0; WEB_TOUCHED_LH=0; WEB_BACKUP=""; WEB_OLD=""
   mkdir -p "$tmp/web"
   priv cat "$1" > "$tmp/web/Caddyfile" || die "cannot read $1; nothing was changed"
   # (cp -p: restoring keeps owner and mode)
@@ -1558,10 +1601,71 @@ web_begin() {
   WEB_UNDO=1
 }
 web_backup() { # CADDYFILE
+  [ -z "$WEB_BACKUP" ] || return 0   # one of the file as it was is enough
   WEB_BACKUP="$1.meshd-backup-$(date +%Y%m%d-%H%M%S)"
   [ ! -e "$WEB_BACKUP" ] || WEB_BACKUP="$WEB_BACKUP.$$"
   priv cp -p "$1" "$WEB_BACKUP" || web_fail "could not back up $1"
 }
+
+# --- what the running lighthouse says ------------------------------------------------------
+# The last line it logs on request that has PATTERN, from "PATTERN" on.
+web_stats() { # PATTERN
+  ws_n=0
+  while :; do
+    priv systemctl kill -s USR1 "$LH_UNIT" >/dev/null 2>&1 || true
+    sleep "$POLL_SLEEP"
+    ws_line=$(priv journalctl -u "$LH_UNIT" -n 60 --no-pager -o cat 2>/dev/null |
+      sed -n "s/.*\($1.*\)/\1/p" | tail -n 1)
+    ws_n=$((ws_n + 1))
+    if [ -n "$ws_line" ] || [ "$ws_n" -ge 10 ]; then break; fi
+  done
+  printf '%s' "$ws_line"
+}
+web_field() { # LINE LABEL -> the names, spaces between
+  wf=$(printf '%s' "$1" | sed -n "s/.*$2: \([^;]*\).*/\1/p" | tr ',' ' ')
+  [ "$wf" = none ] || [ "$wf" = "none yet" ] || printf '%s' "$wf"
+}
+# Sets WEB_CONN, WEB_ON_PLAIN and WEB_ON_HTTPS to who is connected now; returns
+# 1 when the lighthouse does not say. After a start it is given time for the
+# computers to come back.
+web_clients() { # [settle]
+  WEB_CONN=""; WEB_ON_PLAIN=""; WEB_ON_HTTPS=""
+  wcl=$(web_stats "nodes connected now:") || return 1
+  [ -n "$wcl" ] || return 1
+  if [ -n "${1:-}" ]; then
+    wcl_up=$(printf '%s' "$wcl" | sed -n 's/.*; up \([0-9]*\) s.*/\1/p')
+    wcl_want=${MESHD_WEB_SETTLE:-75}
+    if [ -n "$wcl_up" ] && [ "$wcl_up" -lt "$wcl_want" ]; then
+      say "  waiting for your computers to connect to the lighthouse again$WAITM"
+      sleep $((wcl_want - wcl_up))
+      wcl=$(web_stats "nodes connected now:") || return 1
+      [ -n "$wcl" ] || return 1
+    fi
+  fi
+  WEB_CONN=$(web_field "$wcl" "nodes connected now")
+  WEB_ON_PLAIN=$(web_field "$wcl" "by plain TCP")
+  WEB_ON_HTTPS=$(web_field "$wcl" "by HTTPS")
+}
+# Wait (not for ever) until each of NODES has said that it heard: LABEL is what
+# the lighthouse counts them under. WEB_UNHEARD: those that have not.
+web_wait_heard() { # LABEL NODES...
+  wh_label=$1; shift
+  wh_n=0
+  while :; do
+    wh_have=$(web_field "$(web_stats "$wh_label:")" "$wh_label")
+    WEB_UNHEARD=""
+    for wh_c in "$@"; do
+      case " $wh_have " in *" $wh_c "*) ;; *) WEB_UNHEARD="$WEB_UNHEARD $wh_c" ;; esac
+    done
+    wh_n=$((wh_n + 1))
+    [ -n "$WEB_UNHEARD" ] && [ "$wh_n" -lt "${MESHD_WEB_WAIT:-45}" ] || return 0
+  done
+}
+# the computers of this mesh
+web_nodes() {
+  priv "$MESHD" list --dir "$STATE_DIR" 2>/dev/null | awk '$3 == "serial" && $1 != "meshd-selftest" { print $1 }'
+}
+
 web_load_caddy() { # reload, or start
   WEB_TOUCHED_CADDY=1
   if [ "$WEB_CADDY_WAS" = 1 ]; then
@@ -1612,12 +1716,20 @@ web_on() { # DOMAIN[:PORT]
   mkdir -p "$tmp/web"
   priv cat "$WEB_CF" > "$tmp/web/now" || die "cannot read $WEB_CF; nothing was changed"
   caddy_strip "$tmp/web/now" "$tmp/web/bare" || die "cannot read $WEB_CF; nothing was changed"
+  wo_at_same=0
+  [ "$WEB_ON" != "$WEB_D" ] || [ "$WEB_PORT" != "$WEB_P" ] || wo_at_same=1
 
-  # the path and meshd's local port: kept, or taken from a line added by hand
+  # the path and meshd's local port: kept, or taken from a line added by hand.
+  # A line without meshd-setup's comment counts as ours only if it is exactly
+  # what mesh.toml says, or has the path given with --path
   wo_path="$WEB_PATH"; wo_lport="$WEB_LPORT"; wo_hand=0
-  if wo_line=$(caddy_hand_line "$tmp/web/bare"); then
-    if [ -z "$WEB_ON" ]; then wo_path=${wo_line% *}; wo_lport=${wo_line#* }; wo_hand=1
-    elif [ "$wo_line" = "$WEB_PATH $WEB_LPORT" ]; then wo_hand=1; fi
+  if [ -n "$WEB_PATH_OPT" ]; then
+    wo_line=$(caddy_line "$tmp/web/bare" "$WEB_PATH_OPT") ||
+      die "there is no line 'reverse_proxy $WEB_PATH_OPT 127.0.0.1:PORT' in $WEB_CF; nothing was changed" \
+        "add it inside the block of $WEB_D, reload Caddy, and run this again"
+    wo_path=${wo_line% *}; wo_lport=${wo_line#* }; wo_hand=1
+  elif [ "$wo_at_same" = 1 ] && [ -n "$WEB_PATH" ] && caddy_line "$tmp/web/bare" "$WEB_PATH" "$WEB_LPORT" >/dev/null; then
+    wo_hand=1
   fi
   if [ -z "$wo_lport" ]; then
     wo_lport=9446
@@ -1642,7 +1754,7 @@ web_on() { # DOMAIN[:PORT]
         say "      reverse_proxy $wo_path 127.0.0.1:$wo_lport"
         say ""
         say "  Then run:  sudo systemctl reload caddy"
-        die "nothing was changed" "add that line, reload Caddy, and run again:  $SETUP_CMD --web $1" ;;
+        die "nothing was changed" "add that line, reload Caddy, and run:  $SETUP_CMD --web $1 --path $wo_path" ;;
     esac
   fi
 
@@ -1668,23 +1780,52 @@ web_on() { # DOMAIN[:PORT]
     wo_rnd_before=$(web_code "$WEB_D" "$WEB_P" "$wo_rnd")
   fi
 
+  # nodes have an address already and it changes (another domain, or a new
+  # path): the old way stays until they have the new one
+  wo_move=0
+  if [ -n "$WEB_ON" ] && [ "$WEB_ANN" = yes ]; then
+    [ "$wo_at_same" = 1 ] && [ -z "$WEB_PREV" ] || wo_move=1
+  fi
+
   # what the Caddyfile will be
   if [ "$wo_hand" = 1 ]; then cp "$tmp/web/now" "$tmp/web/want"; fi
-  wo_same=0
-  if [ "$WEB_ON" = "$WEB_D" ] && [ "$WEB_PORT" = "$WEB_P" ] && [ "$WEB_ANN" = yes ] && [ "$wo_tcp_off" = 0 ]; then
+  if [ "$wo_at_same" = 1 ] && [ "$WEB_ANN" = yes ] && [ -z "$WEB_PREV" ] && [ "$wo_tcp_off" = 0 ] && [ "$wo_path" = "$WEB_PATH" ]; then
     if [ "$wo_hand" = 0 ]; then
       caddy_insert "$tmp/web/bare" "$tmp/web/want" "${wo_scan#ok }" "$WEB_PATH" "$WEB_LPORT" || die "could not prepare the new file"
     fi
-    cmp -s "$tmp/web/want" "$tmp/web/now" && wo_same=1
-  fi
-  if [ "$wo_same" = 1 ]; then
-    if web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH"; then
-      ok "the HTTPS fallback is on already, through https://$WEB_D, and it answers"
-      web_report
-      end_state running "The HTTPS fallback is on, through https://$WEB_D." ""
-      return 0
+    if cmp -s "$tmp/web/want" "$tmp/web/now"; then
+      if web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH"; then
+        ok "the HTTPS fallback is on already, through https://$WEB_D, and it answers"
+        web_report
+        end_state running "The HTTPS fallback is on, through https://$WEB_D." ""
+        return 0
+      fi
+      say "  it is set up, but does not answer; setting it up again"
     fi
-    say "  it is set up, but does not answer; setting it up again"
+  fi
+
+  # who would lose the only way in they are using now
+  wo_stranded=""
+  if [ "$wo_tcp_off" = 1 ]; then
+    if web_clients settle; then
+      wo_stranded=$WEB_ON_PLAIN
+      # shellcheck disable=SC2086
+      wo_who="These computers are connected over meshd's plain TCP right now:$(printf ' %s' $wo_stranded)"
+    else
+      wo_stranded="?"
+      wo_who="I cannot tell which computers are connected over meshd's plain TCP right now."
+    fi
+    if [ -n "$wo_stranded" ]; then
+      say ""
+      warn "$wo_who"
+      say "  Port $WEB_P goes to your website, so plain TCP on it stops. A computer that cannot"
+      say "  use UDP where it is loses the mesh: it needs to connect once over UDP (on another"
+      say "  network) to learn the new address, or a new join string afterwards"
+      say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey '<the string>')."
+      [ "$INTERACTIVE" = 1 ] ||
+        die "not turning off plain TCP without your word; nothing was changed" \
+          "run it at a terminal without --yes and answer the question:  $SETUP_CMD --web $1"
+    fi
   fi
 
   if [ "$INTERACTIVE" = 1 ]; then
@@ -1693,16 +1834,30 @@ web_on() { # DOMAIN[:PORT]
     [ "$wo_hand" = 1 ] || say "  add one line to $WEB_CF (a copy of the old file is kept) and reload Caddy"
     say "  check that https://$WEB_D still works; if any check fails, put everything back"
     [ "$wo_tcp_off" = 0 ] || say "  turn off meshd's plain TCP on port $WEB_P: computers older than 0.7.0 then use UDP only"
-    ask_yn "Continue?" y || { say "Nothing was changed."; return 0; }
+    wo_def=y; [ -z "$wo_stranded" ] || wo_def=n
+    ask_yn "Continue?" "$wo_def" || { say "Nothing was changed."; return 0; }
   fi
 
+  wo_conn=""
+  if [ "$wo_move" = 1 ] && web_clients; then wo_conn=$WEB_CONN; fi
   web_begin "$WEB_CF"
+  # what worked before must work after a failure too
+  if [ -n "$WEB_ON" ] && [ "$WEB_CADDY_WAS" = 1 ]; then
+    wo_old="$WEB_ON $WEB_PORT ${WEB_PREV:-$WEB_PATH}"
+    # shellcheck disable=SC2086
+    ! web_upgrades $wo_old || WEB_OLD=$wo_old
+  fi
   # Nodes are told the address only once it is known to work.
   wo_hold=""
-  [ "$WEB_ON" = "$WEB_D" ] && [ "$WEB_PORT" = "$WEB_P" ] && [ "$WEB_ANN" = yes ] || wo_hold=--hold
+  [ "$wo_at_same" = 1 ] && [ "$WEB_ANN" = yes ] && [ -z "$WEB_PREV" ] || wo_hold=--hold
   wo_given=""
   [ "$wo_hand" = 0 ] || wo_given="$wo_path"
-  WEB_TOUCHED_LH=1
+  # the lighthouse follows mesh.toml while it runs; a restart is for a listener
+  # that changes
+  wo_restart=0
+  [ -n "$WEB_ON" ] && [ "$wo_lport" = "$WEB_LPORT" ] && [ "$wo_tcp_off" = 0 ] &&
+    tcp_listening "$wo_lport" || wo_restart=1
+  [ "$wo_restart" = 0 ] || WEB_TOUCHED_LH=1
   # shellcheck disable=SC2086
   priv "$MESHD" lighthouse web "$WEB_D:$WEB_P" --listen "127.0.0.1:$wo_lport" \
     ${wo_given:+--path "$wo_given"} $wo_hold --dir "$STATE_DIR" >/dev/null 2>"$tmp/web/err" ||
@@ -1720,16 +1875,27 @@ web_on() { # DOMAIN[:PORT]
       priv systemctl daemon-reload || web_fail "systemctl daemon-reload failed"
     fi
   fi
-  web_restart_lighthouse || web_fail "the lighthouse does not stay running with the new setting"
+  [ "$wo_restart" = 0 ] || web_restart_lighthouse || web_fail "the lighthouse does not stay running with the new setting"
   poll 10 tcp_listening "$wo_lport" || web_fail "meshd does not listen on 127.0.0.1:$wo_lport"
   web_read || web_fail "cannot read the new setting back"
   [ -n "$WEB_PATH" ] || web_fail "cannot read the new setting back"
   if [ "$wo_hand" = 0 ]; then
     caddy_insert "$tmp/web/bare" "$tmp/web/want" "${wo_scan#ok }" "$WEB_PATH" "$wo_lport" || web_fail "could not prepare the new file"
   fi
-  if ! cmp -s "$tmp/web/want" "$tmp/web/now"; then
+  # while the address changes, the file keeps the old line beside the new one
+  cp "$tmp/web/want" "$tmp/web/first"
+  if [ "$wo_move" = 1 ] && [ "$wo_hand" = 0 ]; then
+    if [ "$wo_at_same" = 1 ] && caddy_line "$tmp/web/now" "$WEB_PATH" "$wo_lport" >/dev/null; then
+      cp "$tmp/web/now" "$tmp/web/first"
+    else
+      wo_in=$(caddy_scan "$tmp/web/now" "$WEB_D" "$WEB_P") || wo_in=bad
+      case "$wo_in" in "ok "*) ;; *) web_fail "cannot find the block of $WEB_D in $WEB_CF" ;; esac
+      caddy_insert "$tmp/web/now" "$tmp/web/first" "${wo_in#ok }" "$WEB_PATH" "$wo_lport" || web_fail "could not prepare the new file"
+    fi
+  fi
+  if ! cmp -s "$tmp/web/first" "$tmp/web/now"; then
     web_backup "$WEB_CF"
-    caddy_put "$tmp/web/want" "$WEB_CF" validate || web_fail "Caddy does not accept the file with the new line"
+    caddy_put "$tmp/web/first" "$WEB_CF" validate || web_fail "Caddy does not accept the file with the new line"
     ok "added the line to $WEB_CF (your old file: $WEB_BACKUP)"
   fi
   web_load_caddy
@@ -1757,17 +1923,40 @@ web_on() { # DOMAIN[:PORT]
     web_fail "another path is answered differently than before"
   ok "other paths are answered as before"
   priv "$MESHD" lighthouse web --announce --dir "$STATE_DIR" >/dev/null 2>&1 || web_fail "could not announce the address"
+  # from here on computers may have the new address: nothing goes back to a
+  # state without it
   WEB_UNDO=0
   did "turned on the HTTPS fallback through https://$WEB_D"
   undo_hint "turn it off again: $SETUP_CMD --web off"
   [ "$wo_tcp_off" = 0 ] || say "  meshd's plain TCP on port $WEB_P is now off: computers older than 0.7.0 use UDP only."
   web_report
+  [ "$wo_move" = 0 ] || web_drop_old "$wo_conn"
   end_state running "The HTTPS fallback is on, through https://$WEB_D." ""
+}
+
+# The address changed: wait for those who were connected to say they have the
+# new one, name the others, then take the old line out.
+web_drop_old() { # who was connected
+  if [ -n "$1" ]; then
+    say "  telling your computers the new address$WAITM"
+    # shellcheck disable=SC2086
+    web_wait_heard "nodes that have the address" $1
+    [ -z "$WEB_UNHEARD" ] || warn "these have not taken the new address:$WEB_UNHEARD. Each needs to connect once over UDP, or a new join string"
+  fi
+  if cmp -s "$tmp/web/want" "$tmp/web/first"; then return 0; fi
+  if caddy_put "$tmp/web/want" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1 &&
+    poll 10 web_answers_like "$WEB_D" "$WEB_P" "$(web_code "$WEB_D" "$WEB_P" /)" &&
+    poll 5 web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH"; then
+    ok "took the old line out of $WEB_CF"
+  else
+    caddy_put "$tmp/web/first" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1
+    warn "could not take the old line out of $WEB_CF; both lines are there. Run this again later"
+  fi
 }
 
 # Which computers have the address, which do not yet.
 web_report() {
-  wp_all=$(priv "$MESHD" list --dir "$STATE_DIR" 2>/dev/null | awk '$3 == "serial" && $1 != "meshd-selftest" { print $1 }')
+  wp_all=$(web_nodes)
   if [ -z "$wp_all" ]; then
     say "  Computers you add from now on get the address when they join (meshd 0.7.0 or later)."
     return 0
@@ -1787,7 +1976,7 @@ web_report() {
     # ("now", for the status screen: ask once)
     if [ -z "$wp_no" ] || [ -n "${1:-}" ] || [ "$wp_n" -ge "${MESHD_WEB_WAIT:-45}" ]; then break; fi
   done
-  [ -z "$wp_yes" ] || ok "these computers have the address:$wp_yes"
+  [ -z "$wp_yes" ] || ok "these computers have the address:$wp_yes (whether HTTPS works from where each is, 'sudo meshd status' there says)"
   if [ -n "$wp_no" ]; then
     say "  Not yet:$wp_no. Each of them needs meshd 0.7.0 or later, and to be switched on"
     say "  and connected once. To upgrade one, run this on it:"
@@ -1796,47 +1985,80 @@ web_report() {
   fi
 }
 
-# take the lines out of the Caddyfile (uninstall, and "off")
+# Turning it off. meshd's side always can be; the Caddyfile only if Caddy is
+# there and the file is one that can be edited and checked.
 web_off() {
   head1 "Turning the HTTPS fallback off"
-  web_preflight
+  [ "$OS:$HAVE_SYSTEMD" = Linux:1 ] ||
+    die "this is for the lighthouse, a Linux server with systemd; nothing was changed"
+  lh_exists || die "this machine is not the lighthouse; nothing was changed" \
+    "run this on your server:  $CURL_CMD -s -- --web off"
+  web_can || die "the meshd on this server has no HTTPS fallback (it needs 0.7.0 or later); nothing was changed"
+  WEB_CF=$(caddyfile_path)
   web_read || die "cannot read the setting from $STATE_DIR/mesh.toml; nothing was changed"
   mkdir -p "$tmp/web"
-  priv cat "$WEB_CF" > "$tmp/web/now" || die "cannot read $WEB_CF; nothing was changed"
+  : > "$tmp/web/now"
+  ! test_p -e "$WEB_CF" || priv cat "$WEB_CF" > "$tmp/web/now" || die "cannot read $WEB_CF; nothing was changed"
   caddy_strip "$tmp/web/now" "$tmp/web/bare" || die "cannot read $WEB_CF; nothing was changed"
   if [ -z "$WEB_ON" ] && cmp -s "$tmp/web/now" "$tmp/web/bare"; then
     ok "the HTTPS fallback is already off"; return 0
   fi
+  wf_conn=""; wf_https=""
+  if [ -n "$WEB_ON" ] && svc_active "$LH_UNIT" && web_clients; then wf_conn=$WEB_CONN; wf_https=$WEB_ON_HTTPS; fi
   if [ "$INTERACTIVE" = 1 ]; then
+    # shellcheck disable=SC2086
+    [ -z "$wf_https" ] || say "  connected through your website right now:$(printf ' %s' $wf_https)"
     ask_yn "Turn it off? Computers on networks that block UDP then cannot connect." y || { say "Nothing was changed."; return 0; }
   fi
-  WEB_D=$WEB_ON; WEB_P=$WEB_PORT; WEB_BEFORE=""; WEB_CADDY_WAS=0
-  ! svc_active caddy || WEB_CADDY_WAS=1
-  if [ -n "$WEB_D" ] && [ "$WEB_CADDY_WAS" = 1 ]; then
-    WEB_BEFORE=$(web_code "$WEB_D" "$WEB_P" /)
-    [ "$WEB_BEFORE" != 000 ] || WEB_BEFORE=""
-  fi
-  web_begin "$WEB_CF"
   if [ -n "$WEB_ON" ]; then
-    WEB_TOUCHED_LH=1
-    priv "$MESHD" lighthouse web off --dir "$STATE_DIR" >/dev/null 2>&1 || web_fail "meshd did not take the setting"
-    ! svc_active "$LH_UNIT" || web_restart_lighthouse || web_fail "the lighthouse did not restart"
+    priv "$MESHD" lighthouse web off --dir "$STATE_DIR" >/dev/null 2>&1 || die "meshd did not take the setting; nothing was changed"
+    did "turned off the HTTPS fallback"
+    if [ -n "$wf_conn" ]; then
+      say "  telling your computers$WAITM"
+      # shellcheck disable=SC2086
+      web_wait_heard "nodes told that it is off" $wf_conn
+      [ -z "$WEB_UNHEARD" ] ||
+        warn "these have not heard that it is off:$WEB_UNHEARD. Each needs to connect once over UDP, or a new join string"
+    fi
+    ! svc_active "$LH_UNIT" || web_restart_lighthouse || warn "the lighthouse did not restart; run:  sudo systemctl restart $LH_UNIT"
   fi
-  if ! cmp -s "$tmp/web/bare" "$tmp/web/now"; then
-    web_backup "$WEB_CF"
-    caddy_put "$tmp/web/bare" "$WEB_CF" validate || web_fail "Caddy does not accept the file without the line"
-    [ "$WEB_CADDY_WAS" = 0 ] || web_load_caddy
-    [ -z "$WEB_BEFORE" ] || poll 10 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE" ||
-      web_fail "your website answers differently than before"
-    ok "took the line out of $WEB_CF (your old file: $WEB_BACKUP)"
-  fi
-  WEB_UNDO=0
+  web_off_caddy
   ok "the HTTPS fallback is off"
-  did "turned off the HTTPS fallback"
-  if caddy_hand_line "$tmp/web/bare" >/dev/null; then
-    say "  A reverse_proxy line that you added by hand is still in $WEB_CF; delete it there."
-  fi
   say "  For plain TCP instead:  $SETUP_CMD --role lighthouse --tcp-port 443"
+}
+
+# The website's side of "off". Never a reason to fail: what cannot be done is said.
+web_off_caddy() {
+  if ! cmp -s "$tmp/web/bare" "$tmp/web/now"; then
+    wc_why=""
+    if ! have caddy; then wc_why="Caddy is not installed here"
+    elif test_p -L "$WEB_CF"; then wc_why="it is a link"
+    elif ! caddy_validate "$WEB_CF"; then wc_why="Caddy does not accept the file as it is now"
+    fi
+    if [ -z "$wc_why" ]; then
+      WEB_D=$WEB_ON; WEB_P=$WEB_PORT; WEB_BEFORE=""; WEB_CADDY_WAS=0
+      ! svc_active caddy || WEB_CADDY_WAS=1
+      if [ -n "$WEB_D" ] && [ "$WEB_CADDY_WAS" = 1 ]; then
+        WEB_BEFORE=$(web_code "$WEB_D" "$WEB_P" /)
+        [ "$WEB_BEFORE" != 000 ] || WEB_BEFORE=""
+      fi
+      # (only the Caddyfile is put back from here: meshd stays off)
+      web_begin "$WEB_CF"
+      web_backup "$WEB_CF"
+      caddy_put "$tmp/web/bare" "$WEB_CF" validate || web_fail "Caddy does not accept the file without the line"
+      [ "$WEB_CADDY_WAS" = 0 ] || web_load_caddy
+      [ -z "$WEB_BEFORE" ] || poll 10 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE" ||
+        web_fail "your website answers differently than before"
+      WEB_UNDO=0
+      ok "took the line out of $WEB_CF (your old file: $WEB_BACKUP)"
+    else
+      warn "left $WEB_CF alone: $wc_why. Delete these lines from it yourself:"
+      diff "$tmp/web/bare" "$tmp/web/now" | sed -n 's/^> /      /p'
+    fi
+  fi
+  if grep -q '^[[:space:]]*reverse_proxy /[A-Za-z0-9_-]* 127\.0\.0\.1:94[4-6][0-9][[:space:]]*$' "$tmp/web/bare"; then
+    say "  A reverse_proxy line that looks like one added by hand is still in $WEB_CF; delete it there."
+  fi
 }
 
 web_apply() {
@@ -1869,8 +2091,9 @@ web_menu() {
   ensure_root
   head1 "HTTPS fallback through your website"
   lh_exists || { say "This machine is not a lighthouse."; return 0; }
-  note "  For computers on networks that block UDP: they connect to your website (Caddy),"
-  note "  and to someone watching it looks like an ordinary visit."
+  note "  For computers on networks that block UDP: they connect to your website (Caddy)."
+  note "  It looks like HTTPS to your website; long connections and traffic patterns can"
+  note "  still give it away."
   web_read || true
   if [ -n "$WEB_ON" ]; then
     say "  now: on, through https://$WEB_ON"

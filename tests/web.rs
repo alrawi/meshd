@@ -948,6 +948,12 @@ fn the_lighthouse_names_who_is_connected_and_who_on_plain_tcp() {
         let s = mesh.lh().stats();
         s.connected_names == ["a", "b"] && s.plain_tcp_names == ["a"]
     });
+    // what `meshd-setup` reads
+    let report = mesh.lh().stats().report();
+    assert!(
+        report.contains("nodes connected now: a, b; by plain TCP: a; by HTTPS: none; up "),
+        "{report}"
+    );
 }
 
 #[test]

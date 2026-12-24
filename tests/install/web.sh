@@ -50,7 +50,9 @@ web_test() { # name
   # (a service has its own environment: what Caddy keeps does not follow the caller's)
   CADDY_DATA="$WORK/caddydata"; export CADDY_DATA
   MESHD_WEB_CACERT="$WORK/caddydata/caddy/pki/authorities/local/root.crt"; export MESHD_WEB_CACERT
-  MESHD_WEB_WAIT=2; export MESHD_WEB_WAIT
+  MESHD_WEB_WAIT=10; export MESHD_WEB_WAIT
+  MESHD_POLL_SLEEP=0.2; export MESHD_POLL_SLEEP
+  MESHD_WEB_SETTLE=3; export MESHD_WEB_SETTLE
 }
 stop_all() {
   [ -n "${T:-}" ] || return 0
@@ -258,7 +260,9 @@ printf '%s {\n\troot * /var/www/example\n\t%s\n\tencode gzip\n\tfile_server\n}\n
 printf '%s%s {\n\troot * /var/www/example\n\t%s\n\tencode gzip\n\tfile_server\n}\n' "$GLOBAL" "$SITE" "$line" > "$MESHD_CADDYFILE"
 "$WEBFAKES/systemctl" reload caddy
 cp "$MESHD_CADDYFILE" "$T/Caddyfile.hand"
-web --web "$SITE" --yes
+p=${line#reverse_proxy }; p=${p%% *}
+a_out "--path $p" "the command to run afterwards names the path"
+web --web "$SITE" --path "$p" --yes
 a_rc 0 "second run: exit 0"
 a_same "$MESHD_CADDYFILE" "$T/Caddyfile.hand" "the hand-made file is not edited"
 p=${line#reverse_proxy }; p=${p%% *}
@@ -365,6 +369,167 @@ FAKE_BIN_ALL=$snapshot_dir
 a_rc 1 "exit 1"
 a_out "Caddy" "names it"
 a_nogrep '^\[web\]' "$T/lh/mesh.toml" "nothing changed"
+
+a_node() { # name transport: joined, and running
+  "$REAL_MESHD" lighthouse join-string --dir "$T/lh" | grep -o 'meshd://[^ ]*' > "$T/js"
+  start_approver "$T/lh"
+  "$REAL_MESHD" join - --name "$1" --transport "$2" --dir "$T/$1" < "$T/js" > "$T/$1.join" 2>&1 || fail "join failed" "$(cat "$T/$1.join")"
+  kill "$APPROVER" 2>/dev/null
+  sed -i "s|^runtime_dir = .*|runtime_dir = \"$T/run-$1\"|" "$T/$1/config.toml"
+  "$REAL_MESHD" up --dir "$T/$1" > "$T/$1.log" 2>&1 & BGPIDS="$BGPIDS $!"
+  an_pid=$!
+  an_n=0
+  until "$REAL_MESHD" status --dir "$T/$1" 2>/dev/null | grep -q "^lighthouse: .* up ($2)"; do
+    an_n=$((an_n + 1)); [ "$an_n" -lt 100 ] || { fail "$1 is not up" "$(cat "$T/$1.log")"; break; }
+    sleep 0.2
+  done
+}
+
+web_test "a computer is connected over plain TCP on 443: not cut off without a yes"
+lighthouse --tcp-port 443
+caddyfile "$GLOBAL$SITE_BLOCK
+"
+a_node laptop tcp
+snapshot
+web --web "$SITE" --yes
+a_rc 1 "with --yes: refused"
+a_out "over meshd's plain TCP right now: laptop" "names the computer"
+a_out "new join string" "says what it would need"
+a_out "nothing was changed" "says so"
+a_untouched
+printf '\n' > "$T/answers"
+web_answers "$T/answers" --web "$SITE"
+a_rc 0 "Enter at the question: exit 0"
+a_out "Nothing was changed" "the answer is no unless it is said"
+a_untouched
+printf 'y\n' > "$T/answers"
+web_answers "$T/answers" --web "$SITE"
+a_rc 0 "with a yes: on"
+a_code 101 "$(upgrade_code "$(web_path)")" "works"
+a_nogrep '^listen_tcp|^tcp_port' "$T/lh/mesh.toml" "plain TCP off"
+stop_all; kill "$an_pid" 2>/dev/null
+
+both "somebody else's reverse_proxy line is left alone"
+caddyfile "$GLOBAL$SITE {
+	root * /var/www/example
+	reverse_proxy /calendar-sync-webhook-endpoint 127.0.0.1:3000
+	file_server
+}
+"
+"$WEBFAKES/systemctl" reload caddy
+snapshot
+web --web "$SITE" --yes
+a_rc 0 "exit 0"
+a_grep 'reverse_proxy /calendar-sync-webhook-endpoint 127\.0\.0\.1:3000$' "$MESHD_CADDYFILE" "their line is still there"
+a_grep "reverse_proxy $(web_path) 127\.0\.0\.1:9446\$" "$MESHD_CADDYFILE" "ours has its own path and port"
+[ "$(web_path)" != /calendar-sync-webhook-endpoint ] && pass "their path was not taken" || fail "adopted"
+
+both "--path names a line that is not there: nothing is changed"
+web --web "$SITE" --path /abcdefghijklmnopqrstuvwxyz --yes
+a_rc 1 "exit 1"
+a_untouched
+
+both "a new path, then a run that fails: the old path still works"
+web --web "$SITE" --yes
+a_rc 0 "on"
+old=$(web_path)
+"$REAL_MESHD" lighthouse web --new-path --dir "$T/lh" >/dev/null 2>&1
+new=$(web_path)
+a_code 101 "$(upgrade_code "$old")" "after --new-path the old one works"
+"$WEBFAKES/systemctl" restart meshd-lighthouse
+a_code 101 "$(upgrade_code "$old")" "also after a restart of the lighthouse"
+snapshot
+echo 1 > "$T/fake/fail-reload"
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_untouched
+a_out "as it was before" "says it was put back"
+a_code 101 "$(upgrade_code "$old")" "and the old path still works"
+web --web "$SITE" --yes
+a_rc 0 "the next run succeeds"
+a_grep "reverse_proxy $new 127" "$MESHD_CADDYFILE" "the new path is in"
+a_nogrep "reverse_proxy $old " "$MESHD_CADDYFILE" "the old one is out"
+a_nogrep '^previous_path' "$T/lh/mesh.toml" "and forgotten"
+a_code 101 "$(upgrade_code "$new")" "the new path works"
+
+both "another domain: both lines until the address is out, then one"
+two="$GLOBAL$SITE_BLOCK
+
+other.example.org {
+	root * /var/www/example
+	file_server
+}
+"
+caddyfile "$two"
+"$WEBFAKES/systemctl" reload caddy
+web --web "$SITE" --yes
+a_rc 0 "on"
+a_node desk udp
+web --web other.example.org --yes
+a_rc 0 "moved"
+[ "$(grep -c reverse_proxy "$MESHD_CADDYFILE")" = 1 ] && pass "one line is left" || fail "lines" "$(cat "$MESHD_CADDYFILE")"
+awk '/^other.example.org/{o=1} /reverse_proxy/{exit !o}' "$MESHD_CADDYFILE" && pass "in the new block" || fail "wrong block" "$(cat "$MESHD_CADDYFILE")"
+a_grep '^lighthouse_web = "other.example.org/' "$T/desk/config.toml" "the computer has the new address"
+kill "$an_pid" 2>/dev/null
+
+both "off: says who has not heard"
+web --web "$SITE" --yes
+a_node desk udp
+web --web off --yes
+a_rc 0 "off"
+a_noout "have not heard" "the connected one heard it"
+a_nogrep '^lighthouse_web' "$T/desk/config.toml" "and forgot the address"
+kill "$an_pid" 2>/dev/null
+
+both "off with Caddy refusing the file: meshd is off, the line is named"
+web --web "$SITE" --yes
+a_rc 0 "on"
+path=$(web_path)
+printf 'garbage {\n\tno_such_directive\n}\n' >> "$MESHD_CADDYFILE"
+cp "$MESHD_CADDYFILE" "$T/Caddyfile.broken"
+web --web off --yes
+a_rc 0 "off"
+a_grep '^off = true' "$T/lh/mesh.toml" "meshd's side is off"
+a_same "$MESHD_CADDYFILE" "$T/Caddyfile.broken" "the file is left alone"
+a_out "reverse_proxy $path 127.0.0.1:9446" "and the line to delete is named"
+
+both "off with Caddy removed: meshd is off"
+web --web "$SITE" --yes
+a_rc 0 "on"
+snapshot_dir=$FAKE_BIN_ALL; FAKE_BIN_ALL="$WEBFAKES"
+mv "$(command -v caddy)" "$WORK/caddy.aside"; snapshot_caddy=$(command -v caddy || true)
+web --web off --yes
+mv "$WORK/caddy.aside" /usr/bin/caddy
+FAKE_BIN_ALL=$snapshot_dir
+a_rc 0 "off"
+a_grep '^off = true' "$T/lh/mesh.toml" "meshd's side is off"
+a_out "Delete these lines" "says what is left to do"
+
+both "a file that cannot be put back is said to be so, with the command"
+touch "$T/fake/ro-on-reload"
+echo 9 > "$T/fake/fail-reload"
+web --web "$SITE" --yes
+umount "$T/caddy" 2>/dev/null
+a_rc 1 "exit 1"
+a_noout "as it was before; your website" "no claim that all is restored"
+a_out "could NOT put back $MESHD_CADDYFILE" "says which file"
+cmd=$(sed -n 's/^ *\(sudo cp -p .*Caddyfile\).*/\1/p' "$T/out" | head -n 1)
+[ -n "$cmd" ] && pass "gives the command" || fail "no command" "$(cat "$T/out")"
+sh -c "${cmd#sudo }"
+a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "and the command restores it"
+
+# as the service user, where it can read the file (everything above is in
+# directories of root's own, which it cannot)
+both "Caddy's file is validated as Caddy's user"
+who=$(mktemp /tmp/meshd-who.XXXXXX); chmod 666 "$who"
+rm "$WORK/bin/caddy"
+printf '#!/bin/sh\n[ "$1" != validate ] || id -un >> %s\nexec %s "$@"\n' "$who" "$(PATH=$BASEPATH command -v caddy)" > "$WORK/bin/caddy"
+chmod 755 "$WORK/bin/caddy"
+chmod 755 "$WORK" "$WORK/bin" "$T" "$T/caddy"; chmod 644 "$MESHD_CADDYFILE"
+web --web "$SITE" --yes
+a_rc 0 "on"
+[ "$(sort -u "$who")" = caddy ] && pass "every validation ran as caddy" || fail "not as caddy" "$(cat "$who")"
+rm -f "$who" "$WORK/bin/caddy"; ln -s "$(PATH=$BASEPATH command -v caddy)" "$WORK/bin/caddy"
 
 # the owner's kind of file, taken from a path (to run against a real one)
 if [ -n "${MESHD_WEB_CADDYFILE:-}" ]; then

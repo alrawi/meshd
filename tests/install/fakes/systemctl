@@ -45,6 +45,13 @@ case "$cmd ${1:-}" in
   "stop caddy") caddy_stop; exit 0 ;;
   "reload caddy")
     [ ! -f "$FAKE_STATE/slow-reload" ] || sleep 3
+    # "ro-on-reload": the Caddyfile's directory turns read-only, so that the
+    # file cannot be put back (needs a mount namespace of the test's own)
+    if [ -f "$FAKE_STATE/ro-on-reload" ]; then
+      rm "$FAKE_STATE/ro-on-reload"
+      d=$(dirname "$MESHD_CADDYFILE")
+      mount --bind "$d" "$d" && mount -o remount,bind,ro "$d"
+    fi
     if [ -f "$FAKE_STATE/fail-reload" ]; then
       n=$(cat "$FAKE_STATE/fail-reload"); n=${n:-1}
       if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE_STATE/fail-reload"; echo "Job for caddy.service failed." >&2; exit 1; fi

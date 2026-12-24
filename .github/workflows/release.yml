@@ -85,6 +85,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/zig"
           "$RUNNER_TEMP/zig/bin/pip" install --require-hashes --only-binary=:all: -r .github/zig-requirements.txt
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          # a root daemon: loaded at a random address (static-pie), which
+          # Zig's linker does only when asked
+          echo "RUSTFLAGS=-C link-arg=-pie" >> "$GITHUB_ENV"
 
       - name: Build
         run: |
@@ -133,7 +136,9 @@ jobs:
           $run "$bin" --help
           [ "$($run "$bin" --version)" = "meshd $CARGO_VERSION" ] || { echo "--version does not match Cargo.toml"; exit 1; }
           if [ "$TARGET" = x86_64-unknown-linux-musl ] || [ "$TARGET" = aarch64-unknown-linux-musl ]; then
-            file "$bin" | grep -Eq 'statically linked|static-pie linked' || { echo "binary is not static"; exit 1; }
+            file "$bin" | grep -q 'static-pie linked' || { echo "binary is not static-pie"; exit 1; }
+            readelf -h "$bin" | grep -Eq 'Type:[[:space:]]+DYN' || { echo "binary is not position-independent"; exit 1; }
+            readelf -d "$bin" | grep -q 'NOW PIE' || { echo "binary is not PIE with immediate binding"; exit 1; }
             # glibc ldd says "statically linked" (static-pie, exit 0) or "not a dynamic executable" (exit 1)
             ldd_out=$(ldd "$bin" 2>&1 || true)
             echo "ldd: $ldd_out"
@@ -147,6 +152,7 @@ jobs:
           mkdir -p "dist/$name/docs"
           cp "target/$TARGET/release/meshd" README.md "dist/$name/"
           cp docs/INSTALL.md "dist/$name/docs/"
+          python3 .github/notices.py "$TARGET" > "dist/$name/THIRD-PARTY-NOTICES.txt"
           cp -R packaging "dist/$name/packaging"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
