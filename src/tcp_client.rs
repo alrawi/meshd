@@ -143,6 +143,9 @@ struct State {
     trying: bool,
     /// Failures of HTTPS in a row, for the wait until the next try.
     web_fails: u32,
+    /// Bumped when the machine is on another network: what happens to a
+    /// connection made before says nothing about this one.
+    networks: u64,
     /// Bumped by every change of settings: ends the wait between attempts.
     changed: u64,
     /// Why the last attempt to connect failed; cleared by a connection.
@@ -220,6 +223,12 @@ impl Made {
 pub type Cover = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 
 impl State {
+    fn new_network(&mut self) {
+        self.networks += 1;
+        self.web_fails = 0;
+        self.next_trial = None;
+    }
+
     /// HTTPS did not work: the next try is further off.
     fn web_try_failed(&mut self, timing: &ClientTiming) {
         let doubled = timing.web_retry.saturating_mul(1 << self.web_fails.min(16));
@@ -279,6 +288,12 @@ impl TcpClient {
         &self.inner.stats
     }
 
+    /// The machine is on another network: what did not work on the old one
+    /// is tried again from the start.
+    pub fn network_changed(&self) {
+        self.inner.lock().new_network();
+    }
+
     /// Socket options for the next connection (and a reconnect if they
     /// changed).
     pub fn set_socket_opts(&self, fwmark: Option<u32>, bound_if: Option<u32>) {
@@ -289,6 +304,7 @@ impl TcpClient {
             st.generation += 1;
             st.changed += 1;
             st.ready = None;
+            st.new_network();
         }
         drop(st);
         self.inner.cv.notify_all();
@@ -394,8 +410,6 @@ impl TcpClient {
     /// backoff).
     pub fn reconnect(&self) {
         let mut st = self.inner.lock();
-        st.web_fails = 0;
-        st.next_trial = None;
         st.generation += 1;
         st.changed += 1;
         drop(st);
@@ -539,6 +553,7 @@ fn manager(inner: &Arc<Inner>) {
             continue;
         };
         let started = Instant::now();
+        let networks = inner.lock().networks;
         let authority = made.web.as_ref().map(WebAddr::authority);
         let ready = ready.filter(|(_, _, a)| authority.as_ref() == Some(a));
         let res = match ready {
@@ -565,7 +580,9 @@ fn manager(inner: &Arc<Inner>) {
                 if made.web.is_none() {
                     st.web_failed = false;
                 } else if st.web.as_ref().and_then(WebRoute::fallback).is_some()
-                    && st.generation == generation
+                    // (dropped for silence counts too: that is a try that
+                    // did not work)
+                    && st.networks == networks
                     && made.fits(&st)
                 {
                     // the website took the request, but the lighthouse was

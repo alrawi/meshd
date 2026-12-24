@@ -6,7 +6,7 @@ mod common;
 mod tls;
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1120,4 +1120,134 @@ fn a_late_answer_about_an_earlier_setting_is_not_counted() {
     assert!(mesh.lh().stats().web_nodes.is_empty());
     node.send(&Message::WebAck(String::new()));
     wait_until("counted", WAIT, || mesh.lh().stats().web_nodes == ["raw"]);
+}
+
+#[test]
+fn a_join_through_the_website_does_not_leave_it_while_waiting_for_approval() {
+    let front = Front::start();
+    let mesh = front.mesh_with_plain();
+    announce(&mesh);
+    // UDP does not get through
+    let tap = Tap::start(mesh.lh_addr);
+    tap.set_blocked(true);
+    // where the join string says the plain stream is: only counted
+    let plain = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_port = plain.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = connections.clone();
+    thread::spawn(move || {
+        for c in plain.incoming() {
+            let Ok(c) = c else { return };
+            seen.fetch_add(1, Ordering::Relaxed);
+            drop(c);
+        }
+    });
+    let s = ca::join_string(&mesh.ca_dir).unwrap();
+    let (_, rest) = s["meshd://".len()..].split_once('/').unwrap();
+    let (path, query) = rest.split_once('?').unwrap();
+    let web = &query[query.find("web=").unwrap()..];
+    let s = format!(
+        "meshd://{}/{path}?tcp=127.0.0.1:{plain_port}&{web}",
+        tap.addr
+    );
+    let mut opts = JoinOpts::new(&s, "phone", mesh.tmp.join("join-phone"));
+    opts.poll_interval = Duration::from_millis(100);
+    opts.timeout = WAIT * 2;
+    opts.tcp_fallback_after = Duration::from_millis(300);
+    let mut timing = front.timing().tcp_client;
+    timing.web_proof_timeout = Duration::from_secs(2);
+    opts.tcp_timing = timing;
+    let joining = thread::spawn(move || enroll::join(&opts, |_| {}).map(|c| c.name));
+    wait_until("the request by https", WAIT, || {
+        !front.requests.lock().unwrap().is_empty()
+    });
+    thread::sleep(Duration::from_secs(5));
+    ca::approve(&mesh.ca_dir, "phone", ca::ApproveOpts::default()).unwrap();
+    assert_eq!(joining.join().unwrap().unwrap(), "phone");
+    assert_eq!(connections.load(Ordering::Relaxed), 0, "plain TCP was used");
+    assert_eq!(front.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_address_that_could_not_be_saved_is_not_acknowledged_and_is_saved_later() {
+    let front = Front::start();
+    let mesh = front.mesh_with_plain();
+    let a = mesh.node("a", NodeCfg::default());
+    wait_until("up", WAIT, || up(&a));
+    // what a full disk does to the write: it fails
+    let lock = a.dir.join("node.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+    announce(&mesh);
+    wait_until("a has the address", WAIT, || {
+        text(&a).contains("https fallback: ")
+    });
+    thread::sleep(Duration::from_millis(800));
+    assert_eq!(saved_web(&a), None);
+    let counted = mesh.lh().stats().web_nodes;
+    assert!(counted.is_empty(), "{counted:?}");
+    assert!(text(&a).contains(DOMAIN), "still in use: {}", text(&a));
+    std::fs::remove_dir(&lock).unwrap();
+    wait_until("saved", WAIT, || {
+        saved_web(&a) == Some(front.address(&mesh))
+    });
+    wait_until("acknowledged", WAIT, || {
+        mesh.lh().stats().web_nodes == ["a"]
+    });
+}
+
+#[test]
+fn a_silence_that_runs_out_during_a_try_does_not_bring_the_next_one_forward() {
+    let front = Front::start();
+    let mesh = front.mesh_with_plain();
+    let upgrades = Arc::new(AtomicUsize::new(0));
+    *front.web.lock().unwrap() = Some(silent_front(upgrades.clone()));
+    let mut timing = front.timing();
+    // the lighthouse counts as silent (1.5 s here) before a try is given up
+    timing.tcp_client.web_proof_timeout = Duration::from_secs(4);
+    timing.tcp_client.web_retry = Duration::from_millis(500);
+    timing.tcp_client.web_retry_max = Duration::from_secs(16);
+    assert!(timing.lighthouse_dead_after < timing.tcp_client.web_proof_timeout);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(timing),
+            ..NodeCfg::tcp()
+        },
+    );
+    wait_until("plain", WAIT, || on_plain(&a));
+    announce(&mesh);
+    wait_until("the first try", WAIT, || {
+        upgrades.load(Ordering::Relaxed) > 0
+    });
+    let start = Instant::now();
+    let mut off_since: Option<Instant> = None;
+    let mut longest = Duration::ZERO;
+    while start.elapsed() < Duration::from_secs(20) {
+        if up(&a) && on_plain(&a) {
+            off_since = None;
+        } else {
+            let since = *off_since.get_or_insert_with(Instant::now);
+            longest = longest.max(since.elapsed());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // one try per turn: the silence ends it, and it counts
+    assert!(longest < Duration::from_secs(4), "off for {longest:?}");
+    // 0.5, 1, 2, 4, 8 s apart, not from the start again each time
+    let tries = upgrades.load(Ordering::Relaxed);
+    assert!((3..=6).contains(&tries), "{tries} tries in 20 s");
+    // another network: from the start again. Right after a try has failed,
+    // the next is many seconds away
+    let seen = upgrades.load(Ordering::Relaxed);
+    wait_until("one more try", WAIT * 3, || {
+        upgrades.load(Ordering::Relaxed) > seen
+    });
+    wait_until("back on plain", WAIT, || on_plain(&a));
+    thread::sleep(Duration::from_millis(200));
+    let before = upgrades.load(Ordering::Relaxed);
+    a.handle.set_local(&[Ipv4Addr::new(192, 0, 2, 44)], &[]);
+    wait_until("a try at once", Duration::from_secs(3), || {
+        upgrades.load(Ordering::Relaxed) > before
+    });
 }

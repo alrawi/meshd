@@ -706,6 +706,11 @@ struct Out {
     tcp_reply_epoch: Option<u32>,
     /// Drop the TCP connection and make a new one.
     tcp_reset: bool,
+    /// The machine moved to another network.
+    net_changed: bool,
+    /// The acknowledgement of a web address, to be sent once the address has
+    /// been saved: session, path and the value.
+    web_ack: Option<(u32, NetPath, String)>,
 }
 
 /// An admitted HS1 waiting for its HS2 to be computed.
@@ -963,6 +968,8 @@ struct Engine {
     web_refused: bool,
     /// The address has worked: no way back to the plain stream.
     web_proven: bool,
+    /// The address in use could not be written to `config.toml`.
+    web_unsaved: bool,
     /// The authority of the web address the current TCP connection was made
     /// to (`None`: it is the plain stream).
     tcp_web: Option<String>,
@@ -1115,6 +1122,7 @@ impl Engine {
             web_refused: false,
             web_proven: false,
             tcp_web: None,
+            web_unsaved: false,
             sessions: HashMap::new(),
             inits: HashMap::new(),
             half_direct: HalfOpenTable::new(
@@ -1479,6 +1487,7 @@ impl Engine {
     fn on_web_setting(&mut self, web: Option<WebAddr>, worked: bool) {
         self.web = web;
         self.web_proven = worked;
+        self.web_unsaved = false;
         self.update_tcp_addr();
     }
 
@@ -1514,6 +1523,8 @@ impl Engine {
             }
             self.web = web.clone();
             self.update_tcp_addr();
+            out.persist_web = Some(web);
+        } else if self.web_unsaved {
             out.persist_web = Some(web);
         }
         true
@@ -2217,7 +2228,11 @@ impl Engine {
             Message::PadData(p) => self.pad.advertised = Some(p),
             Message::Web(address) => {
                 if self.on_web(&address, out) {
-                    self.send_msg(idx, path, &Message::WebAck(address), out);
+                    if out.persist_web.is_some() {
+                        out.web_ack = Some((idx, path, address));
+                    } else {
+                        self.send_msg(idx, path, &Message::WebAck(address), out);
+                    }
                 }
             }
             // On the lighthouse session only: `lh_rx` is reached through a
@@ -2262,6 +2277,7 @@ impl Engine {
         if moved {
             // what was learned about UDP on the old network is void
             self.ctl.network_changed(now);
+            out.net_changed = true;
         }
         self.local_endpoints = eps;
         if self.policy.local_subnets != subnets {
@@ -3239,6 +3255,9 @@ impl Shared {
         if let Some(c) = &self.tcp {
             c.set_route(tcp_want.1, web);
             c.set_wanted(tcp_want.0);
+            if out.net_changed {
+                c.network_changed();
+            }
             if out.tcp_reset {
                 c.reconnect();
             }
@@ -3266,9 +3285,9 @@ impl Shared {
             }
         }
         if let Some(web) = out.persist_web.take() {
-            if !self.ephemeral {
-                self.save_web(web.as_ref());
-            }
+            let saved = self.ephemeral || self.save_web(web.as_ref());
+            let ack = out.web_ack.take();
+            self.web_saved(saved, ack);
         }
         for (to, pkt, kind) in out.udp {
             let link = if Some(to) == lighthouse {
@@ -3449,20 +3468,39 @@ impl Shared {
         status
     }
 
+    /// The address was written, or could not be. Not written: not
+    /// acknowledged, and written again when the lighthouse says it again.
+    fn web_saved(&self, saved: bool, ack: Option<(u32, NetPath, String)>) {
+        self.with(|e, _, out| {
+            e.web_unsaved = !saved;
+            if let Some((idx, path, address)) = ack.filter(|_| saved) {
+                e.send_msg(idx, path, &Message::WebAck(address), out);
+            }
+        });
+    }
+
     /// Keep the lighthouse's HTTPS address for the next start.
-    fn save_web(&self, web: Option<&WebAddr>) {
+    fn save_web(&self, web: Option<&WebAddr>) -> bool {
         let value = web.map(WebAddr::to_string);
         if web.map(WebAddr::authority) != config::https_worked(&self.dir) {
             let _ = config::set_https_worked(&self.dir, None);
         }
         let mut disk = self.web_disk.lock().unwrap_or_else(PoisonError::into_inner);
-        disk.1.clone_from(&value);
-        if let Err(e) = config::set_lighthouse_web(&self.dir, value.as_deref()) {
-            crate::errln!(
-                "meshd: cannot save the HTTPS address in {}: {e}; it is in use until meshd \
-                 restarts (the lighthouse sends it again)",
-                config::config_path(&self.dir).display()
-            );
+        match config::set_lighthouse_web(&self.dir, value.as_deref()) {
+            Ok(_) => {
+                disk.1 = value;
+                true
+            }
+            // (`disk` stays what the file says, so that another edit of it
+            // does not bring the old address back)
+            Err(e) => {
+                crate::errln!(
+                    "meshd: cannot save the HTTPS address in {}: {e}; it is in use, and saved \
+                     when the lighthouse sends it again",
+                    config::config_path(&self.dir).display()
+                );
+                false
+            }
         }
     }
 }
@@ -4800,7 +4838,9 @@ mod tests {
         let told = |n: &mut Net, address: &str| {
             let w = n.lh.seal(&Message::Web(address.into()));
             let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
-            let acked = n.lh.read(&out).contains(&Message::WebAck(address.into()));
+            // (one that has to be saved is acknowledged after that)
+            let acked =
+                out.web_ack.is_some() || n.lh.read(&out).contains(&Message::WebAck(address.into()));
             (out.persist_web.map(|w| w.map(|w| w.to_string())), acked)
         };
         assert_eq!(told(&mut n, &good), (Some(Some(good.clone())), true));

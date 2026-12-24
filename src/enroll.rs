@@ -223,6 +223,10 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     // the TCP connection, made when the transport asks for it; what it
     // delivers comes through a channel and is handled with the UDP replies
     let (tcp_tx, tcp_rx) = channel::<ClientEvent>();
+    // the way by HTTPS, until the lighthouse has answered through it
+    let mut untried: Option<(std::net::SocketAddrV4, WebRoute)> = None;
+    // whether the connection that is up is that way
+    let mut by_https = false;
     let tcp = if mode == TransportMode::Udp {
         None
     } else {
@@ -257,7 +261,10 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
         let cover_obfs = obfs.clone();
         c.set_cover(move || cover_obfs.cover_datagram());
         match target {
-            Ok(SocketAddr::V4(a)) => c.set_route(Some(a), web),
+            Ok(SocketAddr::V4(a)) => {
+                untried = web.clone().map(|w| (a, w));
+                c.set_route(Some(a), web);
+            }
             Ok(_) => {}
             // a name that does not resolve is the same as a lighthouse that
             // does not answer: UDP carries on, and the error is the hint
@@ -349,13 +356,25 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
             while let Ok(ev) = tcp_rx.try_recv() {
                 match ev {
                     // the request is the first frame of the stream
-                    ClientEvent::Up(_) => {
+                    ClientEvent::Up(web) => {
+                        by_https = web.is_some();
                         if let Some(c) = &tcp {
                             c.send(seal_request()?, false);
                         }
                     }
                     ClientEvent::Down => {}
-                    ClientEvent::Datagram(d) => incoming.push((Transport::Tcp, d)),
+                    ClientEvent::Datagram(d) => {
+                        // an authenticated answer through the website: it
+                        // works from here, and is not left for the plain
+                        // stream
+                        if by_https && obfs.open_at(&d, now_unix()).is_ok() {
+                            if let (Some(c), Some((a, mut w))) = (&tcp, untried.take()) {
+                                w.proven = true;
+                                c.set_route(Some(a), Some(w));
+                            }
+                        }
+                        incoming.push((Transport::Tcp, d));
+                    }
                 }
             }
             for (via, datagram) in incoming {
