@@ -546,9 +546,12 @@ impl Status {
             .lighthouse_addr
             .map_or_else(|| "unresolved".to_owned(), |a| a.to_string());
         let lh = match (self.lighthouse, self.lighthouse_transport) {
-            (LighthouseState::Up, Some(Transport::Tcp)) if self.on_https => {
+            (LighthouseState::Up, Some(Transport::Tcp)) if self.on_https && self.web_proven => {
                 format!("{lh} (https)")
             }
+            // the website took the request; the lighthouse has not been
+            // heard through it yet
+            (LighthouseState::Up, Some(Transport::Tcp)) if self.on_https => "connecting".to_owned(),
             (LighthouseState::Up, Some(t)) => format!("{lh} ({t})"),
             _ => lh.to_owned(),
         };
@@ -562,6 +565,7 @@ impl Status {
             Some(domain) => {
                 let state = match (self.web_proven, &self.web_error) {
                     (true, _) => "ready",
+                    (false, None) if self.on_https => "address known, trying it now",
                     (false, None) => "address known, not tried yet",
                     (false, Some(_)) => "address known, not working yet",
                 };
@@ -2213,7 +2217,7 @@ impl Engine {
             Message::PadData(p) => self.pad.advertised = Some(p),
             Message::Web(address) => {
                 if self.on_web(&address, out) {
-                    self.send_msg(idx, path, &Message::WebAck, out);
+                    self.send_msg(idx, path, &Message::WebAck(address), out);
                 }
             }
             // On the lighthouse session only: `lh_rx` is reached through a
@@ -3252,6 +3256,20 @@ impl Shared {
                 self.save_secrets(&set);
             }
         }
+        // Before anything is sent: an acknowledgement says that the address is
+        // kept.
+        if let Some(authority) = out.persist_https_worked.take() {
+            if !self.ephemeral {
+                if let Err(e) = config::set_https_worked(&self.dir, Some(&authority)) {
+                    crate::errln!("meshd: cannot note that HTTPS works: {e}");
+                }
+            }
+        }
+        if let Some(web) = out.persist_web.take() {
+            if !self.ephemeral {
+                self.save_web(web.as_ref());
+            }
+        }
         for (to, pkt, kind) in out.udp {
             let link = if Some(to) == lighthouse {
                 Link::Lighthouse
@@ -3312,18 +3330,6 @@ impl Shared {
         if let Some((version, bytes)) = out.persist_crl.take() {
             if !self.ephemeral {
                 self.save_crl(version, &bytes);
-            }
-        }
-        if let Some(authority) = out.persist_https_worked.take() {
-            if !self.ephemeral {
-                if let Err(e) = config::set_https_worked(&self.dir, Some(&authority)) {
-                    crate::errln!("meshd: cannot note that HTTPS works: {e}");
-                }
-            }
-        }
-        if let Some(web) = out.persist_web.take() {
-            if !self.ephemeral {
-                self.save_web(web.as_ref());
             }
         }
         (r, out.jobs)
@@ -4794,7 +4800,7 @@ mod tests {
         let told = |n: &mut Net, address: &str| {
             let w = n.lh.seal(&Message::Web(address.into()));
             let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
-            let acked = n.lh.read(&out).contains(&Message::WebAck);
+            let acked = n.lh.read(&out).contains(&Message::WebAck(address.into()));
             (out.persist_web.map(|w| w.map(|w| w.to_string())), acked)
         };
         assert_eq!(told(&mut n, &good), (Some(Some(good.clone())), true));

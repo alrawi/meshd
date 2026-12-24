@@ -45,6 +45,8 @@ case "$cmd ${1:-}" in
   "stop caddy") caddy_stop; exit 0 ;;
   "reload caddy")
     [ ! -f "$FAKE_STATE/slow-reload" ] || sleep 3
+    # "keep-at-reload" names a file: what it says at this moment is kept
+    [ ! -f "$FAKE_STATE/keep-at-reload" ] || cp "$(cat "$FAKE_STATE/keep-at-reload")" "$FAKE_STATE/at-reload"
     # "ro-on-reload": the Caddyfile's directory turns read-only, so that the
     # file cannot be put back (needs a mount namespace of the test's own)
     if [ -f "$FAKE_STATE/ro-on-reload" ]; then

@@ -2062,7 +2062,7 @@ cannot ask. A node that is not connected at that moment cannot be named.
 
 - `lighthouse_web = "DOMAIN[:PORT]/PATH"` in `config.toml`. New joins get it in the
   join string (`web=`). Nodes already joined get it from the lighthouse over their
-  encrypted session (`WEB`, acknowledged with `WEB_ACK`) and save it, the way
+  encrypted session (`WEB`, acknowledged with `WEB_ACK`, which carries the same value so that a late answer to an earlier setting is not counted) and save it, the way
   rotated secrets are delivered, so turning this on needs no command on any node.
   An older node ignores the message; the lighthouse's statistics name the nodes
   that have the address, which says nothing about whether HTTPS works from where
@@ -2083,11 +2083,14 @@ cannot ask. A node that is not connected at that moment cannot be named.
 - **Until then** a plain stream that the node knows (on another port than the web
   server) is kept: announcing an address that does not work from where a node is
   (TLS inspection, a wrong clock, a blocked name) must not cost it the path it
-  has. A node on that stream tries HTTPS beside it, at once and then every five
-  minutes, and moves when the website has accepted the upgrade. If the
-  lighthouse is then not heard through it, or a try fails, it is straight back on
-  the plain stream. The move is at the upgrade, not at the authenticated answer:
-  one connection at a time carries the session.
+  has. A node on that stream tries HTTPS beside it, and moves when the website
+  has accepted the upgrade. The move is at the upgrade, not at the authenticated
+  answer: one connection at a time carries the session, and proving HTTPS beside
+  the plain stream would take a second handshake. So a website that accepts and
+  then carries nothing costs the node its stream for `web_proof_timeout` (5 s),
+  after which it is back on the plain one; `status` says `connecting` meanwhile.
+  Tries that fail come further and further apart (1 min, doubling up to 1 h,
+  jittered), and start over when the network changes.
 - `status` says `https` instead of `tcp`, and reports the last failed attempt.
 - The socket is bound or marked like every other socket of meshd's, so it stays
   outside an exit route.
@@ -2126,6 +2129,10 @@ Chrome users are in may not show in such a sample.
 
 ### What this does not hide
 
+- **Whoever blocks HTTPS from the start** keeps a node that has never got
+  through by it on the plain stream, which is recognisable as such (where the
+  lighthouse has a plain listener on another port). `status` shows it: `up
+  (tcp)`, `not working yet`, and the reason.
 - The address and the domain, and that this address talks to that site for days.
 - Traffic shape: a VPN inside TLS has a recognisable rhythm (Xue et al., USENIX
   Security 2024), and `pad_data` covers only part of it. No page load goes before

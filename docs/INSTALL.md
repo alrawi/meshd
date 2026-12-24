@@ -242,6 +242,7 @@ before you travel. New computers get it from the join string.
 | It says | Meaning |
 | --- | --- |
 | `address known, not tried yet` | it has the address; UDP works, so HTTPS was never needed |
+| `address known, trying it now` | the website has accepted the connection; nothing has been heard through it yet |
 | `address known, not working yet` | a try failed (the next line says why); plain TCP is still used where there is one |
 | `ready` | HTTPS has worked from this computer; `lighthouse:` says `up (https)` while it is in use |
 
@@ -261,7 +262,9 @@ server drops half way, it puts everything back, and compares the files with its
 copies; if one could not be restored it says which, and prints the command that
 does it. If it cannot safely edit your Caddyfile (the block is in an imported
 file, say), it changes nothing and prints the line for you to add; add it, then
-run the command it prints, with `--path`. A `reverse_proxy` line of your own is
+run the command it prints, with `--path`. For a line in an imported file that
+command checks with a test request that the line is in place; `--web off` leaves
+such a line for you to delete. A `reverse_proxy` line of your own is
 never taken for meshd's.
 
 - **If meshd's plain TCP fallback is on port 443**, the website needs the port,
@@ -275,19 +278,36 @@ never taken for meshd's.
   and those that did not confirm are named. meshd is turned off even if Caddy is
   gone or refuses the Caddyfile; the command then names the lines to delete.
 - Another domain: `--web new.example.org` (its block must be in the Caddyfile).
-  The old line stays until connected computers have the new address.
+  The old line stays until connected computers have the new address. A computer
+  that can only use HTTPS leaves the old domain as soon as it is told: if the new
+  one does not work from where it is, it is cut off until it has connected over
+  UDP once or got a new join string.
 - Check it: `sudo meshd-setup`, *show the lighthouse status*.
 - A join string sets the address: `rekey` and `join` with a string that carries
   none remove it.
 - A join string that carries the website is refused by meshd older than 0.7.0;
   `sudo meshd lighthouse join-string --no-web` prints one without it.
 - **Going back to a release older than 0.7.0** on a computer that has learned the
-  address: delete the line `lighthouse_web = "..."` from
-  `/etc/meshd/config.toml` first (older meshd does not start with it), then run
-  that release's own installer, naming the release and what the machine is:
+  address. Older meshd does not start with the line `lighthouse_web = "..."` in
+  `/etc/meshd/config.toml`, and deleting it first does not last: while 0.7 runs,
+  the lighthouse sends the address again within seconds and meshd writes it back.
+  So install the old release first (it reports that meshd does not stay running),
+  then delete the line and start it. On Linux:
+
+  <!-- back-linux -->
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/v0.6.0/install.sh | sh -s -- --version v0.6.0 --role node --yes
+  sudo sed -i '/^lighthouse_web = /d' /etc/meshd/config.toml
+  sudo systemctl reset-failed meshd
+  sudo systemctl restart meshd
+  ```
+
+  On macOS:
 
   ```sh
   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/v0.6.0/install.sh | sh -s -- --version v0.6.0 --role node --yes
+  sudo sed -i '' '/^lighthouse_web = /d' /etc/meshd/config.toml
+  sudo launchctl kickstart -k system/com.meshd
   ```
 - Someone who had the secret path (any member, or anyone who can read the
   Caddyfile) can be shut out of it: `sudo meshd lighthouse web --new-path`, then

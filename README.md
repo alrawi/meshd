@@ -226,8 +226,10 @@ its own, so plain `cargo build --target ...-musl` fails. Use Zig's:
 ```sh
 pip install ziglang cargo-zigbuild
 rustup target add x86_64-unknown-linux-musl
-cargo zigbuild --release --target x86_64-unknown-linux-musl
+RUSTFLAGS="-C link-arg=-pie" cargo zigbuild --release --target x86_64-unknown-linux-musl
 ```
+
+(The flag makes the program position independent, as the released ones are.)
 
 macOS targets can no longer be checked from Linux (BoringSSL needs Apple's SDK);
 CI builds all four release targets on every pull request.

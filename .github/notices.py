@@ -37,6 +37,11 @@ SOFTWARE.
 """
 
 
+# A package that ships no licence text, and the one of the same author and
+# licence whose text stands for it. Any other such package is an error.
+NO_TEXT = {"alloc-stdlib": "alloc-no-stdlib"}
+
+
 def licence_files(root):
     found = []
     for base, dirs, files in os.walk(root):
@@ -66,18 +71,31 @@ def main():
     print(f"Third-party software in meshd for {target}\n")
     print("Rust standard library (rust-lang/rust): MIT OR Apache-2.0")
     texts, boringssl = {}, False
-    for p in sorted((packages[i] for i in linked), key=lambda p: (p["name"], p["version"])):
+    linked = sorted((packages[i] for i in linked), key=lambda p: (p["name"], p["version"]))
+    missing = []
+    for p in linked:
         where = os.path.dirname(p["manifest_path"])
         licence = p.get("license") or p.get("license_file")
         if not licence:
             sys.exit(f"{p['name']} {p['version']} names no licence")
         print(f"{p['name']} {p['version']}: {licence}")
-        for path in licence_files(where):
+        found = licence_files(where)
+        if not found:
+            stand_in = next((q for q in linked if q["name"] == NO_TEXT.get(p["name"])), None)
+            if stand_in:
+                where = os.path.dirname(stand_in["manifest_path"])
+                found = licence_files(where)
+                print(f"  (ships no licence text; that of {stand_in['name']} is below)")
+            if not found:
+                missing.append(f"{p['name']} {p['version']}")
+        for path in found:
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read().strip()
             shown = f"{p['name']} {p['version']}: {os.path.relpath(path, where)}"
             boringssl |= os.path.relpath(path, where) == os.path.join("deps", "boringssl", "LICENSE")
             texts.setdefault(text, []).append(shown)
+    if missing:
+        sys.exit("no licence text for: " + ", ".join(missing))
     if not boringssl:
         sys.exit("BoringSSL's licence was not found")
     for text, of in texts.items():

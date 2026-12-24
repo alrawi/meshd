@@ -66,9 +66,14 @@ pub struct ClientTiming {
     /// How long a connection that is being replaced is given to write out
     /// what is queued.
     pub drain: Duration,
+    /// While there is a plain stream to fall back to, an HTTPS connection
+    /// on which the lighthouse has not been heard this long is given up.
+    pub web_proof_timeout: Duration,
     /// While on the plain stream because HTTPS has never worked: how long
-    /// between tries of HTTPS.
+    /// until HTTPS is tried again. Doubles with every failure up to
+    /// `web_retry_max`, and starts over on a network change.
     pub web_retry: Duration,
+    pub web_retry_max: Duration,
     /// For tests: trust these root certificates (DER) for the HTTPS
     /// fallback instead of the web's.
     pub web_roots: Option<Arc<Vec<Vec<u8>>>>,
@@ -86,7 +91,9 @@ impl Default for ClientTiming {
             queue_bytes: DEFAULT_QUEUE_BYTES,
             rekey_delay: (Duration::from_millis(500), Duration::from_secs(5)),
             drain: Duration::from_secs(2),
-            web_retry: Duration::from_secs(300),
+            web_proof_timeout: Duration::from_secs(5),
+            web_retry: Duration::from_secs(60),
+            web_retry_max: Duration::from_secs(3600),
             web_roots: None,
         }
     }
@@ -134,6 +141,8 @@ struct State {
     /// When to try HTTPS next, and whether a try is under way.
     next_trial: Option<Instant>,
     trying: bool,
+    /// Failures of HTTPS in a row, for the wait until the next try.
+    web_fails: u32,
     /// Bumped by every change of settings: ends the wait between attempts.
     changed: u64,
     /// Why the last attempt to connect failed; cleared by a connection.
@@ -209,6 +218,15 @@ impl Made {
 /// Makes a sealed datagram that carries nothing (see
 /// [`TcpClient::set_cover`]).
 pub type Cover = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
+impl State {
+    /// HTTPS did not work: the next try is further off.
+    fn web_try_failed(&mut self, timing: &ClientTiming) {
+        let doubled = timing.web_retry.saturating_mul(1 << self.web_fails.min(16));
+        self.web_fails = self.web_fails.saturating_add(1);
+        self.next_trial = Some(Instant::now() + jittered(doubled.min(timing.web_retry_max)));
+    }
+}
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -310,7 +328,14 @@ impl TcpClient {
                 st.web_failed = false;
                 st.web_error = None;
                 st.next_trial = None;
+                st.web_fails = 0;
                 st.ready = None;
+            }
+            // (it has just worked: what failed before is history)
+            let proven = |w: &Option<WebRoute>| w.as_ref().is_some_and(|w| w.proven);
+            if proven(&web) && !proven(&st.web) {
+                st.web_error = None;
+                st.web_fails = 0;
             }
             st.target = target;
             st.web = web;
@@ -369,6 +394,8 @@ impl TcpClient {
     /// backoff).
     pub fn reconnect(&self) {
         let mut st = self.inner.lock();
+        st.web_fails = 0;
+        st.next_trial = None;
         st.generation += 1;
         st.changed += 1;
         drop(st);
@@ -525,7 +552,10 @@ fn manager(inner: &Arc<Inner>) {
                 {
                     let mut st = inner.lock();
                     st.last_error = None;
-                    if made.web.is_some() {
+                    // (accepted is not working, while there is something to
+                    // compare it with)
+                    if made.web.is_some() && st.web.as_ref().and_then(WebRoute::fallback).is_none()
+                    {
                         st.web_error = None;
                     }
                 }
@@ -540,10 +570,9 @@ fn manager(inner: &Arc<Inner>) {
                 {
                     // the website took the request, but the lighthouse was
                     // not heard through it
-                    st.web_error
-                        .get_or_insert_with(|| "no answer from the lighthouse".into());
+                    st.web_error = Some("no answer from the lighthouse".into());
                     st.web_failed = true;
-                    st.next_trial = Some(Instant::now() + jittered(inner.timing.web_retry));
+                    st.web_try_failed(&inner.timing);
                     at_once = true;
                 }
                 drop(st);
@@ -558,7 +587,7 @@ fn manager(inner: &Arc<Inner>) {
                     st.web_error = Some(e.to_string());
                     if st.web.as_ref().and_then(WebRoute::fallback).is_some() {
                         st.web_failed = true;
-                        st.next_trial = Some(Instant::now() + jittered(inner.timing.web_retry));
+                        st.web_try_failed(&inner.timing);
                         at_once = true;
                     }
                 } else {
@@ -651,11 +680,13 @@ fn maybe_try_web(inner: &Arc<Inner>) {
             }
             match (res, &made.web) {
                 (Ok((link, early)), Some(w)) => {
-                    st.web_error = None;
                     st.web_failed = false;
                     st.ready = Some((link, early, w.authority()));
                 }
-                (Err(e), _) => st.web_error = Some(e.to_string()),
+                (Err(e), _) => {
+                    st.web_error = Some(e.to_string());
+                    st.web_try_failed(&inner2.timing);
+                }
                 (Ok(_), None) => {}
             }
         });
@@ -841,7 +872,7 @@ fn read_loop(
         }
         if made.web.is_none() {
             maybe_try_web(inner);
-        } else if started.elapsed() >= inner.timing.hello_timeout
+        } else if started.elapsed() >= inner.timing.web_proof_timeout
             && inner
                 .lock()
                 .web

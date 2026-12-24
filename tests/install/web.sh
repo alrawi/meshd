@@ -407,6 +407,8 @@ web_answers "$T/answers" --web "$SITE"
 a_rc 0 "with a yes: on"
 a_code 101 "$(upgrade_code "$(web_path)")" "works"
 a_nogrep '^listen_tcp|^tcp_port' "$T/lh/mesh.toml" "plain TCP off"
+a_noout "nothing else to do there" "no claim that the one on plain TCP gets the address"
+a_out "on plain TCP until now: laptop" "it is told what it needs instead"
 stop_all; kill "$an_pid" 2>/dev/null
 
 both "somebody else's reverse_proxy line is left alone"
@@ -517,6 +519,71 @@ cmd=$(sed -n 's/^ *\(sudo cp -p .*Caddyfile\).*/\1/p' "$T/out" | head -n 1)
 [ -n "$cmd" ] && pass "gives the command" || fail "no command" "$(cat "$T/out")"
 sh -c "${cmd#sudo }"
 a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "and the command restores it"
+
+both "off: one that never had an address is not waited for"
+web --web "$SITE" --yes
+a_node desk udp
+touch "$T/fake/never-had"
+web --web off --yes
+a_rc 0 "off"
+a_out "never had an address" "says why it is left out"
+a_noout "have not heard" "and asks nothing of it"
+kill "$an_pid" 2>/dev/null
+
+both "off with a reload that fails: says what is off, what is left, what to run"
+web --web "$SITE" --yes
+a_rc 0 "on"
+echo 1 > "$T/fake/fail-reload"
+web --web off --yes
+a_rc 1 "exit 1"
+a_grep '^off = true' "$T/lh/mesh.toml" "meshd's side is off"
+a_grep "reverse_proxy $(web_path) " "$MESHD_CADDYFILE" "the line is still there"
+a_out "meshd's side of the fallback is off; the line is still in" "says so"
+a_out "meshd-setup --web off" "with the command"
+a_noout "as it was before;" "no claim that nothing changed"
+a_noout "everything is as" "nor that everything is as it was"
+a_noout "uninstall   " "and no advice to uninstall"
+web --web off --yes
+a_rc 0 "the next run succeeds"
+a_nogrep 'reverse_proxy' "$MESHD_CADDYFILE" "the line is gone"
+
+both "a site block in an imported file: the line added there is accepted with --path"
+printf '%s\n' "$SITE_BLOCK" > "$T/caddy/sites"
+caddyfile "${GLOBAL}import $T/caddy/sites
+"
+"$WEBFAKES/systemctl" reload caddy
+snapshot
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+line=$(sed -n 's/^ *\(reverse_proxy \/[0-9a-f]* 127\.0\.0\.1:[0-9]*\)$/\1/p' "$T/out")
+p=${line#reverse_proxy }; p=${p%% *}
+web --web "$SITE" --path "$p" --yes
+a_rc 1 "before the line is there: refused"
+a_untouched
+printf '%s {\n\troot * /var/www/example\n\t%s\n\tfile_server\n}\n' "$SITE" "$line" > "$T/caddy/sites"
+"$WEBFAKES/systemctl" reload caddy
+web --web "$SITE" --path "$p" --yes
+a_rc 0 "with the line there: on"
+a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "the Caddyfile is not edited"
+a_code 101 "$(upgrade_code "$p")" "works"
+web --web "$SITE" --yes
+a_rc 0 "and it can be checked again without --path"
+web --web off --yes
+a_rc 0 "off"
+a_out "in a file that $MESHD_CADDYFILE imports, delete it there" "says where the line is left"
+
+both "another path by hand: nodes are not told before it has been checked"
+web --web "$SITE" --yes
+a_rc 0 "on"
+new=/abcdefghijklmnopqrstuvwxyz012345
+sed -i "s|^\(\s*\)encode gzip|\1reverse_proxy $new 127.0.0.1:9446\n&|" "$MESHD_CADDYFILE"
+"$WEBFAKES/systemctl" reload caddy
+echo "$T/lh/mesh.toml" > "$T/fake/keep-at-reload"
+web --web "$SITE" --path "$new" --yes
+a_rc 0 "changed"
+a_grep "^path = \"$new\"" "$T/fake/at-reload" "the new path was set"
+a_grep '^announce = false' "$T/fake/at-reload" "and held"
+a_nogrep '^announce = false' "$T/lh/mesh.toml" "announced once checked"
 
 # as the service user, where it can read the file (everything above is in
 # directories of root's own, which it cannot)

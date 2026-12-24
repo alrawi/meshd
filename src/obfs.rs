@@ -145,7 +145,7 @@ pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
         | Message::PadData(_)
         | Message::Secret { .. }
         | Message::Web(_)
-        | Message::WebAck => PacketKind::Control,
+        | Message::WebAck(_) => PacketKind::Control,
     }
 }
 

@@ -593,8 +593,7 @@ pub fn rekey_offline(
     join_string: &str,
 ) -> Result<(RekeyOutcome, Option<String>)> {
     let (info, _cfg, lh_note) = prepare_rekey(dir, join_string)?;
-    keep_web(dir, &info)?;
-    let _lock = config::lock_node(dir)?;
+    let lock = config::lock_node(dir)?;
     secrets::migrate(dir)?;
     let have = config::load_secrets_any(dir)?;
     let unverified = "--offline: nothing could check this join string with the lighthouse. If its \
@@ -606,6 +605,8 @@ pub fn rekey_offline(
         None => unverified,
     });
     if info.epoch == have.epoch() && &info.secret == have.current() {
+        drop(lock);
+        keep_web(dir, &info)?;
         return Ok((
             RekeyOutcome::AlreadyCurrent {
                 epoch: have.epoch(),
@@ -625,6 +626,9 @@ pub fn rekey_offline(
         }
     })?;
     config::write_secrets(dir, &next)?;
+    // (only now that the string has been accepted; this takes the lock too)
+    drop(lock);
+    keep_web(dir, &info)?;
     Ok((
         RekeyOutcome::Installed {
             from_epoch: have.epoch(),

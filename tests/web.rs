@@ -7,7 +7,7 @@ mod tls;
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,11 +15,13 @@ use std::time::{Duration, Instant};
 use boring::ssl::{SslAcceptor, SslMethod};
 use common::*;
 use meshd::ca::{self, WebChange};
+use meshd::cert::Kind;
 use meshd::config;
 use meshd::enroll::{self, JoinOpts};
 use meshd::node::{LighthouseState, Timing};
 use meshd::tcp::TcpLimits;
 use meshd::web;
+use meshd::wire::Message;
 
 const DOMAIN: &str = "mesh.example.org";
 
@@ -985,4 +987,137 @@ fn a_new_path_keeps_the_old_one_until_it_is_announced() {
     wait_until("a has the new one", WAIT, || {
         saved_web(&a).is_some_and(|s| s.ends_with(&w.path))
     });
+}
+
+/// A web server that accepts every upgrade and then carries nothing: what a
+/// network looks like that lets a connection start and then stalls it.
+fn silent_front(upgrades: Arc<AtomicUsize>) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for client in l.incoming() {
+            let Ok(mut s) = client else { return };
+            let upgrades = upgrades.clone();
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut b = [0u8; 4096];
+                while web::head_end(&head).is_none() {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&b[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let Some(key) = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+                else {
+                    return;
+                };
+                let _ = s.write_all(web::switching_protocols(key.trim()).as_bytes());
+                upgrades.fetch_add(1, Ordering::Relaxed);
+                while matches!(s.read(&mut b), Ok(n) if n > 0) {}
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn a_website_that_accepts_and_then_says_nothing_costs_little_and_less_often() {
+    let front = Front::start();
+    let mesh = front.mesh_with_plain();
+    let upgrades = Arc::new(AtomicUsize::new(0));
+    *front.web.lock().unwrap() = Some(silent_front(upgrades.clone()));
+    let mut timing = front.timing();
+    timing.tcp_client.web_proof_timeout = Duration::from_millis(500);
+    timing.tcp_client.web_retry = Duration::from_millis(500);
+    timing.tcp_client.web_retry_max = Duration::from_secs(4);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(timing),
+            ..NodeCfg::tcp()
+        },
+    );
+    wait_until("plain", WAIT, || on_plain(&a));
+    announce(&mesh);
+    wait_until("the first try", WAIT, || {
+        upgrades.load(Ordering::Relaxed) > 0
+    });
+
+    let start = Instant::now();
+    let mut off_since: Option<Instant> = None;
+    let mut longest = Duration::ZERO;
+    let mut failed_once = false;
+    while start.elapsed() < Duration::from_secs(14) {
+        let shown = text(&a);
+        assert!(!shown.contains("(https)"), "nothing was heard: {shown}");
+        if shown.contains("not working yet") {
+            failed_once = true;
+        }
+        if failed_once {
+            assert!(!shown.contains("not tried yet"), "{shown}");
+        }
+        if up(&a) && on_plain(&a) {
+            off_since = None;
+        } else {
+            let since = *off_since.get_or_insert_with(Instant::now);
+            longest = longest.max(since.elapsed());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(failed_once);
+    assert!(longest < Duration::from_secs(4), "off for {longest:?}");
+    // 0.5, 1, 2, 4, 4 seconds apart, not every second
+    let tries = upgrades.load(Ordering::Relaxed);
+    assert!((3..=8).contains(&tries), "{tries} tries");
+}
+
+#[test]
+fn a_refused_offline_rekey_leaves_the_address() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let dir = mesh.tmp.join("rekeyed");
+    let (cert, key) = issue(&mesh.ca_dir, "n", &[], false);
+    std::fs::create_dir_all(&dir).unwrap();
+    // printed before the mesh secret was rotated, and without an address
+    let old = ca::join_string_with(&mesh.ca_dir, true, false).unwrap();
+    let mut c = config::Config::new(&mesh.lh_addr.to_string(), &mesh.ca_pub);
+    c.lighthouse_web = Some(front.address(&mesh));
+    c.save(&config::config_path(&dir)).unwrap();
+    config::write_node_cert(&dir, &cert).unwrap();
+    config::create_node_key(&dir, &key).unwrap();
+    let newer = meshd::secrets::SecretSet::from_parts(2, [7u8; 32], None).unwrap();
+    config::write_secrets(&dir, &newer).unwrap();
+    config::set_https_worked(&dir, Some("x")).unwrap();
+    assert!(enroll::rekey_offline(&dir, &old).is_err());
+    let kept = config::Config::load(&config::config_path(&dir)).unwrap();
+    assert_eq!(kept.lighthouse_web, Some(front.address(&mesh)));
+    assert_eq!(config::https_worked(&dir).as_deref(), Some("x"));
+}
+
+#[test]
+fn a_late_answer_about_an_earlier_setting_is_not_counted() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let (cert, key) = issue(&mesh.ca_dir, "raw", &[], false);
+    let mut node = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &cert,
+        &key,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .expect("handshake with the lighthouse");
+    let address = front.address(&mesh);
+    ca::set_web(&mesh.ca_dir, WebChange::Off).unwrap();
+    wait_until("off", WAIT, || mesh.lh().stats().web_off);
+    // was on its way when the setting changed
+    node.send(&Message::WebAck(address));
+    thread::sleep(Duration::from_millis(300));
+    assert!(mesh.lh().stats().web_nodes.is_empty());
+    node.send(&Message::WebAck(String::new()));
+    wait_until("counted", WAIT, || mesh.lh().stats().web_nodes == ["raw"]);
 }

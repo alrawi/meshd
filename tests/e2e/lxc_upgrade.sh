@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # commands for the containers: expanded there
-# The upgrade from the published 0.6.0, with the commands the owner is given.
+# The upgrade from the published 0.6.0, with the documented commands.
 # The lighthouse (beside a website served by caddy.service) and two computers,
 # one of them an exit node, in unprivileged Ubuntu 24.04 containers without
 # /dev/net/tun, so over veth. All three are installed as 0.6.0 by that
@@ -44,7 +44,7 @@ info "containers"
 lxc_setup
 new_ct $LH caddy curl ca-certificates iproute2 python3
 new_ct $N1 curl ca-certificates iproute2 iputils-ping nftables python3
-new_ct $N2 curl ca-certificates iproute2 iputils-ping nftables python3
+new_ct $N2 curl ca-certificates iproute2 iputils-ping nftables python3 sudo
 python3 -I "$REPO/tests/install/fake_release.py" "$WORK/srv" "$WORK/port" "$HOST_IP" &
 SERVERS=$!
 ip addr add $FAR/32 dev lxcbr0 2>/dev/null
@@ -84,6 +84,11 @@ IP2=$(ip_of $LH n2)
 
 through_exit() { [ "$(in_ct $N2 "curl -s --max-time 5 http://$FAR:7001/")" = "$(ct_ip $N1)" ]; }
 mesh_checks() { # label
+  local c
+  ok "[$1] the lighthouse service is active" in_ct $LH 'systemctl is-active meshd-lighthouse'
+  for c in $N1 $N2; do
+    eventually "[$1] $c: the lighthouse is up" 90 status_has "$c" '^lighthouse: .* up \('
+  done
   eventually "[$1] n2 pings n1" 90 in_ct $N2 "ping -c1 -W2 $IP1"
   eventually "[$1] n1 pings n2" 30 in_ct $N1 "ping -c1 -W2 $IP2"
   eventually "[$1] n2's traffic leaves by the exit node" 60 through_exit
@@ -91,8 +96,8 @@ mesh_checks() { # label
 }
 mesh_checks "all 0.6.0"
 
-# the owner's commands, at a terminal, pressing Enter where asked
-owner() { # container args step...
+# the documented commands, at a terminal, pressing Enter where asked
+documented() { # container args step...
   local c=$1 args=$2; shift 2
   : >"$WORK/steps"
   local s
@@ -105,21 +110,21 @@ owner() { # container args step...
   ok "$c: now runs $VER" in_ct "$c" "[ \"\$(meshd --version)\" = \"meshd $VER\" ]"
 }
 upgrade_lighthouse() {
-  owner $LH "--web $SITE" "Continue?"
+  documented $LH "--web $SITE" "Continue?"
   ok "the lighthouse is active" in_ct $LH 'systemctl is-active meshd-lighthouse'
 }
 
 if [ "$ORDER" = lighthouse-first ]; then
   upgrade_lighthouse
   mesh_checks "lighthouse $VER, computers 0.6.0"
-  owner $N1 --upgrade
+  documented $N1 --upgrade
   mesh_checks "exit node upgraded"
-  owner $N2 --upgrade
+  documented $N2 --upgrade
   mesh_checks "all upgraded"
 else
-  owner $N1 --upgrade
+  documented $N1 --upgrade
   mesh_checks "exit node upgraded, lighthouse 0.6.0"
-  owner $N2 --upgrade
+  documented $N2 --upgrade
   mesh_checks "computers $VER, lighthouse 0.6.0"
   upgrade_lighthouse
   mesh_checks "all upgraded"
@@ -129,9 +134,15 @@ for c in $N1 $N2; do
   eventually "$c says it has not tried it" 30 status_has "$c" "^https fallback: address known, not tried yet \($SITE\)"
 done
 
-# the command INSTALL.md gives for this, with the line still in config.toml
+# The commands INSTALL.md gives for this, taken from it and run as they stand,
+# one after another, while 0.7 is running with the address.
 info "back to 0.6.0 on a computer that has the address"
-old $N2 "--role node --yes" >"$WORK/down.log" 2>&1
+awk '/<!-- back-linux -->/{m=1; next} m && /^ *```/{ if (in_) exit; in_=1; next } in_ { sub(/^ */, ""); print }' \
+  "$REPO/docs/INSTALL.md" >"$WORK/back.sh"
+cat "$WORK/back.sh"
+[ "$(wc -l <"$WORK/back.sh")" = 4 ] || die "INSTALL.md: the commands for going back are not there"
+# (the first installs 0.6.0, which the line in config.toml keeps from starting)
+in_ct $N2 "$(sed -n 1p "$WORK/back.sh")" >"$WORK/down.log" 2>&1
 cat "$WORK/down.log"
 # nothing after this means anything unless the old program really is there
 if [ "$(in_ct $N2 'meshd --version')" = "meshd 0.6.0" ]; then
@@ -139,8 +150,12 @@ if [ "$(in_ct $N2 'meshd --version')" = "meshd 0.6.0" ]; then
   sleep 10
   ok "0.6.0 does not start with lighthouse_web in config.toml" in_ct $N2 '! systemctl is-active meshd'
   ok "and says why" in_ct $N2 'journalctl -u meshd -n 20 --no-pager | grep -q lighthouse_web'
-  in_ct $N2 'sed -i "/^lighthouse_web = /d" /etc/meshd/config.toml && systemctl reset-failed meshd; systemctl restart meshd'
-  eventually "with that line removed it runs" 60 in_ct $N2 'systemctl is-active meshd'
+  while IFS= read -r line; do
+    ok "documented: $line" in_ct $N2 "$line"
+  done < <(sed 1d "$WORK/back.sh")
+  eventually "then it runs" 60 in_ct $N2 'systemctl is-active meshd'
+  sleep 10
+  ok "and stays so" in_ct $N2 'systemctl is-active meshd && ! grep -q "^lighthouse_web" /etc/meshd/config.toml'
   ok "and it is still 0.6.0" in_ct $N2 '[ "$(meshd --version)" = "meshd 0.6.0" ]'
   mesh_checks "n2 back on 0.6.0"
 else

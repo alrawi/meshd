@@ -83,7 +83,7 @@ jobs:
         run: sudo tests/e2e/lxc_web.sh
 
   # tests/e2e/lxc_upgrade.sh: from the published 0.6.0 to this build, with the
-  # owner's commands, in both orders, and one computer back again.
+  # documented commands, in both orders, and one computer back again.
   upgrade:
     name: upgrade from 0.6.0 (${{ matrix.order }})
     runs-on: ubuntu-24.04

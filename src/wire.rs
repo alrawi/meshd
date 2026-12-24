@@ -253,9 +253,11 @@ pub enum Message {
     /// fallback is (`DOMAIN/PATH`, see [`crate::web::WebAddr`]), or the empty
     /// string when it is off. Older nodes ignore it.
     Web(String),
-    /// Node to lighthouse: the [`Message::Web`] arrived, from a node that
-    /// knows what it is.
-    WebAck,
+    /// Node to lighthouse: this [`Message::Web`] arrived, from a node that
+    /// knows what it is. It carries the value, so that an answer to an earlier
+    /// setting, still on its way when that changed, is not taken for one to
+    /// the new.
+    WebAck(String),
 }
 
 /// 32 bytes of mesh secret that never show up in `Debug` output (a message
@@ -369,7 +371,13 @@ impl Message {
                 b.push(MSG_WEB);
                 b.extend_from_slice(address.as_bytes());
             }
-            Message::WebAck => b.push(MSG_WEB_ACK),
+            Message::WebAck(address) => {
+                if address.len() > MAX_ADDR {
+                    return Err(Error::invalid("web address too long"));
+                }
+                b.push(MSG_WEB_ACK);
+                b.extend_from_slice(address.as_bytes());
+            }
         }
         Ok(b)
     }
@@ -447,18 +455,17 @@ impl Message {
                     previous_not_after,
                 })
             }
-            MSG_WEB => {
+            t @ (MSG_WEB | MSG_WEB_ACK) => {
                 let rest = r.rest();
                 if rest.len() > MAX_ADDR {
                     return Err(Error::invalid("web address too long"));
                 }
                 let address = std::str::from_utf8(rest)
                     .map_err(|_| Error::invalid("web address is not text"))?;
-                Ok(Message::Web(address.to_owned()))
-            }
-            MSG_WEB_ACK => {
-                r.finish()?;
-                Ok(Message::WebAck)
+                Ok(match t {
+                    MSG_WEB => Message::Web(address.to_owned()),
+                    _ => Message::WebAck(address.to_owned()),
+                })
             }
             t => Err(Error::invalid(format!("unknown message type {t}"))),
         }
@@ -663,11 +670,12 @@ mod tests {
         check_msg(Message::PadData(PadData::Mtu), 3);
         check_msg(Message::Web(String::new()), 1);
         check_msg(Message::Web("a.example/x".into()), 1);
-        check_msg(Message::WebAck, 1);
+        check_msg(Message::WebAck("a.example/x".into()), 1);
+        assert!(Message::WebAck("a".repeat(MAX_ADDR + 1)).encode().is_err());
         assert!(Message::Web("a".repeat(MAX_ADDR + 1)).encode().is_err());
         assert!(Message::decode(&[&[MSG_WEB][..], &[b'a'; MAX_ADDR + 1]].concat()).is_err());
         assert!(Message::decode(&[MSG_WEB, 0xff]).is_err());
-        assert!(Message::decode(&[MSG_WEB_ACK, 0]).is_err());
+        assert!(Message::decode(&[MSG_WEB_ACK, 0xff]).is_err());
         check_msg(Message::Crl(vec![1; 90]), 2);
     }
 

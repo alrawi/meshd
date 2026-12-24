@@ -2053,7 +2053,7 @@ impl Core {
                 inner,
                 pad,
             } => self.on_relay(now, ip, dst, inner, pad),
-            Message::WebAck => self.on_web_ack(ip),
+            Message::WebAck(address) => self.on_web_ack(ip, &address),
             // PONG just proves liveness; nodes may not send anything else.
             _ => {}
         }
@@ -2115,10 +2115,12 @@ impl Core {
 
     /// Node `ip` has the announced address: say so once, so that whoever set
     /// this up knows which nodes still run an older meshd.
-    fn on_web_ack(&mut self, ip: Ipv4Addr) {
-        let Some(off) = self.web_msg.as_deref().map(str::is_empty) else {
+    fn on_web_ack(&mut self, ip: Ipv4Addr, address: &str) {
+        // (not one for a setting that has changed since)
+        if self.web_msg.as_deref() != Some(address) {
             return;
-        };
+        }
+        let off = address.is_empty();
         let Some(name) = self.nodes.get(&ip).map(|r| r.cert.name.clone()) else {
             return;
         };
