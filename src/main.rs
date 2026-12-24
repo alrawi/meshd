@@ -29,6 +29,10 @@ const STATUS_STALE_SECS: u64 = 30;
     about = "Lightweight mesh overlay for your own computers"
 )]
 struct Cli {
+    /// Trust this certificate for the HTTPS fallback (end-to-end tests; debug
+    /// builds only)
+    #[arg(long, global = true, hide = true, value_name = "PEM")]
+    https_test_root: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -514,6 +518,11 @@ fn warn_if_no_device() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Some(path) = &cli.https_test_root {
+        let pem = std::fs::read(path)
+            .map_err(|e| Error::state(format!("cannot read {}: {e}", path.display())))?;
+        meshd::webtls::set_test_root(&pem).map_err(|e| Error::state(e.to_string()))?;
+    }
     match cli.command {
         Command::Lighthouse { command } => match command {
             LighthouseCommand::Init {

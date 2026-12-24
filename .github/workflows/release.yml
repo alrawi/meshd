@@ -12,16 +12,14 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+  # every pull request: all four targets must go on building
   pull_request:
-    paths: ['.github/workflows/release.yml', 'Cargo.toml', 'Cargo.lock', 'src/**', 'tests/webtls.rs', 'tests/common/tls.rs']
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  ZIGLANG_VERSION: '0.17.1'
-  CARGO_ZIGBUILD_VERSION: '0.25.1'
 
 jobs:
   build:
@@ -85,7 +83,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake libclang-dev file
           python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install "ziglang==$ZIGLANG_VERSION" "cargo-zigbuild==$CARGO_ZIGBUILD_VERSION"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes --only-binary=:all: -r .github/zig-requirements.txt
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
 
       - name: Build

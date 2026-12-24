@@ -38,6 +38,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --example web_hello
       - run: python3 -I tests/e2e/fingerprint.py selftest
+      # A certificate or TLS failure against a real public site blocks; a network
+      # that does not get there only warns.
+      - name: A verified handshake with a real site, through the built-in roots
+        run: |
+          rc=0
+          target/debug/examples/web_hello --site github.com || rc=$?
+          if [ "$rc" = 75 ]; then
+            echo "::warning::could not reach github.com; the handshake was not checked"
+          else
+            exit "$rc"
+          fi
       - name: Compare with Chrome
         env:
           BLOCKING: ${{ inputs.blocking }}

@@ -133,12 +133,40 @@ impl CertificateCompressor for Brotli {
     }
 }
 
+/// For the end-to-end tests, which run their own web server: trust this root
+/// certificate (PEM) instead of the web's. Only debug builds can; a release
+/// binary has no way to trust anything but the built-in roots.
+pub fn set_test_root(pem: &[u8]) -> Result<(), Error> {
+    #[cfg(debug_assertions)]
+    {
+        let der = X509::from_pem(pem)
+            .and_then(|c| c.to_der())
+            .map_err(setup)?;
+        let _ = TEST_ROOT.set(der);
+        Ok(())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = pem;
+        Err(Error::Setup(
+            "only a debug build can trust a test certificate".into(),
+        ))
+    }
+}
+
+#[cfg(debug_assertions)]
+static TEST_ROOT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
 /// Makes TLS connections the way Chrome does. Cheap to use again, costly to make.
 pub struct Connector(SslConnector);
 
 impl Connector {
     /// Trusts the web's root certificates (the built-in set), and nothing else.
     pub fn web() -> Result<Connector, Error> {
+        #[cfg(debug_assertions)]
+        if let Some(der) = TEST_ROOT.get() {
+            return Connector::with_roots(&[der]);
+        }
         let roots: Vec<&[u8]> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
             .iter()
             .map(|c| c.as_ref())
