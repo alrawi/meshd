@@ -1940,7 +1940,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 
 ## HTTPS fallback (0.7.0)
 
-Status: approved (own domain, a real website, Caddy in front); being built.
+Status: built as approved (own domain, a real website, Caddy in front).
 
 ### Intent
 
@@ -1998,47 +1998,72 @@ TCP 443 -> TLS 1.3 as Chrome, SNI = the domain, certificate verified
 ### Lighthouse
 
 - `[web]` in `mesh.toml`: `domain`, `path`, `listen` (loopback only; refused
-  otherwise). A second listener next to the plain TCP one, with the same limits.
+  otherwise), and when not the default `port` (a web server that is not on 443),
+  `announce = false` (on, but nodes are not told yet) and `off = true`. The
+  section stays when turned off, so that nodes are told to forget the address; a
+  mesh that never had it is sent nothing new.
 - It reads one HTTP request head (at most 8 KiB, 5 s), requires the exact path and
   an upgrade, answers 101 with the right `Sec-WebSocket-Accept`, then hands the
-  socket to the existing stream code. Anything else: 404 and close.
+  socket to the existing stream code. Anything else: 404 and close. The path
+  from before `--new-path` stays valid until the lighthouse restarts, so that the
+  web server can be changed after the nodes.
 - All connections come from 127.0.0.1, so the per-address limits use the last
   `X-Forwarded-For` entry, which Caddy sets. It is believed only on this listener.
-  Without one the connection is refused.
+  Without one, or with anything but an IPv4 address, the request is refused.
+- **A local user of the server can connect to the listener directly and forge that
+  entry.** What this gets them is what a stranger gets: they still need the path
+  to be upgraded and the mesh secret to be answered. The waiting room of
+  unauthenticated connections evicts the oldest instead of refusing the newest,
+  so forged addresses keep nobody out.
 - The node's address seen this way is never advertised as a UDP endpoint.
+- It uses BoringSSL's SHA-1 for the accept key; that is the lighthouse's only use
+  of the TLS library.
 
 ### Caddy
 
 `meshd-setup` (menu, and `--web DOMAIN|off`) finds the site block for the domain
-in `/etc/caddy/Caddyfile` and adds one line:
+in `/etc/caddy/Caddyfile` and adds two lines, a marker comment and
 
 ```
 	reverse_proxy /<path> 127.0.0.1:<port>
 ```
 
-It backs the file up, runs `caddy validate`, reloads, then checks from outside in:
-the site still answers 200, the secret path upgrades, a random path is a 404. If
-any step fails it restores the backup and reloads. If it does not recognise the
-file it prints the line and where to put it, and changes nothing. No Caddy or no
-domain: it says what is missing; it does not install a web server.
+It turns the fallback on without announcing it, validates the new file with Caddy
+(as Caddy's user, so that no log file ends up root's), keeps a copy of the old
+one, reloads, and checks on the server itself, with the domain and its real
+certificate: the site answers as before, the secret path upgrades, a random path
+is answered as before (a 404 on a plain static site). Only then are the nodes
+told. On any failure, and on an interrupted run, the Caddyfile, `mesh.toml` and
+the service file are put back and Caddy reloaded; restarted only if it would
+otherwise run the new file or the site does not answer. What it cannot edit (no
+block for the domain, two of them, an imported file, braces that do not match) it
+leaves alone, printing the line to add; a line added by hand is adopted with its
+path on the next run. No Caddy: it says so; it does not install a web server.
+It does not check the provider's firewall, or reachability from another network.
+
+The plain listener and Caddy cannot share 443: `--web` turns `listen_tcp` off when
+it holds the port, and says that nodes older than 0.7.0 are then UDP only.
 
 ### Nodes
 
-- `lighthouse_web = "DOMAIN/PATH"` in `config.toml`. New joins get it in the join
-  string. Nodes already joined get it from the lighthouse over their encrypted
-  session and save it, the way rotated secrets are delivered, so turning this on
-  needs no command on any node. An older node ignores it.
+- `lighthouse_web = "DOMAIN[:PORT]/PATH"` in `config.toml`. New joins get it in the
+  join string (`web=`). Nodes already joined get it from the lighthouse over their
+  encrypted session (`WEB`, acknowledged with `WEB_ACK`) and save it, the way
+  rotated secrets are delivered, so turning this on needs no command on any node.
+  An older node ignores the message; the lighthouse's statistics name the nodes
+  that have the address. The value is checked like user input, and a bad one
+  never replaces a good one.
+- A node must reach the lighthouse once over UDP (or plain TCP) after the address
+  is announced. Until then its status says it has none.
+- **0.6 and older** refuse a join string with `web=` (`join-string --no-web`), and
+  do not start with `lighthouse_web` in `config.toml`, so a downgrade needs that
+  line removed.
 - `transport`: `auto` (UDP first, then HTTPS after 10 s), `udp`, `tcp`. When
   `lighthouse_web` is set, `tcp` means HTTPS, and the plain stream is not tried:
   falling back to a detectable stream would defeat the purpose.
-- `status` says `https` instead of `tcp`.
+- `status` says `https` instead of `tcp`, and reports the last failed attempt.
 - The socket is bound or marked like every other socket of meshd's, so it stays
   outside an exit route.
-
-### Turning the plain stream off
-
-The plain listener and Caddy cannot share 443. `--web` turns `listen_tcp` off when
-it holds the port, and says that nodes older than 0.7.0 are then UDP only.
 
 ### Build
 
@@ -2047,7 +2072,10 @@ about 2.4 MB into the binary. It is used by nodes only, in one module. All four
 release targets must build and stay static on Linux. Measured: with `musl-gcc` the
 musl build fails (no C++ compiler for musl); with `cargo zigbuild` (Zig as the C and
 C++ compiler) x86_64 musl builds, is static, 2.2 MB for the test client, and sends
-the same ClientHello. arm64 musl and the macOS targets are still to be shown in CI.
+the same ClientHello. CI builds all four targets on every pull request and runs
+the TLS tests on each. Zig and cargo-zigbuild compile the shipped Linux binaries
+and are pinned by hash (`.github/zig-requirements.txt`). The program grew by
+about 2 MB (x86_64 Linux: 3.3 to 5.5 MB; arm64 macOS: 2.7 to 4.5 MB).
 A clean build of BoringSSL takes 4-8 minutes on two cores, so CI caches it. The crate wraps everything the handshake needs, so there
 is no new `unsafe`. The other new dependencies are `brotli-decompressor`
 (certificate compression, bounded to 128 KiB) and `webpki-root-certs` (the
@@ -2061,7 +2089,10 @@ ClientHello of the current stable Chrome on the runner, over several launches
 with fresh profiles and with a used one, and of meshd, and compares them field
 by field; meshd must send one of the variants Chrome sent. A difference blocks a
 release and a pull request that changes `src/webtls.rs`; on other pull requests
-and on the weekly run it is a warning. A field trial that only a small share of
+and on the weekly run it is a warning. The same job compares the upgrade request
+(header names, order and values) and makes one verified handshake with a real
+public site through the built-in roots (a certificate or TLS failure blocks, an
+unreachable network warns). A field trial that only a small share of
 Chrome users are in may not show in such a sample.
 
 ### What this does not hide
@@ -2074,12 +2105,26 @@ Chrome users are in may not show in such a sample.
 - Anyone who was ever a member knows the path. `meshd lighthouse web --new-path`
   changes it; connected nodes are told, others need it by a new join string.
 - The site and the mesh share one address: blocking one blocks both.
+- **No session resumption.** meshd makes a full handshake every time, like a fresh
+  profile. A returning Chrome is expected to resume (offer `pre_shared_key`); this
+  was not measured: the capture server's handshakes with a test certificate
+  never led Chrome to offer it.
+- The connection is HTTP/1.1 from the start, one request, then bytes. No WebSocket
+  framing follows the upgrade, which whoever can see inside TLS (an inspecting
+  proxy, the server) can tell.
 
 ### Tests
 
-Unit: request-head parsing (split reads, oversize, wrong path, missing or forged
-forwarded address), accept key, config and join string both ways with 0.6.
-Integration: node through a real Caddy to a lighthouse. End to end in namespaces
-with UDP dropped: mesh traffic flows, the capture on 443 is TLS with the domain as
-SNI, a prober gets the site, 404s and nothing else. Fingerprint comparison with
-Chrome. Installer: recognised, unrecognised and broken Caddyfiles, with rollback.
+Unit and integration (`tests/web.rs`, `tests/webtls.rs`): request-head parsing
+(split reads, oversize, wrong path, missing or forged forwarded address), accept
+key, TLS with a test authority behind a stand-in web server, config and join
+string. `tests/e2e/https.sh`: namespaces with Ubuntu's Caddy and UDP dropped;
+a node joined earlier learns the address by itself; TLS with the domain as SNI on
+the wire; an exit node that comes up after the HTTPS connection; a join with UDP
+dropped; a prober; a changed path. `tests/install/web.sh`: `meshd-setup --web`
+against a real Caddy, recognised, unrecognised and broken Caddyfiles, failed
+reloads and interruption. Trusting a test authority is possible in debug builds
+only. Not tested: the HTTPS link on macOS against a real server or with an exit
+node active there (it is the same socket, with the same options, as the plain
+TCP stream), networks that inspect TLS, and a public certificate authority's
+certificate from a node.

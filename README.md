@@ -153,6 +153,11 @@ curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sudo
 sudo meshd-setup --uninstall
 ```
 
+**Networks that block UDP.** If the lighthouse's server also serves a website of
+yours with Caddy, `... | sh -s -- --web your.domain` lets your computers reach it
+as ordinary visits to that website
+([how](docs/INSTALL.md#the-https-fallback-through-your-website)).
+
 `sudo meshd-setup --help` lists every option; the full reference, what the wizard
 changes on the machine, and the manual steps it automates are in
 [docs/INSTALL.md](docs/INSTALL.md#the-quick-way-the-wizard).
