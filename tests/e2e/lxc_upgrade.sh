@@ -129,15 +129,22 @@ for c in $N1 $N2; do
   eventually "$c says it has not tried it" 30 status_has "$c" "^https fallback: address known, not tried yet \($SITE\)"
 done
 
+# the command INSTALL.md gives for this, with the line still in config.toml
 info "back to 0.6.0 on a computer that has the address"
-old $N2 --yes >"$WORK/down.log" 2>&1
+old $N2 "--role node --yes" >"$WORK/down.log" 2>&1
 cat "$WORK/down.log"
-ok "n2 has 0.6.0 again" in_ct $N2 '[ "$(meshd --version)" = "meshd 0.6.0" ]'
-sleep 10
-ok "0.6.0 does not start with lighthouse_web in config.toml" in_ct $N2 '! systemctl is-active meshd'
-ok "and says why" in_ct $N2 'journalctl -u meshd -n 20 --no-pager | grep -q lighthouse_web'
-in_ct $N2 'sed -i "/^lighthouse_web = /d" /etc/meshd/config.toml && systemctl reset-failed meshd; systemctl restart meshd'
-eventually "with that line removed it runs" 60 in_ct $N2 'systemctl is-active meshd'
-mesh_checks "n2 back on 0.6.0"
+# nothing after this means anything unless the old program really is there
+if [ "$(in_ct $N2 'meshd --version')" = "meshd 0.6.0" ]; then
+  pass "n2 has 0.6.0 again"
+  sleep 10
+  ok "0.6.0 does not start with lighthouse_web in config.toml" in_ct $N2 '! systemctl is-active meshd'
+  ok "and says why" in_ct $N2 'journalctl -u meshd -n 20 --no-pager | grep -q lighthouse_web'
+  in_ct $N2 'sed -i "/^lighthouse_web = /d" /etc/meshd/config.toml && systemctl reset-failed meshd; systemctl restart meshd'
+  eventually "with that line removed it runs" 60 in_ct $N2 'systemctl is-active meshd'
+  ok "and it is still 0.6.0" in_ct $N2 '[ "$(meshd --version)" = "meshd 0.6.0" ]'
+  mesh_checks "n2 back on 0.6.0"
+else
+  fail "n2 has 0.6.0 again (the rest of going back is skipped)"
+fi
 
 summary

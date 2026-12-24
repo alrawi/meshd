@@ -283,7 +283,12 @@ never taken for meshd's.
   `sudo meshd lighthouse join-string --no-web` prints one without it.
 - **Going back to a release older than 0.7.0** on a computer that has learned the
   address: delete the line `lighthouse_web = "..."` from
-  `/etc/meshd/config.toml` first. Older meshd does not start with it.
+  `/etc/meshd/config.toml` first (older meshd does not start with it), then run
+  that release's own installer, naming the release and what the machine is:
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/v0.6.0/install.sh | sh -s -- --version v0.6.0 --role node --yes
+  ```
 - Someone who had the secret path (any member, or anyone who can read the
   Caddyfile) can be shut out of it: `sudo meshd lighthouse web --new-path`, then
   `sudo meshd-setup --web example.org`. The old path works until the second
