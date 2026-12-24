@@ -1986,8 +1986,8 @@ TCP 443 -> TLS 1.3 as Chrome, SNI = the domain, certificate verified
 
 - Inside, nothing changes: a wrong certificate, a TLS-inspecting proxy or Caddy
   itself still sees only obfuscated Noise traffic. TLS is the disguise, not the
-  security. The certificate is still verified, as Chrome would: a failure is
-  reported and there is no "ignore" switch.
+  security. The certificate is still verified, as Chrome would (the name must be
+  in the subjectAltName): a failure is reported and there is no "ignore" switch.
 - No WebSocket framing: after the 101 nobody but Caddy handles the bytes, and it
   does not parse them. A TLS-inspecting proxy that does parse WebSockets will
   break the connection; that is documented, not solved.
@@ -2001,12 +2001,16 @@ TCP 443 -> TLS 1.3 as Chrome, SNI = the domain, certificate verified
   otherwise), and when not the default `port` (a web server that is not on 443),
   `announce = false` (on, but nodes are not told yet) and `off = true`. The
   section stays when turned off, so that nodes are told to forget the address; a
-  mesh that never had it is sent nothing new.
+  mesh that never had it is sent nothing new. `previous_path` holds the path
+  the web server has while a new one is not in it yet.
 - It reads one HTTP request head (at most 8 KiB, 5 s), requires the exact path and
   an upgrade, answers 101 with the right `Sec-WebSocket-Accept`, then hands the
-  socket to the existing stream code. Anything else: 404 and close. The path
-  from before `--new-path` stays valid until the lighthouse restarts, so that the
-  web server can be changed after the nodes.
+  socket to the existing stream code. Anything else: 404 and close.
+- **A change of address keeps the old way until the new one is out.** After
+  `--new-path` the old path is still accepted and is still what nodes and join
+  strings are given (`previous_path`, so that a restart or a failed setup does
+  not lose it) until `--announce`, which `meshd-setup --web` does once the web
+  server has the new one.
 - All connections come from 127.0.0.1, so the per-address limits use the last
   `X-Forwarded-For` entry, which Caddy sets. It is believed only on this listener.
   Without one, or with anything but an IPv4 address, the request is refused.
@@ -2033,16 +2037,26 @@ It turns the fallback on without announcing it, validates the new file with Cadd
 one, reloads, and checks on the server itself, with the domain and its real
 certificate: the site answers as before, the secret path upgrades, a random path
 is answered as before (a 404 on a plain static site). Only then are the nodes
-told. On any failure, and on an interrupted run, the Caddyfile, `mesh.toml` and
-the service file are put back and Caddy reloaded; restarted only if it would
-otherwise run the new file or the site does not answer. What it cannot edit (no
+told. On any failure before that, and on an interrupted run, the Caddyfile,
+`mesh.toml` and the service file are put back and Caddy reloaded; restarted only
+if it would otherwise run the new file or the site does not answer. Nothing is
+called restored without comparing it with its copy. What it cannot edit (no
 block for the domain, two of them, an imported file, braces that do not match) it
-leaves alone, printing the line to add; a line added by hand is adopted with its
-path on the next run. No Caddy: it says so; it does not install a web server.
+leaves alone, printing the line to add and the command to run afterwards. A line
+without meshd-setup's comment is its own only if path and port are what
+`mesh.toml` says, or the path is given with `--path`. When the address of a mesh
+that has one changes (domain or path), the file holds both lines until the
+connected nodes have acknowledged the new one (bounded), those that did not are
+named, and then the old line goes. `--web off` tells the connected nodes first in
+the same way, and turns meshd's side off whatever state Caddy is in. No Caddy:
+`--web DOMAIN` says so; it does not install a web server.
 It does not check the provider's firewall, or reachability from another network.
 
 The plain listener and Caddy cannot share 443: `--web` turns `listen_tcp` off when
-it holds the port, and says that nodes older than 0.7.0 are then UDP only.
+it holds the port. The lighthouse's statistics name the nodes connected over it
+(after a restart it is given time for them to return): if there are any,
+`meshd-setup` names them and asks, with "no" as the default, and refuses when it
+cannot ask. A node that is not connected at that moment cannot be named.
 
 ### Nodes
 
@@ -2051,16 +2065,29 @@ it holds the port, and says that nodes older than 0.7.0 are then UDP only.
   encrypted session (`WEB`, acknowledged with `WEB_ACK`) and save it, the way
   rotated secrets are delivered, so turning this on needs no command on any node.
   An older node ignores the message; the lighthouse's statistics name the nodes
-  that have the address. The value is checked like user input, and a bad one
-  never replaces a good one.
+  that have the address, which says nothing about whether HTTPS works from where
+  they are. The value is checked like user input, and a bad one never replaces a
+  good one. A join string is authoritative: `join` and `rekey` set the address to
+  what it says, or remove it. A running node follows a change in `config.toml`.
 - A node must reach the lighthouse once over UDP (or plain TCP) after the address
-  is announced. Until then its status says it has none.
+  is announced. Until then its status says it has none. An address that was never
+  used is "known, not tried yet".
 - **0.6 and older** refuse a join string with `web=` (`join-string --no-web`), and
   do not start with `lighthouse_web` in `config.toml`, so a downgrade needs that
   line removed.
-- `transport`: `auto` (UDP first, then HTTPS after 10 s), `udp`, `tcp`. When
-  `lighthouse_web` is set, `tcp` means HTTPS, and the plain stream is not tried:
-  falling back to a detectable stream would defeat the purpose.
+- `transport`: `auto` (UDP first, then HTTPS after 10 s), `udp`, `tcp`.
+- **Once HTTPS has worked from a node**, `tcp` means HTTPS and the plain stream is
+  not tried: falling back to a detectable stream would defeat the purpose.
+  "Worked" is an authenticated answer of the lighthouse through it, noted beside
+  `config.toml` (`https_worked`, per domain and port).
+- **Until then** a plain stream that the node knows (on another port than the web
+  server) is kept: announcing an address that does not work from where a node is
+  (TLS inspection, a wrong clock, a blocked name) must not cost it the path it
+  has. A node on that stream tries HTTPS beside it, at once and then every five
+  minutes, and moves when the website has accepted the upgrade. If the
+  lighthouse is then not heard through it, or a try fails, it is straight back on
+  the plain stream. The move is at the upgrade, not at the authenticated answer:
+  one connection at a time carries the session.
 - `status` says `https` instead of `tcp`, and reports the last failed attempt.
 - The socket is bound or marked like every other socket of meshd's, so it stays
   outside an exit route.
@@ -2079,7 +2106,9 @@ about 2 MB (x86_64 Linux: 3.3 to 5.5 MB; arm64 macOS: 2.7 to 4.5 MB).
 A clean build of BoringSSL takes 4-8 minutes on two cores, so CI caches it. The crate wraps everything the handshake needs, so there
 is no new `unsafe`. The other new dependencies are `brotli-decompressor`
 (certificate compression, bounded to 128 KiB) and `webpki-root-certs` (the
-built-in web roots).
+built-in web roots). The Linux binaries are static-pie (Zig's linker makes them
+position-independent only when asked; the release job checks it), and every
+release archive carries `THIRD-PARTY-NOTICES.txt` (`.github/notices.py`).
 
 ### Keeping up with Chrome
 
@@ -2123,7 +2152,9 @@ a node joined earlier learns the address by itself; TLS with the domain as SNI o
 the wire; an exit node that comes up after the HTTPS connection; a join with UDP
 dropped; a prober; a changed path. `tests/install/web.sh`: `meshd-setup --web`
 against a real Caddy, recognised, unrecognised and broken Caddyfiles, failed
-reloads and interruption. Trusting a test authority is possible in debug builds
+reloads and interruption. `tests/e2e/lxc_web.sh` and `tests/e2e/lxc_upgrade.sh`:
+Ubuntu 24.04 containers with Ubuntu's own `caddy.service`, and the upgrade from
+the published 0.6.0. Trusting a test authority is possible in debug builds
 only. Not tested: the HTTPS link on macOS against a real server or with an exit
 node active there (it is the same socket, with the same options, as the plain
 TCP stream), networks that inspect TLS, and a public certificate authority's

@@ -523,6 +523,7 @@ a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "and the command restores it"
 both "Caddy's file is validated as Caddy's user"
 who=$(mktemp /tmp/meshd-who.XXXXXX); chmod 666 "$who"
 rm "$WORK/bin/caddy"
+# shellcheck disable=SC2016
 printf '#!/bin/sh\n[ "$1" != validate ] || id -un >> %s\nexec %s "$@"\n' "$who" "$(PATH=$BASEPATH command -v caddy)" > "$WORK/bin/caddy"
 chmod 755 "$WORK/bin/caddy"
 chmod 755 "$WORK" "$WORK/bin" "$T" "$T/caddy"; chmod 644 "$MESHD_CADDYFILE"
