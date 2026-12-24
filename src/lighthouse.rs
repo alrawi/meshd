@@ -276,6 +276,11 @@ impl LighthouseOpts {
 #[derive(Default)]
 struct Counters {
     web_nodes: Mutex<BTreeSet<String>>,
+    /// The announcement is that the fallback is off.
+    web_off: AtomicBool,
+    /// Who is connected now, and who of them by the plain TCP stream.
+    connected_names: Mutex<Vec<String>>,
+    plain_tcp_names: Mutex<Vec<String>>,
     enroll_accepted: AtomicU64,
     enroll_limited: AtomicU64,
     enroll_queue_full: AtomicU64,
@@ -378,9 +383,14 @@ impl Stats {
                 ),
                 (None, Some(a)) => format!(
                     "\x20 https: listening on {a} for the web server; requests refused {}, \
-                     connections closed to make room {}; nodes that have the address: {}\n",
+                     connections closed to make room {}; {}: {}\n",
                     self.web_refused,
                     self.web_evicted,
+                    if self.web_off {
+                        "nodes told that it is off"
+                    } else {
+                        "nodes that have the address"
+                    },
                     if self.web_nodes.is_empty() {
                         "none yet".to_owned()
                     } else {
@@ -523,8 +533,14 @@ pub struct Stats {
     pub web_error: Option<String>,
     pub web_refused: u64,
     pub web_evicted: u64,
-    /// The names of the nodes that have the announced HTTPS address.
+    /// The names of the nodes that have the announced HTTPS address (or,
+    /// with `web_off`, that heard it is off). Having it says nothing about
+    /// whether HTTPS works from where they are.
     pub web_nodes: Vec<String>,
+    pub web_off: bool,
+    /// The nodes connected now, and those of them on the plain TCP stream.
+    pub connected_names: Vec<String>,
+    pub plain_tcp_names: Vec<String>,
     /// Connections closed because their node was revoked (or timed out), and
     /// because a node opened more than its share.
     pub tcp_closed_revoked: u64,
@@ -729,6 +745,17 @@ impl LighthouseHandle {
                 .iter()
                 .cloned()
                 .collect(),
+            web_off: c.web_off.load(Ordering::Relaxed),
+            connected_names: c
+                .connected_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            plain_tcp_names: c
+                .plain_tcp_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             ..self.tcp_stats()
         }
     }
@@ -1168,6 +1195,9 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         hub.set(server.hub());
         match w.check() {
             Ok(listen) => {
+                if let Some(p) = &w.previous_path {
+                    server.hub().set_web_path(p);
+                }
                 server.hub().set_web_path(&w.path);
                 web = Some(listen);
             }
@@ -2032,6 +2062,9 @@ impl Core {
         (self.mesh_key, self.web_listening) = (key, listening);
         let web = ca::load_mesh(&self.dir).ok().and_then(|m| m.web);
         if let (Some(w), Some(h)) = (web.filter(|w| !w.off && w.check().is_ok()), self.tcp.get()) {
+            if let Some(p) = &w.previous_path {
+                h.set_web_path(p);
+            }
             h.set_web_path(&w.path);
         }
         let now = self.web_announcement();
@@ -2039,6 +2072,8 @@ impl Core {
             return;
         }
         self.web_msg = now;
+        let off = self.web_msg.as_deref() == Some("");
+        self.ctr.web_off.store(off, Ordering::Relaxed);
         self.ctr
             .web_nodes
             .lock()
@@ -2057,9 +2092,9 @@ impl Core {
     /// Node `ip` has the announced address: say so once, so that whoever set
     /// this up knows which nodes still run an older meshd.
     fn on_web_ack(&mut self, ip: Ipv4Addr) {
-        if self.web_msg.as_deref().is_none_or(str::is_empty) {
+        let Some(off) = self.web_msg.as_deref().map(str::is_empty) else {
             return;
-        }
+        };
         let Some(name) = self.nodes.get(&ip).map(|r| r.cert.name.clone()) else {
             return;
         };
@@ -2070,7 +2105,11 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(name.clone())
         {
-            crate::errln!("meshd: lighthouse: node {name} has the HTTPS address now");
+            if off {
+                crate::errln!("meshd: lighthouse: node {name} heard that HTTPS is off");
+            } else {
+                crate::errln!("meshd: lighthouse: node {name} has the HTTPS address now");
+            }
         }
     }
 
@@ -2619,6 +2658,27 @@ impl Core {
             .filter(|r| self.is_fresh(r, now))
             .count();
         self.ctr.nodes_online.store(n, Ordering::Relaxed);
+        let (mut names, mut plain) = (Vec::new(), Vec::new());
+        for rec in self.nodes.values().filter(|r| self.is_fresh(r, now)) {
+            names.push(rec.cert.name.clone());
+            let path = rec.route.observed;
+            let by_plain = path.is_tcp() && self.tcp.get().is_some_and(|h| !h.is_web(path.conn));
+            if by_plain {
+                plain.push(rec.cert.name.clone());
+            }
+        }
+        names.sort();
+        plain.sort();
+        *self
+            .ctr
+            .connected_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = names;
+        *self
+            .ctr
+            .plain_tcp_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = plain;
         let current = self
             .nodes
             .values()

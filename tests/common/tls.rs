@@ -62,3 +62,45 @@ pub fn new_ca() -> Ca {
     let cert = certificate("meshd test root", &key, None);
     Ca { cert, key }
 }
+
+/// A server certificate with something wrong with it: valid from `before`
+/// to `after` seconds from now, and with or without a subjectAltName.
+#[allow(dead_code)]
+pub fn odd_leaf(
+    cn: &str,
+    key: &PKey<Private>,
+    ca: &Ca,
+    before: i64,
+    after: i64,
+    san: bool,
+) -> X509 {
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", cn).unwrap();
+    let name = name.build();
+    let mut b = X509::builder().unwrap();
+    b.set_version(2).unwrap();
+    let mut serial = BigNum::new().unwrap();
+    serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
+    b.set_serial_number(&serial.to_asn1_integer().unwrap())
+        .unwrap();
+    b.set_subject_name(&name).unwrap();
+    b.set_issuer_name(ca.cert.subject_name()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    b.set_not_before(&Asn1Time::from_unix(now + before).unwrap())
+        .unwrap();
+    b.set_not_after(&Asn1Time::from_unix(now + after).unwrap())
+        .unwrap();
+    b.set_pubkey(key).unwrap();
+    if san {
+        let e = SubjectAlternativeName::new()
+            .dns(cn)
+            .build(&b.x509v3_context(Some(&ca.cert), None))
+            .unwrap();
+        b.append_extension(&e).unwrap();
+    }
+    b.sign(&ca.key, MessageDigest::sha256()).unwrap();
+    b.build()
+}

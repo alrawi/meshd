@@ -38,6 +38,11 @@ pub struct WebConfig {
     /// The secret path: `/` and 128 random bits in base64url.
     #[serde(default)]
     pub path: String,
+    /// The path before a change of `path`, for as long as the web server may
+    /// still have only that one. Until it is announced, nodes and join
+    /// strings are given this one, and both are accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_path: Option<String>,
     /// The loopback address the web server hands that path to.
     #[serde(default = "default_listen")]
     pub listen: String,
@@ -202,6 +207,9 @@ impl WebConfig {
             return Err(Error::invalid("the web server's port must be 1-65535"));
         }
         check_path(&self.path)?;
+        if let Some(p) = &self.previous_path {
+            check_path(p)?;
+        }
         check_listen(&self.listen)
     }
 
@@ -210,7 +218,7 @@ impl WebConfig {
         WebAddr {
             domain: self.domain.to_ascii_lowercase(),
             port: self.port.unwrap_or(443),
-            path: self.path.clone(),
+            path: self.previous_path.as_ref().unwrap_or(&self.path).clone(),
         }
     }
 }
@@ -495,7 +503,7 @@ mod tests {
     fn domains_paths_and_listen_addresses_are_strict() {
         for (good, want) in [
             ("example.org", "example.org"),
-            ("Atl-Sunset.Example.COM", "atl-sunset.example.com"),
+            ("My-Site.Example.COM", "my-site.example.com"),
             ("xn--bcher-kva.example", "xn--bcher-kva.example"),
             ("1.2.example", "1.2.example"),
         ] {
@@ -558,6 +566,7 @@ mod tests {
             domain: "example.org".into(),
             port: None,
             path: new_path(),
+            previous_path: None,
             listen: DEFAULT_LISTEN.into(),
             announce: true,
             off: false,

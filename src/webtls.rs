@@ -19,6 +19,7 @@ use boring::ssl::{
     SslMethod, SslSignatureAlgorithm, SslVersion,
 };
 use boring::x509::store::X509StoreBuilder;
+use boring::x509::verify::X509CheckFlags;
 use boring::x509::{X509VerifyError, X509};
 
 /// The Chrome whose handshake this is.
@@ -204,8 +205,16 @@ impl Connector {
     /// Runs the handshake on `stream` for `domain`, which is sent as SNI and which the
     /// certificate must name. The caller bounds the time, with the stream's timeouts.
     pub fn connect<S: Read + Write>(&self, domain: &str, stream: S) -> Result<TlsStream<S>, Error> {
-        let config = self.0.configure().map_err(setup)?;
+        let mut config = self.0.configure().map_err(setup)?;
         config.set_enable_ech_grease(true);
+        // the library's own check of the name would also accept it from the
+        // certificate's common name, which Chrome does not: set it here
+        config.set_verify_hostname(false);
+        let param = config.param_mut();
+        param.set_hostflags(
+            X509CheckFlags::NO_PARTIAL_WILDCARDS | X509CheckFlags::NEVER_CHECK_SUBJECT,
+        );
+        param.set_host(domain).map_err(setup)?;
         config.connect(domain, stream).map_err(|e| match e {
             HandshakeError::SetupFailure(e) => setup(e),
             HandshakeError::Failure(mid) | HandshakeError::WouldBlock(mid) => {

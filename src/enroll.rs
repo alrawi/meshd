@@ -18,6 +18,7 @@ use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::obfs::{Obfs, PacketKind, PadPolicy};
 use crate::secrets::{self, SecretSet};
 use crate::session::generate_static_keypair;
+use crate::tcp_client::WebRoute;
 use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
 use crate::transport::{AutoTiming, Transport, TransportCtl, TransportMode};
 use crate::web::WebAddr;
@@ -226,7 +227,8 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
         None
     } else {
         // the HTTPS fallback, when the string has one, is on the lighthouse's
-        // own address and is the only TCP way in
+        // own address; the plain stream, if the string has one elsewhere, is
+        // what is left when it does not work from here
         let web = info.web.as_deref().map(WebAddr::parse).transpose()?;
         let target = match &web {
             Some(w) => Ok(SocketAddr::new(lighthouse.ip(), w.port)),
@@ -241,11 +243,21 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                 let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(ev);
             },
         )?;
-        c.set_web(web);
+        let web = web.map(|addr| WebRoute {
+            proven: false,
+            plain: resolve_v4(&crate::enroll::tcp_endpoint_of(&info))
+                .ok()
+                .and_then(|a| match a {
+                    SocketAddr::V4(a) => Some(a),
+                    SocketAddr::V6(_) => None,
+                })
+                .filter(|a| info.tcp.is_some() && a.port() != addr.port),
+            addr,
+        });
         let cover_obfs = obfs.clone();
         c.set_cover(move || cover_obfs.cover_datagram());
         match target {
-            Ok(SocketAddr::V4(a)) => c.set_target(Some(a)),
+            Ok(SocketAddr::V4(a)) => c.set_route(Some(a), web),
             Ok(_) => {}
             // a name that does not resolve is the same as a lighthouse that
             // does not answer: UDP carries on, and the error is the hint
@@ -337,7 +349,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
             while let Ok(ev) = tcp_rx.try_recv() {
                 match ev {
                     // the request is the first frame of the stream
-                    ClientEvent::Up => {
+                    ClientEvent::Up(_) => {
                         if let Some(c) = &tcp {
                             c.send(seal_request()?, false);
                         }
@@ -488,8 +500,11 @@ fn save(opts: &JoinOpts, info: &crate::ca::JoinInfo, cert: &Cert) -> Result<()> 
     if info.tcp.is_some() {
         cfg.lighthouse_tcp = Some(tcp_endpoint_of(info));
     }
-    if info.web.is_some() {
-        cfg.lighthouse_web = info.web.clone();
+    // the HTTPS address is what the string says, also when that is none: an
+    // old one would be all that is tried
+    cfg.lighthouse_web = info.web.clone();
+    if info.web.is_none() {
+        config::set_https_worked(&opts.dir, None)?;
     }
     if let Some(t) = opts.transport {
         cfg.transport = t;
@@ -555,11 +570,13 @@ fn prepare_rekey(
     Ok((info, cfg, note))
 }
 
-/// A join string that carries the HTTPS address is how a node that could not
-/// be told (it was off when the path changed) gets it.
+/// The HTTPS address in the configuration is what the join string says, none
+/// included: how a node that could not be told gets a new one or loses a
+/// stale one.
 fn keep_web(dir: &std::path::Path, info: &crate::ca::JoinInfo) -> Result<()> {
-    if let Some(web) = &info.web {
-        config::set_lighthouse_web(dir, Some(web))?;
+    config::set_lighthouse_web(dir, info.web.as_deref())?;
+    if info.web.is_none() {
+        config::set_https_worked(dir, None)?;
     }
     Ok(())
 }
@@ -663,11 +680,7 @@ pub fn rekey_online(
     } else if cfg.lighthouse != info.endpoint {
         cfg.lighthouse_tcp = None;
     }
-    if info.web.is_some() {
-        cfg.lighthouse_web = info.web.clone();
-    } else if cfg.lighthouse != info.endpoint {
-        cfg.lighthouse_web = None;
-    }
+    cfg.lighthouse_web = info.web.clone();
     cfg.lighthouse = info.endpoint.clone();
     if let Some(t) = transport {
         cfg.transport = t;

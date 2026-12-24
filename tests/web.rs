@@ -25,6 +25,17 @@ const DOMAIN: &str = "mesh.example.org";
 
 /// A mesh whose lighthouse has the web listener on (a free loopback port).
 fn web_mesh(limits: TcpLimits) -> (Mesh, SocketAddr, String) {
+    web_mesh_as(limits, |_| {})
+}
+
+fn web_mesh_with(after: impl FnOnce(&std::path::Path)) -> (Mesh, SocketAddr, String) {
+    web_mesh_as(TcpLimits::default(), after)
+}
+
+fn web_mesh_as(
+    limits: TcpLimits,
+    after: impl FnOnce(&std::path::Path),
+) -> (Mesh, SocketAddr, String) {
     let mesh = Mesh::with_lh_opts(move |o| {
         ca::set_web(
             &o.dir,
@@ -32,9 +43,11 @@ fn web_mesh(limits: TcpLimits) -> (Mesh, SocketAddr, String) {
                 domain: DOMAIN.into(),
                 listen: None,
                 path: None,
+                hold: false,
             },
         )
         .unwrap();
+        after(&o.dir);
         let mut w = ca::load_mesh(&o.dir).unwrap().web.unwrap();
         w.listen = "127.0.0.1:0".into();
         o.web = Some(w);
@@ -113,6 +126,8 @@ struct Front {
     root: Vec<u8>,
     web: Arc<Mutex<Option<SocketAddr>>>,
     stop: Arc<AtomicBool>,
+    /// The network in between now fails every connection to the website.
+    broken: Arc<AtomicBool>,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -131,20 +146,26 @@ impl Front {
             root: ca.cert.to_der().unwrap(),
             web: Arc::default(),
             stop: Arc::default(),
+            broken: Arc::default(),
             requests: Arc::default(),
         };
-        let (web, stop, requests) = (
+        let (web, stop, requests, broken) = (
             front.web.clone(),
             front.stop.clone(),
             front.requests.clone(),
+            front.broken.clone(),
         );
         thread::spawn(move || {
             for client in l.incoming() {
                 let Ok(client) = client else { return };
                 let (acceptor, stop, requests) = (acceptor.clone(), stop.clone(), requests.clone());
+                let broken = broken.clone();
+                if broken.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let web = web.lock().unwrap().expect("the listener's address");
                 thread::spawn(move || {
-                    let _ = relay(&acceptor, client, web, &stop, &requests);
+                    let _ = relay(&acceptor, client, web, (&stop, &broken), &requests);
                 });
             }
         });
@@ -161,6 +182,7 @@ impl Front {
                     domain,
                     listen: None,
                     path: None,
+                    hold: false,
                 },
             )
             .unwrap();
@@ -183,7 +205,24 @@ impl Front {
         t.tcp_client.backoff_min = Duration::from_millis(100);
         t.tcp_client.backoff_max = Duration::from_millis(400);
         t.tcp_client.web_roots = Some(Arc::new(vec![self.root.clone()]));
+        t.tcp_client.web_retry = Duration::from_millis(500);
         t
+    }
+
+    /// A lighthouse with the plain TCP listener on and the website in front,
+    /// which nodes are not told of until [`announce`].
+    fn mesh_with_plain(&self) -> Mesh {
+        let domain = format!("{DOMAIN}:{}", self.addr.port());
+        let mesh = Mesh::with_tcp_opts(move |o| {
+            ca::set_web(&o.dir, turn_on(&domain)).unwrap();
+            ca::set_web(&o.dir, WebChange::Announce(false)).unwrap();
+            let mut w = ca::load_mesh(&o.dir).unwrap().web.unwrap();
+            w.listen = "127.0.0.1:0".into();
+            o.web = Some(w);
+            o.listen_tcp = vec!["127.0.0.1:0".parse().unwrap()];
+        });
+        *self.web.lock().unwrap() = mesh.lh().web_addr();
+        mesh
     }
 }
 
@@ -197,7 +236,7 @@ fn relay(
     acceptor: &SslAcceptor,
     client: TcpStream,
     web: SocketAddr,
-    stop: &AtomicBool,
+    (stop, broken): (&AtomicBool, &AtomicBool),
     requests: &Mutex<Vec<String>>,
 ) -> io::Result<()> {
     client.set_read_timeout(Some(WAIT))?;
@@ -226,7 +265,7 @@ fn relay(
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         )
     };
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !broken.load(Ordering::Relaxed) {
         match tls.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => server.write_all(&buf[..n])?,
@@ -317,7 +356,10 @@ fn a_joined_node_is_given_the_address_and_keeps_up_with_it() {
         mesh.lh().stats().web_nodes == ["a"]
     });
     assert!(mesh.lh().stats().report().contains("have the address: a"));
-    assert!(a.status().render().contains("https fallback: ready ("));
+    assert!(a
+        .status()
+        .render()
+        .contains("https fallback: address known, not tried yet ("));
 
     // a new path reaches it within seconds, without a restart
     ca::set_web(&mesh.ca_dir, WebChange::NewPath).unwrap();
@@ -568,6 +610,7 @@ fn the_web_listener_has_caps_of_its_own() {
                 domain: DOMAIN.into(),
                 listen: None,
                 path: None,
+                hold: false,
             },
         )
         .unwrap();
@@ -609,8 +652,17 @@ fn a_new_path_is_picked_up_and_the_previous_one_still_answers() {
     wait_until("the third answers", WAIT, || {
         status(&third).contains(" 101 ")
     });
+    // the web server has the first one until it is told otherwise
+    assert!(status(&first).contains(" 101 "));
+    // once announced, a further change retires the first
+    ca::set_web(&mesh.ca_dir, WebChange::Announce(true)).unwrap();
+    ca::set_web(&mesh.ca_dir, WebChange::NewPath).unwrap();
+    let fourth = ca::load_mesh(&mesh.ca_dir).unwrap().web.unwrap().path;
+    wait_until("the fourth answers", WAIT, || {
+        status(&fourth).contains(" 101 ")
+    });
     assert!(status(&first).contains(" 404 "));
-    assert!(status(&second).contains(" 101 "));
+    assert!(status(&third).contains(" 101 "));
 }
 
 #[test]
@@ -622,6 +674,7 @@ fn a_listener_that_is_not_loopback_is_refused_and_udp_goes_on() {
             announce: true,
             off: false,
             path: web::new_path(),
+            previous_path: None,
             listen: "0.0.0.0:0".into(),
         });
     });
@@ -651,6 +704,7 @@ fn the_web_settings_are_written_shown_and_removed() {
                 domain: domain.into(),
                 listen: listen.map(str::to_string),
                 path: None,
+                hold: false,
             },
         )
     };
@@ -689,4 +743,240 @@ fn the_web_settings_are_written_shown_and_removed() {
     assert!(on(DOMAIN, None).unwrap());
     let again = ca::load_mesh(&dir).unwrap().web.unwrap();
     assert_eq!((again.off, again.path), (false, off.path));
+}
+
+fn turn_on(domain: &str) -> WebChange {
+    WebChange::On {
+        domain: domain.into(),
+        listen: None,
+        path: None,
+        hold: false,
+    }
+}
+
+fn announce(mesh: &Mesh) {
+    ca::set_web(&mesh.ca_dir, WebChange::Announce(true)).unwrap();
+}
+
+fn text(n: &TestNode) -> String {
+    n.status().render()
+}
+
+fn on_plain(n: &TestNode) -> bool {
+    text(n).contains(" up (tcp)")
+}
+
+fn on_https(n: &TestNode) -> bool {
+    text(n).contains(" up (https)")
+}
+
+/// For `how_long`, the node stays up by the plain stream or (while it is
+/// being replaced) comes straight back: it is never down for long.
+fn stays_reachable(n: &TestNode, how_long: Duration) {
+    let end = Instant::now() + how_long;
+    let mut down_since = None;
+    while Instant::now() < end {
+        if up(n) {
+            down_since = None;
+        } else {
+            let since = *down_since.get_or_insert_with(Instant::now);
+            assert!(since.elapsed() < Duration::from_secs(3), "{}", text(n));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_node_on_plain_tcp_keeps_it_when_https_does_not_work() {
+    let front = Front::start();
+    let mesh = front.mesh_with_plain();
+    // a network that inspects TLS, or a wrong clock: the certificate is refused
+    let mut t = front.timing();
+    t.tcp_client.web_roots = None;
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(t),
+            ..NodeCfg::tcp()
+        },
+    );
+    let b = mesh.node("b", NodeCfg::default());
+    wait_until("a is on the plain stream", WAIT, || on_plain(&a));
+    announce(&mesh);
+    wait_until("a saved the address", WAIT, || saved_web(&a).is_some());
+    wait_until("the failure shows", WAIT, || {
+        let t = text(&a);
+        t.contains("https fallback: address known, not working yet")
+            && t.contains("last attempt failed: the server's certificate was refused")
+    });
+    stays_reachable(&a, Duration::from_secs(3));
+    assert!(on_plain(&a), "{}", text(&a));
+    deliver_eventually(&a.os, &b.os, &packet(a.ip(), b.ip(), 1), WAIT);
+}
+
+#[test]
+fn a_node_on_plain_tcp_moves_to_https_and_then_never_back() {
+    let front = Front::start();
+    let mesh = front.mesh_with_plain();
+    front.broken.store(true, Ordering::Relaxed);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(front.timing()),
+            ..NodeCfg::tcp()
+        },
+    );
+    wait_until("a is on the plain stream", WAIT, || on_plain(&a));
+    announce(&mesh);
+    wait_until("a saved the address", WAIT, || saved_web(&a).is_some());
+    stays_reachable(&a, Duration::from_secs(2));
+    // the website starts to work: a later try finds it
+    front.broken.store(false, Ordering::Relaxed);
+    wait_until("a moved to https", WAIT, || on_https(&a));
+    wait_until("and says it works", WAIT, || {
+        text(&a).contains("https fallback: ready (")
+    });
+    // from now on there is no way back to the plain stream
+    front.broken.store(true, Ordering::Relaxed);
+    wait_until("a is down", WAIT, || !up(&a));
+    thread::sleep(Duration::from_secs(3));
+    assert!(!up(&a), "{}", text(&a));
+    front.broken.store(false, Ordering::Relaxed);
+    wait_until("a is back", WAIT, || on_https(&a));
+}
+
+#[test]
+fn an_address_that_was_never_tried_is_not_called_ready() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let a = mesh.node("a", NodeCfg::auto());
+    wait_until("a saved the address", WAIT, || saved_web(&a).is_some());
+    let t = text(&a);
+    assert!(
+        t.contains("https fallback: address known, not tried yet ("),
+        "{t}"
+    );
+}
+
+fn stale() -> String {
+    format!("{DOMAIN}:1/{}", "A".repeat(22))
+}
+
+#[test]
+fn a_join_string_sets_or_clears_the_address() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let with = ca::join_string(&mesh.ca_dir).unwrap();
+    let without = ca::join_string_with(&mesh.ca_dir, true, false).unwrap();
+    assert!(with.contains("web=") && !without.contains("web="));
+    // a machine that has joined: what `rekey` works on
+    let dir = mesh.tmp.join("rekeyed");
+    let (cert, key) = issue(&mesh.ca_dir, "n", &[], false);
+    std::fs::create_dir_all(&dir).unwrap();
+    config::Config::new(&mesh.lh_addr.to_string(), &mesh.ca_pub)
+        .save(&config::config_path(&dir))
+        .unwrap();
+    config::write_node_cert(&dir, &cert).unwrap();
+    config::create_node_key(&dir, &key).unwrap();
+    config::write_secrets(&dir, &meshd::secrets::SecretSet::initial(mesh.secret)).unwrap();
+    // (the strings name the address the CA was set up with, not the test's)
+    let here = |s: &str| {
+        let (_, rest) = s["meshd://".len()..].split_once('/').unwrap();
+        format!("meshd://{}/{rest}", mesh.lh_addr)
+    };
+    let (with, without) = (here(&with), here(&without));
+    for offline in [true, false] {
+        for (string, want) in [(&without, None), (&with, Some(front.address(&mesh)))] {
+            config::set_lighthouse_web(&dir, Some(&stale())).unwrap();
+            if offline {
+                enroll::rekey_offline(&dir, string).unwrap();
+            } else {
+                enroll::rekey_online(&dir, string, Duration::from_secs(30), None).unwrap();
+            }
+            let got = config::Config::load(&config::config_path(&dir))
+                .unwrap()
+                .lighthouse_web;
+            assert_eq!(got, want, "offline={offline}");
+        }
+    }
+}
+
+#[test]
+fn a_running_node_takes_up_a_change_of_the_address_in_its_config() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    // a stale address, and no other way in
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_web: Some(stale()),
+            ..https_node(&front, &mesh)
+        },
+    );
+    thread::sleep(Duration::from_millis(500));
+    assert!(!up(&a));
+    // what `meshd rekey` does with a new join string
+    config::set_lighthouse_web(&a.dir, Some(&front.address(&mesh))).unwrap();
+    wait_until("a is up over https", WAIT, || on_https(&a));
+}
+
+#[test]
+fn nodes_say_that_they_heard_the_fallback_is_off() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    // one over UDP, one that has no other way than HTTPS
+    let _a = mesh.node("a", NodeCfg::default());
+    let h = mesh.node("h", https_node(&front, &mesh));
+    wait_until("h is up over https", WAIT, || on_https(&h));
+    wait_until("both have it", WAIT, || {
+        mesh.lh().stats().web_nodes == ["a", "h"]
+    });
+    ca::set_web(&mesh.ca_dir, WebChange::Off).unwrap();
+    wait_until("both heard", WAIT, || {
+        let s = mesh.lh().stats();
+        s.web_off && s.web_nodes == ["a", "h"]
+    });
+    assert!(saved_web(&h).is_none());
+}
+
+#[test]
+fn the_lighthouse_names_who_is_connected_and_who_on_plain_tcp() {
+    let mesh = Mesh::with_tcp_opts(|o| o.listen_tcp = vec!["127.0.0.1:0".parse().unwrap()]);
+    let _a = mesh.node("a", NodeCfg::tcp());
+    let _b = mesh.node("b", NodeCfg::default());
+    wait_until("both are named", WAIT, || {
+        let s = mesh.lh().stats();
+        s.connected_names == ["a", "b"] && s.plain_tcp_names == ["a"]
+    });
+}
+
+#[test]
+fn a_new_path_keeps_the_old_one_until_it_is_announced() {
+    let front = Front::start();
+    let mesh = front.mesh();
+    let a = mesh.node("a", NodeCfg::default());
+    wait_until("a saved the address", WAIT, || saved_web(&a).is_some());
+    let old = front.address(&mesh);
+    ca::set_web(&mesh.ca_dir, WebChange::NewPath).unwrap();
+    let w = ca::load_mesh(&mesh.ca_dir).unwrap().web.unwrap();
+    assert!(old.ends_with(w.previous_path.as_deref().unwrap()));
+    assert_eq!(
+        w.address().to_string(),
+        old,
+        "nodes and join strings keep the old path"
+    );
+    // a lighthouse that starts now takes both
+    let (second, addr, _) = web_mesh_with(|dir| {
+        ca::set_web(dir, WebChange::NewPath).unwrap();
+    });
+    let w = ca::load_mesh(&second.ca_dir).unwrap().web.unwrap();
+    for path in [w.path.as_str(), w.previous_path.as_deref().unwrap()] {
+        upgraded(addr, path, "203.0.113.7");
+    }
+    announce(&mesh);
+    let w = ca::load_mesh(&mesh.ca_dir).unwrap().web.unwrap();
+    assert_eq!(w.previous_path, None);
+    wait_until("a has the new one", WAIT, || {
+        saved_web(&a).is_some_and(|s| s.ends_with(&w.path))
+    });
 }

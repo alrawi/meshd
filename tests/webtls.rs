@@ -1,7 +1,10 @@
 //! The HTTPS fallback's TLS client against a real TLS server (BoringSSL's, in this
 //! process): what it verifies, what it decompresses and what its ClientHello says.
 
-use boring::ssl::{CertificateCompressionAlgorithm, CertificateCompressor, SslAcceptor, SslMethod};
+use boring::pkey::{PKey, Private};
+use boring::ssl::{
+    CertificateCompressionAlgorithm, CertificateCompressor, SslAcceptor, SslMethod, SslVersion,
+};
 use meshd::webtls::{Connector, Error};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -273,4 +276,58 @@ fn the_extension_order_changes_from_connection_to_connection() {
     };
     let first = order();
     assert!((0..4).any(|_| order() != first));
+}
+
+/// A server that only presents `leaf` (TLS 1.1 at most when `old`).
+fn presents(leaf: boring::x509::X509, key: &PKey<Private>, old: bool) -> SocketAddr {
+    let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    if old {
+        b.set_min_proto_version(None).unwrap();
+        b.set_max_proto_version(Some(SslVersion::TLS1_1)).unwrap();
+        b.set_cipher_list("ALL").unwrap();
+    }
+    b.set_private_key(key).unwrap();
+    b.set_certificate(&leaf).unwrap();
+    let a = b.build();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        if let Ok(mut t) = a.accept(s) {
+            let _ = t.read(&mut [0u8; 9]);
+        }
+    });
+    addr
+}
+
+fn refused(before: i64, after: i64, san: bool, old: bool) -> Option<Error> {
+    let ca = new_ca();
+    let key = new_key();
+    let leaf = odd_leaf(DOMAIN, &key, &ca, before, after, san);
+    trusting(&ca)
+        .connect(DOMAIN, dial(presents(leaf, &key, old)))
+        .err()
+}
+
+const DAY: i64 = 86400;
+
+#[test]
+fn a_certificate_outside_its_dates_is_refused() {
+    assert!(refused(-DAY, DAY, true, false).is_none(), "the control");
+    for (before, after) in [(-3 * DAY, -DAY), (DAY, 3 * DAY)] {
+        let e = refused(before, after, true, false).expect("refused");
+        assert!(matches!(e, Error::Certificate(_)), "{e}");
+    }
+}
+
+#[test]
+fn a_certificate_that_names_the_host_in_its_common_name_only_is_refused() {
+    // as Chrome does
+    let e = refused(-DAY, DAY, false, false).expect("refused");
+    assert!(matches!(e, Error::Certificate(_)), "{e}");
+}
+
+#[test]
+fn a_server_that_speaks_only_an_old_tls_is_refused() {
+    refused(-DAY, DAY, true, true).expect("refused");
 }

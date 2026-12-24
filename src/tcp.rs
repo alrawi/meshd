@@ -809,13 +809,21 @@ impl TcpHub {
     }
 
     /// The path the web listener upgrades. The one it replaces stays good
-    /// until the next change: the web server is moved after the lighthouse.
+    /// until the next change (or the next start, unless `mesh.toml` names it
+    /// as `previous_path`): the web server is moved after the lighthouse.
     pub fn set_web_path(&self, path: &str) {
         let mut paths = lock(&self.inner.web_paths);
         if paths.first().map(String::as_str) != Some(path) {
             paths.insert(0, path.to_owned());
             paths.truncate(2);
         }
+    }
+
+    /// Whether connection `conn` came through the web listener.
+    pub fn is_web(&self, conn: u64) -> bool {
+        lock(&self.inner.conns)
+            .get(&conn)
+            .is_some_and(|c| c.web.is_some())
     }
 
     pub fn web_listening(&self) -> bool {

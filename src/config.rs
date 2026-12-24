@@ -358,6 +358,26 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
     Ok(true)
 }
 
+/// The HTTPS address (its `DOMAIN[:PORT]`) that has worked from this node:
+/// from then on the plain stream is not used. In a file of its own, not in
+/// `config.toml`, which an older meshd must still be able to read after one
+/// line is removed.
+pub fn https_worked(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("https_worked")).ok()?;
+    Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
+pub fn set_https_worked(dir: &Path, authority: Option<&str>) -> std::io::Result<()> {
+    let path = dir.join("https_worked");
+    match authority {
+        Some(a) => atomic_write(&path, format!("{a}\n").as_bytes(), MODE_PUBLIC),
+        None => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
 /// Set or remove `lighthouse_web` in the `config.toml` of `dir`; every other
 /// setting (comments included) stays, and the file is replaced atomically with
 /// its mode, under the node lock. A value that is not a web address is refused

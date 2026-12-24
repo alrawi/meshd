@@ -448,6 +448,9 @@ pub enum WebChange {
         /// The secret path to use: one that the web server already has
         /// (added by hand). Default: the current one, else a new one.
         path: Option<String>,
+        /// Do not tell nodes yet (see [`WebConfig::announce`]), in the same
+        /// write: the running lighthouse may look at the file at any moment.
+        hold: bool,
     },
     /// Whether nodes are told the address (see [`WebConfig::announce`]).
     Announce(bool),
@@ -474,15 +477,30 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
     };
     let want = match change {
         WebChange::Off => old.web.clone().map(|w| WebConfig { off: true, ..w }),
-        WebChange::NewPath => Some(WebConfig {
-            path: web::new_path(),
-            ..on()?
-        }),
-        WebChange::Announce(announce) => Some(WebConfig { announce, ..on()? }),
+        WebChange::NewPath => {
+            let was = on()?;
+            Some(WebConfig {
+                path: web::new_path(),
+                // the one the web server has: not one that never got there
+                previous_path: was.previous_path.clone().or(Some(was.path.clone())),
+                ..was
+            })
+        }
+        WebChange::Announce(announce) => {
+            let was = on()?;
+            // announcing says that the web server has the current path
+            let previous_path = was.previous_path.clone().filter(|_| !announce);
+            Some(WebConfig {
+                announce,
+                previous_path,
+                ..was
+            })
+        }
         WebChange::On {
             domain,
             listen,
             path: given,
+            hold,
         } => {
             let was = old.web.as_ref();
             let listen = listen
@@ -517,7 +535,8 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
                         .unwrap_or_else(web::new_path),
                 },
                 listen,
-                announce: was.is_none_or(|w| w.off || w.announce),
+                previous_path: was.and_then(|w| w.previous_path.clone()),
+                announce: !hold && was.is_none_or(|w| w.off || w.announce),
                 off: false,
             })
         }
@@ -547,6 +566,13 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
     }
     // the rest only when it is not the default
     for (key, value) in [
+        (
+            "previous_path",
+            w.previous_path
+                .as_deref()
+                .filter(|_| !w.off)
+                .map(toml_edit::value),
+        ),
         ("port", w.port.map(|p| toml_edit::value(i64::from(p)))),
         ("announce", (!w.announce).then(|| toml_edit::value(false))),
         ("off", w.off.then(|| toml_edit::value(true))),
@@ -563,6 +589,10 @@ pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
     let new_text = doc.to_string();
     // never write a file the lighthouse could not start from
     let new: MeshConfig = toml::from_str(&new_text).map_err(|e| bad(&e))?;
+    let want = want.clone().map(|w| WebConfig {
+        previous_path: w.previous_path.clone().filter(|_| !w.off),
+        ..w
+    });
     if new.web != want {
         return Err(Error::state("mesh.toml: could not change the web setting"));
     }

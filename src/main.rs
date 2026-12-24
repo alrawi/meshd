@@ -389,6 +389,9 @@ fn print_web(dir: &std::path::Path) -> Result<()> {
         outln!("port: {p}");
     }
     outln!("path: {}", w.path);
+    if let Some(p) = &w.previous_path {
+        outln!("previous: {p}");
+    }
     outln!("listen: {}", w.listen);
     outln!("announce: {}", if w.announce { "yes" } else { "no" });
     Ok(())
@@ -599,6 +602,7 @@ fn run(cli: Cli) -> Result<()> {
                         domain,
                         listen,
                         path,
+                        hold,
                     }),
                     None => new_path.then_some(WebChange::NewPath),
                 };
@@ -608,14 +612,15 @@ fn run(cli: Cli) -> Result<()> {
                     None => false,
                 };
                 let restart = restart && changed;
-                if hold || announce {
+                if announce || (hold && !restart) {
                     changed |= ca::set_web(&dir.dir, WebChange::Announce(announce))?;
                 }
                 print_web(&dir.dir)?;
                 if changed && new_path {
                     errln!(
-                        "meshd: connected nodes are told the new path; now put it in the web \
-                         server: sudo meshd-setup --web DOMAIN"
+                        "meshd: the old path stays in use until the web server has the new \
+                         one: sudo meshd-setup --web DOMAIN (or edit it yourself, then: meshd \
+                         lighthouse web --announce)"
                     );
                 } else if restart {
                     errln!("meshd: restart the lighthouse to apply this");

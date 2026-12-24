@@ -46,6 +46,7 @@ use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::secrets::{self, SecretSet};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
+use crate::tcp_client::WebRoute;
 use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
 use crate::transport::{AutoTiming, Route, Transport, TransportCtl, TransportMode};
 use crate::web::WebAddr;
@@ -496,6 +497,11 @@ pub struct Status {
     pub web: Option<String>,
     pub tcp_used: bool,
     /// Why the last HTTPS connection was not made.
+    /// The current TCP connection is by HTTPS (not the plain stream).
+    pub on_https: bool,
+    /// The address has worked from this node.
+    pub web_proven: bool,
+    /// Why the last attempt by HTTPS failed.
     pub web_error: Option<String>,
     pub lighthouse_heard_secs: Option<u64>,
     pub peers: Vec<PeerStatus>,
@@ -540,7 +546,7 @@ impl Status {
             .lighthouse_addr
             .map_or_else(|| "unresolved".to_owned(), |a| a.to_string());
         let lh = match (self.lighthouse, self.lighthouse_transport) {
-            (LighthouseState::Up, Some(Transport::Tcp)) if self.web.is_some() => {
+            (LighthouseState::Up, Some(Transport::Tcp)) if self.on_https => {
                 format!("{lh} (https)")
             }
             (LighthouseState::Up, Some(t)) => format!("{lh} ({t})"),
@@ -554,8 +560,13 @@ impl Status {
         match &self.web {
             _ if !self.tcp_used => {}
             Some(domain) => {
-                let _ = writeln!(s, "https fallback: ready ({domain})");
-                if let Some(e) = self.web_error.as_ref().filter(|_| down) {
+                let state = match (self.web_proven, &self.web_error) {
+                    (true, _) => "ready",
+                    (false, None) => "address known, not tried yet",
+                    (false, Some(_)) => "address known, not working yet",
+                };
+                let _ = writeln!(s, "https fallback: {state} ({domain})");
+                if let Some(e) = self.web_error.as_ref().filter(|_| down || !self.web_proven) {
                     let _ = writeln!(s, "https fallback: the last attempt failed: {e}");
                 }
             }
@@ -673,6 +684,8 @@ struct Out {
     /// A new HTTPS address to write to `config.toml` (`None` inside: remove
     /// it).
     persist_web: Option<Option<WebAddr>>,
+    /// The web address with this authority has worked.
+    persist_https_worked: Option<String>,
     /// New mesh secrets for the key ring, and whether they are to be
     /// written to `mesh.secrets` (not when they were read from it). Applied
     /// by the caller before anything in `udp` is sealed.
@@ -912,6 +925,9 @@ struct LhState {
     /// The resolved TCP endpoint when it is on another host than the
     /// lighthouse.
     tcp_named: Option<SocketAddrV4>,
+    /// The plain stream's address while the HTTPS fallback is known and the
+    /// plain one is somewhere else.
+    tcp_plain: Option<SocketAddrV4>,
     /// The first frame of the current TCP connection (an HS1) has been
     /// queued: nothing else may go before it.
     tcp_hello: bool,
@@ -941,6 +957,11 @@ struct Engine {
     web: Option<WebAddr>,
     /// A web address of the lighthouse that was not one has been logged.
     web_refused: bool,
+    /// The address has worked: no way back to the plain stream.
+    web_proven: bool,
+    /// The authority of the web address the current TCP connection was made
+    /// to (`None`: it is the plain stream).
+    tcp_web: Option<String>,
     sessions: HashMap<u32, Sess>,
     inits: HashMap<u32, PendingInit>,
     /// Half-open handshakes by how the HS1 arrived: over UDP, or relayed by
@@ -1066,6 +1087,7 @@ impl Engine {
                 last_hint: None,
                 tcp_addr: None,
                 tcp_named: None,
+                tcp_plain: None,
                 tcp_hello: false,
             },
             ctl: TransportCtl::new(
@@ -1087,6 +1109,8 @@ impl Engine {
                 .as_deref()
                 .and_then(|w| WebAddr::parse(w).ok()),
             web_refused: false,
+            web_proven: false,
+            tcp_web: None,
             sessions: HashMap::new(),
             inits: HashMap::new(),
             half_direct: HalfOpenTable::new(
@@ -1399,7 +1423,8 @@ impl Engine {
     /// The TCP connection to the lighthouse is up. Its first frame has to
     /// be an HS1, so a new lighthouse handshake starts at once (whatever
     /// session there is goes on until the new one takes over).
-    fn on_tcp_up(&mut self, now: Instant, out: &mut Out) {
+    fn on_tcp_up(&mut self, web: Option<String>, now: Instant, out: &mut Out) {
+        self.tcp_web = web;
         self.ctl.tcp_connected();
         self.lh.tcp_hello = false;
         if let Some(old) = self.lh.init.take() {
@@ -1409,6 +1434,7 @@ impl Engine {
     }
 
     fn on_tcp_down(&mut self) {
+        self.tcp_web = None;
         self.ctl.tcp_lost();
         self.lh.tcp_hello = false;
     }
@@ -1422,10 +1448,34 @@ impl Engine {
             Some(web) => Some(web.port),
             None => spec.same_host.then_some(spec.port),
         };
+        let on = |port| self.lh.addr.map(|a| SocketAddrV4::new(*a.ip(), port));
+        let plain = match spec.same_host {
+            true => on(spec.port),
+            false => self.lh.tcp_named,
+        };
         self.lh.tcp_addr = match on_lighthouse {
-            Some(port) => self.lh.addr.map(|a| SocketAddrV4::new(*a.ip(), port)),
+            Some(port) => on(port),
             None => self.lh.tcp_named,
         };
+        // (where the web server is, there is no plain stream)
+        self.lh.tcp_plain = plain.filter(|p| self.web.is_some() && Some(*p) != self.lh.tcp_addr);
+    }
+
+    /// How the TCP client is to use the HTTPS fallback.
+    fn web_route(&self) -> Option<WebRoute> {
+        self.web.as_ref().map(|addr| WebRoute {
+            addr: addr.clone(),
+            proven: self.web_proven,
+            plain: self.lh.tcp_plain,
+        })
+    }
+
+    /// The address in `config.toml` was changed by someone else (`meshd
+    /// rekey`, or an edit).
+    fn on_web_setting(&mut self, web: Option<WebAddr>, worked: bool) {
+        self.web = web;
+        self.web_proven = worked;
+        self.update_tcp_addr();
     }
 
     /// The lighthouse said where its HTTPS fallback is (empty: it is off).
@@ -1447,6 +1497,10 @@ impl Engine {
             },
         };
         if web != self.web {
+            let authority = |w: &Option<WebAddr>| w.as_ref().map(WebAddr::authority);
+            if authority(&web) != authority(&self.web) {
+                self.web_proven = false;
+            }
             match &web {
                 Some(w) => crate::errln!(
                     "meshd: the lighthouse gave the address of its HTTPS fallback ({})",
@@ -2088,6 +2142,23 @@ impl Engine {
         self.ctl.heard(t, now, jf);
     }
 
+    /// The lighthouse was heard, authenticated, on `path`. Through the web
+    /// server: the HTTPS fallback works from here.
+    fn note_https_works(&mut self, path: NetPath, out: &mut Out) {
+        let Some(web) = &self.web else { return };
+        if path != NetPath::LhTcp
+            || self.web_proven
+            || self.tcp_web.as_deref() != Some(web.authority().as_str())
+        {
+            return;
+        }
+        self.web_proven = true;
+        crate::errln!(
+            "meshd: the HTTPS fallback works from here; the plain TCP stream is not used any more"
+        );
+        out.persist_https_worked = Some(web.authority());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lh_rx(
         &mut self,
@@ -2101,6 +2172,7 @@ impl Engine {
     ) {
         self.lh.last_rx = Some(now);
         self.heard_lighthouse(path, now);
+        self.note_https_works(path, out);
         let newest = self
             .lh
             .sess
@@ -3029,6 +3101,8 @@ impl Engine {
                 .filter(|_| self.tcp.is_some())
                 .map(WebAddr::authority),
             tcp_used: self.tcp.is_some(),
+            web_proven: self.web_proven,
+            on_https: self.tcp_web.is_some(),
             web_error: None,
             name: self.name.clone(),
             ip: self.policy.ip,
@@ -3088,6 +3162,8 @@ struct Shared {
     /// `mesh.secrets` as last seen on disk (written by us or read), and when
     /// to look again: `meshd rekey` replaces the file under a running node.
     secrets_key: Mutex<Option<FileKey>>,
+    /// `config.toml` as last looked at, and the HTTPS address in it.
+    web_disk: Mutex<(Option<FileKey>, Option<String>)>,
     /// Wakes the resolver thread; `resolving` is set while a lookup is due or
     /// running so the timer asks only once.
     resolve_tx: Sender<()>,
@@ -3153,12 +3229,11 @@ impl Shared {
                 e.pad.effective().0,
                 e.lh.addr,
                 (e.ctl.tcp_wanted(), e.lh.tcp_addr),
-                e.web.clone(),
+                e.web_route(),
             )
         };
         if let Some(c) = &self.tcp {
-            c.set_web(web);
-            c.set_target(tcp_want.1);
+            c.set_route(tcp_want.1, web);
             c.set_wanted(tcp_want.0);
             if out.tcp_reset {
                 c.reconnect();
@@ -3239,6 +3314,13 @@ impl Shared {
                 self.save_crl(version, &bytes);
             }
         }
+        if let Some(authority) = out.persist_https_worked.take() {
+            if !self.ephemeral {
+                if let Err(e) = config::set_https_worked(&self.dir, Some(&authority)) {
+                    crate::errln!("meshd: cannot note that HTTPS works: {e}");
+                }
+            }
+        }
         if let Some(web) = out.persist_web.take() {
             if !self.ephemeral {
                 self.save_web(web.as_ref());
@@ -3305,6 +3387,36 @@ impl Shared {
         }
     }
 
+    /// The HTTPS address in `config.toml` was changed under us (`meshd
+    /// rekey` with a new join string): take it up.
+    fn check_web_setting(&self) {
+        // (a `rekey` run uses the join string's, not the file's)
+        if self.ephemeral {
+            return;
+        }
+        let path = config::config_path(&self.dir);
+        let now_key = file_key(&path);
+        let web = {
+            let mut disk = self.web_disk.lock().unwrap_or_else(PoisonError::into_inner);
+            if disk.0 == now_key {
+                return;
+            }
+            disk.0 = now_key;
+            // (one that cannot be read is a half-made edit: keep what we have)
+            let Ok(config) = Config::load(&path) else {
+                return;
+            };
+            if config.lighthouse_web == disk.1 {
+                return;
+            }
+            disk.1 = config.lighthouse_web;
+            disk.1.as_deref().and_then(|w| WebAddr::parse(w).ok())
+        };
+        let worked = web.as_ref().map(WebAddr::authority) == config::https_worked(&self.dir);
+        let worked = worked && web.is_some();
+        self.with(|e, _, _| e.on_web_setting(web, worked));
+    }
+
     /// Write the CRL file, never replacing it with an older version.
     fn save_crl(&self, version: u64, bytes: &[u8]) {
         let mut saved = self
@@ -3327,13 +3439,18 @@ impl Shared {
 
     fn status(&self) -> Status {
         let mut status = lock(&self.state).status(Instant::now());
-        status.web_error = self.tcp.as_ref().and_then(TcpClient::last_error);
+        status.web_error = self.tcp.as_ref().and_then(TcpClient::web_error);
         status
     }
 
     /// Keep the lighthouse's HTTPS address for the next start.
     fn save_web(&self, web: Option<&WebAddr>) {
         let value = web.map(WebAddr::to_string);
+        if web.map(WebAddr::authority) != config::https_worked(&self.dir) {
+            let _ = config::set_https_worked(&self.dir, None);
+        }
+        let mut disk = self.web_disk.lock().unwrap_or_else(PoisonError::into_inner);
+        disk.1.clone_from(&value);
         if let Err(e) = config::set_lighthouse_web(&self.dir, value.as_deref()) {
             crate::errln!(
                 "meshd: cannot save the HTTPS address in {}: {e}; it is in use until meshd \
@@ -3397,7 +3514,7 @@ fn start_tcp_client(
             return;
         }
         match ev {
-            ClientEvent::Up => sh.with(|e, now, out| e.on_tcp_up(now, out)),
+            ClientEvent::Up(web) => sh.with(|e, now, out| e.on_tcp_up(web, now, out)),
             ClientEvent::Down => sh.with(|e, _, _| e.on_tcp_down()),
             ClientEvent::Datagram(d) => match sh.obfs.open_at(&d, now_unix()) {
                 Ok(o) => {
@@ -3575,6 +3692,7 @@ fn timer_loop(sh: Arc<Shared>) {
         if now >= next_secrets_file && !sh.ephemeral {
             next_secrets_file = now + sh.timing.secrets_file_check;
             sh.check_secrets_file();
+            sh.check_web_setting();
         }
         if now >= next_status && !sh.ephemeral {
             next_status = now + sh.timing.status_interval;
@@ -3776,6 +3894,15 @@ impl Node {
         let (resolve_tx, resolve_rx) = channel();
         let crl_version = engine.crl.as_ref().map_or(0, |c| c.version);
         let secrets_key = file_key(&secrets::path(&engine_dir));
+        let mut engine = engine;
+        engine.web_proven = engine
+            .web
+            .as_ref()
+            .is_some_and(|w| Some(w.authority()) == config::https_worked(&engine_dir));
+        let web_disk = (
+            file_key(&config::config_path(&engine_dir)),
+            engine.web.as_ref().map(WebAddr::to_string),
+        );
         let tcp_timing = timing.tcp_client.clone();
         let fwmark = socket_opts.fwmark;
         let shared = Arc::new_cyclic(|weak: &Weak<Shared>| {
@@ -3789,6 +3916,7 @@ impl Node {
                 dir: engine_dir,
                 crl_saved: Mutex::new(crl_version),
                 secrets_key: Mutex::new(secrets_key),
+                web_disk: Mutex::new(web_disk),
                 resolve_tx,
                 resolving: AtomicBool::new(false),
                 state: Mutex::new(engine),
@@ -4035,6 +4163,8 @@ mod tests {
             web: None,
             tcp_used: false,
             web_error: None,
+            web_proven: false,
+            on_https: false,
             name: "n".into(),
             ip: Ipv4Addr::new(10, 77, 0, 2),
             prefix: 24,
