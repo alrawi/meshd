@@ -1294,7 +1294,7 @@ fn the_stream_has_no_structure_a_passive_observer_without_the_secret_can_see() {
                 ClientTiming::default(),
                 move || Some(kobfs.newest_stream_key()),
                 move |ev| match ev {
-                    ClientEvent::Up => {
+                    ClientEvent::Up(_) => {
                         let mut init = Initiator::new(&key2, cert2.clone()).unwrap();
                         let m1 = init.write_msg1().unwrap();
                         let wire = Packet::Hs1 {

@@ -63,6 +63,7 @@ fn settle() {
 fn but_replays(s: &Stats) -> Stats {
     Stats {
         obfs_replayed: 0,
+        up_secs: 0, // the time itself
         ..s.clone()
     }
 }

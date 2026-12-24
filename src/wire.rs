@@ -8,6 +8,7 @@ use crate::cert::validate_name;
 use crate::codec::Reader;
 use crate::error::{Error, Result};
 use crate::pad::PadData;
+use crate::web::MAX_ADDR;
 
 pub const PKT_HS1: u8 = 0x01;
 pub const PKT_HS2: u8 = 0x02;
@@ -27,6 +28,8 @@ pub const MSG_RELAY: u8 = 12;
 pub const MSG_CRL: u8 = 13;
 pub const MSG_PAD_DATA: u8 = 14;
 pub const MSG_SECRET: u8 = 15;
+pub const MSG_WEB: u8 = 16;
+pub const MSG_WEB_ACK: u8 = 17;
 
 /// Bytes before the ciphertext in a DATA packet: type, receiver index,
 /// counter.
@@ -246,6 +249,15 @@ pub enum Message {
         current: SecretBytes,
         previous_not_after: u64,
     },
+    /// Lighthouse to node, on the node's lighthouse session: where the HTTPS
+    /// fallback is (`DOMAIN/PATH`, see [`crate::web::WebAddr`]), or the empty
+    /// string when it is off. Older nodes ignore it.
+    Web(String),
+    /// Node to lighthouse: this [`Message::Web`] arrived, from a node that
+    /// knows what it is. It carries the value, so that an answer to an earlier
+    /// setting, still on its way when that changed, is not taken for one to
+    /// the new.
+    WebAck(String),
 }
 
 /// 32 bytes of mesh secret that never show up in `Debug` output (a message
@@ -352,6 +364,20 @@ impl Message {
                 b.extend_from_slice(&current.0);
                 b.extend_from_slice(&previous_not_after.to_be_bytes());
             }
+            Message::Web(address) => {
+                if address.len() > MAX_ADDR {
+                    return Err(Error::invalid("web address too long"));
+                }
+                b.push(MSG_WEB);
+                b.extend_from_slice(address.as_bytes());
+            }
+            Message::WebAck(address) => {
+                if address.len() > MAX_ADDR {
+                    return Err(Error::invalid("web address too long"));
+                }
+                b.push(MSG_WEB_ACK);
+                b.extend_from_slice(address.as_bytes());
+            }
         }
         Ok(b)
     }
@@ -427,6 +453,18 @@ impl Message {
                     epoch,
                     current,
                     previous_not_after,
+                })
+            }
+            t @ (MSG_WEB | MSG_WEB_ACK) => {
+                let rest = r.rest();
+                if rest.len() > MAX_ADDR {
+                    return Err(Error::invalid("web address too long"));
+                }
+                let address = std::str::from_utf8(rest)
+                    .map_err(|_| Error::invalid("web address is not text"))?;
+                Ok(match t {
+                    MSG_WEB => Message::Web(address.to_owned()),
+                    _ => Message::WebAck(address.to_owned()),
                 })
             }
             t => Err(Error::invalid(format!("unknown message type {t}"))),
@@ -630,6 +668,14 @@ mod tests {
         check_msg(Message::PadData(PadData::Off), 3);
         check_msg(Message::PadData(PadData::Bucket(256)), 3);
         check_msg(Message::PadData(PadData::Mtu), 3);
+        check_msg(Message::Web(String::new()), 1);
+        check_msg(Message::Web("a.example/x".into()), 1);
+        check_msg(Message::WebAck("a.example/x".into()), 1);
+        assert!(Message::WebAck("a".repeat(MAX_ADDR + 1)).encode().is_err());
+        assert!(Message::Web("a".repeat(MAX_ADDR + 1)).encode().is_err());
+        assert!(Message::decode(&[&[MSG_WEB][..], &[b'a'; MAX_ADDR + 1]].concat()).is_err());
+        assert!(Message::decode(&[MSG_WEB, 0xff]).is_err());
+        assert!(Message::decode(&[MSG_WEB_ACK, 0xff]).is_err());
         check_msg(Message::Crl(vec![1; 90]), 2);
     }
 

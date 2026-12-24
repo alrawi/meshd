@@ -203,6 +203,12 @@ pub struct Config {
     /// set: port 443 on the host of `lighthouse`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lighthouse_tcp: Option<String>,
+    /// The HTTPS fallback, `DOMAIN[:PORT]/PATH` (see [`crate::web::WebAddr`]):
+    /// the lighthouse sends it, and a join string may carry it. While it is
+    /// set, TCP to the lighthouse is HTTPS, never the plain stream. A meshd
+    /// older than 0.7.0 does not start with it: remove the line first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighthouse_web: Option<String>,
 }
 
 fn is_default_transport(t: &TransportMode) -> bool {
@@ -249,6 +255,7 @@ impl Config {
             pad_data: None,
             transport: TransportMode::Auto,
             lighthouse_tcp: None,
+            lighthouse_web: None,
         }
     }
 
@@ -266,6 +273,10 @@ impl Config {
         if let Some(t) = &self.lighthouse_tcp {
             crate::ca::validate_endpoint(t)
                 .map_err(|e| Error::state(format!("config: lighthouse_tcp: {e}")))?;
+        }
+        if let Some(w) = &self.lighthouse_web {
+            crate::web::WebAddr::parse(w)
+                .map_err(|e| Error::state(format!("config: lighthouse_web: {e}")))?;
         }
         self.ca_pub()?;
         validate_interface(&self.interface)?;
@@ -337,6 +348,59 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
             doc.remove("lighthouse_tcp");
         }
         Some(w) => doc["lighthouse_tcp"] = toml_edit::value(w.as_str()),
+    }
+    let new_text = doc.to_string();
+    // never write a file meshd could not start from
+    let new: Config =
+        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    new.validate()?;
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
+}
+
+/// The HTTPS address (its `DOMAIN[:PORT]`) that has worked from this node:
+/// from then on the plain stream is not used. In a file of its own, not in
+/// `config.toml`, which an older meshd must still be able to read after one
+/// line is removed.
+pub fn https_worked(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("https_worked")).ok()?;
+    Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
+pub fn set_https_worked(dir: &Path, authority: Option<&str>) -> std::io::Result<()> {
+    let path = dir.join("https_worked");
+    match authority {
+        Some(a) => atomic_write(&path, format!("{a}\n").as_bytes(), MODE_PUBLIC),
+        None => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Set or remove `lighthouse_web` in the `config.toml` of `dir`; every other
+/// setting (comments included) stays, and the file is replaced atomically with
+/// its mode, under the node lock. A value that is not a web address is refused
+/// and nothing changes. Returns whether the file changed.
+pub fn set_lighthouse_web(dir: &Path, web: Option<&str>) -> Result<bool> {
+    let web = web.map(crate::web::WebAddr::parse).transpose()?;
+    let want = web.map(|w| w.to_string());
+    let path = config_path(dir);
+    // before the lock: that would create node.lock in any directory named here
+    fs::metadata(&path).map_err(|e| io_ctx(&path, e))?;
+    let _lock = lock_node(dir)?;
+    if Config::load(&path)?.lighthouse_web == want {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    match &want {
+        None => {
+            doc.remove("lighthouse_web");
+        }
+        Some(w) => doc["lighthouse_web"] = toml_edit::value(w.as_str()),
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from

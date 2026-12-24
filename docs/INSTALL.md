@@ -208,6 +208,119 @@ What it means for the computers:
 - A 0.3 computer rejects a join string with `?tcp=`; print one without it with
   `meshd lighthouse join-string --no-tcp`.
 
+### The HTTPS fallback (through your website)
+
+For networks that block UDP and look closely at what is left: your computers
+connect to your own website, on port 443, with the handshake Chrome makes.
+Anyone else who visits sees the website.
+
+You need: the lighthouse's server also serving your website with **Caddy** (the
+Ubuntu package, its sites in `/etc/caddy/Caddyfile`), with the site's domain
+pointing at that server.
+
+1. **On the server**, run:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --web example.org
+   ```
+
+2. **On each computer** that runs an older meshd than 0.7.0, run:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --upgrade
+   ```
+
+Nobody enrolls again, and there is nothing to type on the computers about the
+website: the lighthouse sends them the address over the connection they already
+have. The first command says which computers have it and which do not yet. **A
+computer that meets a network which blocks UDP must have reached the lighthouse
+once after step 1, and after its own upgrade**, to learn the address; do this
+before you travel. New computers get it from the join string.
+
+`sudo meshd status` on a computer has a line `https fallback:`:
+
+| It says | Meaning |
+| --- | --- |
+| `address known, not tried yet` | it has the address; UDP works, so HTTPS was never needed |
+| `address known, trying it now` | the website has accepted the connection; nothing has been heard through it yet |
+| `address known, not working yet` | a try failed (the next line says why); plain TCP is still used where there is one |
+| `ready` | HTTPS has worked from this computer; `lighthouse:` says `up (https)` while it is in use |
+
+Having the address does not show that HTTPS works from where a computer is. To
+see it work, set `transport = "tcp"` in `/etc/meshd/config.toml`, restart
+meshd, look for `ready`, and set it back.
+
+**Plain TCP and HTTPS.** A computer that was using meshd's plain TCP keeps using
+it until HTTPS has worked once from there, and goes back to it when HTTPS fails.
+After the first success it never uses plain TCP again.
+
+What the command changes: it upgrades meshd if needed, adds one line
+(`reverse_proxy /<secret path> 127.0.0.1:9446`, with a comment) to your site's
+block, keeps a copy of the old Caddyfile beside it, reloads Caddy and checks that
+your website answers as before. If any check fails, or your connection to the
+server drops half way, it puts everything back, and compares the files with its
+copies; if one could not be restored it says which, and prints the command that
+does it. If it cannot safely edit your Caddyfile (the block is in an imported
+file, say), it changes nothing and prints the line for you to add; add it, then
+run the command it prints, with `--path`. For a line in an imported file that
+command checks with a test request that the line is in place; `--web off` leaves
+such a line for you to delete. A `reverse_proxy` line of your own is
+never taken for meshd's.
+
+- **If meshd's plain TCP fallback is on port 443**, the website needs the port,
+  so it is turned off; computers older than 0.7.0 then use UDP only. If a
+  computer is connected over plain TCP at that moment, the command names it and
+  asks first (the answer is no unless you type `y`), and with `--yes` it refuses.
+  A computer that cannot use UDP where it is then needs to connect once over UDP
+  from another network, or a new join string (`sudo meshd lighthouse join-string`
+  on the server, `sudo meshd rekey '<string>'` there).
+- Turn it off: `sudo meshd-setup --web off`. Connected computers are told first,
+  and those that did not confirm are named. meshd is turned off even if Caddy is
+  gone or refuses the Caddyfile; the command then names the lines to delete.
+- Another domain: `--web new.example.org` (its block must be in the Caddyfile).
+  The old line stays until connected computers have the new address. A computer
+  that can only use HTTPS leaves the old domain as soon as it is told: if the new
+  one does not work from where it is, it is cut off until it has connected over
+  UDP once or got a new join string.
+- Check it: `sudo meshd-setup`, *show the lighthouse status*.
+- A join string sets the address: `rekey` and `join` with a string that carries
+  none remove it.
+- A join string that carries the website is refused by meshd older than 0.7.0;
+  `sudo meshd lighthouse join-string --no-web` prints one without it.
+- **Going back to a release older than 0.7.0** on a computer that has learned the
+  address. Older meshd does not start with the line `lighthouse_web = "..."` in
+  `/etc/meshd/config.toml`, and deleting it first does not last: while 0.7 runs,
+  the lighthouse sends the address again within seconds and meshd writes it back.
+  So install the old release first (it reports that meshd does not stay running),
+  then delete the line and start it. On Linux:
+
+  <!-- back-linux -->
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/v0.6.0/install.sh | sh -s -- --version v0.6.0 --role node --yes
+  sudo sed -i '/^lighthouse_web = /d' /etc/meshd/config.toml
+  sudo systemctl reset-failed meshd
+  sudo systemctl restart meshd
+  ```
+
+  On macOS:
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/v0.6.0/install.sh | sh -s -- --version v0.6.0 --role node --yes
+  sudo sed -i '' '/^lighthouse_web = /d' /etc/meshd/config.toml
+  sudo launchctl kickstart -k system/com.meshd
+  ```
+- Someone who had the secret path (any member, or anyone who can read the
+  Caddyfile) can be shut out of it: `sudo meshd lighthouse web --new-path`, then
+  `sudo meshd-setup --web example.org`. The old path works until the second
+  command has told the connected computers the new one. Those it names as not
+  told need one connection over UDP, or a new join string.
+- **The secret path can show in Caddy's log**: when meshd does not answer (it is
+  restarting, say), Caddy logs the failed request with its path, and an access
+  log records every request. The path alone gives no access to the mesh; change
+  it as above if that log has been read by others.
+- What it does not hide is listed in
+  [DESIGN.md](DESIGN.md#what-this-does-not-hide).
+
 ### Containers and TUN
 
 A node creates a network interface through `/dev/net/tun` (a lighthouse does
@@ -858,12 +971,17 @@ certificate is returned to the machine unchanged by `join`.
 
 ## Upgrading
 
+`curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --upgrade`
+installs the latest release on this machine, restarts what runs, and does
+nothing else.
+
 **0.5, 0.6 and 0.7 work together** (the wire format is the same), so upgrade
 the lighthouse and the computers in any order. 0.7.0 fixes exit nodes on macOS:
 with an earlier release a Mac that used an exit node lost all connectivity (see
 [An exit node](#an-exit-node)). 0.6 changes where the service's
 program may live (see [Where the program is](#where-the-program-is)) and adds the
-[TCP fallback](#the-tcp-fallback) to the wizard. Run the wizard to upgrade:
+[TCP fallback](#the-tcp-fallback) to the wizard. 0.7.0 also adds the
+[HTTPS fallback](#the-https-fallback-through-your-website). Run the wizard to upgrade:
 `curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`.
 
 In general, **run the same release on the lighthouse and every node** unless
@@ -1030,6 +1148,11 @@ packets: sent 1042 received 977 dropped 0
   `lighthouse_tcp = "host:port"` sets the address (default: the lighthouse host,
   port 443; `sudo meshd lighthouse-tcp PORT` changes the port). The lighthouse needs
   the TCP fallback on ([above](#the-tcp-fallback)) and its TCP port open.
+  With the [HTTPS fallback](#the-https-fallback-through-your-website) set up,
+  "tcp" means HTTPS through your website: the status says `up (https)`, and a
+  line `https fallback:` says whether the computer has the address, or why the
+  last attempt failed (a refused certificate, for one: a network that inspects
+  TLS).
 - `meshd status` warns that the status is old: the daemon is not running (or is
   stuck). `systemctl status meshd` / `tail /var/log/meshd.log`.
 - A peer missing from the list: it is not connected to the lighthouse, or its

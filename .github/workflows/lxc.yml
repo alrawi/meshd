@@ -59,3 +59,63 @@ jobs:
       - run: cargo build --locked --release
       - name: Two containers without /dev/net/tun
         run: sudo tests/e2e/lxc.sh
+
+  # tests/e2e/lxc_web.sh: the HTTPS fallback with Ubuntu's own caddy.service:
+  # on, a computer with UDP cut, a reboot, off, a reload that fails.
+  web:
+    name: HTTPS fallback with systemd and apt's Caddy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # a debug build: only that can be told to trust the test's own Caddy
+      - run: cargo build --locked
+      - name: HTTPS fallback in containers
+        run: sudo tests/e2e/lxc_web.sh
+
+  # tests/e2e/lxc_upgrade.sh: from the published 0.6.0 to this build, with the
+  # documented commands, in both orders, and one computer back again.
+  upgrade:
+    name: upgrade from 0.6.0 (${{ matrix.order }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [lighthouse-first, nodes-first]
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: upgrade-musl
+      # as release.yml builds it
+      - name: Build the binary as a release is built
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libclang-dev
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes --only-binary=:all: -r .github/zig-requirements.txt
+          PATH="$RUNNER_TEMP/zig/bin:$PATH" RUSTFLAGS="-C link-arg=-pie" \
+            cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          strip target/x86_64-unknown-linux-musl/release/meshd
+      - name: Upgrade, ${{ matrix.order }}
+        run: sudo env MESHD="$PWD/target/x86_64-unknown-linux-musl/release/meshd" tests/e2e/lxc_upgrade.sh ${{ matrix.order }}

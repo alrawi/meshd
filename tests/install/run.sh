@@ -712,6 +712,39 @@ a_rc 0 "exit 0"
 upgraded_checks 0.5.0
 old_stop
 
+new_test "--upgrade: one command installs the latest release and restarts, without the menu"
+old_install; make_real_release v0.7.0 "$MESHD_NEW"; echo v0.7.0 > "$T/srv/latest"
+printf '\n\n' > "$T/ans"   # (Enter, should the service file differ)
+RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
+a_rc 0 "exit 0"
+upgraded_checks 0.7.0
+a_noout "What next?" "no menu"
+a_noout "Upgrade this machine now" "no question about upgrading"
+old_stop
+
+new_test "--web on a machine with an older meshd upgrades it without asking"
+old_install; make_real_release v0.7.0 "$MESHD_NEW"; echo v0.7.0 > "$T/srv/latest"
+run_dl --web mesh.example.org --yes
+a_out "upgraded meshd 0.5.0 -> 0.7.0" "upgraded"
+a_out "needs a newer one" "and says why"
+# (this machine has no Caddy: it stops there)
+a_rc 1 "exit 1"
+a_out "Caddy" "says what is missing"
+a_noout "To undo it" "does not suggest uninstalling"
+a_nogrep '^\[web\]' "$T/lh/mesh.toml" "settings untouched"
+old_stop
+
+new_test "a join string with a web address is accepted"
+"$MESHD_NEW" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$P" --dir "$T/lh" >/dev/null
+"$MESHD_NEW" lighthouse web mesh.example.org --dir "$T/lh" >/dev/null 2>&1
+"$MESHD_NEW" lighthouse join-string --dir "$T/lh" | grep -o 'meshd://[^ ]*' > "$T/js"; chmod 600 "$T/js"
+a_grep '[?]web=mesh\.example\.org/' "$T/js" "(it carries one)"
+FAKE_JOIN=noreply; export FAKE_JOIN
+run_installer --role node --name one --join-string-file "$T/js" --yes
+a_noout "the join string is not valid" "accepted"
+a_log "meshd join - --name one" "and passed to meshd"
+unset FAKE_JOIN
+
 new_test "safe: upgrading a 0.5.0 layout moves it"
 old_install; make_real_release v0.7.0 "$MESHD_NEW"
 run_dl --role lighthouse --version v0.7.0 --yes
@@ -1636,6 +1669,16 @@ a_rc 0 "exit 0"
 a_nogrep "listen_tcp|tcp_port" "$(toml)" "TCP off"
 cap_is "" "no capability"
 a_noout "TCP fallback: on" "nothing claimed"
+lh_stop
+
+tcp_test "tcp: the self-test over TCP also works when the join string carries a web address"
+lh_run --tcp-port "$TP"
+a_rc 0 "exit 0"
+"$NEW" lighthouse web mesh.example.org --dir "$T/lh" >/dev/null 2>&1
+lh_run
+a_rc 0 "again: exit 0"
+a_out "a test request over TCP was answered on this server" "answered over the plain stream"
+a_out "was answered too" "also at the advertised address"
 lh_stop
 
 tcp_test "tcp: --tcp-port on a new lighthouse: listening and answering, verified"

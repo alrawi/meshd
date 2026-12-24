@@ -137,6 +137,7 @@ fn quiet_part(s: &Stats) -> Stats {
     Stats {
         obfs_invalid: 0,
         obfs_stale: 0,
+        up_secs: 0, // the time itself
         ..s.clone()
     }
 }

@@ -3,5 +3,11 @@ echo "journalctl $*" >> "${FAKE_LOG:-/dev/null}"
 [ -f "$FAKE_STATE/journal-unreadable" ] && exit 1
 # journal.inv: what the current run logged; journal: everything
 case "$*" in *INVOCATION_ID=*) [ -f "$FAKE_STATE/journal.inv" ] && { cat "$FAKE_STATE/journal.inv"; exit 0; } ;; esac
+# "never-had": no computer is listed as having the HTTPS address (what one with
+# a meshd older than the fallback looks like)
+if [ -f "$FAKE_STATE/never-had" ]; then
+  [ ! -f "$FAKE_STATE/journal" ] || sed 's/\(nodes that have the address: \).*/\1none yet/' "$FAKE_STATE/journal"
+  exit 0
+fi
 [ -f "$FAKE_STATE/journal" ] && cat "$FAKE_STATE/journal"
 exit 0

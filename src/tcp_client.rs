@@ -21,11 +21,14 @@
 //!
 //! The socket keeps off the tunnel like the UDP socket does: `SO_MARK` on
 //! Linux, `IP_BOUND_IF` on macOS, both set before `connect`.
+//!
+//! With the HTTPS fallback ([`TcpClient::set_web`]) the same stream runs
+//! inside [`crate::weblink`]: TLS and a WebSocket upgrade first.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +38,9 @@ use crate::obfs::StreamKey;
 use crate::stream::{Dir, FrameReader, FrameWriter, LenMask};
 use crate::tcp::{SendQueue, DEFAULT_QUEUE_BYTES};
 use crate::transport::Backoff;
+use crate::web::WebAddr;
+use crate::weblink::{self, WebLink};
+use crate::webtls::Connector;
 
 const NONCE_LEN: usize = 24;
 /// How often the threads look at the stop and reconnect flags.
@@ -60,6 +66,17 @@ pub struct ClientTiming {
     /// How long a connection that is being replaced is given to write out
     /// what is queued.
     pub drain: Duration,
+    /// While there is a plain stream to fall back to, an HTTPS connection
+    /// on which the lighthouse has not been heard this long is given up.
+    pub web_proof_timeout: Duration,
+    /// While on the plain stream because HTTPS has never worked: how long
+    /// until HTTPS is tried again. Doubles with every failure up to
+    /// `web_retry_max`, and starts over on a network change.
+    pub web_retry: Duration,
+    pub web_retry_max: Duration,
+    /// For tests: trust these root certificates (DER) for the HTTPS
+    /// fallback instead of the web's.
+    pub web_roots: Option<Arc<Vec<Vec<u8>>>>,
 }
 
 impl Default for ClientTiming {
@@ -74,6 +91,10 @@ impl Default for ClientTiming {
             queue_bytes: DEFAULT_QUEUE_BYTES,
             rekey_delay: (Duration::from_millis(500), Duration::from_secs(5)),
             drain: Duration::from_secs(2),
+            web_proof_timeout: Duration::from_secs(5),
+            web_retry: Duration::from_secs(60),
+            web_retry_max: Duration::from_secs(3600),
+            web_roots: None,
         }
     }
 }
@@ -82,8 +103,9 @@ impl Default for ClientTiming {
 #[derive(Debug)]
 pub enum ClientEvent {
     /// Connected; the caller starts a fresh lighthouse handshake, whose HS1
-    /// is the first frame.
-    Up,
+    /// is the first frame. Over HTTPS, with the address's
+    /// [`WebAddr::authority`].
+    Up(Option<String>),
     /// The connection ended.
     Down,
     /// A sealed datagram from the lighthouse (not opened yet).
@@ -106,8 +128,29 @@ struct State {
     target: Option<SocketAddrV4>,
     fwmark: Option<u32>,
     bound_if: Option<u32>,
+    /// The HTTPS fallback: connections are TLS and an upgrade of this.
+    web: Option<WebRoute>,
+    /// Why the last attempt by HTTPS failed; cleared when one works.
+    web_error: Option<String>,
+    /// The last attempt by HTTPS failed and there is a plain stream to use:
+    /// the next connection is that.
+    web_failed: bool,
+    /// An HTTPS connection made while the plain one was in use, waiting to
+    /// take over, and the authority it was made for.
+    ready: Option<(Link, Vec<u8>, String)>,
+    /// When to try HTTPS next, and whether a try is under way.
+    next_trial: Option<Instant>,
+    trying: bool,
+    /// Failures of HTTPS in a row, for the wait until the next try.
+    web_fails: u32,
+    /// Bumped by every change of settings: ends the wait between attempts.
+    changed: u64,
+    /// Why the last attempt to connect failed; cleared by a connection.
+    last_error: Option<String>,
+    /// The socket of an attempt in progress, so that it can be cut short.
+    connecting: Option<TcpStream>,
     /// Bumped by `reconnect` and by changes the current connection cannot
-    /// keep (target, interface).
+    /// keep (interface).
     generation: u64,
     queue: Option<Arc<SendQueue>>,
     /// The first frame of the current connection was queued.
@@ -130,11 +173,60 @@ struct Inner {
     key: Box<dyn Fn() -> Option<StreamKey> + Send + Sync>,
     on_event: Box<dyn Fn(ClientEvent) + Send + Sync>,
     cover: Mutex<Option<Cover>>,
+    connector: OnceLock<Result<Connector, String>>,
+}
+
+/// The HTTPS fallback as the client is to use it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebRoute {
+    pub addr: WebAddr,
+    /// It has worked before: there is no way back to the plain stream.
+    pub proven: bool,
+    /// The plain stream, if the lighthouse has one somewhere else than
+    /// `addr`: what is used for as long as HTTPS has never worked.
+    pub plain: Option<SocketAddrV4>,
+}
+
+impl WebRoute {
+    fn fallback(&self) -> Option<SocketAddrV4> {
+        self.plain.filter(|_| !self.proven)
+    }
+}
+
+/// What one connection was made to.
+#[derive(Clone, Debug)]
+struct Made {
+    addr: SocketAddrV4,
+    web: Option<WebAddr>,
+}
+
+impl Made {
+    /// Is this still a connection that the settings ask for?
+    fn fits(&self, st: &State) -> bool {
+        match (&self.web, &st.web) {
+            (None, None) => st.target == Some(self.addr),
+            // (a working plain stream is kept until HTTPS works)
+            (None, Some(w)) => w.fallback() == Some(self.addr),
+            (Some(a), Some(w)) => {
+                st.target == Some(self.addr) && a.authority() == w.addr.authority()
+            }
+            (Some(_), None) => false,
+        }
+    }
 }
 
 /// Makes a sealed datagram that carries nothing (see
 /// [`TcpClient::set_cover`]).
 pub type Cover = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
+impl State {
+    /// HTTPS did not work: the next try is further off.
+    fn web_try_failed(&mut self, timing: &ClientTiming) {
+        let doubled = timing.web_retry.saturating_mul(1 << self.web_fails.min(16));
+        self.web_fails = self.web_fails.saturating_add(1);
+        self.next_trial = Some(Instant::now() + jittered(doubled.min(timing.web_retry_max)));
+    }
+}
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -169,6 +261,7 @@ impl TcpClient {
             key: Box::new(key),
             on_event: Box::new(on_event),
             cover: Mutex::new(None),
+            connector: OnceLock::new(),
         });
         let t = {
             let inner = inner.clone();
@@ -194,6 +287,8 @@ impl TcpClient {
             st.fwmark = fwmark;
             st.bound_if = bound_if;
             st.generation += 1;
+            st.changed += 1;
+            st.ready = None;
         }
         drop(st);
         self.inner.cv.notify_all();
@@ -216,10 +311,49 @@ impl TcpClient {
         let mut st = self.inner.lock();
         if st.target != target {
             st.target = target;
-            st.generation += 1;
+            st.changed += 1;
         }
         drop(st);
         self.inner.cv.notify_all();
+    }
+
+    /// Where to connect, and by HTTPS to `web` if given (its address and
+    /// port are `target`'s; both change together here). A connection that no
+    /// longer fits is replaced; a new path is used from the next one on.
+    pub fn set_route(&self, target: Option<SocketAddrV4>, web: Option<WebRoute>) {
+        let mut st = self.inner.lock();
+        if st.target != target || st.web != web {
+            let name = |w: &Option<WebRoute>| w.as_ref().map(|w| w.addr.authority());
+            if name(&st.web) != name(&web) {
+                st.web_failed = false;
+                st.web_error = None;
+                st.next_trial = None;
+                st.web_fails = 0;
+                st.ready = None;
+            }
+            // (it has just worked: what failed before is history)
+            let proven = |w: &Option<WebRoute>| w.as_ref().is_some_and(|w| w.proven);
+            if proven(&web) && !proven(&st.web) {
+                st.web_error = None;
+                st.web_fails = 0;
+            }
+            st.target = target;
+            st.web = web;
+            st.changed += 1;
+        }
+        drop(st);
+        self.inner.cv.notify_all();
+    }
+
+    /// Why the last attempt by HTTPS failed, if it did and none has worked
+    /// since.
+    pub fn web_error(&self) -> Option<String> {
+        self.inner.lock().web_error.clone()
+    }
+
+    /// Why the last attempt to connect failed, if it did.
+    pub fn last_error(&self) -> Option<String> {
+        self.inner.lock().last_error.clone()
     }
 
     /// Should there be a connection? `false` closes it.
@@ -228,6 +362,8 @@ impl TcpClient {
         if st.wanted != wanted {
             st.wanted = wanted;
             st.generation += 1;
+            st.changed += 1;
+            st.ready = None;
         }
         drop(st);
         self.inner.cv.notify_all();
@@ -257,7 +393,12 @@ impl TcpClient {
     /// Drop the connection and connect again (after the delay of the
     /// backoff).
     pub fn reconnect(&self) {
-        self.inner.lock().generation += 1;
+        let mut st = self.inner.lock();
+        st.web_fails = 0;
+        st.next_trial = None;
+        st.generation += 1;
+        st.changed += 1;
+        drop(st);
         self.inner.cv.notify_all();
     }
 
@@ -304,6 +445,9 @@ impl TcpClient {
 
     pub fn shutdown(&self) {
         self.inner.stop.store(true, Ordering::Relaxed);
+        if let Some(s) = self.inner.lock().connecting.take() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
         self.inner.cv.notify_all();
         let t = self
             .thread
@@ -368,38 +512,108 @@ fn manager(inner: &Arc<Inner>) {
     );
     let mut last_err_log: Option<Instant> = None;
     while !inner.stop.load(Ordering::Relaxed) {
-        let (wanted, target, fwmark, bound_if, generation) = {
-            let st = inner.lock();
-            (st.wanted, st.target, st.fwmark, st.bound_if, st.generation)
+        let (made, fwmark, bound_if, generation, changed, ready) = {
+            let mut st = inner.lock();
+            let ready = st.ready.take();
+            let made = st.target.filter(|_| st.wanted).map(|target| {
+                let plain = st.web.as_ref().and_then(WebRoute::fallback);
+                match plain.filter(|_| st.web_failed && ready.is_none()) {
+                    Some(addr) => Made { addr, web: None },
+                    None => Made {
+                        addr: target,
+                        web: st.web.as_ref().map(|w| w.addr.clone()),
+                    },
+                }
+            });
+            (
+                made,
+                st.fwmark,
+                st.bound_if,
+                st.generation,
+                st.changed,
+                ready,
+            )
         };
-        let (true, Some(target)) = (wanted, target) else {
+        let Some(made) = made else {
             inner.wait(POLL);
             continue;
         };
         let started = Instant::now();
-        let res = connect(target, fwmark, bound_if, inner.timing.connect_timeout);
-        let lived = match res {
-            Ok(stream) => {
+        let authority = made.web.as_ref().map(WebAddr::authority);
+        let ready = ready.filter(|(_, _, a)| authority.as_ref() == Some(a));
+        let res = match ready {
+            Some((link, early, _)) => Ok((link, early)),
+            None => dial(inner, &made, fwmark, bound_if),
+        };
+        inner.lock().connecting = None;
+        let (lived, mut at_once) = match res {
+            Ok((link, early)) => {
                 inner.stats.connects.fetch_add(1, Ordering::Relaxed);
-                session(inner, stream, generation);
-                started.elapsed()
+                {
+                    let mut st = inner.lock();
+                    st.last_error = None;
+                    // (accepted is not working, while there is something to
+                    // compare it with)
+                    if made.web.is_some() && st.web.as_ref().and_then(WebRoute::fallback).is_none()
+                    {
+                        st.web_error = None;
+                    }
+                }
+                session(inner, link, early, &made, generation);
+                let mut st = inner.lock();
+                let mut at_once = false;
+                if made.web.is_none() {
+                    st.web_failed = false;
+                } else if st.web.as_ref().and_then(WebRoute::fallback).is_some()
+                    && st.generation == generation
+                    && made.fits(&st)
+                {
+                    // the website took the request, but the lighthouse was
+                    // not heard through it
+                    st.web_error = Some("no answer from the lighthouse".into());
+                    st.web_failed = true;
+                    st.web_try_failed(&inner.timing);
+                    at_once = true;
+                }
+                drop(st);
+                (started.elapsed(), at_once)
             }
             Err(e) => {
                 inner.stats.connect_failures.fetch_add(1, Ordering::Relaxed);
+                let mut st = inner.lock();
+                st.last_error = Some(e.to_string());
+                let mut at_once = false;
+                if made.web.is_some() {
+                    st.web_error = Some(e.to_string());
+                    if st.web.as_ref().and_then(WebRoute::fallback).is_some() {
+                        st.web_failed = true;
+                        st.web_try_failed(&inner.timing);
+                        at_once = true;
+                    }
+                } else {
+                    st.web_failed = false;
+                }
+                drop(st);
                 if last_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                     last_err_log = Some(Instant::now());
-                    crate::errln!(
-                        "meshd: cannot connect to the lighthouse over TCP ({target}): {e}"
-                    );
+                    let how = match &made.web {
+                        Some(w) => format!("HTTPS ({}, {})", made.addr, w.domain),
+                        None => format!("TCP ({})", made.addr),
+                    };
+                    crate::errln!("meshd: cannot connect to the lighthouse over {how}: {e}");
                 }
-                Duration::ZERO
+                (Duration::ZERO, at_once)
             }
         };
         // wait out the backoff, but a change of settings ends it at once
-        // (and a connection closed to be replaced by one under a new secret
-        // is not a failure: its replacement comes at once)
-        let replaced = std::mem::take(&mut inner.lock().no_backoff);
-        let delay = if replaced {
+        // (and a connection closed to be replaced by one under a new secret,
+        // or by the other way in, is not a failure: its replacement comes at
+        // once)
+        {
+            let mut st = inner.lock();
+            at_once |= std::mem::take(&mut st.no_backoff) || st.ready.is_some();
+        }
+        let delay = if at_once {
             Duration::ZERO
         } else {
             jittered(backoff.after(lived))
@@ -412,7 +626,7 @@ fn manager(inner: &Arc<Inner>) {
             let now = Instant::now();
             // a deliberate change (a new interface, a new target) does not
             // wait for the backoff
-            if now >= until || inner.lock().generation != generation {
+            if now >= until || inner.lock().changed != changed {
                 break;
             }
             inner.wait((until - now).min(POLL));
@@ -420,32 +634,153 @@ fn manager(inner: &Arc<Inner>) {
     }
 }
 
+/// Connect to what `made` says: the TCP connection and, for HTTPS, the
+/// handshake and the upgrade.
+fn dial(
+    inner: &Inner,
+    made: &Made,
+    fwmark: Option<u32>,
+    bound_if: Option<u32>,
+) -> io::Result<(Link, Vec<u8>)> {
+    connect(made.addr, fwmark, bound_if, inner.timing.connect_timeout)
+        .and_then(|stream| link(inner, stream, made.web.as_ref()))
+}
+
+/// While the plain stream is in use and HTTPS has never worked: try HTTPS
+/// beside it, now and then. What it makes takes over.
+fn maybe_try_web(inner: &Arc<Inner>) {
+    let (made, fwmark, bound_if) = {
+        let mut st = inner.lock();
+        let due = st.next_trial.is_none_or(|t| Instant::now() >= t);
+        let (Some(w), Some(target)) = (&st.web, st.target) else {
+            return;
+        };
+        if st.trying || !due || w.proven || st.ready.is_some() {
+            return;
+        }
+        let made = Made {
+            addr: target,
+            web: Some(w.addr.clone()),
+        };
+        st.trying = true;
+        (made, st.fwmark, st.bound_if)
+    };
+    let inner2 = inner.clone();
+    let spawned = thread::Builder::new()
+        .name("meshd-tcp-try".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let res = dial(&inner2, &made, fwmark, bound_if);
+            let mut st = inner2.lock();
+            st.trying = false;
+            st.next_trial = Some(Instant::now() + jittered(inner2.timing.web_retry));
+            // the settings may have moved on meanwhile
+            if !made.fits(&st) || st.fwmark != fwmark || st.bound_if != bound_if {
+                return;
+            }
+            match (res, &made.web) {
+                (Ok((link, early)), Some(w)) => {
+                    st.web_failed = false;
+                    st.ready = Some((link, early, w.authority()));
+                }
+                (Err(e), _) => {
+                    st.web_error = Some(e.to_string());
+                    st.web_try_failed(&inner2.timing);
+                }
+                (Ok(_), None) => {}
+            }
+        });
+    if spawned.is_err() {
+        inner.lock().trying = false;
+    }
+}
+
+/// An established connection, plain or inside TLS.
+#[derive(Clone)]
+enum Link {
+    Plain(Arc<TcpStream>),
+    Web(WebLink),
+}
+
+impl Link {
+    /// A read that waits [`POLL`] at most. For one thread only.
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Link::Plain(s) => (&**s).read(buf),
+            Link::Web(w) => w.read(buf),
+        }
+    }
+
+    fn write_all(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Link::Plain(s) => (&**s).write_all(data),
+            Link::Web(w) => w.write_all(data),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Link::Plain(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            Link::Web(w) => w.shutdown(),
+        }
+    }
+}
+
+/// Make a connected socket a [`Link`]; also returns what the server already
+/// sent of the stream.
+fn link(inner: &Inner, stream: TcpStream, web: Option<&WebAddr>) -> io::Result<(Link, Vec<u8>)> {
+    let Some(web) = web else {
+        stream.set_write_timeout(Some(inner.timing.write_stall))?;
+        stream.set_read_timeout(Some(POLL))?;
+        return Ok((Link::Plain(Arc::new(stream)), Vec::new()));
+    };
+    let connector = inner
+        .connector
+        .get_or_init(|| {
+            match &inner.timing.web_roots {
+                Some(roots) => {
+                    let roots: Vec<&[u8]> = roots.iter().map(Vec::as_slice).collect();
+                    Connector::with_roots(&roots)
+                }
+                None => Connector::web(),
+            }
+            .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| io::Error::other(e.clone()))?;
+    inner.lock().connecting = stream.try_clone().ok();
+    if inner.stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let (link, early) = weblink::open(
+        connector,
+        web,
+        stream,
+        inner.timing.connect_timeout * 2,
+        POLL,
+        inner.timing.write_stall,
+    )?;
+    Ok((Link::Web(link), early))
+}
+
 /// One connection, until it ends.
-fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
+fn session(inner: &Arc<Inner>, stream: Link, early: Vec<u8>, made: &Made, generation: u64) {
     let Some(key) = (inner.key)() else {
         return;
     };
     let q = Arc::new(SendQueue::new(inner.timing.queue_bytes));
-    let Ok(wstream) = stream.try_clone() else {
-        return;
-    };
-    let mut rstream = stream;
-    let _ = wstream.set_write_timeout(Some(inner.timing.write_stall));
-    let _ = rstream.set_read_timeout(Some(POLL));
     let dead = Arc::new(AtomicBool::new(false));
     let mut nonce = [0u8; NONCE_LEN];
     rand::thread_rng().fill(&mut nonce[..]);
     let writer = {
         let (inner, q, dead, key) = (inner.clone(), q.clone(), dead.clone(), key.clone());
-        let w = wstream.try_clone();
+        let w = stream.clone();
         thread::Builder::new()
             .name("meshd-tcp-write".into())
             .stack_size(256 * 1024)
-            .spawn(move || {
-                if let Ok(w) = w {
-                    write_loop(&inner, &q, w, &key, &nonce, &dead);
-                }
-            })
+            .spawn(move || write_loop(&inner, &q, w, &key, &nonce, &dead))
     };
     let Ok(writer) = writer else {
         return;
@@ -456,8 +791,8 @@ fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
         st.started = false;
         st.up = true;
     }
-    (inner.on_event)(ClientEvent::Up);
-    read_loop(inner, &mut rstream, &key, generation, &dead, &q);
+    (inner.on_event)(ClientEvent::Up(made.web.as_ref().map(WebAddr::authority)));
+    read_loop(inner, &stream, early, &key, made, generation, &dead, &q);
     // gone
     dead.store(true, Ordering::Relaxed);
     {
@@ -466,7 +801,7 @@ fn session(inner: &Arc<Inner>, stream: TcpStream, generation: u64) {
         st.up = false;
     }
     q.close();
-    let _ = rstream.shutdown(Shutdown::Both);
+    stream.shutdown();
     let _ = writer.join();
     (inner.on_event)(ClientEvent::Down);
 }
@@ -490,18 +825,35 @@ fn rekey_due(inner: &Inner, key: &StreamKey) -> bool {
     }
 }
 
-fn should_stop(inner: &Inner, generation: u64, dead: &AtomicBool) -> bool {
+fn should_stop(inner: &Inner, made: &Made, generation: u64, dead: &AtomicBool) -> bool {
     if inner.stop.load(Ordering::Relaxed) || dead.load(Ordering::Relaxed) {
         return true;
     }
     let st = inner.lock();
-    st.generation != generation || !st.wanted
+    st.generation != generation
+        || !st.wanted
+        || !made.fits(&st)
+        || (made.web.is_none() && st.ready.is_some())
 }
 
+/// Before a connection is closed on purpose: what is queued goes out first
+/// (the writer drains the queue; this waits for it, not for long).
+fn drain(inner: &Inner, q: &SendQueue) {
+    let until = Instant::now() + inner.timing.drain;
+    while !q.is_empty() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    // the writer has taken the last batch; let it finish writing it
+    thread::sleep(Duration::from_millis(50));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_loop(
     inner: &Arc<Inner>,
-    stream: &mut TcpStream,
+    stream: &Link,
+    mut early: Vec<u8>,
     key: &StreamKey,
+    made: &Made,
     generation: u64,
     dead: &AtomicBool,
     q: &SendQueue,
@@ -511,30 +863,46 @@ fn read_loop(
     let mut head: Vec<u8> = Vec::with_capacity(NONCE_LEN);
     let mut reader: Option<FrameReader> = None;
     loop {
-        if should_stop(inner, generation, dead) {
+        if should_stop(inner, made, generation, dead) {
+            // (an answer to what arrived last may still be queued)
+            if !inner.stop.load(Ordering::Relaxed) && !dead.load(Ordering::Relaxed) {
+                drain(inner, q);
+            }
+            return;
+        }
+        if made.web.is_none() {
+            maybe_try_web(inner);
+        } else if started.elapsed() >= inner.timing.web_proof_timeout
+            && inner
+                .lock()
+                .web
+                .as_ref()
+                .and_then(WebRoute::fallback)
+                .is_some()
+        {
+            // nothing came through the website: back to the plain stream
             return;
         }
         if reader.is_none() && started.elapsed() >= inner.timing.hello_timeout {
             return;
         }
         if rekey_due(inner, key) {
-            // graceful: what is queued goes out first (the writer drains
-            // the queue; this waits for it, not for long), then the
-            // connection ends and the manager makes the next at once
-            let until = Instant::now() + inner.timing.drain;
-            while !q.is_empty() && Instant::now() < until {
-                thread::sleep(Duration::from_millis(5));
-            }
-            // the writer has taken the last batch; let it finish writing it
-            thread::sleep(Duration::from_millis(50));
+            // graceful: the connection ends and the manager makes the next
+            // at once
+            drain(inner, q);
             let mut st = inner.lock();
             st.rekey_at = None;
             st.no_backoff = true;
             return;
         }
-        let n = match stream.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(n) => n,
+        let got = if early.is_empty() {
+            stream.read(&mut chunk).map(|n| &chunk[..n])
+        } else {
+            Ok(&early[..])
+        };
+        let mut data = match got {
+            Ok([]) => return,
+            Ok(data) => data,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -547,7 +915,6 @@ fn read_loop(
             }
             Err(_) => return,
         };
-        let mut data = &chunk[..n];
         if reader.is_none() {
             let need = NONCE_LEN - head.len();
             let take = need.min(data.len());
@@ -579,20 +946,21 @@ fn read_loop(
                 Err(_) => return,
             }
         }
+        early.clear();
     }
 }
 
 fn write_loop(
     inner: &Arc<Inner>,
     q: &Arc<SendQueue>,
-    mut stream: TcpStream,
+    stream: Link,
     key: &StreamKey,
     nonce: &[u8; NONCE_LEN],
     dead: &AtomicBool,
 ) {
-    let fail = |stream: &TcpStream| {
+    let fail = |stream: &Link| {
         dead.store(true, Ordering::Relaxed);
-        let _ = stream.shutdown(Shutdown::Both);
+        stream.shutdown();
     };
     let mut frames = FrameWriter::new(LenMask::new(key, Dir::ClientToServer, nonce));
     let mut out: Vec<u8> = Vec::new();

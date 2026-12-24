@@ -1,14 +1,19 @@
 name: release
 
 # Prebuilt binaries. Pushing a tag `vX.Y.Z` builds every target and publishes a
-# GitHub Release. Pull requests that touch this file (and manual runs) build the
-# whole matrix and upload workflow artifacts, but never publish anything.
+# GitHub Release. Pull requests that touch the code or this file (and manual runs)
+# build the whole matrix the same way and upload workflow artifacts, but never
+# publish anything.
+#
+# BoringSSL (the `boring` crate) brings C and C++ into the build: cmake, a C++
+# compiler and libclang. musl has no C++ compiler of its own, so the Linux targets
+# are built with Zig's (cargo-zigbuild).
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+  # every pull request: all four targets must go on building
   pull_request:
-    paths: ['.github/workflows/release.yml']
 
 permissions:
   contents: read
@@ -72,14 +77,39 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Install musl tools
-        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl'
+      - name: Install the build tools (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools file
+          sudo apt-get install -y cmake libclang-dev file
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes --only-binary=:all: -r .github/zig-requirements.txt
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          # a root daemon: loaded at a random address (static-pie), which
+          # Zig's linker does only when asked
+          echo "RUSTFLAGS=-C link-arg=-pie" >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked --target "$TARGET"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo zigbuild --release --locked --target "$TARGET"
+          else
+            cargo build --release --locked --target "$TARGET"
+          fi
+
+      # The TLS client of the HTTPS fallback on the target itself: handshakes,
+      # certificate checks, brotli, the ClientHello.
+      - name: TLS tests on this target
+        run: |
+          if [ "$TARGET" = x86_64-apple-darwin ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Rosetta is not available here; the x86_64 tests are not run"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo-zigbuild test --release --locked --target "$TARGET" --test webtls
+          else
+            cargo test --release --locked --target "$TARGET" --test webtls
+          fi
 
       - name: Strip
         run: strip "target/$TARGET/release/meshd"
@@ -106,7 +136,9 @@ jobs:
           $run "$bin" --help
           [ "$($run "$bin" --version)" = "meshd $CARGO_VERSION" ] || { echo "--version does not match Cargo.toml"; exit 1; }
           if [ "$TARGET" = x86_64-unknown-linux-musl ] || [ "$TARGET" = aarch64-unknown-linux-musl ]; then
-            file "$bin" | grep -Eq 'statically linked|static-pie linked' || { echo "binary is not static"; exit 1; }
+            file "$bin" | grep -q 'static-pie linked' || { echo "binary is not static-pie"; exit 1; }
+            readelf -h "$bin" | grep -Eq 'Type:[[:space:]]+DYN' || { echo "binary is not position-independent"; exit 1; }
+            readelf -d "$bin" | grep -q 'NOW PIE' || { echo "binary is not PIE with immediate binding"; exit 1; }
             # glibc ldd says "statically linked" (static-pie, exit 0) or "not a dynamic executable" (exit 1)
             ldd_out=$(ldd "$bin" 2>&1 || true)
             echo "ldd: $ldd_out"
@@ -120,6 +152,7 @@ jobs:
           mkdir -p "dist/$name/docs"
           cp "target/$TARGET/release/meshd" README.md "dist/$name/"
           cp docs/INSTALL.md "dist/$name/docs/"
+          python3 .github/notices.py "$TARGET" > "dist/$name/THIRD-PARTY-NOTICES.txt"
           cp -R packaging "dist/$name/packaging"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
@@ -137,10 +170,21 @@ jobs:
             dist/meshd-*.tar.gz.sha256
           if-no-files-found: error
 
+  # A release must look like the current Chrome. Not on pull requests, where ci.yml
+  # runs the same comparison as a warning.
+  fingerprint:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/fingerprint.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      blocking: true
+
   publish:
     name: publish release
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, fingerprint]
     runs-on: ubuntu-latest
     permissions:
       contents: write

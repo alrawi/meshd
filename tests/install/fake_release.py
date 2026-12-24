@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A local stand-in for GitHub releases and raw files, for the download tests.
 
-usage: fake_release.py ROOT PORTFILE
+usage: fake_release.py ROOT PORTFILE [ADDRESS]   (default 127.0.0.1)
 
 ROOT/latest holds the latest tag (absent: no release yet), ROOT/dl/TAG/NAME the
 release assets, ROOT/raw/REF/install.sh the raw script. Requests are logged to
@@ -59,7 +59,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.server_port = self.server_address[1]
 
 
-srv = Server(("127.0.0.1", 0), H)
+srv = Server((sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1", 0), H)
 with open(portfile + ".tmp", "w") as f:
     f.write(str(srv.server_address[1]))
 os.rename(portfile + ".tmp", portfile)

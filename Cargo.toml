@@ -27,6 +27,17 @@ subtle = "2.6.1"
 # Erases secrets on drop (rotated mesh secrets, src/secrets.rs). Already in the tree through
 # ed25519-dalek and snow.
 zeroize = "1"
+# The HTTPS fallback (src/webtls.rs): Chrome's TLS handshake, which only BoringSSL can
+# produce. This is what brings cmake, a C++ compiler and libclang into the build.
+boring = "5.7.2"
+# Certificate compression: Chrome offers brotli, so a server may use it.
+brotli-decompressor = "6"
+# The web's root certificates, built in: no dependence on what the machine has.
+webpki-root-certs = "1"
+
+[dev-dependencies]
+# The test server's side of certificate compression.
+brotli = "9"
 
 [profile.release]
 lto = true

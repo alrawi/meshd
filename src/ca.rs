@@ -57,6 +57,7 @@ use crate::fsutil::{
 use crate::pad::PadData;
 use crate::secrets::{self, SecretSet};
 use crate::session::generate_static_keypair;
+use crate::web::{self, WebConfig};
 
 pub const DEFAULT_DIR: &str = "/var/lib/meshd";
 pub const MAX_PENDING: usize = 64;
@@ -111,6 +112,10 @@ pub struct MeshConfig {
     /// `0.0.0.0:<port>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_port: Option<u16>,
+    /// The HTTPS fallback behind a web server (DESIGN.md, "HTTPS fallback").
+    /// Last in the file: it is a table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebConfig>,
 }
 
 impl MeshConfig {
@@ -173,6 +178,9 @@ pub struct JoinInfo {
     /// (`?tcp=PORT` or `?tcp=host:port`): a port, or `host:port`. `None`:
     /// port 443 on the host of `endpoint`.
     pub tcp: Option<String>,
+    /// The HTTPS fallback (`?web=DOMAIN/PATH`, after any `tcp=` with `&`).
+    /// meshd older than 0.7.0 refuses a string with it.
+    pub web: Option<String>,
     pub ca_pub: [u8; 32],
     /// The mesh secret of the obfuscation layer (see `obfs`). Whoever holds
     /// the join string holds it.
@@ -187,6 +195,7 @@ impl std::fmt::Debug for JoinInfo {
         f.debug_struct("JoinInfo")
             .field("endpoint", &self.endpoint)
             .field("tcp", &self.tcp)
+            .field("web", &self.web.as_ref().map(|_| "<redacted>"))
             .field("ca_pub", &self.ca_pub)
             .field("secret", &"<redacted>")
             .field("epoch", &self.epoch)
@@ -285,17 +294,30 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     let rest = s
         .strip_prefix("meshd://")
         .ok_or_else(|| Error::invalid("join string must start with meshd://"))?;
-    let (rest, tcp) = match rest.split_once('?') {
-        None => (rest, None),
-        Some((path, query)) => match query.strip_prefix("tcp=") {
-            Some(v) => (path, Some(parse_tcp_hint(v)?)),
-            None => {
+    let (rest, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(r, q)| (r, Some(q)));
+    let (mut tcp, mut web) = (None, None);
+    // `tcp=` first, then `web=`, each once
+    for (n, part) in query.into_iter().flat_map(|q| q.split('&')).enumerate() {
+        match (part.split_once('='), n) {
+            (Some(("tcp", v)), 0) => tcp = Some(parse_tcp_hint(v)?),
+            (Some(("web", v)), _) if web.is_none() => {
+                web = Some(
+                    web::WebAddr::parse(v)
+                        .map_err(|e| {
+                            Error::invalid(format!("the web= part of the join string: {e}"))
+                        })?
+                        .to_string(),
+                );
+            }
+            _ => {
                 return Err(Error::invalid(
-                    "the join string has a query part other than ?tcp=PORT",
+                    "the join string has a query part other than ?tcp=PORT and web=ADDRESS",
                 ))
             }
-        },
-    };
+        }
+    }
     let mut parts = rest.split('/');
     let endpoint = parts.next().unwrap_or_default();
     let ca = parts
@@ -332,6 +354,7 @@ pub fn parse_join_string(s: &str) -> Result<JoinInfo> {
     Ok(JoinInfo {
         endpoint: endpoint.to_owned(),
         tcp,
+        web,
         ca_pub: decode_key_part(ca, "CA key")?,
         secret: decode_key_part(secret, "mesh secret")?,
         epoch,
@@ -412,6 +435,169 @@ pub fn set_tcp(dir: &Path, port: Option<u16>) -> Result<TcpChange> {
         changed: true,
         dropped,
     })
+}
+
+/// A change of the `[web]` settings.
+#[derive(Clone, Debug)]
+pub enum WebChange {
+    /// Turn the HTTPS fallback on for the website `domain`, or change it. The
+    /// secret path is kept if there is one; `listen` too, unless given.
+    On {
+        domain: String,
+        listen: Option<String>,
+        /// The secret path to use: one that the web server already has
+        /// (added by hand). Default: the current one, else a new one.
+        path: Option<String>,
+        /// Do not tell nodes yet (see [`WebConfig::announce`]), in the same
+        /// write: the running lighthouse may look at the file at any moment.
+        hold: bool,
+    },
+    /// Whether nodes are told the address (see [`WebConfig::announce`]).
+    Announce(bool),
+    /// Replace the secret path.
+    NewPath,
+    Off,
+}
+
+/// Change `[web]` in the `mesh.toml` of `dir`; every other setting (comments
+/// included) stays. Returns whether the file changed.
+pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
+    let path = p(dir, "mesh.toml");
+    // before the lock: that would create ca.lock in any directory named here
+    read_file(&path)?;
+    let _lock = lock_ca(dir)?;
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let bad = |e: &dyn std::fmt::Display| Error::state(format!("bad mesh.toml: {e}"));
+    let old: MeshConfig = toml::from_str(&text).map_err(|e| bad(&e))?;
+    let on = || {
+        old.web
+            .clone()
+            .filter(|w| !w.off)
+            .ok_or_else(|| Error::state("the HTTPS fallback is off: turn it on first"))
+    };
+    let want = match change {
+        WebChange::Off => old.web.clone().map(|w| WebConfig { off: true, ..w }),
+        WebChange::NewPath => {
+            let was = on()?;
+            Some(WebConfig {
+                path: web::new_path(),
+                // the one the web server has: not one that never got there
+                previous_path: was.previous_path.clone().or(Some(was.path.clone())),
+                ..was
+            })
+        }
+        WebChange::Announce(announce) => {
+            let was = on()?;
+            // announcing says that the web server has the current path
+            let previous_path = was.previous_path.clone().filter(|_| !announce);
+            Some(WebConfig {
+                announce,
+                previous_path,
+                ..was
+            })
+        }
+        WebChange::On {
+            domain,
+            listen,
+            path: given,
+            hold,
+        } => {
+            let was = old.web.as_ref();
+            let listen = listen
+                .or_else(|| was.map(|w| w.listen.clone()))
+                .unwrap_or_else(|| web::DEFAULT_LISTEN.into());
+            if web::check_listen(&listen)?.port() == 0 {
+                return Err(Error::invalid("the web listener's port must be 1-65535"));
+            }
+            // `DOMAIN:PORT` for a web server that is not on 443
+            let (domain, port) = match domain.split_once(':') {
+                None => (domain.as_str(), None),
+                Some((d, p)) => {
+                    let port = p
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .ok_or_else(|| Error::invalid(format!("{p:?} is not a port")))?;
+                    (d, Some(port).filter(|p| *p != 443))
+                }
+            };
+            Some(WebConfig {
+                domain: web::check_domain(domain)?,
+                port,
+                path: match given {
+                    Some(p) => {
+                        web::check_path(&p)?;
+                        p
+                    }
+                    None => was
+                        .map(|w| w.path.clone())
+                        .filter(|p| web::check_path(p).is_ok())
+                        .unwrap_or_else(web::new_path),
+                },
+                listen,
+                previous_path: was.and_then(|w| w.previous_path.clone()),
+                announce: !hold && was.is_none_or(|w| w.off || w.announce),
+                off: false,
+            })
+        }
+    };
+    if want == old.web {
+        return Ok(false);
+    }
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| bad(&e))?;
+    let Some(w) = &want else {
+        return Ok(false);
+    };
+    if !w.off {
+        w.check()?;
+    }
+    if !doc.get("web").is_some_and(toml_edit::Item::is_table) {
+        doc["web"] = toml_edit::table();
+    }
+    let t = doc["web"]
+        .as_table_mut()
+        .ok_or_else(|| Error::state("mesh.toml: [web] is not a table"))?;
+    for (key, value) in [
+        ("domain", &w.domain),
+        ("path", &w.path),
+        ("listen", &w.listen),
+    ] {
+        t.insert(key, toml_edit::value(value.as_str()));
+    }
+    // the rest only when it is not the default
+    for (key, value) in [
+        (
+            "previous_path",
+            w.previous_path
+                .as_deref()
+                .filter(|_| !w.off)
+                .map(toml_edit::value),
+        ),
+        ("port", w.port.map(|p| toml_edit::value(i64::from(p)))),
+        ("announce", (!w.announce).then(|| toml_edit::value(false))),
+        ("off", w.off.then(|| toml_edit::value(true))),
+    ] {
+        match value {
+            Some(v) => {
+                t.insert(key, v);
+            }
+            None => {
+                t.remove(key);
+            }
+        }
+    }
+    let new_text = doc.to_string();
+    // never write a file the lighthouse could not start from
+    let new: MeshConfig = toml::from_str(&new_text).map_err(|e| bad(&e))?;
+    let want = want.clone().map(|w| WebConfig {
+        previous_path: w.previous_path.clone().filter(|_| !w.off),
+        ..w
+    });
+    if new.web != want {
+        return Err(Error::state("mesh.toml: could not change the web setting"));
+    }
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
 }
 
 // ---------- errors that name their file ----------
@@ -539,18 +725,18 @@ pub fn load_mesh_secret(dir: &Path) -> Result<[u8; 32]> {
 /// `ca.pub` ([`verified_ca_pub`]); a secret in a legacy place is moved first
 /// ([`migrate_secrets`]).
 pub fn join_string(dir: &Path) -> Result<String> {
-    join_string_with(dir, true)
+    join_string_with(dir, true, true)
 }
 
 /// [`join_string`], with or without the `?tcp=` suffix (a 0.3 node rejects a
 /// join string that has one).
-pub fn join_string_with(dir: &Path, with_tcp: bool) -> Result<String> {
+pub fn join_string_with(dir: &Path, with_tcp: bool, with_web: bool) -> Result<String> {
     let _lock = lock_ca(dir)?;
     secrets::migrate(dir)?;
     let ca_pub = verified_ca_pub(dir)?;
     let mesh = load_mesh(dir)?;
     let set = load_secrets(dir)?;
-    Ok(make_join_string_tcp(
+    let mut s = make_join_string_tcp(
         &mesh.endpoint,
         &ca_pub,
         set.current(),
@@ -559,7 +745,17 @@ pub fn join_string_with(dir: &Path, with_tcp: bool) -> Result<String> {
             .filter(|_| with_tcp)
             .map(|p| p.to_string())
             .as_deref(),
-    ))
+    );
+    if let Some(w) = mesh
+        .web
+        .as_ref()
+        .filter(|w| with_web && w.announce && !w.off && w.check().is_ok())
+    {
+        s.push(if s.contains('?') { '&' } else { '?' });
+        s.push_str("web=");
+        s.push_str(&w.address().to_string());
+    }
+    Ok(s)
 }
 
 pub fn load_ca_pub(dir: &Path) -> Result<[u8; 32]> {
@@ -698,6 +894,7 @@ fn init_staged(
             .map(|p| vec![format!("0.0.0.0:{p}")])
             .unwrap_or_default(),
         tcp_port: None,
+        web: None,
     };
     let text = toml::to_string(&cfg).map_err(|e| Error::state(e.to_string()))?;
     atomic_write(&stage.join("mesh.toml"), text.as_bytes(), MODE_PUBLIC)?;
@@ -1635,6 +1832,7 @@ mod tests {
             pad_data: None,
             listen_tcp: vec![],
             tcp_port: None,
+            web: None,
         };
         assert_eq!(m.advertised_tcp(), None);
         m.listen_tcp = vec!["0.0.0.0:443".into()];
@@ -1655,6 +1853,7 @@ mod tests {
             pad_data: None,
             listen_tcp: vec![],
             tcp_port: None,
+            web: None,
         };
         assert!(m.listen_tcp_default().unwrap().is_empty());
         m.tcp_port = Some(443);
@@ -1679,6 +1878,7 @@ mod tests {
             JoinInfo {
                 endpoint: "1.2.3.4:99".into(),
                 tcp: None,
+                web: None,
                 ca_pub: key,
                 secret,
                 epoch: 1,

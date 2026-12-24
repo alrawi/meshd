@@ -348,7 +348,7 @@ What it does not do:
   looking traffic is itself a signal to such a network. Unidentifiable UDP
   being blocked is outside the design; the optional TCP fallback (see "TCP
   fallback") helps where TCP/443 passes, but its stream is as random as the
-  datagrams and does not look like TLS (TLS mimicry is future work).
+  datagrams and does not look like TLS (for that, see "HTTPS fallback").
 - It is not the security of the mesh. Authentication and confidentiality are
   still the Noise handshake and the CA's certificates; the layer adds no
   trust. A holder of the mesh secret (a leaked join string, any member) can
@@ -732,8 +732,8 @@ own, so a connection that floods valid frames cannot crowd out UDP nodes.
   and expects a TLS server. **An open TCP port that answers nothing and
   carries a high-entropy stream is distinguishable from real HTTPS** by an
   active prober (no TLS ServerHello comes back) or by an entropy classifier.
-  This is a "simple obfuscated stream" and no more; TLS mimicry is recorded
-  under Future work.
+  This is a "simple obfuscated stream" and no more; for TLS see "HTTPS
+  fallback".
 
 ### Framing
 
@@ -1930,8 +1930,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 
 ## Future work
 
-- **TLS mimicry for the TCP fallback: planned for 0.7.0**, the next sprint
-  after 0.6 (outline below; nothing of it is implemented).
+- **TLS mimicry for the TCP fallback**: 0.7.0, see "HTTPS fallback" below.
 - **Cookie exchange** (stateless, before the lighthouse or a node does any
   Diffie-Hellman for an HS1), against spoofing secret-holders; see Open
   questions.
@@ -1939,46 +1938,231 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   (today `revoke` refuses, see "Padding and overhead").
 - **IPv6** (overlay and underlay), see Open questions.
 
-## Planned for 0.7.0: a TCP fallback that looks like HTTPS
+## HTTPS fallback (0.7.0)
 
-The TCP fallback of 0.6 is a plain obfuscated stream: an active prober or an
-entropy classifier can tell it from HTTPS (see "TCP fallback").
+Status: built as approved (own domain, a real website, Caddy in front).
 
-### Goals
+### Intent
 
-- The connection is real TLS 1.3, with a certificate for a real domain, and the
-  meshd frames travel inside it.
-- A prober that does not know the mesh secret sees an ordinary web server.
-- A node proves knowledge of the mesh secret early enough that the lighthouse
-  can tell it from a stranger without answering differently (a REALITY-style
-  rule: the proof sits in the ClientHello, in the session id or a key share).
-- UDP stays the primary transport and does not change.
+When a network blocks UDP, a node's connection to the lighthouse should look
+like a Chrome user on an ordinary website, to someone watching the wire and to
+someone who connects to the server to see what is there.
 
-### Open decisions
+### Approaches
 
-- **Domain and certificate.** Whether the owner must have a domain; how the
-  certificate is obtained and renewed (ACME in meshd, or files from certbot or
-  similar); what the lighthouse does when it expires.
-- **Decoy site or proxying.** Strangers can get a small static site of the
-  lighthouse's own, or be passed through, byte for byte, to a real website.
-  Passing through needs no content of ours and gives that site's certificate,
-  but then the lighthouse cannot terminate TLS for members with a certificate
-  of its own choosing, so the two choices have different designs.
-- **Sharing port 443 with a web server already on the machine.** meshd in front
-  (route by the proof, forward the rest to the web server), the web server in
-  front (by SNI), or not supported.
-- **Compatibility with 0.6 nodes.** Whether the lighthouse also answers the
-  plain stream during a transition (which keeps it detectable until that is
-  turned off), on which port, and what the join string says.
-- **The TLS library** (rustls is the likely one) and what it does to the size
-  of the binary and the dependency list.
-- **The client's fingerprint.** A rustls ClientHello does not look like a
-  browser's; decide whether that matters and what imitating one would cost.
+1. **Caddy in front, chosen.** Caddy owns 443, the certificate and the site,
+   and hands one secret path to meshd on localhost. Strangers talk to a real web
+   server because it is one. Costs a second program on the lighthouse.
+2. meshd in front, with its own ACME client and static file server. One program,
+   but a hand-made HTTP/2 server is recognisable, and it is far more code.
+3. REALITY-style borrowing of another site's handshake. No domain needed, but the
+   server then answers for a site its address does not belong to.
 
-### What a censor can still see, even then
+### What was measured first (2026-12-23)
 
-The server's address and the domain (SNI, and DNS lookups); that a connection
-lasts for days and carries steady keepalives, unlike web browsing; packet sizes
-and timing (TLS inside TCP hides contents, not shape; `pad_data` covers only
-part of it); a TLS fingerprint that is no common browser's; and it can simply
-block the address.
+- Chrome for Testing 158 opens a WebSocket on its own TLS connection with ALPN `http/1.1`
+  only. BoringSSL through the `boring` 5.7.2 crate reproduces that ClientHello:
+  every extension, cipher, group and signature algorithm, and the total size
+  (1726 bytes), with the extension order shuffled per connection as Chrome does.
+  **Correction:** that was Chrome for Testing 158, under a managed policy that
+  turns Encrypted Client Hello off. Branded Chrome 159 differs: it sends a
+  GREASE `encrypted_client_hello` extension (payload length drawn per
+  connection, so there is no one total size) and no server padding request
+  (extension 4832, an experiment according to BoringSSL's header). meshd follows
+  the current stable branded Chrome.
+- Caddy 2.6.2 (Ubuntu 24.04's package) passes raw bytes both ways after a
+  `101 Switching Protocols`, does not cut an idle connection within 100 s,
+  replaces a client's own `X-Forwarded-For`, and answers 404 for a path that
+  does not exist, with or without upgrade headers.
+
+### On the wire
+
+```
+TCP 443 -> TLS 1.3 as Chrome, SNI = the domain, certificate verified
+  GET /<secret path> HTTP/1.1, Upgrade: websocket, headers and order as Chrome
+  101 Switching Protocols
+  the stream of "TCP fallback", unchanged: nonces, masked lengths, sealed datagrams
+```
+
+- Inside, nothing changes: a wrong certificate, a TLS-inspecting proxy or Caddy
+  itself still sees only obfuscated Noise traffic. TLS is the disguise, not the
+  security. The certificate is still verified, as Chrome would (the name must be
+  in the subjectAltName): a failure is reported and there is no "ignore" switch.
+- No WebSocket framing: after the 101 nobody but Caddy handles the bytes, and it
+  does not parse them. A TLS-inspecting proxy that does parse WebSockets will
+  break the connection; that is documented, not solved.
+- The node dials the lighthouse's address it already knows and uses the domain
+  only as SNI and Host, so a stale or blocked DNS answer does not matter.
+- Path: `/` + 128 random bits in a URL-safe alphabet, made by the lighthouse.
+
+### Lighthouse
+
+- `[web]` in `mesh.toml`: `domain`, `path`, `listen` (loopback only; refused
+  otherwise), and when not the default `port` (a web server that is not on 443),
+  `announce = false` (on, but nodes are not told yet) and `off = true`. The
+  section stays when turned off, so that nodes are told to forget the address; a
+  mesh that never had it is sent nothing new. `previous_path` holds the path
+  the web server has while a new one is not in it yet.
+- It reads one HTTP request head (at most 8 KiB, 5 s), requires the exact path and
+  an upgrade, answers 101 with the right `Sec-WebSocket-Accept`, then hands the
+  socket to the existing stream code. Anything else: 404 and close.
+- **A change of address keeps the old way until the new one is out.** After
+  `--new-path` the old path is still accepted and is still what nodes and join
+  strings are given (`previous_path`, so that a restart or a failed setup does
+  not lose it) until `--announce`, which `meshd-setup --web` does once the web
+  server has the new one.
+- All connections come from 127.0.0.1, so the per-address limits use the last
+  `X-Forwarded-For` entry, which Caddy sets. It is believed only on this listener.
+  Without one, or with anything but an IPv4 address, the request is refused.
+- **A local user of the server can connect to the listener directly and forge that
+  entry.** What this gets them is what a stranger gets: they still need the path
+  to be upgraded and the mesh secret to be answered. The waiting room of
+  unauthenticated connections evicts the oldest instead of refusing the newest,
+  so forged addresses keep nobody out.
+- The node's address seen this way is never advertised as a UDP endpoint.
+- It uses BoringSSL's SHA-1 for the accept key; that is the lighthouse's only use
+  of the TLS library.
+
+### Caddy
+
+`meshd-setup` (menu, and `--web DOMAIN|off`) finds the site block for the domain
+in `/etc/caddy/Caddyfile` and adds two lines, a marker comment and
+
+```
+	reverse_proxy /<path> 127.0.0.1:<port>
+```
+
+It turns the fallback on without announcing it, validates the new file with Caddy
+(as Caddy's user, so that no log file ends up root's), keeps a copy of the old
+one, reloads, and checks on the server itself, with the domain and its real
+certificate: the site answers as before, the secret path upgrades, a random path
+is answered as before (a 404 on a plain static site). Only then are the nodes
+told. On any failure before that, and on an interrupted run, the Caddyfile,
+`mesh.toml` and the service file are put back and Caddy reloaded; restarted only
+if it would otherwise run the new file or the site does not answer. Nothing is
+called restored without comparing it with its copy. What it cannot edit (no
+block for the domain, two of them, an imported file, braces that do not match) it
+leaves alone, printing the line to add and the command to run afterwards. A line
+without meshd-setup's comment is its own only if path and port are what
+`mesh.toml` says, or the path is given with `--path`. When the address of a mesh
+that has one changes (domain or path), the file holds both lines until the
+connected nodes have acknowledged the new one (bounded), those that did not are
+named, and then the old line goes. `--web off` tells the connected nodes first in
+the same way, and turns meshd's side off whatever state Caddy is in. No Caddy:
+`--web DOMAIN` says so; it does not install a web server.
+It does not check the provider's firewall, or reachability from another network.
+
+The plain listener and Caddy cannot share 443: `--web` turns `listen_tcp` off when
+it holds the port. The lighthouse's statistics name the nodes connected over it
+(after a restart it is given time for them to return): if there are any,
+`meshd-setup` names them and asks, with "no" as the default, and refuses when it
+cannot ask. A node that is not connected at that moment cannot be named.
+
+### Nodes
+
+- `lighthouse_web = "DOMAIN[:PORT]/PATH"` in `config.toml`. New joins get it in the
+  join string (`web=`). Nodes already joined get it from the lighthouse over their
+  encrypted session (`WEB`, acknowledged with `WEB_ACK`, which carries the same value so that a late answer to an earlier setting is not counted) and save it, the way
+  rotated secrets are delivered, so turning this on needs no command on any node.
+  An older node ignores the message; the lighthouse's statistics name the nodes
+  that have the address, which says nothing about whether HTTPS works from where
+  they are. The value is checked like user input, and a bad one never replaces a
+  good one. A join string is authoritative: `join` and `rekey` set the address to
+  what it says, or remove it. A running node follows a change in `config.toml`.
+- A node must reach the lighthouse once over UDP (or plain TCP) after the address
+  is announced. Until then its status says it has none. An address that was never
+  used is "known, not tried yet".
+- **0.6 and older** refuse a join string with `web=` (`join-string --no-web`), and
+  do not start with `lighthouse_web` in `config.toml`, so a downgrade needs that
+  line removed.
+- `transport`: `auto` (UDP first, then HTTPS after 10 s), `udp`, `tcp`.
+- **Once HTTPS has worked from a node**, `tcp` means HTTPS and the plain stream is
+  not tried: falling back to a detectable stream would defeat the purpose.
+  "Worked" is an authenticated answer of the lighthouse through it, noted beside
+  `config.toml` (`https_worked`, per domain and port).
+- **Until then** a plain stream that the node knows (on another port than the web
+  server) is kept: announcing an address that does not work from where a node is
+  (TLS inspection, a wrong clock, a blocked name) must not cost it the path it
+  has. A node on that stream tries HTTPS beside it, and moves when the website
+  has accepted the upgrade. The move is at the upgrade, not at the authenticated
+  answer: one connection at a time carries the session, and proving HTTPS beside
+  the plain stream would take a second handshake. So a website that accepts and
+  then carries nothing costs the node its stream for `web_proof_timeout` (5 s),
+  after which it is back on the plain one; `status` says `connecting` meanwhile.
+  Tries that fail come further and further apart (1 min, doubling up to 1 h,
+  jittered), and start over when the network changes.
+- `status` says `https` instead of `tcp`, and reports the last failed attempt.
+- The socket is bound or marked like every other socket of meshd's, so it stays
+  outside an exit route.
+
+### Build
+
+`boring` brings C and C++ into the build (cmake, a C++ compiler, bindgen) and
+about 2.4 MB into the binary. It is used by nodes only, in one module. All four
+release targets must build and stay static on Linux. Measured: with `musl-gcc` the
+musl build fails (no C++ compiler for musl); with `cargo zigbuild` (Zig as the C and
+C++ compiler) x86_64 musl builds, is static, 2.2 MB for the test client, and sends
+the same ClientHello. CI builds all four targets on every pull request and runs
+the TLS tests on each. Zig and cargo-zigbuild compile the shipped Linux binaries
+and are pinned by hash (`.github/zig-requirements.txt`). The program grew by
+about 2 MB (x86_64 Linux: 3.3 to 5.5 MB; arm64 macOS: 2.7 to 4.5 MB).
+A clean build of BoringSSL takes 4-8 minutes on two cores, so CI caches it. The crate wraps everything the handshake needs, so there
+is no new `unsafe`. The other new dependencies are `brotli-decompressor`
+(certificate compression, bounded to 128 KiB) and `webpki-root-certs` (the
+built-in web roots). The Linux binaries are static-pie (Zig's linker makes them
+position-independent only when asked; the release job checks it), and every
+release archive carries `THIRD-PARTY-NOTICES.txt` (`.github/notices.py`).
+
+### Keeping up with Chrome
+
+The handshake is right for one Chrome version, and it ages. A CI job
+(`tests/e2e/fingerprint.py`, `.github/workflows/fingerprint.yml`) captures the
+ClientHello of the current stable Chrome on the runner, over several launches
+with fresh profiles and with a used one, and of meshd, and compares them field
+by field; meshd must send one of the variants Chrome sent. A difference blocks a
+release and a pull request that changes `src/webtls.rs`; on other pull requests
+and on the weekly run it is a warning. The same job compares the upgrade request
+(header names, order and values) and makes one verified handshake with a real
+public site through the built-in roots (a certificate or TLS failure blocks, an
+unreachable network warns). A field trial that only a small share of
+Chrome users are in may not show in such a sample.
+
+### What this does not hide
+
+- **Whoever blocks HTTPS from the start** keeps a node that has never got
+  through by it on the plain stream, which is recognisable as such (where the
+  lighthouse has a plain listener on another port). `status` shows it: `up
+  (tcp)`, `not working yet`, and the reason.
+- The address and the domain, and that this address talks to that site for days.
+- Traffic shape: a VPN inside TLS has a recognisable rhythm (Xue et al., USENIX
+  Security 2024), and `pad_data` covers only part of it. No page load goes before
+  the WebSocket.
+- That all the mesh's nodes visit the same small site.
+- Anyone who was ever a member knows the path. `meshd lighthouse web --new-path`
+  changes it; connected nodes are told, others need it by a new join string.
+- The site and the mesh share one address: blocking one blocks both.
+- **No session resumption.** meshd makes a full handshake every time, like a fresh
+  profile. A returning Chrome is expected to resume (offer `pre_shared_key`); this
+  was not measured: the capture server's handshakes with a test certificate
+  never led Chrome to offer it.
+- The connection is HTTP/1.1 from the start, one request, then bytes. No WebSocket
+  framing follows the upgrade, which whoever can see inside TLS (an inspecting
+  proxy, the server) can tell.
+
+### Tests
+
+Unit and integration (`tests/web.rs`, `tests/webtls.rs`): request-head parsing
+(split reads, oversize, wrong path, missing or forged forwarded address), accept
+key, TLS with a test authority behind a stand-in web server, config and join
+string. `tests/e2e/https.sh`: namespaces with Ubuntu's Caddy and UDP dropped;
+a node joined earlier learns the address by itself; TLS with the domain as SNI on
+the wire; an exit node that comes up after the HTTPS connection; a join with UDP
+dropped; a prober; a changed path. `tests/install/web.sh`: `meshd-setup --web`
+against a real Caddy, recognised, unrecognised and broken Caddyfiles, failed
+reloads and interruption. `tests/e2e/lxc_web.sh` and `tests/e2e/lxc_upgrade.sh`:
+Ubuntu 24.04 containers with Ubuntu's own `caddy.service`, and the upgrade from
+the published 0.6.0. Trusting a test authority is possible in debug builds
+only. Not tested: the HTTPS link on macOS against a real server or with an exit
+node active there (it is the same socket, with the same options, as the plain
+TCP stream), networks that inspect TLS, and a public certificate authority's
+certificate from a node.
