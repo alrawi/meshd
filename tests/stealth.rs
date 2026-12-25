@@ -341,8 +341,9 @@ fn revocation_ends_a_rest_and_its_probes_at_once() {
 // ------------------------------------------------- behind a forgetful router
 
 /// A TCP proxy that behaves as a home router does with an idle connection:
-/// what follows a silence longer than it keeps, in either direction, goes
-/// nowhere, and neither end is told.
+/// after a silence longer than it keeps, everything goes nowhere, in both
+/// directions, and neither end is told (no FIN, no RST; writes into it
+/// still succeed, and what the node sends does not bring the path back).
 struct Router {
     port: u16,
     keeps_ms: Arc<AtomicU64>,

@@ -14,7 +14,9 @@ use crate::wire::MAX_RING_IN;
 /// The silences the profile tries, in seconds: 5 to 60 minutes, evenly spaced
 /// ratios, so that rounding the router's limit down to a step loses at most
 /// about 27 %.
-pub const DEFAULT_LADDER_SECS: [u64; 9] = [300, 420, 540, 780, 1020, 1440, 1920, 2640, 3600];
+/// Each step sits just under a round limit that routers use (5, 10, 15, 20,
+/// 30 and 60 minutes): 4.5, 6.5, 9.5, 14, 19, 24, 29, 42 and 59 minutes.
+pub const DEFAULT_LADDER_SECS: [u64; 9] = [270, 390, 570, 840, 1140, 1440, 1740, 2520, 3540];
 /// The most steps `stealth_ladder` may have.
 pub const MAX_LADDER: usize = 12;
 
@@ -366,23 +368,23 @@ impl Profiler {
     }
 }
 
-/// `5 min`, or `90 s` for what is not whole minutes.
+/// `5 min`, `4.5 min`, or `100 s` for what is not whole half minutes.
 fn span(d: Duration) -> String {
-    let s = d.as_secs();
-    if s >= 60 && s.is_multiple_of(60) {
-        format!("{} min", s / 60)
-    } else {
-        format!("{s} s")
+    match minutes(d) {
+        Some(m) => format!("{m} min"),
+        None => format!("{} s", d.as_secs()),
     }
 }
 
-/// `5, 7, 9 min`.
+fn minutes(d: Duration) -> Option<f64> {
+    let s = d.as_secs();
+    (s >= 60 && s.is_multiple_of(30)).then(|| s as f64 / 60.0)
+}
+
+/// `4.5, 6.5, 9.5 min`.
 fn spans(list: &[Duration]) -> String {
-    if list.iter().all(|d| d.as_secs().is_multiple_of(60)) {
-        let m: Vec<String> = list
-            .iter()
-            .map(|d| (d.as_secs() / 60).to_string())
-            .collect();
+    if let Some(m) = list.iter().map(|d| minutes(*d)).collect::<Option<Vec<_>>>() {
+        let m: Vec<String> = m.iter().map(f64::to_string).collect();
         format!("{} min", m.join(", "))
     } else {
         let s: Vec<String> = list.iter().map(|d| d.as_secs().to_string()).collect();
@@ -941,12 +943,16 @@ impl Stealth {
 
     /// The one line of `meshd status`.
     pub fn describe(&self, now: Instant, busy: bool) -> String {
+        // what the range in use stands on: less than the profile found, after
+        // lost check-ins
         let keeps = |p: &Policy| {
+            let mut s = p.ceil.div_f64(CAP).as_secs_f64().round() as u64;
+            if s >= 120 {
+                s -= s % 30; // no `1193 s` for a range that shrank
+            }
             format!(
                 "router keeps idle connections for at least {}",
-                span(Duration::from_secs(
-                    p.cap.div_f64(CAP).as_secs_f64().round() as u64
-                ))
+                span(Duration::from_secs(s))
             )
         };
         if let Phase::Resting { due, .. } = self.phase {
@@ -1299,10 +1305,12 @@ mod tests {
     #[test]
     fn the_limit_is_the_longest_step_with_all_shorter_ones() {
         for (keeps, want) in [
-            (secs(300), 300),
-            (mins(16), 780),
-            (mins(40), 1920),
-            (mins(75), 3600),
+            (secs(300), 270),
+            (mins(16), 840),
+            // the router that was measured: 30.0 min kept, 31 not
+            (mins(30), 1740),
+            (mins(40), 1740),
+            (mins(75), 3540),
         ] {
             let t0 = Instant::now();
             let mut s = unknown(t0);
@@ -1344,7 +1352,7 @@ mod tests {
         s.probe_result(now, UNIX, ids[1], &ProbeResult::Rang);
         assert_eq!(s.range(), None, "the shorter one is not in yet");
         s.probe_result(now, UNIX, ids[0], &ProbeResult::Rang);
-        assert_eq!(s.range().unwrap().1, secs(420).mul_f64(0.8));
+        assert_eq!(s.range().unwrap().1, secs(390).mul_f64(0.8));
         s.probe_result(now, UNIX, ids[2], &ProbeResult::Rang);
         assert_eq!(s.describe(now, false), "active");
         assert_eq!(s.tick(now, idle(), draw(1)).0, Some(Action::Open));
@@ -1362,7 +1370,7 @@ mod tests {
         s.probe_result(t0, UNIX, id, &ProbeResult::Rang);
         for k in 0..3 {
             let (id, ring_in) = start(&mut s, t0 + secs(30 * k));
-            assert_eq!(ring_in, secs(300));
+            assert_eq!(ring_in, secs(270));
             let lost = if k == 1 {
                 ProbeResult::NoWay("x".into())
             } else {
@@ -1373,7 +1381,7 @@ mod tests {
         }
         assert_eq!(
             s.describe(t0 + secs(61), false),
-            "unavailable: an idle connection does not last 5 min here"
+            "unavailable: an idle connection does not last 4.5 min here"
         );
     }
 
