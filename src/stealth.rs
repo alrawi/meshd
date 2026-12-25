@@ -1,0 +1,1547 @@
+//! `stealth`: an idle node goes silent, and the lighthouse rings it on one TCP
+//! connection (see DESIGN.md, "Stealth"). This module decides; it has no
+//! sockets and no clocks of its own: the caller passes `now` and the random
+//! numbers, so the rules are tested with a fake clock.
+
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::wire::MAX_RING_IN;
+
+/// The silences the profile tries, in seconds: 5 to 60 minutes, evenly spaced
+/// ratios, so that rounding the router's limit down to a step loses at most
+/// about 27 %.
+pub const DEFAULT_LADDER_SECS: [u64; 9] = [300, 420, 540, 780, 1020, 1440, 1920, 2640, 3600];
+/// The most steps `stealth_ladder` may have.
+pub const MAX_LADDER: usize = 12;
+
+/// The gap ceiling is this part of the longest silence known to be kept.
+const CAP: f64 = 0.8;
+/// A check-in that works widens a shrunken range by this much.
+const GROW: f64 = 1.05;
+/// A gap that fails leaves this lower part of the range.
+const SHRINK: f64 = 0.4;
+/// Failures with the range at its minimum before giving up.
+const GIVE_UP: u32 = 3;
+/// Connections lost before the ring was due, in a row, that count as a failed
+/// gap after all.
+const EARLY_LOSSES: u32 = 3;
+/// A probe step that ends for another reason than silence is tried again
+/// this often.
+const PROBE_RETRIES: u32 = 2;
+/// Saved profiles kept (one per network).
+const MAX_PROFILES: usize = 8;
+
+/// What `config.toml` says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub ladder: Vec<Duration>,
+    /// The shortest silence between check-ins.
+    pub min_gap: Duration,
+    /// No user traffic for this long: rest.
+    pub quiet_after: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            ladder: DEFAULT_LADDER_SECS
+                .iter()
+                .map(|s| Duration::from_secs(*s))
+                .collect(),
+            min_gap: Duration::from_secs(60),
+            quiet_after: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The fixed timeouts; tests shorten them.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// A ring this much overdue: the path is dead.
+    pub ring_margin: Duration,
+    /// How long `RestAck` may take.
+    pub ack_timeout: Duration,
+    /// How long the doorbell may take to come up (TCP and the handshake).
+    pub open_timeout: Duration,
+    /// A probe waits this long past its `ring_in`.
+    pub probe_margin: Duration,
+    /// The first probe (does the lighthouse know probes?) waits this long.
+    pub check_margin: Duration,
+    /// Time between the starts of two probes, drawn from this range.
+    pub stagger: (Duration, Duration),
+    /// Unavailable (old lighthouse, no TCP, a router that forgets too fast):
+    /// try again after this long.
+    pub retry: Duration,
+    /// After the doorbell kept failing.
+    pub retry_gave_up: Duration,
+    /// After it failed to come up although it has worked before.
+    pub retry_open: Duration,
+    /// A saved profile is used this long.
+    pub profile_ttl: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            ring_margin: Duration::from_secs(10),
+            ack_timeout: Duration::from_secs(10),
+            open_timeout: Duration::from_secs(20),
+            probe_margin: Duration::from_secs(45),
+            check_margin: Duration::from_secs(14),
+            stagger: (Duration::from_secs(3), Duration::from_secs(12)),
+            retry: Duration::from_secs(6 * 3600),
+            retry_gave_up: Duration::from_secs(3600),
+            retry_open: Duration::from_secs(300),
+            profile_ttl: Duration::from_secs(7 * 24 * 3600),
+        }
+    }
+}
+
+/// The random numbers of one decision.
+#[derive(Clone, Copy, Debug)]
+pub struct Draw {
+    pub nonce: u64,
+    /// Uniform in `[0, 1)`.
+    pub unit: f64,
+}
+
+// ---------------------------------------------------------------------------
+// the gap between check-ins
+// ---------------------------------------------------------------------------
+
+/// Which silence comes next: uniform between `min_gap` and a ceiling that
+/// shrinks when a gap fails and grows back towards 0.8 of the limit.
+#[derive(Clone, Copy, Debug)]
+pub struct Policy {
+    min_gap: Duration,
+    cap: Duration,
+    ceil: Duration,
+    failures_at_floor: u32,
+}
+
+impl Policy {
+    pub fn new(limit: Duration, min_gap: Duration) -> Policy {
+        let cap = limit.mul_f64(CAP);
+        Policy {
+            min_gap,
+            cap,
+            ceil: cap,
+            failures_at_floor: 0,
+        }
+    }
+
+    /// The profile knows more. A range that never shrank follows.
+    pub fn set_limit(&mut self, limit: Duration) {
+        let cap = limit.mul_f64(CAP);
+        if self.ceil >= self.cap {
+            self.ceil = cap;
+        }
+        self.cap = cap;
+        self.ceil = self.ceil.min(cap);
+    }
+
+    fn low(&self) -> Duration {
+        self.min_gap.min(self.cap)
+    }
+
+    /// The smallest ceiling.
+    fn floor(&self) -> Duration {
+        (self.min_gap * 2).min(self.cap)
+    }
+
+    pub fn range(&self) -> (Duration, Duration) {
+        (self.low(), self.ceil.max(self.low()))
+    }
+
+    /// A gap, uniform over the range, in whole seconds (at least 1).
+    pub fn gap(&self, unit: f64) -> Duration {
+        let (lo, hi) = self.range();
+        let (lo, hi) = (lo.as_secs().max(1), hi.as_secs().max(1));
+        // every whole second from lo to hi with the same weight
+        let n = (hi - lo.min(hi) + 1) as f64;
+        let s = lo.min(hi) + (unit.clamp(0.0, 1.0) * n) as u64;
+        Duration::from_secs(s.min(hi).min(u64::from(MAX_RING_IN)))
+    }
+
+    /// A check-in arrived.
+    pub fn ok(&mut self) {
+        self.failures_at_floor = 0;
+        self.ceil = self.ceil.mul_f64(GROW).min(self.cap);
+    }
+
+    /// A gap was too long. `true`: give up.
+    pub fn failed(&mut self) -> bool {
+        if self.ceil <= self.floor() {
+            self.failures_at_floor += 1;
+        }
+        let low = self.low();
+        let span = self.ceil.saturating_sub(low);
+        self.ceil = (low + span.mul_f64(SHRINK)).max(self.floor());
+        self.failures_at_floor >= GIVE_UP
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the profile
+// ---------------------------------------------------------------------------
+
+/// What one probe connection found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeResult {
+    /// The ring came.
+    Rang,
+    /// It was due and did not come: the connection was forgotten.
+    Silent,
+    /// The connection ended before the ring was due.
+    Lost,
+    /// No connection, or no handshake: says nothing about the router.
+    NoWay(String),
+}
+
+/// What to do with probe connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeCmd {
+    Start {
+        id: u32,
+        ring_in: Duration,
+        /// How long past `ring_in` to wait.
+        margin: Duration,
+    },
+    Stop {
+        id: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Pending,
+    Running,
+    Ok,
+    Failed,
+}
+
+/// The ladder of one profile run. Step 0 is not a step of the ladder: it asks
+/// for a ring after one second, which says whether there is a TCP way to the
+/// lighthouse and whether it knows probes.
+#[derive(Debug)]
+struct Profiler {
+    run: u32,
+    ladder: Vec<Duration>,
+    steps: Vec<Step>,
+    tries: Vec<u32>,
+    next_start: Instant,
+}
+
+/// Where a profile run stands.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Running,
+    Done(Duration),
+    Unavailable(String),
+}
+
+impl Profiler {
+    fn new(run: u32, ladder: &[Duration], now: Instant) -> Profiler {
+        Profiler {
+            run,
+            ladder: ladder.to_vec(),
+            steps: vec![Step::Pending; ladder.len() + 1],
+            tries: vec![0; ladder.len() + 1],
+            next_start: now,
+        }
+    }
+
+    fn id(&self, i: usize) -> u32 {
+        (self.run << 8) | i as u32
+    }
+
+    /// The index of the first ladder step (1-based) that failed.
+    fn first_failed(&self) -> usize {
+        self.steps
+            .iter()
+            .position(|s| *s == Step::Failed)
+            .unwrap_or(self.steps.len())
+    }
+
+    /// The longest silence such that it and every shorter step succeeded.
+    fn limit(&self) -> Option<Duration> {
+        let ok = self.steps[1..]
+            .iter()
+            .take_while(|s| **s == Step::Ok)
+            .count();
+        ok.checked_sub(1).map(|i| self.ladder[i])
+    }
+
+    /// The steps known to be fine, in order.
+    fn fine(&self) -> &[Duration] {
+        let ok = self.steps[1..]
+            .iter()
+            .take_while(|s| **s == Step::Ok)
+            .count();
+        &self.ladder[..ok]
+    }
+
+    fn start(&mut self, i: usize, timing: &Timing) -> ProbeCmd {
+        self.steps[i] = Step::Running;
+        let (ring_in, margin) = match i {
+            0 => (Duration::from_secs(1), timing.check_margin),
+            _ => (self.ladder[i - 1], timing.probe_margin),
+        };
+        ProbeCmd::Start {
+            id: self.id(i),
+            ring_in,
+            margin,
+        }
+    }
+
+    /// Start the next probe if it is time: one at a time, spread out.
+    fn tick(&mut self, now: Instant, unit: f64, timing: &Timing) -> Option<ProbeCmd> {
+        if now < self.next_start {
+            return None;
+        }
+        if self.steps[0] != Step::Ok {
+            return (self.steps[0] == Step::Pending).then(|| self.start(0, timing));
+        }
+        let i = (1..self.first_failed()).find(|i| self.steps[*i] == Step::Pending)?;
+        let (lo, hi) = timing.stagger;
+        self.next_start = now + lo + hi.saturating_sub(lo).mul_f64(unit.clamp(0.0, 1.0));
+        Some(self.start(i, timing))
+    }
+
+    /// Record what probe `id` found; `false` if it is not one of this run's
+    /// running ones.
+    fn result(&mut self, id: u32, r: &ProbeResult, now: Instant, stop: &mut Vec<ProbeCmd>) -> bool {
+        let i = (id & 0xff) as usize;
+        if id >> 8 != self.run || self.steps.get(i) != Some(&Step::Running) {
+            return false;
+        }
+        stop.push(ProbeCmd::Stop { id });
+        self.steps[i] = match r {
+            ProbeResult::Rang => Step::Ok,
+            ProbeResult::Silent => Step::Failed,
+            _ if i == 0 => Step::Failed,
+            _ => {
+                self.tries[i] += 1;
+                if self.tries[i] > PROBE_RETRIES {
+                    Step::Failed
+                } else {
+                    Step::Pending
+                }
+            }
+        };
+        if i == 0 && self.steps[0] == Step::Ok {
+            self.next_start = now;
+        }
+        // a failed step ends the ladder: what is longer is not waited for
+        for j in self.first_failed() + 1..self.steps.len() {
+            if std::mem::replace(&mut self.steps[j], Step::Pending) == Step::Running {
+                stop.push(ProbeCmd::Stop { id: self.id(j) });
+            }
+        }
+        true
+    }
+
+    fn verdict(&self, last: &ProbeResult) -> Verdict {
+        if self.steps[0] == Step::Failed {
+            return Verdict::Unavailable(match last {
+                ProbeResult::NoWay(why) => format!("no TCP way to the lighthouse ({why})"),
+                _ => "the lighthouse is older than 0.8".to_owned(),
+            });
+        }
+        let end = self.first_failed();
+        if self.steps[0] != Step::Ok || self.steps[1..end].iter().any(|s| *s != Step::Ok) {
+            return Verdict::Running;
+        }
+        match self.limit() {
+            Some(l) => Verdict::Done(l),
+            None => Verdict::Unavailable(format!(
+                "an idle connection does not last {} here",
+                span(self.ladder[0])
+            )),
+        }
+    }
+}
+
+/// `5 min`, or `90 s` for what is not whole minutes.
+fn span(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 && s % 60 == 0 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// `5, 7, 9 min`.
+fn spans(list: &[Duration]) -> String {
+    if list.iter().all(|d| d.as_secs() % 60 == 0) {
+        let m: Vec<String> = list
+            .iter()
+            .map(|d| (d.as_secs() / 60).to_string())
+            .collect();
+        format!("{} min", m.join(", "))
+    } else {
+        let s: Vec<String> = list.iter().map(|d| d.as_secs().to_string()).collect();
+        format!("{} s", s.join(", "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// saved profiles
+// ---------------------------------------------------------------------------
+
+/// What was measured on one network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    /// See [`network_key`].
+    pub network: String,
+    pub limit_secs: u64,
+    /// Unix time of the measurement.
+    pub measured: u64,
+}
+
+/// The file `stealth.toml` of a node directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profiles {
+    #[serde(default, rename = "network")]
+    list: Vec<Saved>,
+}
+
+impl Profiles {
+    /// A file that cannot be read is as good as none: measure again.
+    pub fn parse(text: &str) -> Profiles {
+        toml::from_str(text).unwrap_or_default()
+    }
+
+    pub fn encode(&self) -> String {
+        toml::to_string(self).unwrap_or_default()
+    }
+
+    /// The limit measured on `network`, if not older than `ttl`.
+    pub fn get(&self, network: &str, unix: u64, ttl: Duration) -> Option<Duration> {
+        self.list
+            .iter()
+            .find(|s| s.network == network && unix.saturating_sub(s.measured) < ttl.as_secs())
+            .filter(|s| (1..=u64::from(MAX_RING_IN)).contains(&s.limit_secs))
+            .map(|s| Duration::from_secs(s.limit_secs))
+    }
+
+    pub fn put(&mut self, network: &str, limit: Duration, unix: u64) {
+        self.forget(network);
+        self.list.push(Saved {
+            network: network.to_owned(),
+            limit_secs: limit.as_secs(),
+            measured: unix,
+        });
+        if self.list.len() > MAX_PROFILES {
+            self.list.remove(0);
+        }
+    }
+
+    pub fn forget(&mut self, network: &str) {
+        self.list.retain(|s| s.network != network);
+    }
+}
+
+/// What tells one network from another: a hash of the local subnets (no
+/// address is kept in the clear).
+pub fn network_key(subnets: &[(Ipv4Addr, u8)]) -> String {
+    let mut nets: Vec<(u32, u8)> = subnets
+        .iter()
+        .map(|&(a, p)| {
+            let mask = u32::MAX.checked_shl(32 - u32::from(p.min(32))).unwrap_or(0);
+            (u32::from(a) & mask, p)
+        })
+        .collect();
+    nets.sort_unstable();
+    nets.dedup();
+    let mut h = Sha256::new();
+    h.update(b"meshd stealth network");
+    for (a, p) in nets {
+        h.update(a.to_be_bytes());
+        h.update([p]);
+    }
+    h.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// sleep and noise
+// ---------------------------------------------------------------------------
+
+/// How far the wall clock may run ahead of the monotonic one, between two
+/// looks, before the machine is taken to have slept.
+const SLEPT: Duration = Duration::from_secs(30);
+
+/// Notices that the machine slept: the monotonic clock stops then, the wall
+/// clock does not.
+#[derive(Debug, Default)]
+pub struct SleepWatch {
+    last: Option<(Instant, Duration)>,
+}
+
+impl SleepWatch {
+    /// `wall`: time since the Unix epoch.
+    pub fn slept(&mut self, now: Instant, wall: Duration) -> bool {
+        let slept = self.last.is_some_and(|(n, w)| {
+            wall.saturating_sub(w) > now.saturating_duration_since(n) + SLEPT
+        });
+        self.last = Some((now, wall));
+        slept
+    }
+}
+
+/// `segments` TCP segments came in during a silence of `gap`. A check-in
+/// brings two or three; many more mean that something on the way sends TCP
+/// keepalives. Returns about how often.
+pub fn keepalive_period(segments: u32, gap: Duration) -> Option<Duration> {
+    let extra = segments.checked_sub(3).filter(|e| *e >= 3)?;
+    Some(gap / extra).filter(|p| *p <= Duration::from_secs(90))
+}
+
+// ---------------------------------------------------------------------------
+// the node's side
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Active,
+    /// The doorbell is coming up.
+    Opening {
+        since: Instant,
+    },
+    /// `Rest` sent, `RestAck` not here yet.
+    Asked {
+        nonce: u64,
+        since: Instant,
+        gap: Duration,
+    },
+    Resting {
+        nonce: u64,
+        since: Instant,
+        /// When the ring should come.
+        due: Instant,
+    },
+}
+
+/// What the engine is to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Go quiet towards peers and bring the doorbell up; once it is,
+    /// everything goes over it.
+    Open,
+    /// Send `Rest` on the doorbell.
+    Rest {
+        nonce: u64,
+        answers: u64,
+        ring_in: u32,
+    },
+    /// The lighthouse confirmed: resting.
+    Rested,
+    /// Back to ACTIVE. `reconnect`: the doorbell is dead, drop it.
+    Wake { reconnect: bool },
+}
+
+/// What the engine knows at a tick.
+#[derive(Clone, Copy, Debug)]
+pub struct Inputs {
+    /// A lighthouse session is up.
+    pub lighthouse: bool,
+    /// An exit node is in use, or packets wait for a handshake.
+    pub busy: bool,
+    /// The doorbell is up and the session was made on it.
+    pub bell_ready: bool,
+}
+
+/// The stealth state of one node.
+#[derive(Debug)]
+pub struct Stealth {
+    settings: Settings,
+    timing: Timing,
+    phase: Phase,
+    last_traffic: Instant,
+    profiles: Profiles,
+    network: String,
+    policy: Option<Policy>,
+    profiler: Option<Profiler>,
+    run: u32,
+    unavailable: Option<(Instant, String)>,
+    /// The lighthouse has confirmed a rest at least once.
+    acked: bool,
+    early_losses: u32,
+}
+
+impl Stealth {
+    pub fn new(
+        settings: Settings,
+        timing: Timing,
+        profiles: Profiles,
+        network: String,
+        unix: u64,
+        now: Instant,
+    ) -> Stealth {
+        let mut s = Stealth {
+            settings,
+            timing,
+            phase: Phase::Active,
+            last_traffic: now,
+            profiles,
+            network,
+            policy: None,
+            profiler: None,
+            run: 0,
+            unavailable: None,
+            acked: false,
+            early_losses: 0,
+        };
+        s.use_saved(unix);
+        s
+    }
+
+    pub fn profiles(&self) -> &Profiles {
+        &self.profiles
+    }
+
+    /// Is the node going quiet or resting? No PING or PONG to peers, no
+    /// REGISTER, no rekey.
+    pub fn quiet(&self) -> bool {
+        self.phase != Phase::Active
+    }
+
+    pub fn resting(&self) -> bool {
+        matches!(self.phase, Phase::Resting { .. })
+    }
+
+    /// The range the gaps come from.
+    pub fn range(&self) -> Option<(Duration, Duration)> {
+        self.policy.as_ref().map(Policy::range)
+    }
+
+    fn use_saved(&mut self, unix: u64) {
+        self.policy = self
+            .profiles
+            .get(&self.network, unix, self.timing.profile_ttl)
+            .map(|l| Policy::new(l, self.settings.min_gap));
+    }
+
+    fn learned(&mut self, limit: Duration) {
+        match self.policy.as_mut() {
+            Some(p) => p.set_limit(limit),
+            None => self.policy = Some(Policy::new(limit, self.settings.min_gap)),
+        }
+    }
+
+    fn blocked(&self, now: Instant) -> bool {
+        self.unavailable.as_ref().is_some_and(|(t, _)| now < *t)
+    }
+
+    /// User traffic (an IP packet either way, or a peer wanting a session).
+    /// Ends any quiet at once.
+    pub fn traffic(&mut self, now: Instant) -> Option<Action> {
+        self.last_traffic = now;
+        self.wake(false)
+    }
+
+    fn wake(&mut self, reconnect: bool) -> Option<Action> {
+        if self.phase == Phase::Active {
+            return None;
+        }
+        self.phase = Phase::Active;
+        Some(Action::Wake { reconnect })
+    }
+
+    /// Stealth cannot work for now. `true`: this had not been said yet.
+    fn give_up(&mut self, now: Instant, retry: Duration, why: String) -> bool {
+        let news = self.unavailable.as_ref().is_none_or(|(_, w)| *w != why);
+        self.unavailable = Some((now + retry, why));
+        news
+    }
+
+    /// Why stealth is unavailable, when it has just become so or the reason
+    /// changed.
+    fn said(&self, news: bool) -> Option<String> {
+        self.unavailable
+            .as_ref()
+            .filter(|_| news)
+            .map(|(_, w)| w.clone())
+    }
+
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        i: Inputs,
+        draw: Draw,
+    ) -> (Option<Action>, Option<String>) {
+        let quiet = now.saturating_duration_since(self.last_traffic) >= self.settings.quiet_after;
+        match self.phase {
+            Phase::Active => {
+                if quiet && i.lighthouse && !i.busy && !self.blocked(now) && self.policy.is_some() {
+                    self.phase = Phase::Opening { since: now };
+                    return (Some(Action::Open), None);
+                }
+            }
+            _ if i.busy => return (self.wake(false), None),
+            Phase::Opening { since } => {
+                if i.bell_ready {
+                    let Some(p) = self.policy else {
+                        return (self.wake(false), None);
+                    };
+                    let gap = p.gap(draw.unit);
+                    self.phase = Phase::Asked {
+                        nonce: draw.nonce,
+                        since: now,
+                        gap,
+                    };
+                    let rest = Action::Rest {
+                        nonce: draw.nonce,
+                        answers: 0,
+                        ring_in: gap.as_secs() as u32,
+                    };
+                    return (Some(rest), None);
+                }
+                if now.saturating_duration_since(since) >= self.timing.open_timeout {
+                    let retry = if self.acked {
+                        self.timing.retry_open
+                    } else {
+                        self.timing.retry
+                    };
+                    let news = self.give_up(now, retry, "no TCP way to the lighthouse".into());
+                    return (self.wake(false), self.said(news));
+                }
+            }
+            Phase::Asked { since, .. } => {
+                if now.saturating_duration_since(since) >= self.timing.ack_timeout {
+                    let (retry, why) = if self.acked {
+                        (
+                            self.timing.retry_open,
+                            "the lighthouse did not confirm the rest",
+                        )
+                    } else {
+                        (self.timing.retry, "the lighthouse is older than 0.8")
+                    };
+                    let news = self.give_up(now, retry, why.into());
+                    return (self.wake(true), self.said(news));
+                }
+            }
+            Phase::Resting { due, .. } => {
+                if now >= due + self.timing.ring_margin {
+                    let said = self.gap_failed(now);
+                    return (self.wake(true), said);
+                }
+            }
+        }
+        (None, None)
+    }
+
+    /// The gap was too long for the path: a smaller range, and after too
+    /// many, nothing for a while (and the measurement is thrown away).
+    fn gap_failed(&mut self, now: Instant) -> Option<String> {
+        self.early_losses = 0;
+        if !self.policy.as_mut().is_some_and(Policy::failed) {
+            return None;
+        }
+        self.policy = None;
+        self.profiler = None;
+        self.profiles.forget(&self.network);
+        let why = "the doorbell connection kept failing".to_owned();
+        let news = self.give_up(now, self.timing.retry_gave_up, why);
+        self.said(news)
+    }
+
+    /// `RestAck(nonce)` arrived.
+    pub fn ack(&mut self, now: Instant, nonce: u64) -> Option<Action> {
+        let Phase::Asked {
+            nonce: n,
+            since,
+            gap,
+        } = self.phase
+        else {
+            return None;
+        };
+        if n != nonce {
+            return None;
+        }
+        self.acked = true;
+        self.unavailable = None;
+        self.phase = Phase::Resting {
+            nonce,
+            since: now,
+            // the lighthouse counts from when the `Rest` reached it
+            due: since + gap,
+        };
+        Some(Action::Rested)
+    }
+
+    /// `Ring(nonce)` arrived. `renew`: the session is due for renewal, so
+    /// wake, reconnect and rest again. The second value is the silence that
+    /// ended.
+    pub fn ring(
+        &mut self,
+        now: Instant,
+        nonce: u64,
+        renew: bool,
+        draw: Draw,
+    ) -> (Option<Action>, Option<Duration>) {
+        let Phase::Resting {
+            nonce: n, since, ..
+        } = self.phase
+        else {
+            return (None, None);
+        };
+        if n != nonce {
+            return (None, None);
+        }
+        let silence = Some(now.saturating_duration_since(since));
+        self.early_losses = 0;
+        let Some(p) = self.policy.as_mut() else {
+            return (self.wake(false), silence);
+        };
+        p.ok();
+        let gap = p.gap(draw.unit);
+        if renew {
+            return (self.wake(true), silence);
+        }
+        self.phase = Phase::Resting {
+            nonce: draw.nonce,
+            since: now,
+            due: now + gap,
+        };
+        let rest = Action::Rest {
+            nonce: draw.nonce,
+            answers: nonce,
+            ring_in: gap.as_secs() as u32,
+        };
+        (Some(rest), silence)
+    }
+
+    /// The doorbell connection ended by itself. Before the ring was due that
+    /// is not a statement about the router (a restart, a rotation), unless it
+    /// keeps happening.
+    pub fn lost(&mut self, now: Instant) -> (Option<Action>, Option<String>) {
+        let said = match self.phase {
+            // the client connects again; `open_timeout` covers the rest
+            Phase::Active | Phase::Opening { .. } => return (None, None),
+            Phase::Asked { .. } => None,
+            Phase::Resting { due, .. } => {
+                self.early_losses += 1;
+                if now >= due || self.early_losses >= EARLY_LOSSES {
+                    self.gap_failed(now)
+                } else {
+                    None
+                }
+            }
+        };
+        (self.wake(false), said)
+    }
+
+    /// The machine slept: the doorbell is dead, through no fault of the
+    /// range.
+    pub fn slept(&mut self) -> (Option<Action>, Vec<ProbeCmd>) {
+        (self.wake(true), self.stop_profile())
+    }
+
+    /// Another network: ACTIVE at once, and what was measured there, if
+    /// anything.
+    pub fn network_changed(
+        &mut self,
+        now: Instant,
+        unix: u64,
+        network: String,
+    ) -> (Option<Action>, Vec<ProbeCmd>) {
+        self.last_traffic = now;
+        self.network = network;
+        self.unavailable = None;
+        self.early_losses = 0;
+        let stop = self.stop_profile();
+        self.use_saved(unix);
+        (self.wake(true), stop)
+    }
+
+    fn stop_profile(&mut self) -> Vec<ProbeCmd> {
+        let Some(p) = self.profiler.take() else {
+            return Vec::new();
+        };
+        (0..p.steps.len())
+            .filter(|i| p.steps[*i] == Step::Running)
+            .map(|i| ProbeCmd::Stop { id: p.id(i) })
+            .collect()
+    }
+
+    /// Run the profile: with a lighthouse session and no usable measurement
+    /// for this network.
+    pub fn profile_tick(
+        &mut self,
+        now: Instant,
+        unix: u64,
+        lighthouse: bool,
+        unit: f64,
+    ) -> Option<ProbeCmd> {
+        if self.profiler.is_none() {
+            let fresh = self
+                .profiles
+                .get(&self.network, unix, self.timing.profile_ttl);
+            if !lighthouse || fresh.is_some() || self.blocked(now) {
+                return None;
+            }
+            self.run = self.run.wrapping_add(1) & 0x00ff_ffff;
+            self.profiler = Some(Profiler::new(self.run, &self.settings.ladder, now));
+        }
+        self.profiler.as_mut()?.tick(now, unit, &self.timing)
+    }
+
+    /// A probe ended. Returns what to do with the probes, whether the saved
+    /// profiles changed, and the reason if stealth became unavailable.
+    pub fn probe_result(
+        &mut self,
+        now: Instant,
+        unix: u64,
+        id: u32,
+        result: &ProbeResult,
+    ) -> (Vec<ProbeCmd>, bool, Option<String>, Option<Action>) {
+        let mut cmds = Vec::new();
+        let Some(p) = self.profiler.as_mut() else {
+            return (cmds, false, None, None);
+        };
+        if !p.result(id, result, now, &mut cmds) {
+            return (cmds, false, None, None);
+        }
+        // what is fine so far may be used at once
+        let so_far = p.limit();
+        match p.verdict(result) {
+            Verdict::Running => {
+                if let Some(l) =
+                    so_far.filter(|l| self.range().is_none_or(|r| r.1 < l.mul_f64(CAP)))
+                {
+                    self.learned(l);
+                }
+                (cmds, false, None, None)
+            }
+            Verdict::Done(limit) => {
+                cmds.extend(self.stop_profile());
+                self.profiles.put(&self.network, limit, unix);
+                self.policy = Some(Policy::new(limit, self.settings.min_gap));
+                (cmds, true, None, None)
+            }
+            Verdict::Unavailable(why) => {
+                cmds.extend(self.stop_profile());
+                self.profiles.forget(&self.network);
+                self.policy = None;
+                let news = self.give_up(now, self.timing.retry, why);
+                let said = self.said(news);
+                (cmds, true, said, self.wake(false))
+            }
+        }
+    }
+
+    /// The one line of `meshd status`.
+    pub fn describe(&self, now: Instant, busy: bool) -> String {
+        let keeps = |p: &Policy| {
+            format!(
+                "router keeps idle connections for at least {}",
+                span(Duration::from_secs(
+                    p.cap.div_f64(CAP).as_secs_f64().round() as u64
+                ))
+            )
+        };
+        if let Phase::Resting { due, .. } = self.phase {
+            let left = due.saturating_duration_since(now).as_secs();
+            let within = if left >= 60 {
+                format!("{} min", left.div_ceil(60))
+            } else {
+                format!("{left} s")
+            };
+            return match &self.policy {
+                Some(p) => format!("resting; next check-in within {within}; {}", keeps(p)),
+                None => format!("resting; next check-in within {within}"),
+            };
+        }
+        if let Some((_, why)) = self.unavailable.as_ref().filter(|(t, _)| now < *t) {
+            return format!("unavailable: {why}");
+        }
+        if self.policy.is_none() {
+            return match &self.profiler {
+                Some(p) if !p.fine().is_empty() => {
+                    format!("learning ({} fine so far)", spans(p.fine()))
+                }
+                Some(p) if p.steps[0] == Step::Ok => "learning (nothing measured yet)".into(),
+                Some(_) => "learning (checking the lighthouse)".into(),
+                None => "active (no lighthouse session yet)".into(),
+            };
+        }
+        if busy {
+            "active (exit node in use, or waiting for a peer)".into()
+        } else if self.quiet() {
+            "active (going to rest)".into()
+        } else if now.saturating_duration_since(self.last_traffic) < self.settings.quiet_after {
+            "active (traffic)".into()
+        } else {
+            "active".into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    const fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    const fn mins(m: u64) -> Duration {
+        Duration::from_secs(m * 60)
+    }
+
+    fn draw(nonce: u64) -> Draw {
+        Draw { nonce, unit: 0.5 }
+    }
+
+    fn idle() -> Inputs {
+        Inputs {
+            lighthouse: true,
+            busy: false,
+            bell_ready: false,
+        }
+    }
+
+    fn ready() -> Inputs {
+        Inputs {
+            bell_ready: true,
+            ..idle()
+        }
+    }
+
+    const UNIX: u64 = 1_800_000_000;
+
+    fn known(limit: Duration, t0: Instant) -> Stealth {
+        let mut p = Profiles::default();
+        p.put("net", limit, UNIX);
+        Stealth::new(
+            Settings::default(),
+            Timing::default(),
+            p,
+            "net".into(),
+            UNIX,
+            t0,
+        )
+    }
+
+    fn unknown(t0: Instant) -> Stealth {
+        Stealth::new(
+            Settings::default(),
+            Timing::default(),
+            Profiles::default(),
+            "net".into(),
+            UNIX,
+            t0,
+        )
+    }
+
+    /// Into RESTING at `t0 + 60 s` (and a moment).
+    fn rest(s: &mut Stealth, t: Instant) -> Duration {
+        assert_eq!(s.tick(t, idle(), draw(1)).0, Some(Action::Open));
+        let Some(Action::Rest {
+            nonce,
+            answers: 0,
+            ring_in,
+        }) = s.tick(t, ready(), draw(2)).0
+        else {
+            panic!("no Rest");
+        };
+        assert_eq!(s.ack(t, nonce), Some(Action::Rested));
+        secs(u64::from(ring_in))
+    }
+
+    #[test]
+    fn a_node_rests_only_after_a_quiet_minute_with_a_known_limit() {
+        let t0 = Instant::now();
+        let mut s = known(mins(40), t0);
+        assert_eq!(s.tick(t0 + secs(59), idle(), draw(1)).0, None);
+        for blocked in [
+            Inputs {
+                lighthouse: false,
+                ..idle()
+            },
+            Inputs {
+                busy: true,
+                ..idle()
+            },
+        ] {
+            assert_eq!(s.tick(t0 + secs(61), blocked, draw(1)).0, None);
+        }
+        assert_eq!(s.tick(t0 + secs(60), idle(), draw(1)).0, Some(Action::Open));
+        assert!(s.quiet() && !s.resting());
+        let mut s = unknown(t0);
+        assert_eq!(s.tick(t0 + secs(600), idle(), draw(1)).0, None);
+    }
+
+    #[test]
+    fn traffic_wakes_at_once_and_starts_the_quiet_time_over() {
+        let t0 = Instant::now();
+        let mut s = known(mins(40), t0);
+        rest(&mut s, t0 + secs(60));
+        let woke = s.traffic(t0 + secs(100));
+        assert_eq!(woke, Some(Action::Wake { reconnect: false }));
+        assert!(!s.quiet());
+        assert_eq!(s.traffic(t0 + secs(101)), None);
+        assert_eq!(s.tick(t0 + secs(160), idle(), draw(1)).0, None);
+        assert_eq!(
+            s.tick(t0 + secs(161), idle(), draw(1)).0,
+            Some(Action::Open)
+        );
+    }
+
+    #[test]
+    fn each_ring_is_answered_with_a_new_gap() {
+        let t0 = Instant::now();
+        let mut s = known(mins(40), t0);
+        let gap = rest(&mut s, t0 + secs(60));
+        assert!(gap >= secs(60) && gap <= mins(32), "{gap:?}");
+        let at = t0 + secs(60) + gap;
+        assert_eq!(s.ring(at, 999, false, draw(7)).0, None, "not this nonce");
+        let (a, silence) = s.ring(at, 2, false, draw(7));
+        assert_eq!(silence, Some(gap));
+        assert!(
+            matches!(a, Some(Action::Rest { nonce: 7, answers: 2, ring_in }) if ring_in >= 60),
+            "{a:?}"
+        );
+        assert!(s.resting());
+        // a session due for renewal is renewed at a check-in
+        let (a, _) = s.ring(at + gap, 7, true, draw(8));
+        assert_eq!(a, Some(Action::Wake { reconnect: true }));
+    }
+
+    #[test]
+    fn an_overdue_ring_shrinks_the_range_and_three_at_the_bottom_give_up() {
+        let t0 = Instant::now();
+        let mut s = known(mins(40), t0);
+        let mut t = t0 + secs(60);
+        let mut ceils = vec![];
+        let mut failures = 0;
+        loop {
+            let gap = rest(&mut s, t);
+            t += gap;
+            assert_eq!(s.tick(t + secs(9), ready(), draw(1)).0, None);
+            t += secs(10);
+            let (a, said) = s.tick(t, ready(), draw(1));
+            assert_eq!(a, Some(Action::Wake { reconnect: true }));
+            failures += 1;
+            match s.range() {
+                Some((lo, hi)) => {
+                    assert_eq!(lo, secs(60));
+                    ceils.push(hi.as_secs());
+                }
+                None => {
+                    assert_eq!(
+                        said.as_deref(),
+                        Some("the doorbell connection kept failing")
+                    );
+                    break;
+                }
+            }
+        }
+        // 32 min -> the lower 40 % of the range, down to 2 min, and three
+        // more there
+        assert_eq!(ceils[..3], [804, 357, 179]);
+        assert_eq!(ceils.last(), Some(&120));
+        assert_eq!(failures, ceils.iter().position(|c| *c == 120).unwrap() + 4);
+        assert!(s.describe(t, false).starts_with("unavailable: "));
+        assert_eq!(s.tick(t + secs(3599), idle(), draw(1)).0, None);
+        // the measurement was thrown away: it is measured again after an hour
+        assert!(s.profile_tick(t + secs(3599), UNIX, true, 0.0).is_none());
+        assert!(s.profile_tick(t + secs(3600), UNIX, true, 0.0).is_some());
+    }
+
+    #[test]
+    fn a_working_check_in_widens_the_range_again_up_to_the_cap() {
+        let mut p = Policy::new(mins(40), secs(60));
+        assert_eq!(p.range(), (secs(60), mins(32)));
+        assert!(!p.failed());
+        let shrunk = p.range().1;
+        p.ok();
+        assert_eq!(p.range().1, shrunk.mul_f64(1.05));
+        for _ in 0..100 {
+            p.ok();
+        }
+        assert_eq!(p.range().1, mins(32));
+        // a longer limit: a range that never shrank follows at once
+        p.set_limit(mins(50));
+        assert_eq!(p.range().1, mins(40));
+        p.failed();
+        let shrunk = p.range().1;
+        p.set_limit(mins(60));
+        assert_eq!(p.range().1, shrunk);
+    }
+
+    #[test]
+    fn the_gaps_are_uniform_over_the_range() {
+        let p = Policy::new(mins(40), secs(60));
+        let mut rng = StdRng::seed_from_u64(1);
+        let (lo, hi) = (60.0, 1920.0);
+        let mut quarters = [0u32; 4];
+        for _ in 0..100_000 {
+            let g = p.gap(rng.gen()).as_secs_f64();
+            assert!(g >= lo && g <= hi);
+            quarters[(((g - lo) / (hi - lo + 1.0)) * 4.0) as usize] += 1;
+        }
+        for q in quarters {
+            assert!((24_500..25_500).contains(&q), "{quarters:?}");
+        }
+        assert_eq!(p.gap(0.0), secs(60));
+        assert_eq!(p.gap(0.999_999), mins(32));
+        // a limit below the minimum gap: one value, under the limit
+        let p = Policy::new(secs(50), secs(60));
+        assert_eq!(p.gap(0.9), secs(40));
+    }
+
+    /// Days of an idle node: its router keeps a silent connection 40 min,
+    /// 20 min for six hours of each day. Returns packets per day, the share
+    /// of time it could not be reached, and the failed gaps.
+    fn simulate(low: Duration, seed: u64) -> (f64, f64, u32) {
+        const DAYS: u64 = 400;
+        const DAY: u64 = 86_400;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut p = Policy::new(mins(40), secs(60));
+        let (mut t, mut packets, mut dark, mut failures) = (0u64, 0u64, 0u64, 0u32);
+        while t < DAYS * DAY {
+            let gap = p.gap(rng.gen()).as_secs();
+            let limit = if (t + gap) % DAY < 6 * 3600 {
+                low
+            } else {
+                mins(40)
+            }
+            .as_secs();
+            if gap <= limit {
+                t += gap;
+                packets += 3;
+                p.ok();
+            } else {
+                // forgotten at `limit`, noticed 10 s after the ring was
+                // due; then UDP wakes, a new connection and a handshake
+                let noticed = gap + 10;
+                dark += noticed - limit;
+                t += noticed;
+                packets += 3 + 20;
+                failures += 1;
+                assert!(!p.failed(), "gave up");
+            }
+        }
+        (
+            packets as f64 / DAYS as f64,
+            dark as f64 / t as f64,
+            failures,
+        )
+    }
+
+    #[test]
+    fn the_simulated_day_costs_a_few_hundred_packets_and_is_rarely_dark() {
+        let (per_day, dark, failures) = simulate(mins(20), 7);
+        println!("{per_day:.0} packets a day, dark {:.2} %", dark * 100.0);
+        assert!((250.0..450.0).contains(&per_day), "{per_day}");
+        assert!(dark < 0.015, "{dark}");
+        assert!(failures > 0);
+        // a limit that stays where it was measured: nothing ever fails
+        let (per_day, dark, failures) = simulate(mins(40), 7);
+        assert_eq!((failures, dark), (0, 0.0));
+        assert!(per_day < 300.0, "{per_day}");
+    }
+
+    /// Run a profile against a router that keeps a silent connection for
+    /// `keeps`. Returns the probes started and stopped.
+    fn profile(s: &mut Stealth, t0: Instant, keeps: Duration) -> (Vec<Duration>, u32, Instant) {
+        let mut running: Vec<(u32, Instant, ProbeResult)> = Vec::new();
+        let mut started = Vec::new();
+        let mut stopped = 0;
+        for tick in 0..20_000u64 {
+            let now = t0 + secs(tick);
+            let mut cmds = Vec::new();
+            cmds.extend(s.profile_tick(now, UNIX, true, 0.5));
+            let due: Vec<_> = running.iter().filter(|r| r.1 <= now).cloned().collect();
+            running.retain(|r| r.1 > now);
+            for (id, _, result) in due {
+                cmds.extend(s.probe_result(now, UNIX, id, &result).0);
+            }
+            for c in cmds {
+                match c {
+                    ProbeCmd::Start {
+                        id,
+                        ring_in,
+                        margin,
+                    } => {
+                        started.push(ring_in);
+                        running.push(if ring_in <= keeps {
+                            (id, now + ring_in, ProbeResult::Rang)
+                        } else {
+                            (id, now + ring_in + margin, ProbeResult::Silent)
+                        });
+                    }
+                    ProbeCmd::Stop { id } => {
+                        let n = running.len();
+                        running.retain(|r| r.0 != id);
+                        stopped += u32::from(running.len() < n);
+                    }
+                }
+            }
+            if running.is_empty() && s.profiler.is_none() && !started.is_empty() {
+                return (started, stopped, now);
+            }
+        }
+        panic!("the profile does not end");
+    }
+
+    #[test]
+    fn the_limit_is_the_longest_step_with_all_shorter_ones() {
+        for (keeps, want) in [
+            (secs(300), 300),
+            (mins(16), 780),
+            (mins(40), 1920),
+            (mins(75), 3600),
+        ] {
+            let t0 = Instant::now();
+            let mut s = unknown(t0);
+            let (started, stopped, _) = profile(&mut s, t0, keeps);
+            assert_eq!(started[0], secs(1), "the lighthouse is checked first");
+            assert_eq!(
+                s.profiles().get("net", UNIX, secs(10)),
+                Some(secs(want)),
+                "{keeps:?}"
+            );
+            assert_eq!(s.range().unwrap().1, secs(want).mul_f64(0.8));
+            // the longer ones are not waited for once a shorter one failed
+            let longer = started.iter().filter(|d| d.as_secs() > want).count();
+            assert!(longer < 2 || stopped >= 1, "{keeps:?}: {started:?}");
+        }
+    }
+
+    #[test]
+    fn a_node_may_rest_on_the_first_steps_while_longer_ones_run() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        let Some(ProbeCmd::Start { id, .. }) = s.profile_tick(t0, UNIX, true, 0.0) else {
+            panic!("no check");
+        };
+        assert_eq!(s.describe(t0, false), "learning (checking the lighthouse)");
+        s.probe_result(t0, UNIX, id, &ProbeResult::Rang);
+        let mut ids = Vec::new();
+        for k in 0..9 {
+            let c = s.profile_tick(t0 + secs(3 * k), UNIX, true, 0.0);
+            let Some(ProbeCmd::Start { id, ring_in, .. }) = c else {
+                panic!("step {k}: {c:?}");
+            };
+            assert_eq!(ring_in.as_secs(), DEFAULT_LADDER_SECS[k as usize]);
+            // not in one burst
+            assert_eq!(s.profile_tick(t0 + secs(3 * k + 2), UNIX, true, 0.0), None);
+            ids.push(id);
+        }
+        let now = t0 + mins(9);
+        s.probe_result(now, UNIX, ids[1], &ProbeResult::Rang);
+        assert_eq!(s.range(), None, "the shorter one is not in yet");
+        s.probe_result(now, UNIX, ids[0], &ProbeResult::Rang);
+        assert_eq!(s.range().unwrap().1, secs(420).mul_f64(0.8));
+        s.probe_result(now, UNIX, ids[2], &ProbeResult::Rang);
+        assert_eq!(s.describe(now, false), "active");
+        assert_eq!(s.tick(now, idle(), draw(1)).0, Some(Action::Open));
+    }
+
+    #[test]
+    fn what_says_nothing_about_the_router_is_tried_again() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        let start = |s: &mut Stealth, t| match s.profile_tick(t, UNIX, true, 0.0) {
+            Some(ProbeCmd::Start { id, ring_in, .. }) => (id, ring_in),
+            c => panic!("{c:?}"),
+        };
+        let (id, _) = start(&mut s, t0);
+        s.probe_result(t0, UNIX, id, &ProbeResult::Rang);
+        for k in 0..3 {
+            let (id, ring_in) = start(&mut s, t0 + secs(30 * k));
+            assert_eq!(ring_in, secs(300));
+            let lost = if k == 1 {
+                ProbeResult::NoWay("x".into())
+            } else {
+                ProbeResult::Lost
+            };
+            let said = s.probe_result(t0 + secs(30 * k), UNIX, id, &lost).2;
+            assert_eq!(said.is_some(), k == 2, "{said:?}");
+        }
+        assert_eq!(
+            s.describe(t0 + secs(61), false),
+            "unavailable: an idle connection does not last 5 min here"
+        );
+    }
+
+    #[test]
+    fn an_old_lighthouse_and_a_blocked_tcp_port_are_named() {
+        for (result, why) in [
+            (ProbeResult::Silent, "the lighthouse is older than 0.8"),
+            (ProbeResult::Lost, "the lighthouse is older than 0.8"),
+            (
+                ProbeResult::NoWay("refused".into()),
+                "no TCP way to the lighthouse (refused)",
+            ),
+        ] {
+            let t0 = Instant::now();
+            let mut s = unknown(t0);
+            let Some(ProbeCmd::Start { id, .. }) = s.profile_tick(t0, UNIX, true, 0.0) else {
+                panic!("no check");
+            };
+            let (_, changed, said, _) = s.probe_result(t0, UNIX, id, &result);
+            assert!(changed);
+            assert_eq!(said.as_deref(), Some(why));
+            assert_eq!(s.describe(t0, false), format!("unavailable: {why}"));
+            // said once; tried again after six hours, or on another network
+            assert_eq!(
+                s.profile_tick(t0 + secs(6 * 3600 - 1), UNIX, true, 0.0),
+                None
+            );
+            let Some(ProbeCmd::Start { id, .. }) =
+                s.profile_tick(t0 + secs(6 * 3600), UNIX, true, 0.0)
+            else {
+                panic!("not tried again");
+            };
+            let said = s.probe_result(t0 + secs(6 * 3600), UNIX, id, &result).2;
+            assert_eq!(said, None, "not again");
+            s.network_changed(t0 + secs(6 * 3600), UNIX, "other".into());
+            assert!(s
+                .profile_tick(t0 + secs(6 * 3600), UNIX, true, 0.0)
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn a_missing_rest_ack_and_a_doorbell_that_stays_down_go_back_to_active() {
+        let t0 = Instant::now();
+        let mut s = known(mins(40), t0);
+        let t = t0 + secs(60);
+        assert_eq!(s.tick(t, idle(), draw(1)).0, Some(Action::Open));
+        assert_eq!(s.tick(t + secs(19), idle(), draw(1)).0, None);
+        let (a, said) = s.tick(t + secs(20), idle(), draw(1));
+        assert_eq!(a, Some(Action::Wake { reconnect: false }));
+        assert_eq!(said.as_deref(), Some("no TCP way to the lighthouse"));
+
+        let mut s = known(mins(40), t0);
+        assert_eq!(s.tick(t, idle(), draw(1)).0, Some(Action::Open));
+        assert!(s.tick(t, ready(), draw(2)).0.is_some());
+        assert_eq!(s.tick(t + secs(9), ready(), draw(1)).0, None);
+        let (a, said) = s.tick(t + secs(10), ready(), draw(1));
+        assert_eq!(a, Some(Action::Wake { reconnect: true }));
+        assert_eq!(said.as_deref(), Some("the lighthouse is older than 0.8"));
+        assert_eq!(s.ack(t + secs(11), 2), None, "too late");
+    }
+
+    #[test]
+    fn a_connection_closed_before_the_ring_was_due_does_not_shrink_the_range() {
+        let t0 = Instant::now();
+        let mut s = known(mins(40), t0);
+        let full = s.range().unwrap();
+        let t = t0 + secs(60);
+        for _ in 0..2 {
+            rest(&mut s, t);
+            assert_eq!(s.lost(t).0, Some(Action::Wake { reconnect: false }));
+        }
+        assert_eq!(s.range(), Some(full));
+        // but one that keeps going is no accident
+        rest(&mut s, t);
+        s.lost(t);
+        assert!(s.range().unwrap().1 < full.1);
+        // and one that dies when the ring is due counts at once
+        let mut s = known(mins(40), t0);
+        let gap = rest(&mut s, t);
+        s.lost(t + gap);
+        assert!(s.range().unwrap().1 < full.1);
+    }
+
+    #[test]
+    fn a_working_ring_clears_the_count_of_early_losses() {
+        let t0 = Instant::now();
+        let mut s = known(mins(40), t0);
+        let full = s.range();
+        let t = t0 + secs(60);
+        for _ in 0..5 {
+            rest(&mut s, t);
+            s.lost(t);
+            rest(&mut s, t);
+            s.ring(t, 2, false, draw(3));
+            s.traffic(t0);
+        }
+        assert_eq!(s.range(), full);
+    }
+
+    #[test]
+    fn sleep_and_a_new_network_wake_without_shrinking() {
+        let t0 = Instant::now();
+        let mut s = known(mins(40), t0);
+        let full = s.range();
+        rest(&mut s, t0 + secs(60));
+        assert_eq!(s.slept().0, Some(Action::Wake { reconnect: true }));
+        assert_eq!(s.range(), full);
+        rest(&mut s, t0 + secs(60));
+        let (a, _) = s.network_changed(t0 + secs(61), UNIX, "other".into());
+        assert_eq!(a, Some(Action::Wake { reconnect: true }));
+        assert_eq!(s.range(), None, "nothing measured there");
+        s.network_changed(t0 + secs(62), UNIX, "net".into());
+        assert_eq!(s.range(), full, "and what was measured here");
+    }
+
+    #[test]
+    fn the_wall_clock_running_ahead_means_the_machine_slept() {
+        let t0 = Instant::now();
+        let mut w = SleepWatch::default();
+        assert!(!w.slept(t0, secs(1000)));
+        assert!(!w.slept(t0 + secs(1), secs(1001)));
+        assert!(!w.slept(t0 + secs(2), secs(1031)), "29 s ahead");
+        assert!(w.slept(t0 + secs(3), secs(1100)));
+        assert!(!w.slept(t0 + secs(4), secs(1101)));
+        assert!(!w.slept(t0 + secs(5), secs(500)), "set back");
+    }
+
+    #[test]
+    fn keepalives_on_the_way_are_told_from_a_check_in() {
+        assert_eq!(keepalive_period(2, mins(10)), None);
+        assert_eq!(keepalive_period(5, mins(1)), None);
+        assert_eq!(keepalive_period(7, mins(1)), Some(secs(15)));
+        assert_eq!(keepalive_period(43, mins(10)), Some(secs(15)));
+        // a few resent segments over a long silence are not that
+        assert_eq!(keepalive_period(8, mins(30)), None);
+    }
+
+    #[test]
+    fn profiles_are_kept_per_network_and_expire() {
+        let week = secs(7 * 86_400);
+        let mut p = Profiles::default();
+        p.put("a", mins(9), UNIX);
+        p.put("b", mins(24), UNIX);
+        p.put("a", mins(13), UNIX);
+        let p = Profiles::parse(&p.encode());
+        assert_eq!(p.get("a", UNIX, week), Some(mins(13)));
+        assert_eq!(p.get("b", UNIX + 86_400 * 7 - 1, week), Some(mins(24)));
+        assert_eq!(p.get("b", UNIX + 86_400 * 7, week), None);
+        assert_eq!(p.get("c", UNIX, week), None);
+        assert_eq!(Profiles::parse("nonsense ="), Profiles::default());
+        let mut p = Profiles::default();
+        for i in 0..20 {
+            p.put(&i.to_string(), mins(5), UNIX);
+        }
+        assert_eq!(p.list.len(), MAX_PROFILES);
+    }
+
+    #[test]
+    fn a_network_is_known_by_its_subnets_not_by_the_address_in_them() {
+        let net = |a: [u8; 4], p| (Ipv4Addr::from(a), p);
+        let one = network_key(&[net([192, 168, 1, 7], 24), net([10, 0, 0, 3], 8)]);
+        assert_eq!(
+            one,
+            network_key(&[net([10, 9, 9, 9], 8), net([192, 168, 1, 200], 24)])
+        );
+        assert_ne!(one, network_key(&[net([192, 168, 2, 7], 24)]));
+        assert_eq!(one.len(), 32);
+        assert!(!one.contains("192"));
+    }
+}

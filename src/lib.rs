@@ -29,6 +29,7 @@ pub mod platform;
 pub mod routing;
 pub mod secrets;
 pub mod session;
+pub mod stealth;
 pub mod stream;
 pub mod tcp;
 pub mod tcp_client;
