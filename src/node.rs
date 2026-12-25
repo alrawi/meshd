@@ -2445,6 +2445,13 @@ impl Engine {
     /// one round trip later. The source address of a packet proves nothing
     /// and can be forged, so this is limited to one PING per peer per
     /// `ping_interval`, whatever the number of addresses.
+    ///
+    /// The limit is one timestamp per peer, not per address, on purpose: it
+    /// caps reflection at one PING per interval per peer. The cost is that a
+    /// spurious injected source can spend that budget and hold off the instant
+    /// probe of a genuine new address for up to `ping_interval`, at which point
+    /// the periodic `do_ping` round recovers it anyway (the pre-change
+    /// behaviour), so this never recovers slower than before.
     fn ping_new_source(
         &mut self,
         ip: Ipv4Addr,
