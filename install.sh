@@ -2265,16 +2265,24 @@ merge_plist() { # NEW OLD
     { print }' "$1" > "$1.merged" && mv "$1.merged" "$1"
 }
 unit_port() { sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | tail -n 1; }
-# Install a service file. One that differs is shown, and kept as a backup; the
-# user may keep theirs. Sets CHANGED.
+# Do two service files differ in nothing but comment and blank lines?
+only_comments_differ() { # NEW OLD
+  grep -vE '^[[:space:]]*(#|$)' "$1" > "$tmp/unit.new.bare" || return 1
+  grep -vE '^[[:space:]]*(#|$)' "$2" > "$tmp/unit.old.bare" || return 1
+  cmp -s "$tmp/unit.new.bare" "$tmp/unit.old.bare"
+}
+# Install a service file. One that differs is kept as a backup; if it differs in
+# more than comments, that is shown and the user may keep theirs. Sets CHANGED.
 put_unit() { # NEW DEST
   CHANGED=0
   check_unit_dir
   if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
-    say "  $2 is different from the one this release ships"
-    say "  (your extra options on its start line are carried over):"
-    diff -u "$2" "$1" 2>/dev/null | sed -n '3,$p' | grep '^[-+]' | sed 's/^/      /' || true
-    if ! ask_yn "Replace it? (your file is kept as a backup)" y; then say "  kept your file"; return 0; fi
+    if ! only_comments_differ "$1" "$2"; then
+      say "  $2 is different from the one this release ships"
+      say "  (your extra options on its start line are carried over):"
+      diff -u "$2" "$1" 2>/dev/null | sed -n '3,$p' | grep '^[-+]' | sed 's/^/      /' || true
+      if ! ask_yn "Replace it? (your file is kept as a backup)" y; then say "  kept your file"; return 0; fi
+    fi
     pu_bak="$2.bak-$(date +%Y%m%d-%H%M%S)"
     [ ! -e "$pu_bak" ] || pu_bak="$pu_bak.$$"
     priv cp -p "$2" "$pu_bak" || die "could not back up $2"

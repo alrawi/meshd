@@ -1548,11 +1548,27 @@ a_grep "listen 0.0.0.0:$((P + 7))\$" "$u" "kept"
 a_out "UDP port $((P + 7)) is open" "checked"
 new_test "S3: answering n keeps the user's file"
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
-u="$T/units/meshd-lighthouse.service"; echo '# mine' >> "$u"
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp "s/^RestartSec=5/RestartSec=9/" "$u"; rm -f "$u.tmp"; echo '# mine' >> "$u"
 printf 'y\nn\nn\n' > "$T/ans"
 run_answers "$T/ans" --role lighthouse
 a_out "Replace it?" "asked"
-a_grep '^# mine' "$u" "kept"
+a_grep '^RestartSec=9' "$u" "kept"
+a_grep '^# mine' "$u" "with its comment"
+new_test "S3: a shipped unit that differs only in comments is installed without asking"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+u="$T/units/meshd-lighthouse.service"
+mkdir -p "$T/newpkg"; cp "$PKG"/* "$T/newpkg/"
+{ echo '# a comment of the newer release'; echo; sed '/^#/d' "$PKG/meshd-lighthouse.service"; } > "$T/newpkg/meshd-lighthouse.service"
+printf 'y\nn\n' > "$T/ans"
+pkg_saved=$PKG; PKG="$T/newpkg"
+run_answers "$T/ans" --role lighthouse
+PKG=$pkg_saved
+a_rc 0 "exit 0"
+a_noout "Replace it?" "not asked"
+a_asked 2 "two questions: service, join string"
+a_grep '^# a comment of the newer release' "$u" "the new file is installed"
+a_out "your old file is saved as $u.bak-" "with a backup"
 new_test "S3: launchd arguments the user added are kept too"
 FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
 node_setup
@@ -1594,6 +1610,26 @@ a_rc 0 "exit 0"
 "$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "upgraded"
 a_log "systemctl restart meshd-lighthouse" "restarted"
 a_out "is running the new version" "verified"
+new_test "S2: an upgrade that changes only the unit's comments asks nothing more"
+setup_old
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp 's/^# Create the state first.*/# the comment of an older release/' "$u"; rm -f "$u.tmp"
+printf 'y\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_noout "Replace it?" "not asked"
+a_asked 1 "one question: upgrade"
+a_nogrep '^# the comment of an older release' "$u" "the new file is installed"
+a_log "systemctl restart meshd-lighthouse" "restarted"
+new_test "S2: an upgrade over a changed directive still asks, and n keeps it"
+setup_old
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp 's/^RestartSec=5/RestartSec=9/' "$u"; rm -f "$u.tmp"
+printf 'y\nn\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_out "Replace it?" "asked"
+a_grep '^RestartSec=9' "$u" "kept"
 new_test "S2: an upgrade whose service does not stay up ends FAILED"
 setup_old; touch "$T/fake/flap"; rm -f "$T/fake"/seen.*
 printf 'y\n0\n' > "$T/ans"
