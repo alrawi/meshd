@@ -51,7 +51,7 @@ pub fn enlarge_udp_buffers(sock: &UdpSocket) {
         (libc::SO_RCVBUFFORCE, libc::SO_RCVBUF),
         (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF),
     ] {
-        // the FORCE forms pass `rmem_max`/`wmem_max` and need CAP_NET_ADMIN
+        // the FORCE forms exceed `rmem_max`/`wmem_max` and need CAP_NET_ADMIN
         let (fd, v) = (sock.as_raw_fd(), UDP_SOCK_BUF as libc::c_int);
         if set_int(fd, libc::SOL_SOCKET, force, v).is_err() {
             let _ = set_int(fd, libc::SOL_SOCKET, plain, v);
@@ -63,7 +63,8 @@ pub fn enlarge_udp_buffers(sock: &UdpSocket) {
         let _ = s.set_send_buffer_size(UDP_SOCK_BUF);
     }
     if let Ok(n) = s.recv_buffer_size() {
-        crate::errln!("meshd: UDP receive buffer {n} bytes");
+        // the kernel reports about twice what was asked, for its own overhead
+        crate::errln!("meshd: UDP receive buffer {n} bytes (kernel-reported, includes overhead)");
     }
 }
 
@@ -94,13 +95,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn udp_buffers_are_not_made_smaller() {
+    fn enlarge_udp_buffers_grows_and_never_shrinks() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let s = SockRef::from(&sock);
         let before = (s.recv_buffer_size().unwrap(), s.send_buffer_size().unwrap());
         enlarge_udp_buffers(&sock);
         let after = (s.recv_buffer_size().unwrap(), s.send_buffer_size().unwrap());
+        // never shrinks, whatever the privileges or the system caps
         assert!(after.0 >= before.0 && after.1 >= before.1);
+        // with privilege the FORCE path exceeds the system caps, so a fresh
+        // socket at the small default must actually grow
+        if is_root() && before.0 < UDP_SOCK_BUF {
+            assert!(
+                after.0 > before.0 && after.1 > before.1,
+                "buffers did not grow: {before:?} -> {after:?}"
+            );
+        }
     }
 
     #[test]
