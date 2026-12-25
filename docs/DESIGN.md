@@ -2175,3 +2175,124 @@ only. Not tested: the HTTPS link on macOS against a real server or with an exit
 node active there (it is the same socket, with the same options, as the plain
 TCP stream), networks that inspect TLS, and a public certificate authority's
 certificate from a node.
+
+## Stealth
+
+### Intent
+
+An idle node is noisy: a REGISTER every 10 s and a PING to every peer every
+5 s, about 130,000 packets a day. With `stealth = true` an idle node sends a
+few hundred, and can still be reached at any time. Off by default; off, nothing
+on the wire or in behaviour changes.
+
+It rests on one silent TCP connection to the lighthouse, the doorbell. No UDP,
+no PING or PONG to peers, no REGISTER. The lighthouse checks in at a time the
+node chose at random.
+
+### What was measured
+
+On one real network (router limits differ, and can change with load):
+
+- an idle UDP mapping is forgotten after 55 to 75 s;
+- an idle TCP connection after 30 minutes (30.0 min of silence survived, 31 did
+  not, day and night);
+- after that the router drops what comes in either direction, silently: no RST,
+  no FIN, and a packet from the node does not re-open the path.
+
+So a dead path shows only as silence. A write into a dead connection succeeds;
+only a ring that arrives says the path works, and a ring overdue by more than
+10 s is how a dead doorbell is found.
+
+### Why the lighthouse rings, not the node
+
+Some NATs re-open a dropped mapping for a packet from inside. A check-in sent
+by the node would then report a healthy path although nobody could have reached
+the node. (The one router measured was not seen doing this: it drops.) A ring
+from outside tests the direction that matters.
+
+### States
+
+- **Active:** as without stealth. Whenever the doorbell cannot be used, the
+  node is active: stealth never leaves it unreachable by design.
+- **Profiling**, beside Active (and later Resting): one TCP connection per
+  step of a ladder of silences, all at once, started a few seconds apart. Each
+  asks to be rung after its step. The limit is the longest step that was rung
+  with every shorter one. The ladder is 4.5, 6.5, 9.5, 14, 19, 24, 29, 42 and
+  59 minutes, each just under a round limit that routers use. The node may rest
+  on the first steps while longer ones still run. The result is kept per
+  network (`stealth.toml`, a hash of the local subnets) for 7 days.
+- **Resting:** entered after 60 s without user traffic, never while the node
+  uses an exit node. The TCP connection is brought up beside UDP first (make
+  before break), then UDP stops and the node asks to rest.
+
+User traffic means IP packets. PINGs and handshakes alone do not count, but an
+SSH session with keepalives does: its keepalives are IP packets.
+
+A resting node wakes for a packet of its own for a peer, for a handshake or a
+packet from a peer that is relayed to it (a PING does not count), and when its
+addresses change.
+
+### The gap
+
+Each gap is uniform between 60 s and a ceiling that starts at 0.8 of the
+limit. With only a range fixed, the uniform distribution has the highest
+entropy: no gap is more expected than another. A ring that comes widens a
+shrunken ceiling by 5%, up to where it started. A lost one (overdue, or the
+connection gone when it was due) leaves the lower 40% of the range, with a
+floor of 2 minutes; three losses at the floor give up for an hour. A connection
+closed well before the ring was due (a lighthouse restart, a rotation) does not
+shrink the range unless it happens three times running, and neither does a
+sleep of the machine.
+
+### Messages
+
+All inside authenticated sessions. An older meshd ignores types it does not
+know, so there is no wire version change.
+
+| Message | Direction | Meaning |
+| --- | --- | --- |
+| `Rest{nonce, answers, ring_in}` | node, on the doorbell | ring me here in `ring_in` seconds; `answers` is the ring being answered, 0 to begin |
+| `RestAck(nonce)` | lighthouse | only for `answers = 0`: the lighthouse can do this |
+| `Ring(nonce)` | lighthouse | the check-in |
+| `RestProbe{nonce, ring_in}` | node, on a profile connection | ring this connection once, and send nothing else on it |
+| `ProbeRing(nonce)` | lighthouse | that ring |
+
+A check-in is three packets: Ring, Rest, TCP ACK.
+
+The lighthouse counts a resting node as online until 30 s after the ring was
+due, exempts the session and the connection from its idle limits, and switches
+TCP keepalives off on it. Relayed traffic goes down the doorbell at once. Peer
+address updates wait for the next ring; revocations and secret rotations are
+sent at once. A datagram sent before the Rest that arrives after it does not
+end the rest. Profile connections never carry relayed traffic, do not count
+against the two connections a node may have, and are capped at 12.
+
+### Keepalives from a web server
+
+Behind Caddy, the doorbell's far end is Caddy, and Go sends TCP keepalives
+every 15 s: about 11,000 packets a day. `servers { keepalive_interval -1s }`
+ends that (checked against Caddy 2.6.2: no keepalive timer on new connections,
+and a `reload` is enough). A node on Linux counts incoming TCP segments between
+rings and says so in its log and status when there are far more than a
+check-in brings.
+
+### Costs, and what this does not hide
+
+- The first connection after a quiet spell takes one more round trip (a new
+  handshake through the relay).
+- A node whose router drops the doorbell early is unreachable until the next
+  check-in fails, at most one gap and 10 s.
+- Peers go on pinging a node that has just gone quiet until they give up on it
+  (60 s).
+- Random gaps hide no packets. Somebody who samples traffic sees how many there
+  are; somebody who records every flow still sees two addresses talking, and
+  the sizes are those of small encrypted messages.
+
+### Tests
+
+Unit (`src/stealth.rs`, including a seeded simulation of weeks behind a router
+whose limit drops for part of each day; `src/node.rs`, `src/lighthouse.rs`),
+integration (`tests/stealth.rs`: a real lighthouse and nodes, with a proxy that
+forgets idle TCP silently) and `tests/e2e/stealth.sh` (the binary behind a NAT
+namespace whose connection tracking forgets idle TCP, packets counted on the
+wire).
