@@ -733,6 +733,8 @@ pub fn rekey_online(
         Arc::new(NullDevice::default()),
     );
     opts.mode = NodeMode::Rekey;
+    // (it lives for a moment and has nothing to rest from)
+    opts.config.stealth = false;
     opts.socket = socket_opts;
     opts.bound_socket = Some(sock);
     opts.lighthouse_hint = Some(lighthouse);

@@ -369,7 +369,7 @@ impl Profiler {
 /// `5 min`, or `90 s` for what is not whole minutes.
 fn span(d: Duration) -> String {
     let s = d.as_secs();
-    if s >= 60 && s % 60 == 0 {
+    if s >= 60 && s.is_multiple_of(60) {
         format!("{} min", s / 60)
     } else {
         format!("{s} s")
@@ -378,7 +378,7 @@ fn span(d: Duration) -> String {
 
 /// `5, 7, 9 min`.
 fn spans(list: &[Duration]) -> String {
-    if list.iter().all(|d| d.as_secs() % 60 == 0) {
+    if list.iter().all(|d| d.as_secs().is_multiple_of(60)) {
         let m: Vec<String> = list
             .iter()
             .map(|d| (d.as_secs() / 60).to_string())
