@@ -30,6 +30,16 @@ pub const MSG_PAD_DATA: u8 = 14;
 pub const MSG_SECRET: u8 = 15;
 pub const MSG_WEB: u8 = 16;
 pub const MSG_WEB_ACK: u8 = 17;
+pub const MSG_REST: u8 = 18;
+pub const MSG_REST_ACK: u8 = 19;
+pub const MSG_RING: u8 = 20;
+pub const MSG_REST_PROBE: u8 = 21;
+pub const MSG_PROBE_RING: u8 = 22;
+
+/// The longest silence `ring_in` (of [`Message::Rest`] and
+/// [`Message::RestProbe`]) may ask for, in seconds; the shortest is 1. The
+/// lighthouse ignores a message outside these.
+pub const MAX_RING_IN: u32 = 7200;
 
 /// Bytes before the ciphertext in a DATA packet: type, receiver index,
 /// counter.
@@ -258,6 +268,26 @@ pub enum Message {
     /// setting, still on its way when that changed, is not taken for one to
     /// the new.
     WebAck(String),
+    /// Node to lighthouse, on the TCP connection the node will rest on (see
+    /// DESIGN.md, "Stealth"): ring me on this connection in `ring_in`
+    /// seconds. `answers` is the nonce of the [`Message::Ring`] this answers,
+    /// 0 when resting begins.
+    Rest {
+        nonce: u64,
+        answers: u64,
+        ring_in: u32,
+    },
+    /// Lighthouse to node, for a `Rest` that answers nothing only: the
+    /// lighthouse knows what resting is. Carries that `Rest`'s nonce.
+    RestAck(u64),
+    /// Lighthouse to node: the check-in, carrying the `Rest`'s nonce.
+    Ring(u64),
+    /// Node to lighthouse, on a connection made to measure how long a silent
+    /// one lasts: send [`Message::ProbeRing`] here in `ring_in` seconds, and
+    /// nothing else.
+    RestProbe { nonce: u64, ring_in: u32 },
+    /// Lighthouse to node: the answer to a `RestProbe`, with its nonce.
+    ProbeRing(u64),
 }
 
 /// 32 bytes of mesh secret that never show up in `Debug` output (a message
@@ -378,6 +408,33 @@ impl Message {
                 b.push(MSG_WEB_ACK);
                 b.extend_from_slice(address.as_bytes());
             }
+            Message::Rest {
+                nonce,
+                answers,
+                ring_in,
+            } => {
+                b.push(MSG_REST);
+                b.extend_from_slice(&nonce.to_be_bytes());
+                b.extend_from_slice(&answers.to_be_bytes());
+                b.extend_from_slice(&ring_in.to_be_bytes());
+            }
+            Message::RestAck(nonce) => {
+                b.push(MSG_REST_ACK);
+                b.extend_from_slice(&nonce.to_be_bytes());
+            }
+            Message::Ring(nonce) => {
+                b.push(MSG_RING);
+                b.extend_from_slice(&nonce.to_be_bytes());
+            }
+            Message::RestProbe { nonce, ring_in } => {
+                b.push(MSG_REST_PROBE);
+                b.extend_from_slice(&nonce.to_be_bytes());
+                b.extend_from_slice(&ring_in.to_be_bytes());
+            }
+            Message::ProbeRing(nonce) => {
+                b.push(MSG_PROBE_RING);
+                b.extend_from_slice(&nonce.to_be_bytes());
+            }
         }
         Ok(b)
     }
@@ -465,6 +522,32 @@ impl Message {
                 Ok(match t {
                     MSG_WEB => Message::Web(address.to_owned()),
                     _ => Message::WebAck(address.to_owned()),
+                })
+            }
+            MSG_REST => {
+                let nonce = r.u64()?;
+                let answers = r.u64()?;
+                let ring_in = r.u32()?;
+                r.finish()?;
+                Ok(Message::Rest {
+                    nonce,
+                    answers,
+                    ring_in,
+                })
+            }
+            MSG_REST_PROBE => {
+                let nonce = r.u64()?;
+                let ring_in = r.u32()?;
+                r.finish()?;
+                Ok(Message::RestProbe { nonce, ring_in })
+            }
+            t @ (MSG_REST_ACK | MSG_RING | MSG_PROBE_RING) => {
+                let nonce = r.u64()?;
+                r.finish()?;
+                Ok(match t {
+                    MSG_REST_ACK => Message::RestAck(nonce),
+                    MSG_RING => Message::Ring(nonce),
+                    _ => Message::ProbeRing(nonce),
                 })
             }
             t => Err(Error::invalid(format!("unknown message type {t}"))),
@@ -614,6 +697,39 @@ mod tests {
         assert!(Packet::decode(&[]).is_err());
     }
 
+    /// The layout of the stealth messages, and nothing shorter or longer.
+    #[test]
+    fn stealth_messages_are_decoded_strictly() {
+        let rest = Message::Rest {
+            nonce: 1,
+            answers: 2,
+            ring_in: 3,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            rest,
+            [18, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3]
+        );
+        let probe = Message::RestProbe {
+            nonce: 1,
+            ring_in: 3,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(probe, [21, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3]);
+        let mut all = vec![rest, probe];
+        for m in [Message::RestAck(1), Message::Ring(1), Message::ProbeRing(1)] {
+            all.push(m.encode().unwrap());
+        }
+        for e in all {
+            for n in 0..e.len() {
+                assert!(Message::decode(&e[..n]).is_err(), "{e:?} cut to {n}");
+            }
+            assert!(Message::decode(&[&e[..], &[0]].concat()).is_err(), "{e:?}");
+        }
+    }
+
     #[test]
     fn messages_roundtrip() {
         check_msg(Message::Ping(0x0102_0304_0506_0708), 9);
@@ -672,6 +788,24 @@ mod tests {
         check_msg(Message::Web("a.example/x".into()), 1);
         check_msg(Message::WebAck("a.example/x".into()), 1);
         assert!(Message::WebAck("a".repeat(MAX_ADDR + 1)).encode().is_err());
+        check_msg(
+            Message::Rest {
+                nonce: 1,
+                answers: u64::MAX,
+                ring_in: MAX_RING_IN,
+            },
+            1 + 8 + 8 + 4,
+        );
+        check_msg(Message::RestAck(2), 9);
+        check_msg(Message::Ring(3), 9);
+        check_msg(
+            Message::RestProbe {
+                nonce: 4,
+                ring_in: 300,
+            },
+            1 + 8 + 4,
+        );
+        check_msg(Message::ProbeRing(5), 9);
         assert!(Message::Web("a".repeat(MAX_ADDR + 1)).encode().is_err());
         assert!(Message::decode(&[&[MSG_WEB][..], &[b'a'; MAX_ADDR + 1]].concat()).is_err());
         assert!(Message::decode(&[MSG_WEB, 0xff]).is_err());
@@ -802,7 +936,8 @@ mod tests {
     fn decoders_never_panic_on_garbage() {
         let mut rng = StdRng::seed_from_u64(0x6d65_7368);
         let types: Vec<u8> = vec![
-            1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 10, 11, 12, 13, 14, 15, 99,
+            1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+            22, 99,
         ];
         for _ in 0..30_000 {
             let len = rng.gen_range(0..300);
