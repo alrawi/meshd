@@ -214,6 +214,14 @@ enum Command {
         #[command(flatten)]
         dir: NodeDir,
     },
+    /// Show or set whether this machine rests behind one TCP connection while
+    /// idle ("stealth", off unless set); restart meshd to apply
+    Stealth {
+        #[arg(value_name = "on|off", value_parser = ["on", "off"])]
+        set: Option<String>,
+        #[command(flatten)]
+        dir: NodeDir,
+    },
     /// Show or set the TCP port this machine uses for the lighthouse when UDP
     /// gets no answer (443 unless set). Only needed when the lighthouse was
     /// given another port after this machine joined; restart meshd to apply
@@ -880,6 +888,16 @@ fn run(cli: Cli) -> Result<()> {
             }
             let cfg = Config::load(&config::config_path(&dir.dir))?;
             outln!("lighthouse tcp: {}", cfg.tcp_endpoint());
+            Ok(())
+        }
+        Command::Stealth { set, dir } => {
+            if let Some(v) = set {
+                if config::set_stealth(&dir.dir, v == "on")? {
+                    errln!("meshd: restart meshd to apply this");
+                }
+            }
+            let cfg = Config::load(&config::config_path(&dir.dir))?;
+            outln!("stealth: {}", if cfg.stealth { "on" } else { "off" });
             Ok(())
         }
         Command::Status(d) => {

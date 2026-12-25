@@ -320,6 +320,7 @@ lh_ready
 cat > "$T/fake/stats" <<EOS
 meshd: lighthouse statistics
   nodes online 2, half-open 0, limiter entries 1
+  resting nodes: nodeb (resting, next check-in in 12 min)
   obfuscation drops: 3 without a valid tag, 1 from another meshd wire version, 5 stale (clock more than 2 min off or an old recording), 0 replayed, 0 refused (replay cache full)
 EOS
 echo 2 > "$T/ans"
@@ -328,6 +329,7 @@ a_rc 0 "exit 0"
 a_out "the service is running" "service state"
 a_out "UDP port $P is open on this server" "port state"
 a_out "computers online now: 2" "online count from SIGUSR1 counters"
+a_out "nodeb (resting, next check-in in 12 min)" "resting nodes are named"
 a_out "3 datagrams without a valid tag (usually internet scans" "wrong tags are information"
 a_out "1 datagrams from another meshd version" "other release"
 a_out "5 stale datagrams" "stale"
@@ -1902,6 +1904,41 @@ echo '3: mesh0 inet 10.77.0.2/24 scope global mesh0' > "$T/fake/ifaddrs"
 stop_bg "$APPROVER"; stop_bg "$LH_PID"
 run_installer --role node --yes --service yes
 a_out "over TCP" "the end says the transport"
+
+new_test "stealth: a computer: --stealth alone writes the setting and restarts a running service"
+FAKE_RUN=; rm -f "$T/fake/real-tcp"
+start_lighthouse "$T/lh" "$P"; start_approver "$T/lh"
+join_string "$T/lh" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_rc 0 "joined"
+a_nogrep 'stealth' "$T/node/config.toml" "off unless asked for"
+touch "$T/fake/active.meshd"
+printf 'node: nodea 10.77.0.2/24\nlighthouse: 127.0.0.1:%s up (udp), heard 1s ago\nstealth: learning (nothing measured yet)\npeers:\n' "$P" > "$T/fake/status.txt"
+echo '3: mesh0 inet 10.77.0.2/24 scope global mesh0' > "$T/fake/ifaddrs"
+: > "$FAKE_LOG"
+run_installer --stealth on --yes
+a_rc 0 "on: exit 0"
+a_grep '^stealth = true$' "$T/node/config.toml" "written"
+a_log "systemctl restart meshd" "restarted"
+: > "$FAKE_LOG"
+run_installer --stealth on --yes
+a_rc 0 "again: exit 0"
+a_nolog "systemctl restart" "no needless restart"
+run_installer --stealth=off --yes
+a_rc 0 "off: exit 0"
+a_nogrep 'stealth' "$T/node/config.toml" "removed"
+a_log "systemctl restart meshd" "restarted"
+run_installer --stealth maybe --yes
+a_rc 1 "only on or off"
+run_installer --role lighthouse --stealth on --yes
+a_rc 1 "not for a lighthouse"
+a_out "for a computer" "says so"
+stop_bg "$APPROVER"; stop_bg "$LH_PID"
+
+new_test "stealth: with no computer set up, --stealth changes nothing"
+run_installer --stealth on --yes
+a_rc 1 "exit 1"
+a_out "this one is not" "says so"
 REAL_MESHD="$REAL_BEFORE"
 fi
 

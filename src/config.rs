@@ -426,6 +426,33 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
     Ok(true)
 }
 
+/// Turn `stealth` on or off in `config.toml`; whether that changed it.
+pub fn set_stealth(dir: &Path, on: bool) -> Result<bool> {
+    let path = config_path(dir);
+    // before the lock: that would create node.lock in any directory named here
+    fs::metadata(&path).map_err(|e| io_ctx(&path, e))?;
+    let _lock = lock_node(dir)?;
+    if Config::load(&path)?.stealth == on {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    if on {
+        doc["stealth"] = toml_edit::value(true);
+    } else {
+        doc.remove("stealth");
+    }
+    let new_text = doc.to_string();
+    // never write a file meshd could not start from
+    let new: Config =
+        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    new.validate()?;
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
+}
+
 /// The HTTPS address (its `DOMAIN[:PORT]`) that has worked from this node:
 /// from then on the plain stream is not used. In a file of its own, not in
 /// `config.toml`, which an older meshd must still be able to read after one

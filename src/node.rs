@@ -746,7 +746,8 @@ fn stealth_said(why: Option<String>) {
 fn keepalive_note(every: Duration) -> String {
     format!(
         "something on the way sends TCP keepalives about every {} s (a web server in front \
-         of the lighthouse? see \"Stealth\" in the install notes)",
+         of the lighthouse? Caddy stops with `servers {{ keepalive_interval -1s }}`, see \
+         \"Stealth\" in the install notes)",
         every.as_secs().max(1)
     )
 }
