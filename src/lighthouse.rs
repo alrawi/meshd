@@ -36,6 +36,7 @@ use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
 use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind, PadPolicy, OVERHEAD};
 use crate::pad::{Link, PadData};
+use crate::platform::sys;
 use crate::secrets::{self, SecretSet};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::tcp::{Bind, TcpEvent, TcpHub, TcpLimits, TcpServer};
@@ -1160,6 +1161,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let crl = ca::load_crl(&dir)?;
     let crl_msg = crl.as_ref().map(Crl::encode).transpose()?;
     let sock = UdpSocket::bind(opts.listen)?;
+    sys::enlarge_udp_buffers(&sock);
     sock.set_read_timeout(Some(opts.timing.tick))?;
     let addr = sock.local_addr()?;
     let sock = Arc::new(sock);

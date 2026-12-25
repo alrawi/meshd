@@ -1,6 +1,73 @@
 //! The one-line system calls that have no safe wrapper in `std`.
 #![allow(unsafe_code)]
 
+use std::net::UdpSocket;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::{
+    io,
+    os::fd::{AsRawFd, RawFd},
+};
+
+use socket2::SockRef;
+
+/// Size asked for each buffer of meshd's UDP sockets. The small system default
+/// drops packets under bursty relayed traffic; 4 MiB matches a common
+/// `rmem_max` and is about 20 times that default.
+pub const UDP_SOCK_BUF: usize = 4 * 1024 * 1024;
+
+/// `setsockopt` for an option whose value is one `int`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn set_int(
+    fd: RawFd,
+    level: libc::c_int,
+    opt: libc::c_int,
+    v: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: the pointer is to a `c_int` that outlives the call, and the
+    // length passed is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            std::ptr::addr_of!(v).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Ask for [`UDP_SOCK_BUF`] bytes of receive and of send buffer, and log the
+/// receive buffer the kernel then reports. Best effort: a refusal leaves the
+/// socket usable with the buffers it has.
+pub fn enlarge_udp_buffers(sock: &UdpSocket) {
+    let s = SockRef::from(sock);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    for (force, plain) in [
+        (libc::SO_RCVBUFFORCE, libc::SO_RCVBUF),
+        (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF),
+    ] {
+        // the FORCE forms exceed `rmem_max`/`wmem_max` and need CAP_NET_ADMIN
+        let (fd, v) = (sock.as_raw_fd(), UDP_SOCK_BUF as libc::c_int);
+        if set_int(fd, libc::SOL_SOCKET, force, v).is_err() {
+            let _ = set_int(fd, libc::SOL_SOCKET, plain, v);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = s.set_recv_buffer_size(UDP_SOCK_BUF);
+        let _ = s.set_send_buffer_size(UDP_SOCK_BUF);
+    }
+    if let Ok(n) = s.recv_buffer_size() {
+        // the kernel reports about twice what was asked, for its own overhead
+        crate::errln!("meshd: UDP receive buffer {n} bytes (kernel-reported, includes overhead)");
+    }
+}
+
 /// Is the process running with root's effective user id?
 pub fn is_root() -> bool {
     // SAFETY: `geteuid` takes no arguments, cannot fail and has no
@@ -26,6 +93,25 @@ pub fn if_index(name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enlarge_udp_buffers_grows_and_never_shrinks() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let s = SockRef::from(&sock);
+        let before = (s.recv_buffer_size().unwrap(), s.send_buffer_size().unwrap());
+        enlarge_udp_buffers(&sock);
+        let after = (s.recv_buffer_size().unwrap(), s.send_buffer_size().unwrap());
+        // never shrinks, whatever the privileges or the system caps
+        assert!(after.0 >= before.0 && after.1 >= before.1);
+        // with privilege the FORCE path exceeds the system caps, so a fresh
+        // socket at the small default must actually grow
+        if is_root() && before.0 < UDP_SOCK_BUF {
+            assert!(
+                after.0 > before.0 && after.1 > before.1,
+                "buffers did not grow: {before:?} -> {after:?}"
+            );
+        }
+    }
 
     #[test]
     fn loopback_has_an_index_and_nonsense_does_not() {
