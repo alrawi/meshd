@@ -197,6 +197,9 @@ enum Command {
         /// Never use direct paths; send everything through the lighthouse
         #[arg(long)]
         relay_only: bool,
+        /// Rest behind one TCP connection while idle (as `stealth = true`)
+        #[arg(long)]
+        stealth: bool,
         /// Seconds without a lighthouse session before TCP is brought up
         /// (testing)
         #[arg(long, hide = true, value_name = "SECONDS")]
@@ -835,6 +838,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Up {
             exit_node,
             relay_only,
+            stealth,
             tcp_fallback_secs,
             tcp_reprobe_secs,
             tcp_reprobe_cap_secs,
@@ -845,7 +849,7 @@ fn run(cli: Cli) -> Result<()> {
                 tcp_reprobe_secs.map(|s| Duration::from_secs(s.max(1))),
                 tcp_reprobe_cap_secs.map(|s| Duration::from_secs(s.max(1))),
             );
-            meshd::platform::run_up(&dir.dir, exit_node, relay_only)
+            meshd::platform::run_up(&dir.dir, exit_node, relay_only, stealth)
         }
         Command::RemoveDevice(d) => {
             if !platform::sys::is_root() {

@@ -188,7 +188,12 @@ pub fn set_tcp_timing(
 }
 
 /// Bring the mesh up and run until SIGINT/SIGTERM. Requires root.
-pub fn run_up(dir: &Path, exit_node: Option<String>, relay_only: bool) -> Result<()> {
+pub fn run_up(
+    dir: &Path,
+    exit_node: Option<String>,
+    relay_only: bool,
+    stealth: bool,
+) -> Result<()> {
     // First of all: a signal during startup is then honoured at the first
     // check, instead of killing us half-configured.
     let shutdown = Shutdown::install()?;
@@ -204,6 +209,9 @@ pub fn run_up(dir: &Path, exit_node: Option<String>, relay_only: bool) -> Result
     }
     if relay_only {
         files.config.relay_only = true;
+    }
+    if stealth {
+        files.config.stealth = true;
     }
     files.config.validate()?;
     if files.config.exit_strict {
