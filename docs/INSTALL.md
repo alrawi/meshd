@@ -57,7 +57,7 @@ exit 1).
    public address (it proposes this server's address when that is public; if it
    is a private one, as on most clouds, it offers to look the public one up with
    a web service, only if you agree; you can always type a name), the UDP port
-   `[51820]`, whether to [also accept TCP](#the-tcp-fallback) on port 443, and the
+   `[443]`, whether to [also accept TCP](#the-tcp-fallback) on port 443, and the
    mesh network `[10.77.0.0/24]`, shows a summary, creates the
    mesh, installs and starts `meshd-lighthouse.service`, offers to open the port
    in `ufw`/`firewalld`, and checks:
@@ -357,7 +357,7 @@ pass options after `sh -s --`.
 | --- | --- |
 | `--role lighthouse\|node\|binary` | what this machine is; `binary` installs the program only |
 | `--endpoint HOST[:PORT]` | lighthouse: the public address (IP or name) others will use |
-| `--port PORT` | lighthouse: UDP port (default 51820) |
+| `--port PORT` | lighthouse: UDP port (default 443) |
 | `--tcp-port PORT\|off` | lighthouse: the TCP fallback's port, or off (not given: unchanged, and off for a new one unless you answer yes); node: the port to try |
 | `--network CIDR` | lighthouse: the mesh network (default `10.77.0.0/24`, prefix 8 to 30) |
 | `--name NAME` | node: name on the mesh (`a-z`, `0-9`, `-`, up to 32) |
@@ -430,15 +430,17 @@ The Linux builds are statically linked (musl), so they run on any distribution.
 
 ## Set up the lighthouse (the VPS)
 
-The lighthouse needs a public IPv4 address and one open UDP port (51820 here).
-Everything below runs as root on the VPS.
+The lighthouse needs a public IPv4 address and one open UDP port (443 here,
+the default; if a web server is on the same machine, read
+[UDP 443 next to a website](#running-the-lighthouse-on-udp-443-next-to-a-website)
+first). Everything below runs as root on the VPS.
 
 1. Create the certificate authority and the lighthouse identity. `--endpoint`
    is the address machines will dial, so use a name or address that stays
    put:
 
    ```sh
-   sudo meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
+   sudo meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:443
    ```
 
    State goes to `/var/lib/meshd` (`ca.key`, the CA's private key, and
@@ -446,7 +448,7 @@ Everything below runs as root on the VPS.
    **Back up `secrets/mesh.secrets` together with `ca.key`**: restoring an
    older copy of the directory after a rotation puts the lighthouse on a secret
    that the nodes no longer use. The command prints a **join
-   string**, `meshd://vps.example.com:51820/<CA key>/<mesh secret>`; print it
+   string**, `meshd://vps.example.com:443/<CA key>/<mesh secret>`; print it
    again any time with `sudo meshd lighthouse join-string`. Every new machine
    needs it.
 
@@ -491,7 +493,7 @@ Everything below runs as root on the VPS.
    that has no `pad_data` of its own to do the same:
 
    ```sh
-   sudo meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820 --pad-data 256
+   sudo meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:443 --pad-data 256
    ```
 
    `--pad-data N` (2 to 1472) rounds each datagram up to a multiple of `N`
@@ -537,12 +539,13 @@ Everything below runs as root on the VPS.
    match the one in `--endpoint`).
 
 3. Open the UDP port in every firewall in front of the VPS: the provider's
-   security group or cloud firewall, and on the machine itself:
+   security group or cloud firewall (a rule for TCP 443 does not cover UDP
+   443), and on the machine itself:
 
    ```sh
-   sudo ufw allow 51820/udp                                  # ufw
-   sudo nft add rule inet filter input udp dport 51820 accept # plain nftables (adapt to your table)
-   sudo iptables -A INPUT -p udp --dport 51820 -j ACCEPT     # iptables
+   sudo ufw allow 443/udp                                  # ufw
+   sudo nft add rule inet filter input udp dport 443 accept # plain nftables (adapt to your table)
+   sudo iptables -A INPUT -p udp --dport 443 -j ACCEPT     # iptables
    ```
 
    UDP is the primary transport. Nothing needs to be open on the machines
@@ -569,10 +572,10 @@ Everything below runs as root on the VPS.
    `meshd lighthouse join-string --no-tcp` prints one without).
 
    Port 443 is below 1024. The shipped systemd unit runs the daemon as root
-   but with an empty capability bounding set, which also takes away binding
-   low ports: for 443, replace `CapabilityBoundingSet=` in the unit with
-   `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` (that alone suffices; no
-   `AmbientCapabilities` line). A port above 1023 needs nothing. If the bind
+   with `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, which the default UDP
+   port needs too (that line alone suffices; no `AmbientCapabilities` line).
+   An empty `CapabilityBoundingSet=` takes away binding low ports; a port
+   above 1023 needs nothing. If the TCP bind
    fails (the capability is missing, the port is taken), the lighthouse does
    not stop: it logs `ERROR: the TCP fallback is NOT available: ...` naming
    the cause, keeps serving UDP, retries the bind every 30 seconds, and says
@@ -585,6 +588,48 @@ Everything below runs as root on the VPS.
 
 Check from any other machine that the port answers: after step 1 of enrolling
 below, `meshd join` keeps retrying until it hears the lighthouse.
+
+### Running the lighthouse on UDP 443 next to a website
+
+The lighthouse listens on UDP 443 by default, so that at the level of
+addresses and ports a computer's traffic to it looks like QUIC (HTTP/3) to a
+web server. (Only there: the packets themselves are not QUIC.)
+
+- **It needs root.** 443 is below 1024. The service runs as root, with
+  `CAP_NET_BIND_SERVICE` as the one capability it keeps for this.
+- **A web server on the same machine must give up HTTP/3**, which is QUIC on
+  UDP 443. The site keeps working over TCP 443 (HTTPS, HTTP/1.1 and HTTP/2).
+  Caddy has HTTP/3 on unless told otherwise. Put this at the very top of the
+  Caddyfile, or add the `servers` part to the global block that is already
+  there, then `sudo systemctl reload caddy`:
+
+  ```
+  {
+      servers {
+          protocols h1 h2
+      }
+  }
+  ```
+
+  `meshd-setup` warns when it finds UDP 443 taken, and does not change this
+  itself. Or keep HTTP/3 and give the lighthouse another port (`--port`).
+- **An existing mesh keeps its port.** Upgrading changes neither the
+  lighthouse's service file port nor the address the computers have. Upgrade a
+  lighthouse with the one-liner (`curl ... | sh -s -- --upgrade`, under
+  [Upgrading](#upgrading)): the `meshd-setup` that 0.7.0 or earlier installed
+  cannot adapt the newer service file, and stops with `could not adapt the
+  lighthouse service file`. If you start `meshd lighthouse run` yourself
+  without `--listen`, add `--listen 0.0.0.0:OLDPORT`, because the default has
+  changed; the same if you copy the shipped unit over yours.
+- **To move an existing mesh to 443:** change `--listen` in the lighthouse's
+  service file and `endpoint` in `/var/lib/meshd/mesh.toml` (what
+  `lighthouse init --endpoint` wrote), and make sure the unit has
+  `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`. Open UDP 443 in the server's
+  and the provider's firewall, then `sudo systemctl daemon-reload` and
+  `sudo systemctl restart meshd-lighthouse`. On each computer that already
+  joined, change `lighthouse = "HOST:PORT"` in `/etc/meshd/config.toml` and
+  restart meshd. Computers that join later need the new join string
+  (`sudo meshd lighthouse join-string`).
 
 ## Enroll a machine on Ubuntu
 
@@ -1126,7 +1171,7 @@ lighthouse and on every node when the grace ends (and at the next start).
 ```
 updated: 1766000000
 node: studio 10.77.0.2/24
-lighthouse: 203.0.113.1:51820 up (udp), heard 3s ago
+lighthouse: 203.0.113.1:443 up (udp), heard 3s ago
 exit node: none
 peers: 2
   laptop    10.77.0.3   direct   198.51.100.6:48552  seen 4s ago   routes -
@@ -1136,7 +1181,7 @@ packets: sent 1042 received 977 dropped 0
 
 - `lighthouse: ... connecting` for more than a few seconds: the machine cannot
   reach the lighthouse. Check the name resolves, the UDP port is open on the VPS
-  and in the provider's firewall (`sudo ss -ulnp | grep 51820` on the VPS), and
+  and in the provider's firewall (`sudo ss -ulnp | grep 443` on the VPS), and
   that outgoing UDP is not blocked where you are. The log says what it tried.
   With `transport = "auto"` (the default) a node whose UDP gets no answer
   tries TCP after about 10 s (about 45 s when UDP stops working under a node

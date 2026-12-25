@@ -36,7 +36,7 @@ setup() { in_ct "$1" "cd /root && sh install.sh --binary /root/meshd --packaging
 info "the website, and then the mesh"
 website $LH
 ok "the website answers" site_ok $LH
-setup $LH "--role lighthouse --endpoint $(ct_ip $LH) --yes" >"$WORK/lh.log" 2>&1
+setup $LH "--role lighthouse --endpoint $(ct_ip $LH):51820 --yes" >"$WORK/lh.log" 2>&1
 ok "the lighthouse is set up" grep -q RUNNING "$WORK/lh.log"
 approver $LH
 JOIN=$(in_ct $LH 'meshd lighthouse join-string' | grep -o 'meshd://[^[:space:]]*')

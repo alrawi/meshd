@@ -34,6 +34,10 @@ stray_stderr() {
 }
 a_out() { if grep -Fq -- "$1" "$T/out"; then pass "$2"; else fail "$2 (output lacks: $1)" "$(tail -n 25 "$T/out")"; fi; }
 a_noout() { if grep -Fq -- "$1" "$T/out"; then fail "$2 (output has: $1)" "$(grep -F -- "$1" "$T/out")"; else pass "$2"; fi; }
+a_asked() { # N what: the number of yes/no questions that were asked
+  aa_n=$(grep -Eo '\[(Y/n|y/N)\]' "$T/out" | wc -l | tr -d ' ')
+  if [ "$aa_n" = "$1" ]; then pass "$2"; else fail "$2 (asked $aa_n, wanted $1)" "$(tail -n 25 "$T/out")"; fi
+}
 a_log() { if grep -Fq -- "$1" "$FAKE_LOG"; then pass "$2"; else fail "$2 (tool log lacks: $1)" "$(cat "$FAKE_LOG")"; fi; }
 a_nolog() { if grep -Fq -- "$1" "$FAKE_LOG"; then fail "$2 (tool log has: $1)" "$(grep -F -- "$1" "$FAKE_LOG")"; else pass "$2"; fi; }
 a_file() { if [ -e "$1" ]; then pass "$2"; else fail "$2 (missing $1)"; fi; }

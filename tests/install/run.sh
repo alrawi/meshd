@@ -92,6 +92,35 @@ a_out "got no answer" "explains the probe failed"
 a_out "does not prove a fault" "and that it is not necessarily a fault"
 fi
 
+# ---------------------------------------------------------------- udp443
+if want udp443; then
+new_test "udp443: a web server's HTTP/3 holds the default port: said, with the fix"
+echo 'UNCONN 0 0 *:443 *:* users:(("caddy",pid=77,fd=8))' > "$T/fake/bound"
+run_installer --role lighthouse --endpoint 203.0.113.5 --yes
+a_rc 1 "exit 1"
+a_out "UDP port 443 is already in use by caddy (pid 77)." "says who has it"
+a_out "protocols h1 h2" "and how to turn HTTP/3 off"
+a_noout "WireGuard" "no WireGuard aside for 443"
+a_nofile "$T/lh/ca.pub" "nothing was created"
+
+new_test "udp443: 51820 in use keeps the WireGuard aside and says nothing of HTTP/3"
+echo 'UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*' > "$T/fake/bound"
+run_installer --role lighthouse --endpoint 203.0.113.5:51820 --yes
+a_rc 1 "exit 1"
+a_out "(WireGuard uses 51820 too.)" "the aside"
+a_noout "protocols h1 h2" "no HTTP/3 advice"
+
+new_test "udp443: an older release's unit file is adapted to the port and capability"
+mkdir -p "$T/oldpkg"; cp "$PKG"/* "$T/oldpkg/"
+sed 's/--listen 0.0.0.0:443/--listen 0.0.0.0:51820/g; s/^CapabilityBoundingSet=.*/CapabilityBoundingSet=/' \
+  "$PKG/meshd-lighthouse.service" > "$T/oldpkg/meshd-lighthouse.service"
+pkg_saved=$PKG; PKG="$T/oldpkg"
+run_installer --role lighthouse --endpoint 203.0.113.5 --yes
+PKG=$pkg_saved
+a_grep "^ExecStart=$T/bin/meshd lighthouse run --dir $T/lh --listen 0.0.0.0:443\$" "$T/units/meshd-lighthouse.service" "listens on 443"
+a_grep '^CapabilityBoundingSet=CAP_NET_BIND_SERVICE$' "$T/units/meshd-lighthouse.service" "may bind a low port"
+fi
+
 # ---------------------------------------------------------------- firewall
 if want firewall; then
 new_test "firewall: ufw, --open-firewall yes"
@@ -454,7 +483,7 @@ printf '1\n\nbad host!\n999.1.1.1\n127.0.0.1\n99999\nabc\n\n10.0.0.0/40\nnot-a-n
 # 1 menu; (private source -> lookup question) Enter=n; address x3 (two bad); port x3 (two bad, then default); network (two bad, then default); Continue? maybe -> again, Enter; service Enter; join string n
 printf '1\n\nbad host!\n999.1.1.1\n127.0.0.1\n99999\nabc\n\n10.0.0.0/40\nnot-a-net\n\nmaybe\n\n\nn\n' > "$T/ans"
 run_answers "$T/ans"
-a_out "[51820]" "port default shown"
+a_out "[443]" "port default shown"
 a_out "[10.77.0.0/24]" "network default shown"
 a_out "that is not an IP address or a host name" "bad address re-asked"
 a_out "a port is a number from 1 to 65535" "bad port re-asked"
@@ -462,20 +491,20 @@ a_out "write it like 10.77.0.0/24" "bad network re-asked"
 a_out "please answer y or n" "bad yes/no re-asked"
 a_file "$T/lh/ca.pub" "ended with a working lighthouse using the defaults"
 a_grep 'network = "10.77.0.0/24"' "$T/lh/mesh.toml" "default network used"
-a_grep 'endpoint = "127.0.0.1:51820"' "$T/lh/mesh.toml" "default port used"
+a_grep 'endpoint = "127.0.0.1:443"' "$T/lh/mesh.toml" "default port used"
 
 new_test "public IP lookup only with consent"
 FAKE_SRC=10.0.0.5; export FAKE_SRC
 printf '1\nn\n203.0.113.77\n\n\n\n\nn\n' > "$T/ans"
 run_answers "$T/ans"
 a_nolog "ipify" "no consent: no third-party request"
-a_grep 'endpoint = "203.0.113.77:51820"' "$T/lh/mesh.toml" "typed address used"
+a_grep 'endpoint = "203.0.113.77:443"' "$T/lh/mesh.toml" "typed address used"
 rm -rf "$T/lh" "$T/fake/bound"; : > "$FAKE_LOG"
 printf '1\ny\n\n\n\n\n\nn\n' > "$T/ans"
 run_answers "$T/ans"
 a_log "ipify" "consent: lookup done"
 a_out "[203.0.113.9]" "found address proposed as the default"
-a_grep 'endpoint = "203.0.113.9:51820"' "$T/lh/mesh.toml" "Enter accepted it"
+a_grep 'endpoint = "203.0.113.9:443"' "$T/lh/mesh.toml" "Enter accepted it"
 rm -rf "$T/lh" "$T/fake/bound"; : > "$FAKE_LOG"
 FAKE_SRC=198.51.100.20; export FAKE_SRC
 printf '1\n\n\n\n\n\nn\n' > "$T/ans"
@@ -878,8 +907,8 @@ run_pty "$T/script"
 a_rc 0 "exit 0"
 a_out "[10.77.0.0/24]" "network default in brackets"
 a_out "meshd://" "join string shown after Enter"
-a_out "must allow inbound UDP 51820" "cloud firewall box"
-a_log "ufw allow 51820/udp" "firewall opened on Enter"
+a_out "must allow inbound UDP 443" "cloud firewall box"
+a_log "ufw allow 443/udp" "firewall opened on Enter"
 a_out "What was done:" "summary: what was done"
 a_out "How to check:" "summary: how to check"
 a_out "How to undo:" "summary: how to undo"
@@ -1447,7 +1476,7 @@ EOS
   a_noout "What is this machine?" "no offer of a new setup"
   chmod 700 "$T/lh"
 fi
-new_test "S12: an unreadable mesh.toml stops, instead of assuming port 51820"
+new_test "S12: an unreadable mesh.toml stops, instead of assuming a port"
 lh_ready; : > "$T/lh/mesh.toml"
 run_installer --role lighthouse --yes
 a_rc 1 "exit 1"
@@ -1519,11 +1548,27 @@ a_grep "listen 0.0.0.0:$((P + 7))\$" "$u" "kept"
 a_out "UDP port $((P + 7)) is open" "checked"
 new_test "S3: answering n keeps the user's file"
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
-u="$T/units/meshd-lighthouse.service"; echo '# mine' >> "$u"
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp "s/^RestartSec=5/RestartSec=9/" "$u"; rm -f "$u.tmp"; echo '# mine' >> "$u"
 printf 'y\nn\nn\n' > "$T/ans"
 run_answers "$T/ans" --role lighthouse
 a_out "Replace it?" "asked"
-a_grep '^# mine' "$u" "kept"
+a_grep '^RestartSec=9' "$u" "kept"
+a_grep '^# mine' "$u" "with its comment"
+new_test "S3: a shipped unit that differs only in comments is installed without asking"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+u="$T/units/meshd-lighthouse.service"
+mkdir -p "$T/newpkg"; cp "$PKG"/* "$T/newpkg/"
+{ echo '# a comment of the newer release'; echo; sed '/^#/d' "$PKG/meshd-lighthouse.service"; } > "$T/newpkg/meshd-lighthouse.service"
+printf 'y\nn\n' > "$T/ans"
+pkg_saved=$PKG; PKG="$T/newpkg"
+run_answers "$T/ans" --role lighthouse
+PKG=$pkg_saved
+a_rc 0 "exit 0"
+a_noout "Replace it?" "not asked"
+a_asked 2 "two questions: service, join string"
+a_grep '^# a comment of the newer release' "$u" "the new file is installed"
+a_out "your old file is saved as $u.bak-" "with a backup"
 new_test "S3: launchd arguments the user added are kept too"
 FAKE_UNAME_S=Darwin; FAKE_UNAME_M=arm64; export FAKE_UNAME_S FAKE_UNAME_M
 node_setup
@@ -1565,6 +1610,26 @@ a_rc 0 "exit 0"
 "$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "upgraded"
 a_log "systemctl restart meshd-lighthouse" "restarted"
 a_out "is running the new version" "verified"
+new_test "S2: an upgrade that changes only the unit's comments asks nothing more"
+setup_old
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp 's/^# Create the state first.*/# the comment of an older release/' "$u"; rm -f "$u.tmp"
+printf 'y\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_noout "Replace it?" "not asked"
+a_asked 1 "one question: upgrade"
+a_nogrep '^# the comment of an older release' "$u" "the new file is installed"
+a_log "systemctl restart meshd-lighthouse" "restarted"
+new_test "S2: an upgrade over a changed directive still asks, and n keeps it"
+setup_old
+u="$T/units/meshd-lighthouse.service"
+sed -i.tmp 's/^RestartSec=5/RestartSec=9/' "$u"; rm -f "$u.tmp"
+printf 'y\nn\n0\n' > "$T/ans"
+RC=0; env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" >"$T/out" 2>&1 </dev/null || RC=$?
+a_rc 0 "exit 0"
+a_out "Replace it?" "asked"
+a_grep '^RestartSec=9' "$u" "kept"
 new_test "S2: an upgrade whose service does not stay up ends FAILED"
 setup_old; touch "$T/fake/flap"; rm -f "$T/fake"/seen.*
 printf 'y\n0\n' > "$T/ans"

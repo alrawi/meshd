@@ -320,8 +320,9 @@ enum LighthouseCommand {
     },
     /// Run the lighthouse daemon
     Run {
-        /// UDP address to listen on
-        #[arg(long, default_value = "0.0.0.0:51820")]
+        /// UDP address to listen on. A port below 1024, the default
+        /// included, needs root or CAP_NET_BIND_SERVICE
+        #[arg(long, default_value = "0.0.0.0:443")]
         listen: SocketAddrV4,
         /// Padding of the DATA datagrams this lighthouse sends, relayed
         /// ones included, and the mesh-wide default it tells nodes: 0, a

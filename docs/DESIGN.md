@@ -1546,7 +1546,8 @@ ca.key` (the file is overmounted with an inaccessible node for this service
 only), `ProtectSystem=strict` with
 `ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock
 /var/lib/meshd/secrets` (the rest of the state directory is read-only to it),
-`CapabilityBoundingSet=` (empty), `NoNewPrivileges=yes`, `PrivateTmp=yes` and
+`CapabilityBoundingSet=CAP_NET_BIND_SERVICE` (for the default UDP port 443;
+the wizard empties it when no port is below 1024), `NoNewPrivileges=yes`, `PrivateTmp=yes` and
 `ProtectHome=yes`. The daemon reads `ca.pub`, `lighthouse.key`,
 `lighthouse.cert`, `mesh.toml`, `crl`, and `secrets/mesh.secrets` (the mesh secret
 is not the CA key, and is readable like the other root-owned state), and
@@ -1647,7 +1648,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   is what the work gave. (Rust ignores SIGPIPE, so a plain `println!` would
   panic on `EPIPE`; the CLI and `meshd up`/`lighthouse run` write through
   `src/out.rs`. The daemons' logging inside the library still uses `eprintln!`.)
-- `meshd lighthouse run [--dir D] [--listen 0.0.0.0:51820] [--pad-data N|mtu]`
+- `meshd lighthouse run [--dir D] [--listen 0.0.0.0:443] [--pad-data N|mtu]`
   runs the daemon; `--pad-data` overrides `pad_data` of `mesh.toml` and
   prints what is in effect at start;
   it reads `ca.pub`, `lighthouse.key`, `lighthouse.cert`, `secrets/mesh.secrets` and `crl` and writes

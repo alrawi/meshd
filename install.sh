@@ -195,7 +195,7 @@ repair, uninstall.
 Scripting (no questions are asked when every answer is given):
   --role lighthouse|node|binary   what this machine is   [MESHD_ROLE]
   --endpoint HOST[:PORT]          lighthouse: public address of this server
-  --port PORT                     lighthouse: UDP port (default 51820)
+  --port PORT                     lighthouse: UDP port (default 443)
   --tcp-port PORT|off             lighthouse: also accept TCP, for networks that
                                   block UDP (usually 443). On an existing
                                   lighthouse: change it; without the flag nothing
@@ -1698,6 +1698,35 @@ web_load_caddy() { # reload, or start
   fi
 }
 
+# A web server's HTTP/3 is QUIC on UDP 443, where meshd listens by default.
+# Only said: Caddy's global options are the owner's to change.
+udp443_web_warning() { # WHO
+  warn "UDP 443 is taken${1:+ by $1}; a web server's HTTP/3 uses it, and meshd needs it."
+  say "      fix (Caddy): turn HTTP/3 off with this block at the very top of $(caddyfile_path)"
+  say "      (if the file already starts with a block that is only '{', add the"
+  say "      'servers' part inside that one):"
+  say "          {"
+  say "              servers {"
+  say "                  protocols h1 h2"
+  say "              }"
+  say "          }"
+  say "      then:  sudo systemctl reload caddy"
+  say "      Your website keeps working over TCP 443."
+}
+# --web on a lighthouse that listens on UDP 443: is something else holding it?
+web_udp443_check() {
+  wu_port=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
+  [ -n "$wu_port" ] || { wu_port=$(mesh_toml_value endpoint); wu_port=${wu_port##*:}; }
+  [ "$wu_port" = 443 ] || return 0
+  port_state 443 || return 0
+  wu_who=$(port_owner 443)
+  case "$wu_who" in
+    'meshd '*) return 0 ;;
+    '') ! svc_active "$LH_UNIT" || return 0 ;;  # no name: the running meshd, then
+  esac
+  udp443_web_warning "$wu_who"
+}
+
 # Everything that must be true before anything is touched.
 web_preflight() {
   [ "$OS:$HAVE_SYSTEMD" = Linux:1 ] ||
@@ -1727,6 +1756,7 @@ web_preflight() {
 web_on() { # DOMAIN[:PORT]
   head1 "HTTPS fallback through your website"
   web_preflight
+  web_udp443_check  # (before the next check: it may be why meshd is down)
   svc_active "$LH_UNIT" || die "the lighthouse service is not running; nothing was changed" \
     "run  $SETUP_CMD  and choose 'check / repair', then try again"
   WEB_D=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
@@ -2235,16 +2265,24 @@ merge_plist() { # NEW OLD
     { print }' "$1" > "$1.merged" && mv "$1.merged" "$1"
 }
 unit_port() { sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | tail -n 1; }
-# Install a service file. One that differs is shown, and kept as a backup; the
-# user may keep theirs. Sets CHANGED.
+# Do two service files differ in nothing but comment and blank lines?
+only_comments_differ() { # NEW OLD
+  grep -vE '^[[:space:]]*(#|$)' "$1" > "$tmp/unit.new.bare" || return 1
+  grep -vE '^[[:space:]]*(#|$)' "$2" > "$tmp/unit.old.bare" || return 1
+  cmp -s "$tmp/unit.new.bare" "$tmp/unit.old.bare"
+}
+# Install a service file. One that differs is kept as a backup; if it differs in
+# more than comments, that is shown and the user may keep theirs. Sets CHANGED.
 put_unit() { # NEW DEST
   CHANGED=0
   check_unit_dir
   if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
-    say "  $2 is different from the one this release ships"
-    say "  (your extra options on its start line are carried over):"
-    diff -u "$2" "$1" 2>/dev/null | sed -n '3,$p' | grep '^[-+]' | sed 's/^/      /' || true
-    if ! ask_yn "Replace it? (your file is kept as a backup)" y; then say "  kept your file"; return 0; fi
+    if ! only_comments_differ "$1" "$2"; then
+      say "  $2 is different from the one this release ships"
+      say "  (your extra options on its start line are carried over):"
+      diff -u "$2" "$1" 2>/dev/null | sed -n '3,$p' | grep '^[-+]' | sed 's/^/      /' || true
+      if ! ask_yn "Replace it? (your file is kept as a backup)" y; then say "  kept your file"; return 0; fi
+    fi
     pu_bak="$2.bak-$(date +%Y%m%d-%H%M%S)"
     [ ! -e "$pu_bak" ] || pu_bak="$pu_bak.$$"
     priv cp -p "$2" "$pu_bak" || die "could not back up $2"
@@ -2260,9 +2298,13 @@ check_unit_paths() {
 
 make_lh_unit() { # OUT
   check_unit_paths "$STATE_DIR"
+  # (the template is the release's, which may be older or newer than this
+  # script: any port in it is replaced, and the capability starts from none,
+  # for set_bind_cap below to add when a port needs it)
   sed -e "s|/usr/local/bin/meshd|$MESHD|g" \
       -e "s|/var/lib/meshd|$STATE_DIR|g" \
-      -e "s|--listen 0.0.0.0:51820|--listen 0.0.0.0:$PORT|g" \
+      -e "s|--listen 0.0.0.0:[0-9][0-9]*|--listen 0.0.0.0:$PORT|g" \
+      -e "s|^CapabilityBoundingSet=.*|CapabilityBoundingSet=|" \
       "$PKG_DIR/meshd-lighthouse.service" > "$1"
   # The hardening of the shipped unit must survive the edits.
   grep -q "^ExecStart=$MESHD lighthouse run --dir $STATE_DIR --listen 0.0.0.0:$PORT\$" "$1" || die "could not adapt the lighthouse service file (ExecStart)"
@@ -2644,12 +2686,12 @@ lh_questions() {
   if [ -z "$PORT" ]; then
     if [ "$INTERACTIVE" = 1 ]; then
       while :; do
-        ask_line "UDP port:" 51820
+        ask_line "UDP port:" 443
         valid_port "$REPLY" && break
         say "  a port is a number from 1 to 65535"
       done
       PORT="$REPLY"
-    else PORT=51820; fi
+    else PORT=443; fi
   fi
   valid_port "$PORT" || die "not a valid port: $PORT (1 to 65535)"
   need_free_port
@@ -2880,7 +2922,15 @@ port_owner() {
 need_free_port() {
   while port_state "$PORT"; do
     nf_who=$(port_owner "$PORT")
-    say "  UDP port $PORT is already in use${nf_who:+ by $nf_who}. (WireGuard uses 51820 too.)"
+    nf_note=""
+    [ "$PORT" != 51820 ] || nf_note=" (WireGuard uses 51820 too.)"
+    say "  UDP port $PORT is already in use${nf_who:+ by $nf_who}.$nf_note"
+    if [ "$PORT" = 443 ]; then
+      nf_web=0
+      [ -z "$WEB_OPT" ] || [ "$WEB_OPT" = off ] || nf_web=1
+      case "$nf_who" in 'caddy '*) nf_web=1 ;; esac
+      [ "$nf_web" = 0 ] || udp443_web_warning "$nf_who"
+    fi
     [ "$INTERACTIVE" = 1 ] || die "UDP port $PORT is already in use${nf_who:+ by $nf_who}; nothing was created" \
       "stop that program, or choose a free port:  $SETUP_CMD --role lighthouse --endpoint $EP_HOST --port NUMBER"
     while :; do
@@ -3042,7 +3092,7 @@ lh_status() {
   ls_ep=$(mesh_toml_value endpoint); ls_net=$(mesh_toml_value network)
   ls_port=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
   [ -n "$ls_port" ] || ls_port="${ls_ep##*:}"
-  valid_port "$ls_port" || ls_port=51820
+  valid_port "$ls_port" || ls_port=443
   say "  mesh $ls_net, address others use: $ls_ep"
   ls_bad=0
   layout_status || ls_bad=1
@@ -3525,7 +3575,7 @@ do_uninstall() {
   un_any=0
   un_port=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
   if [ -z "$un_port" ] && lh_exists; then un_port=$(mesh_toml_value endpoint); un_port=${un_port##*:}; fi
-  valid_port "$un_port" || un_port=51820
+  valid_port "$un_port" || un_port=443
   TCP_LISTEN=""
   # (read from the file: nothing is run here)
   ! lh_exists || tcp_read_file

@@ -95,23 +95,23 @@ The lighthouse (abridged):
 ```text
 What is this machine? [1]
 Public address of this server (an IP, or a name like vps.example.com): [203.0.113.5]
-UDP port: [51820]
+UDP port: [443]
 Also accept connections on TCP port 443, for networks that block UDP? [Y/n]
 Mesh network (the private addresses your computers will get): [10.77.0.0/24]
 Continue? [Y/n]
   ✔ created the mesh 10.77.0.0/24 (keys in /var/lib/meshd)
 Run the lighthouse as a service (starts now and at every boot)? [Y/n]
   ✔ wrote /etc/systemd/system/meshd-lighthouse.service
-The firewall on this server (ufw) is on. Open UDP 51820 with: sudo ufw allow 51820/udp ? [Y/n]
+The firewall on this server (ufw) is on. Open UDP 443 with: sudo ufw allow 443/udp ? [Y/n]
 Checking that it works
   ✔ the service is running and stays up (meshd-lighthouse)
-  ✔ UDP port 51820 is open on this server
+  ✔ UDP port 443 is open on this server
   ✔ no errors in the log
   | your hosting provider's firewall (security group / cloud firewall)
-  | must allow inbound UDP 51820 from anywhere. ...
+  | must allow inbound UDP 443 from anywhere. ...
 Show the join string now? [Y/n]
   | RUNNING ✔
-  | The lighthouse is ready at 203.0.113.5:51820.
+  | The lighthouse is ready at 203.0.113.5:443.
 ```
 
 A node (abridged):
@@ -253,17 +253,22 @@ meshd revoke studio --dir ./state
 On the VPS (the lighthouse and certificate authority):
 
 ```sh
-meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
-meshd lighthouse run --listen 0.0.0.0:51820      # runs until stopped
+meshd lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:443
+meshd lighthouse run --listen 0.0.0.0:443      # runs until stopped
 ```
+
+Port 443 needs root (or `CAP_NET_BIND_SERVICE`). If a web server runs on the
+same machine, turn off its HTTP/3, which also uses UDP 443: see
+[Running the lighthouse on UDP 443 next to a website](docs/INSTALL.md#running-the-lighthouse-on-udp-443-next-to-a-website),
+which also covers meshes set up on another port (they keep it).
 
 To pad the lengths of data packets for the whole mesh, relayed ones included
 (a number, or `mtu` for one constant size; see below), initialise with `meshd
-lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:51820
+lighthouse init --network 10.77.0.0/24 --endpoint vps.example.com:443
 --pad-data 256` instead (or give `--pad-data 256` to `lighthouse run`).
 
 `init` prints a join string,
-`meshd://vps.example.com:51820/<CA key>/<mesh secret>[/<epoch>]` (again with `meshd
+`meshd://vps.example.com:443/<CA key>/<mesh secret>[/<epoch>]` (again with `meshd
 lighthouse join-string`). **It is a secret**: the mesh secret makes every
 datagram look like random bytes and makes meshd ignore anyone without it, so a
 port scan of the lighthouse, or a replay of recorded traffic, gets no answer
