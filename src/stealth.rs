@@ -1249,7 +1249,6 @@ mod tests {
     #[test]
     fn the_simulated_day_costs_a_few_hundred_packets_and_is_rarely_dark() {
         let (per_day, dark, failures) = simulate(mins(20), 7);
-        println!("{per_day:.0} packets a day, dark {:.2} %", dark * 100.0);
         assert!((250.0..450.0).contains(&per_day), "{per_day}");
         assert!(dark < 0.015, "{dark}");
         assert!(failures > 0);
