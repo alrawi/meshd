@@ -1116,6 +1116,25 @@ fn own_addresses(dir: &Path, listen: &SocketAddrV4, allow_loopback: bool) -> Vec
     v
 }
 
+/// The lighthouse cannot work without its UDP socket: say what to do about the
+/// two usual reasons why it cannot have one.
+fn udp_bind_error(addr: SocketAddrV4, e: &io::Error) -> Error {
+    let port = addr.port();
+    let hint = match e.kind() {
+        io::ErrorKind::PermissionDenied => format!(
+            ". UDP port {port} needs root or CAP_NET_BIND_SERVICE (in the service file: \
+             CapabilityBoundingSet=CAP_NET_BIND_SERVICE)"
+        ),
+        io::ErrorKind::AddrInUse if port == 443 => ". UDP port 443 is already in use, likely \
+             by a web server's HTTP/3 (QUIC on udp/443): turn off the web server's HTTP/3 to \
+             free udp/443, or choose another port"
+            .to_string(),
+        io::ErrorKind::AddrInUse => format!(". UDP port {port} is already in use"),
+        _ => String::new(),
+    };
+    io::Error::new(e.kind(), format!("cannot listen on UDP {addr}: {e}{hint}")).into()
+}
+
 /// Start the lighthouse on `opts.listen`.
 pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let dir = opts.dir;
@@ -1160,7 +1179,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let drops = Arc::new(Drops::default());
     let crl = ca::load_crl(&dir)?;
     let crl_msg = crl.as_ref().map(Crl::encode).transpose()?;
-    let sock = UdpSocket::bind(opts.listen)?;
+    let sock = UdpSocket::bind(opts.listen).map_err(|e| udp_bind_error(opts.listen, &e))?;
     sys::enlarge_udp_buffers(&sock);
     sock.set_read_timeout(Some(opts.timing.tick))?;
     let addr = sock.local_addr()?;
@@ -2921,5 +2940,25 @@ mod route_tests {
             alt: None,
         };
         assert!(!r.conn_closed(7, |_, _| true));
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn udp_bind_errors_say_what_to_do() {
+        let say = |addr: &str, kind: io::ErrorKind| {
+            udp_bind_error(addr.parse().unwrap(), &io::Error::from(kind)).to_string()
+        };
+        let m = say("0.0.0.0:443", io::ErrorKind::PermissionDenied);
+        assert!(m.contains("cannot listen on UDP 0.0.0.0:443"), "{m}");
+        assert!(m.contains("needs root or CAP_NET_BIND_SERVICE"), "{m}");
+        let m = say("0.0.0.0:443", io::ErrorKind::AddrInUse);
+        assert!(m.contains("already in use") && m.contains("HTTP/3"), "{m}");
+        let m = say("127.0.0.1:51820", io::ErrorKind::AddrInUse);
+        assert!(m.contains("UDP port 51820 is already in use"), "{m}");
+        assert!(!m.contains("HTTP/3"), "{m}");
     }
 }

@@ -7,21 +7,21 @@ Wants=network-online.target
 [Service]
 Type=simple
 # Create the state first, as root, with:  meshd lighthouse init ...
-ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:51820
+ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:443
 # Hide packet lengths for the whole mesh: the lighthouse pads every datagram it
 # sends, relayed ones included, and nodes with no pad_data of their own follow.
 # N (2 to 1472) rounds datagrams up to a multiple of N bytes; "mtu" makes them
 # one constant size (costly for small packets). 0 is off. The same value can be
 # set once in /var/lib/meshd/mesh.toml (pad_data = 256) or at `lighthouse init
 # --pad-data`; this flag wins. See docs/INSTALL.md.
-#ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:51820 --pad-data 256
+#ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:443 --pad-data 256
 # The TCP fallback: when mesh.toml offers it, `lighthouse run` listens on it by
 # itself. Turn it on with `sudo meshd-setup` (it also sets the capability below)
 # or `meshd lighthouse tcp 443`. --listen-tcp ADDR:PORT picks the address
 # instead, --no-tcp turns it off. A port below 1024 needs CAP_NET_BIND_SERVICE
 # (see CapabilityBoundingSet below); without it the daemon logs an error and
 # serves UDP as usual, and retries the bind.
-#ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:51820 --listen-tcp 0.0.0.0:443
+#ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:443 --listen-tcp 0.0.0.0:443
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
@@ -52,17 +52,17 @@ ProtectSystem=strict
 ExecStartPre=+/usr/local/bin/meshd lighthouse migrate --dir /var/lib/meshd
 ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock /var/lib/meshd/secrets
 InaccessiblePaths=-/var/lib/meshd/ca.key
-CapabilityBoundingSet=
-# A port below 1024 (TCP 443, say): the daemon runs as root, but the empty
-# bounding set above takes every capability away, binding low ports included.
-# meshd-setup then writes
-#   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-# here, and the empty line again once no low port is used. By hand: the same
-# change (that alone suffices: root keeps the capability it is allowed; no
-# AmbientCapabilities line is needed). Without it the lighthouse logs "the TCP
-# fallback is NOT available" and keeps serving UDP; `kill -USR1` shows
-# "tcp: NOT LISTENING". ReadWritePaths stays as it is; ca.key stays
-# unreachable.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# A port below 1024 (the default UDP 443, and TCP 443): the daemon runs as
+# root, but an empty bounding set takes every capability away, binding low
+# ports included, so the one that binding needs stays. meshd-setup writes
+#   CapabilityBoundingSet=
+# instead when no low port is used. By hand: the same change (the line above
+# alone suffices: root keeps the capability it is allowed; no
+# AmbientCapabilities line is needed). Without it a low UDP port stops the
+# daemon; a low TCP port makes it log "the TCP fallback is NOT available" and
+# keep serving UDP, and `kill -USR1` shows "tcp: NOT LISTENING".
+# ReadWritePaths stays as it is; ca.key stays unreachable.
 PrivateTmp=yes
 ProtectHome=yes
 PrivateDevices=yes
