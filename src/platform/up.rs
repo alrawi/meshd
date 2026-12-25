@@ -553,10 +553,8 @@ fn run_node(
             last_rebind = Instant::now();
             due = true;
         }
-        if !due {
-            continue;
-        }
-        next = Instant::now() + every;
+        // The addresses are cheap to list, so that is done on every tick: a
+        // change is reported at once, not at the next refresh.
         match enumerate(&ifname) {
             Ok(now) => {
                 if now != local {
@@ -567,10 +565,18 @@ fn run_node(
                     );
                     handle.set_local(&now.ips, &now.subnets);
                     local = now;
+                    // the new network needs its routes and rules now
+                    due = true;
                 }
             }
-            Err(e) => crate::errln!("meshd: cannot list network interfaces: {e}"),
+            // said at the refresh pace only, not on every tick
+            Err(e) if due => crate::errln!("meshd: cannot list network interfaces: {e}"),
+            Err(_) => {}
         }
+        if !due {
+            continue;
+        }
+        next = Instant::now() + every;
         // macOS: follow the default interface. The exit route goes out
         // *before* the socket is unbound and comes back only after it is
         // bound again.

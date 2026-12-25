@@ -1101,6 +1101,13 @@ power it lacked.
   PONG over the path it came on. A peer is "direct" for 15 s after a PONG
   arrives directly from it that echoes the nonce of a PING sent to that
   address a moment before (proves both directions, and the address). Otherwise traffic goes inside RELAY through the lighthouse.
+- An authenticated packet that arrives directly from a usable address other
+  than the peer's current direct endpoint is answered with a PING to that
+  address at once, so a peer that moved is direct again about one round trip
+  later (the PONG rule above is unchanged). Since a source address can be
+  forged, a node sends at most one such PING per peer per ping interval.
+- When a node's own addresses change, its next PING round to every peer is
+  due at once.
 - `relay_only = true` in the config disables direct paths: nothing is sent
   to a peer's endpoints, and HS1/HS2/HS3 or DATA arriving directly from a peer
   are ignored.
@@ -1345,9 +1352,10 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     installed, logged once and listed in `meshd status` (`skipped route`).
   - subnet routes: a peer advertising a default route (prefix 0) is refused:
     that is what exit nodes are for.
-  - every `refresh_secs` (30; shorter in tests) `meshd up` re-reads the interface
-    addresses (calling `NodeHandle::set_local` when they changed) and the
-    default gateway, re-asserts the rules and routes, and re-checks forwarding.
+  - every 250 ms `meshd up` re-reads the interface addresses and, when they
+    changed, calls `NodeHandle::set_local` and refreshes at once. A refresh
+    (otherwise every `refresh_secs`: 30; shorter in tests) reads the default
+    gateway, re-asserts the rules and routes, and re-checks forwarding.
     `Hooks::on_endpoints_changed` remains in the interface but installs nothing.
 - Interface enumeration is `getifaddrs`: IPv4 addresses and subnets of up,
   non-loopback interfaces other than the mesh interface, sorted so snapshots
