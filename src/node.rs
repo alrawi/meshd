@@ -832,6 +832,9 @@ struct Peer {
     hs_cooldown: Option<Instant>,
     /// When the next direct PING round is due.
     next_ping: Option<Instant>,
+    /// When a packet from a new source address last had us PING it at once
+    /// (at most once per `ping_interval`).
+    last_triggered_ping: Option<Instant>,
     /// PINGs sent directly lately, newest last (see [`SentPing`]).
     pings: VecDeque<SentPing>,
     /// Local indexes of this peer's sessions, oldest first.
@@ -866,6 +869,7 @@ impl Peer {
             hs: None,
             hs_cooldown: None,
             next_ping: None,
+            last_triggered_ping: None,
             pings: VecDeque::new(),
             sessions: Vec::new(),
         }
@@ -2292,6 +2296,13 @@ impl Engine {
         if moved && self.lh_usable() {
             self.send_register(now, out);
         }
+        if moved {
+            // ping the peers on the next tick, so that they learn the new
+            // address and the direct paths are proven again
+            for p in self.peers.values_mut() {
+                p.next_ping = Some(now);
+            }
+        }
     }
 
     /// The lighthouse sent the mesh secret of a newer epoch. Taken only if
@@ -2419,9 +2430,43 @@ impl Engine {
             Message::Ip(pkt) => self.deliver(ip, &pkt, out),
             _ => {}
         }
+        // after the match: a PONG that just proved `a` needs no second PING
+        if let (NetPath::Direct(a), true, false) = (path, src_ok, relay_only) {
+            self.ping_new_source(ip, idx, a, now, out);
+        }
         if confirms {
             self.flush_queue(ip, now, out);
         }
+    }
+
+    /// An authenticated packet of peer `ip` came from `a`, which the caller
+    /// found usable. Unless that is the direct endpoint already, PING it now
+    /// instead of waiting for the next round: the PONG makes it direct about
+    /// one round trip later. The source address of a packet proves nothing
+    /// and can be forged, so this is limited to one PING per peer per
+    /// `ping_interval`, whatever the number of addresses.
+    fn ping_new_source(
+        &mut self,
+        ip: Ipv4Addr,
+        idx: u32,
+        a: SocketAddrV4,
+        now: Instant,
+        out: &mut Out,
+    ) {
+        if self.direct_endpoint(ip, now) == Some(a) {
+            return;
+        }
+        let interval = self.timing.ping_interval;
+        let Some(p) = self.peers.get_mut(&ip) else {
+            return;
+        };
+        if p.last_triggered_ping
+            .is_some_and(|t| now.saturating_duration_since(t) < interval)
+        {
+            return;
+        }
+        p.last_triggered_ping = Some(now);
+        self.send_ping(ip, idx, NetPath::Direct(a), now, out);
     }
 
     /// Inbound IP packet from an authenticated peer.
@@ -5140,8 +5185,9 @@ mod tests {
         // return path
         let ping = xs.seal(&Message::Ping(0xABCD));
         let out = feed(&mut n.f.e, now, direct(X_ADDR), &ping);
-        assert_eq!(out.udp.len(), 1, "PONG back to the PING's source");
+        assert_eq!(out.udp.len(), 2, "PONG, and a probe of the new source");
         assert_eq!(xs.open(&out.udp[0].1), Some(Message::Pong(0xABCD)));
+        assert!(matches!(xs.open(&out.udp[1].1), Some(Message::Ping(_))));
         let data = xs.seal(&Message::Ip(ip_packet(x_ip, e_ip)));
         let out = feed(&mut n.f.e, now, direct(X_ADDR), &data);
         assert_eq!(out.dev.len(), 1, "delivered to the device");
@@ -5228,6 +5274,111 @@ mod tests {
         assert_eq!(last_endpoints(&n.f.events), Some(lh_only));
     }
 
+    // ----- a new source address, or a new address of our own -----
+
+    /// `net()` with a confirmed session with X, direct at `X_ADDR`, made at
+    /// the returned time.
+    fn direct_session() -> (Net, RemoteSess, Instant) {
+        let mut n = net();
+        let now = n.w.at(10);
+        n.f.e
+            .on_peer_msg(now, vec![sa(X_ADDR)], &n.x.cert.encode().unwrap());
+        let mut rx = Remote::new(clone_party(&n.x), 100);
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &rx.hs1());
+        let (hs3, mut xs) = rx.hs3(&n.w, hs2_of(&sent(&out, None)).unwrap());
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &hs3);
+        let nonce = pings_to(&mut xs, &out, sa(X_ADDR))[0];
+        let pong = xs.seal(&Message::Pong(nonce));
+        feed(&mut n.f.e, now, direct(X_ADDR), &pong);
+        assert_eq!(n.f.e.direct_endpoint(n.x.ip(), now), Some(sa(X_ADDR)));
+        (n, xs, now)
+    }
+
+    #[test]
+    fn a_packet_from_a_new_source_is_probed_at_once_and_its_pong_moves_the_peer() {
+        let (mut n, mut xs, t0) = direct_session();
+        let x_ip = n.x.ip();
+        let e_ip = Ipv4Addr::new(10, 77, 0, 2);
+        let data = Message::Ip(ip_packet(x_ip, e_ip));
+        // steady state: packets from the direct endpoint cause no PING
+        for m in [&data, &Message::Ping(1)] {
+            let w = xs.seal(m);
+            let out = feed(&mut n.f.e, t0, direct(X_ADDR), &w);
+            assert!(pings_to(&mut xs, &out, sa(X_ADDR)).is_empty());
+        }
+        // X moved: its data arrives from another address, between rounds
+        let new = sa("198.51.100.77:4000");
+        let t1 = t0 + Duration::from_secs(1);
+        let w = xs.seal(&data);
+        let out = feed(&mut n.f.e, t1, NetPath::Direct(new), &w);
+        assert_eq!(out.dev.len(), 1, "delivered all the same");
+        let probe = pings_to(&mut xs, &out, new);
+        assert_eq!(probe.len(), 1, "one PING to the new source, at once");
+        assert_eq!(
+            n.f.e.direct_endpoint(x_ip, t1),
+            Some(sa(X_ADDR)),
+            "the packet alone moves nothing"
+        );
+        let rtt = t1 + Duration::from_millis(40);
+        let pong = xs.seal(&Message::Pong(probe[0]));
+        let out = feed(&mut n.f.e, rtt, NetPath::Direct(new), &pong);
+        assert_eq!(n.f.e.direct_endpoint(x_ip, rtt), Some(new));
+        assert!(
+            pings_to(&mut xs, &out, new).is_empty(),
+            "proven: nothing left to probe"
+        );
+    }
+
+    #[test]
+    fn probes_of_new_sources_are_limited_to_one_per_peer_and_interval() {
+        let (mut n, mut xs, t0) = direct_session();
+        let x_ip = n.x.ip();
+        let e_ip = Ipv4Addr::new(10, 77, 0, 2);
+        let interval = n.f.e.timing.ping_interval;
+        let sources: Vec<SocketAddrV4> = (0..50)
+            .map(|i| SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 100 + i), 4000))
+            .collect();
+        let burst = |n: &mut Net, xs: &mut RemoteSess, at: Instant| -> usize {
+            let mut pings = 0;
+            // each address twice: neither a new one nor a repeat gets more
+            for a in sources.iter().chain(&sources) {
+                let w = xs.seal(&Message::Ip(ip_packet(x_ip, e_ip)));
+                let out = feed(&mut n.f.e, at, NetPath::Direct(*a), &w);
+                pings += pings_to(xs, &out, *a).len();
+            }
+            pings
+        };
+        assert_eq!(burst(&mut n, &mut xs, t0), 1);
+        let almost = t0 + interval - Duration::from_millis(1);
+        assert_eq!(burst(&mut n, &mut xs, almost), 0);
+        assert_eq!(burst(&mut n, &mut xs, t0 + interval), 1);
+        // an address that may not be an endpoint is never probed
+        let bad = sa("224.0.0.1:7");
+        let w = xs.seal(&Message::Ping(1));
+        let out = feed(&mut n.f.e, t0 + interval * 3, NetPath::Direct(bad), &w);
+        assert!(pings_to(&mut xs, &out, bad).is_empty());
+    }
+
+    #[test]
+    fn a_change_of_our_addresses_makes_the_next_ping_due_at_once() {
+        let (mut n, mut xs, t0) = direct_session();
+        let x_ip = n.x.ip();
+        tick(&mut n.f.e, t0);
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(n.f.e.peers[&x_ip].next_ping.is_some_and(|t| t > t1));
+        let ips = [Ipv4Addr::new(192, 0, 2, 10)];
+        let mut out = Out::default();
+        n.f.e.set_local(t1, &ips, vec![], &mut out);
+        assert_eq!(n.f.e.peers[&x_ip].next_ping, Some(t1));
+        let out = tick(&mut n.f.e, t1);
+        assert_eq!(pings_to(&mut xs, &out, sa(X_ADDR)).len(), 1);
+        // the same addresses again change nothing
+        let later = n.f.e.peers[&x_ip].next_ping;
+        let mut out = Out::default();
+        n.f.e.set_local(t1, &ips, vec![], &mut out);
+        assert_eq!(n.f.e.peers[&x_ip].next_ping, later);
+    }
+
     #[test]
     fn timers_are_jittered_within_twenty_percent_and_reproducibly() {
         let n = net();
@@ -5281,7 +5432,7 @@ mod tests {
         assert_eq!(n.f.e.direct_endpoint(x_ip, late), None);
         assert_eq!(n.f.e.peers[&x_ip].direct, None);
         // ...and the nonce is forgotten, not merely refused
-        assert!(n.f.e.peers[&x_ip].pings.is_empty());
+        assert!(n.f.e.peers[&x_ip].pings.iter().all(|p| p.nonce != n0));
         // while one at the edge of the allowance is accepted
         let out = tick(&mut n.f.e, late);
         let n1 = pings_to(&mut xs, &out, sa(X_ADDR))[0];
