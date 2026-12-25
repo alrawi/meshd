@@ -1,0 +1,338 @@
+//! `stealth`: resting nodes and probes at the lighthouse, and two real nodes
+//! behind a router that forgets idle connections.
+
+mod common;
+
+use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use meshd::ca;
+use meshd::cert::{Cert, Kind};
+use meshd::obfs::Obfs;
+use meshd::pad::PadData;
+use meshd::probe::{Closed, Dialer, LhStream};
+use meshd::tcp::TcpLimits;
+use meshd::tcp_client::ClientTiming;
+use meshd::wire::{Message, PKT_DATA};
+
+const SEC: Duration = Duration::from_secs(1);
+
+/// A lighthouse on which everything that is not resting goes quickly.
+fn mesh() -> Mesh {
+    mesh_idle(2 * SEC)
+}
+
+/// [`mesh`], keeping the silent sessions of peers that do not rest for `idle`.
+fn mesh_idle(idle: Duration) -> Mesh {
+    let limits = TcpLimits {
+        idle_timeout: 2 * SEC,
+        ..TcpLimits::default()
+    };
+    Mesh::with_tcp_custom(limits, |t| {
+        t.session_idle = idle;
+        t.peer_fresh = idle;
+        t.rest_grace = 2 * SEC;
+        t.probe_linger = SEC;
+    })
+}
+
+struct Ident {
+    cert: Cert,
+    key: [u8; 32],
+}
+
+impl Ident {
+    fn new(mesh: &Mesh, name: &str) -> Ident {
+        let (cert, key) = issue(&mesh.ca_dir, name, &[], false);
+        Ident { cert, key }
+    }
+
+    fn dialer(&self, mesh: &Mesh) -> Dialer {
+        let SocketAddr::V4(target) = mesh.tcp_addr() else {
+            panic!("not IPv4");
+        };
+        dialer(mesh, self, target)
+    }
+
+    fn tcp(&self, mesh: &Mesh) -> LhStream {
+        LhStream::open(&self.dialer(mesh), true, WAIT, &AtomicBool::new(false)).unwrap()
+    }
+
+    fn udp(&self, mesh: &Mesh) -> Raw {
+        Raw::connect(
+            mesh.lh().local_addr(),
+            &secret_of(&mesh.ca_dir),
+            &self.cert,
+            &self.key,
+            &mesh.ca_pub,
+            Kind::Lighthouse,
+        )
+        .expect("no handshake")
+    }
+}
+
+fn dialer(mesh: &Mesh, id: &Ident, target: SocketAddrV4) -> Dialer {
+    Dialer {
+        obfs: Arc::new(Obfs::new(&secret_of(&mesh.ca_dir))),
+        private_key: id.key,
+        cert: id.cert.encode().unwrap(),
+        ca_pub: mesh.ca_pub,
+        crl: None,
+        pad: PadData::default(),
+        target,
+        web: None,
+        fwmark: None,
+        bound_if: None,
+        timing: ClientTiming::default(),
+    }
+}
+
+/// The next message `want` accepts, or `None` if none comes within `wait`.
+fn next(s: &mut LhStream, wait: Duration, want: impl Fn(&Message) -> bool) -> Option<Message> {
+    let end = Instant::now() + wait;
+    loop {
+        let left = end.checked_duration_since(Instant::now())?;
+        match s.recv(left) {
+            Ok(Some(m)) if want(&m) => return Some(m),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(Closed) => return None,
+        }
+    }
+}
+
+fn closed_within(s: &mut LhStream, wait: Duration) -> bool {
+    let end = Instant::now() + wait;
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        if s.recv(left) == Err(Closed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Put the node of `s` to rest for `ring_in` seconds.
+fn rest(s: &mut LhStream, nonce: u64, ring_in: u32) {
+    s.send(&Message::Rest {
+        nonce,
+        answers: 0,
+        ring_in,
+    })
+    .unwrap();
+    assert!(
+        next(s, WAIT, |m| *m == Message::RestAck(nonce)).is_some(),
+        "no RestAck"
+    );
+}
+
+fn relay(from: &mut Raw, to: &Ident) {
+    from.send(&Message::Relay {
+        ip: to.cert.ip,
+        inner: vec![PKT_DATA; 40],
+        pad: 0,
+    });
+}
+
+fn is_relay(m: &Message) -> bool {
+    matches!(m, Message::Relay { .. })
+}
+
+fn resting(mesh: &Mesh) -> Vec<String> {
+    mesh.lh().stats().resting.into_iter().map(|r| r.0).collect()
+}
+
+#[test]
+fn a_resting_node_is_rung_when_it_asked_to_be_and_stays_online_until_then() {
+    let mesh = mesh();
+    let a = Ident::new(&mesh, "a");
+    let mut s = a.tcp(&mesh);
+    let asked = Instant::now();
+    // longer than every idle limit of this lighthouse
+    rest(&mut s, 11, 5);
+    wait_until("resting", WAIT, || resting(&mesh) == ["a"]);
+    assert!(mesh
+        .lh()
+        .stats()
+        .report()
+        .contains("a (resting, next check-in in 1 min)"));
+    std::thread::sleep(3 * SEC);
+    let stats = mesh.lh().stats();
+    assert_eq!(
+        (
+            stats.nodes_online,
+            stats.tcp_connections,
+            stats.tcp_idle_closed
+        ),
+        (1, 1, 0)
+    );
+    assert!(next(&mut s, WAIT, |m| *m == Message::Ring(11)).is_some());
+    let after = asked.elapsed();
+    assert!(after >= 5 * SEC && after < 7 * SEC, "rung after {after:?}");
+    // the answer rests again, without another RestAck
+    s.send(&Message::Rest {
+        nonce: 12,
+        answers: 11,
+        ring_in: 2,
+    })
+    .unwrap();
+    let got = next(&mut s, WAIT, |m| {
+        matches!(m, Message::Ring(_) | Message::RestAck(_))
+    });
+    assert_eq!(got, Some(Message::Ring(12)));
+    // and no answer: forgotten, and the connection closed
+    assert!(closed_within(&mut s, 5 * SEC));
+    wait_until("offline", WAIT, || {
+        resting(&mesh).is_empty() && mesh.lh().stats().nodes_online == 0
+    });
+}
+
+#[test]
+fn a_rest_out_of_range_or_over_udp_is_ignored() {
+    let mesh = mesh();
+    let a = Ident::new(&mesh, "a");
+    let mut s = a.tcp(&mesh);
+    for ring_in in [0, 7201] {
+        s.send(&Message::Rest {
+            nonce: 1,
+            answers: 0,
+            ring_in,
+        })
+        .ok();
+    }
+    assert_eq!(
+        next(&mut s, SEC, |m| matches!(m, Message::RestAck(_))),
+        None
+    );
+    let mut u = a.udp(&mesh);
+    u.send(&Message::Rest {
+        nonce: 1,
+        answers: 0,
+        ring_in: 60,
+    });
+    assert!(!u
+        .recv_all(SEC)
+        .iter()
+        .any(|m| matches!(m, Message::RestAck(_))));
+    assert!(resting(&mesh).is_empty());
+}
+
+#[test]
+fn what_is_relayed_goes_down_the_doorbell_whatever_probes_and_strays_say() {
+    let mesh = mesh_idle(60 * SEC);
+    let (a, b) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "b"));
+    let epoch = secrets_of(&mesh.ca_dir).epoch();
+    let mut peer = b.udp(&mesh);
+    let mut bell = a.tcp(&mesh);
+    rest(&mut bell, 1, 30);
+    relay(&mut peer, &a);
+    assert!(next(&mut bell, WAIT, is_relay).is_some());
+
+    // probe connections of the same node
+    let mut probes: Vec<LhStream> = (0..3).map(|_| a.tcp(&mesh)).collect();
+    for (i, p) in probes.iter_mut().enumerate() {
+        p.send(&Message::RestProbe {
+            nonce: 100 + i as u64,
+            ring_in: 2,
+        })
+        .unwrap();
+    }
+    // another session of the node over UDP that is not the node waking: it
+    // says nothing, pings, and registers as `meshd rekey` does
+    let mut other = a.udp(&mesh);
+    other.send(&Message::Ping(5));
+    other.send(&Message::Register {
+        epoch: 0,
+        endpoints: vec![],
+    });
+    assert!(!other.recv_all(SEC / 2).is_empty(), "still answered");
+    relay(&mut peer, &a);
+    assert!(next(&mut bell, WAIT, is_relay).is_some(), "moved away");
+    assert_eq!(resting(&mesh), ["a"]);
+
+    for (i, p) in probes.iter_mut().enumerate() {
+        let got = next(p, WAIT, |m| {
+            is_relay(m) || matches!(m, Message::ProbeRing(_))
+        });
+        assert_eq!(got, Some(Message::ProbeRing(100 + i as u64)));
+        assert!(closed_within(p, 4 * SEC), "a probe stays open");
+    }
+    assert_eq!(mesh.lh().stats().tcp_closed_over_cap, 0);
+
+    // the node waking: a REGISTER of its own over UDP
+    let mut back = a.udp(&mesh);
+    back.send(&Message::Register {
+        epoch,
+        endpoints: vec![],
+    });
+    wait_until("awake", WAIT, || resting(&mesh).is_empty());
+    relay(&mut peer, &a);
+    assert!(back.recv_all(SEC).iter().any(is_relay));
+}
+
+#[test]
+fn a_node_holds_a_dozen_probes_at_most_and_they_take_no_other_connections_place() {
+    let mesh = mesh();
+    let a = Ident::new(&mesh, "a");
+    let mut bell = a.tcp(&mesh);
+    rest(&mut bell, 1, 60);
+    let mut probes: Vec<LhStream> = Vec::new();
+    for i in 0..14 {
+        let mut p = a.tcp(&mesh);
+        p.send(&Message::RestProbe {
+            nonce: i,
+            ring_in: 60,
+        })
+        .unwrap();
+        probes.push(p);
+    }
+    for p in probes.iter_mut().take(2) {
+        assert!(closed_within(p, WAIT), "the oldest are closed");
+    }
+    assert!(!closed_within(&mut probes[2], SEC));
+    assert!(!closed_within(&mut bell, SEC), "the doorbell stays");
+}
+
+#[test]
+fn news_of_other_nodes_waits_for_the_ring() {
+    let mesh = mesh_idle(60 * SEC);
+    let (a, c) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "c"));
+    let epoch = secrets_of(&mesh.ca_dir).epoch();
+    let mut bell = a.tcp(&mesh);
+    rest(&mut bell, 1, 3);
+    let asked = Instant::now();
+    let mut other = c.udp(&mesh);
+    other.send(&Message::Register {
+        epoch,
+        endpoints: vec!["127.0.0.1:4000".parse().unwrap()],
+    });
+    let first = next(&mut bell, WAIT, |m| {
+        matches!(m, Message::Peer { .. } | Message::Ring(_))
+    });
+    assert!(matches!(first, Some(Message::Peer { .. })), "{first:?}");
+    assert!(asked.elapsed() >= 3 * SEC - SEC / 4, "pushed at once");
+    assert!(next(&mut bell, WAIT, |m| *m == Message::Ring(1)).is_some());
+}
+
+#[test]
+fn revocation_ends_a_rest_and_its_probes_at_once() {
+    let mesh = mesh();
+    let a = Ident::new(&mesh, "a");
+    let mut bell = a.tcp(&mesh);
+    rest(&mut bell, 1, 60);
+    let mut probe = a.tcp(&mesh);
+    probe
+        .send(&Message::RestProbe {
+            nonce: 2,
+            ring_in: 60,
+        })
+        .unwrap();
+    // the CRL is sent at once, resting or not
+    ca::revoke(&mesh.ca_dir, "a").unwrap();
+    assert!(closed_within(&mut bell, WAIT));
+    assert!(closed_within(&mut probe, WAIT));
+    wait_until("forgotten", WAIT, || {
+        resting(&mesh).is_empty() && mesh.lh().stats().nodes_online == 0
+    });
+}

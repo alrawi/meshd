@@ -41,7 +41,7 @@ use crate::secrets::{self, SecretSet};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::tcp::{Bind, TcpEvent, TcpHub, TcpLimits, TcpServer};
 use crate::web::WebConfig;
-use crate::wire::{Message, Packet, SecretBytes, MAX_ENDPOINTS, PKT_DATA};
+use crate::wire::{Message, Packet, SecretBytes, MAX_ENDPOINTS, MAX_RING_IN, PKT_DATA};
 
 /// Largest inner packet the lighthouse will relay: a DATA packet carrying an
 /// IP packet of [`crate::routing::MAX_IP_PACKET`] bytes (13 header + 16 tag +
@@ -54,6 +54,8 @@ const MAX_SESSIONS_PER_NODE: usize = 4;
 const MAX_TRACKED_IPS: usize = 4096;
 /// Minimum gap between PINGs prompted by a repeated HS3.
 const DUP_PING_GAP: Duration = Duration::from_millis(500);
+/// Probe connections one node may hold at once; the oldest are closed.
+const MAX_PROBES_PER_NODE: usize = 12;
 
 /// Where a packet came from, and so where its answer goes: a UDP address,
 /// or one TCP connection (`conn` is not 0 then, and `addr` is the peer's
@@ -150,6 +152,11 @@ pub struct Timing {
     /// Least time between PEER pushes about one node. Changes that arrive
     /// sooner are coalesced into the next push.
     pub peer_push_gap: Duration,
+    /// A resting node has this long past its ring to answer; so long its
+    /// session, its connection and its place among the online nodes are kept.
+    pub rest_grace: Duration,
+    /// How long a probe connection stays open after its ring.
+    pub probe_linger: Duration,
     /// Padding the lighthouse adds of its own to relayed packets (beyond
     /// the padding their sender asked for), in bytes, per sending node:
     /// the burst, and the refill per second. When a node's budget cannot
@@ -198,6 +205,8 @@ impl Default for Timing {
                 per_sec: 1.0,
             },
             peer_push_gap: Duration::from_secs(1),
+            rest_grace: Duration::from_secs(30),
+            probe_linger: Duration::from_secs(5),
             relay_pad_budget: Limit {
                 burst: 256.0 * 1024.0,
                 per_sec: 64.0 * 1024.0,
@@ -315,6 +324,8 @@ struct Counters {
     previous_until: AtomicU64,
     nodes_online: AtomicUsize,
     web_names: Mutex<Vec<String>>,
+    /// The resting nodes, and how long until each is rung.
+    resting: Mutex<Vec<(String, u64)>>,
     /// When this run began.
     since: std::sync::OnceLock<Instant>,
     /// Online nodes whose last REGISTER named the current epoch.
@@ -341,6 +352,22 @@ fn names(list: &[String]) -> String {
     }
 }
 
+fn resting_line(list: &[(String, u64)]) -> String {
+    if list.is_empty() {
+        return String::new();
+    }
+    let each: Vec<String> = list
+        .iter()
+        .map(|(name, secs)| {
+            format!(
+                "{name} (resting, next check-in in {} min)",
+                secs.div_ceil(60)
+            )
+        })
+        .collect();
+    format!("\x20 resting nodes: {}\n", each.join(", "))
+}
+
 fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
@@ -357,7 +384,7 @@ impl Stats {
              \x20 relayed {} (data {}, handshake {}), dropped {}, limited {}, relayed without the lighthouse's own padding (budget used up) {}\n\
              \x20 obfuscation drops: {} without a valid tag, {} from another meshd wire version, {} stale (clock more than 2 min off or an old recording), {} replayed, {} refused (replay cache full)\n\
              \x20 packets too large for one datagram, not sent: {}; datagrams dropped for a full input queue: {}\n\
-             {}{}\
+             {}{}{}\
              \x20 tcp: {} connections ({} not yet authenticated); accepted {}, refused over a cap {}, authenticated {}, ended without authenticating {}, violations {}, queue drops {} data / {} control, write stalls {}, idle closed {}, closed unbound at the deadline {}, enrollment connections expired {}, closed for a retired stream key {}, closed for revocation {}, over the per-node cap {}, datagrams refused for TCP's share of the input queue {}\n\
              \x20 mesh secret: epoch {}{}; {} of {} online nodes on the current epoch; {} datagrams accepted under the previous secret; {} SECRET messages sent, {} rotations picked up",
             self.nodes_online,
@@ -415,6 +442,7 @@ impl Stats {
                 ),
                 (None, None) => String::new(),
             },
+            resting_line(&self.resting),
             self.tcp_connections,
             self.tcp_unauthenticated,
             self.tcp_accepted,
@@ -558,6 +586,9 @@ pub struct Stats {
     pub connected_names: Vec<String>,
     pub plain_tcp_names: Vec<String>,
     pub web_tcp_names: Vec<String>,
+    /// The resting nodes (silent until rung; they count as online), with
+    /// the seconds until each one's ring.
+    pub resting: Vec<(String, u64)>,
     /// Seconds since this run of the lighthouse began.
     pub up_secs: u64,
     /// Connections closed because their node was revoked (or timed out), and
@@ -776,6 +807,11 @@ impl LighthouseHandle {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
             up_secs: c.since.get().map_or(0, |t| t.elapsed().as_secs()),
+            resting: c
+                .resting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             plain_tcp_names: c
                 .plain_tcp_names
                 .lock()
@@ -921,6 +957,36 @@ struct LhSess {
     /// When the certificate stops being valid (checked again before a
     /// SECRET is sent).
     not_after: u64,
+    /// Silent on purpose until then: not dropped as idle.
+    hold_until: Option<Instant>,
+    /// The session of a probe connection: nothing is ever sent the node on
+    /// it but the probe's ring.
+    probe: bool,
+}
+
+/// A node that said it will be silent until it is rung.
+struct Rest {
+    /// The doorbell connection.
+    path: PathId,
+    /// The session of the `Rest` and its packet counter: what the node sent
+    /// before it (and only arrives now) does not end the rest.
+    idx: u32,
+    counter: u64,
+    created: Instant,
+    nonce: u64,
+    ring_at: Instant,
+    deadline: Instant,
+    rung: bool,
+}
+
+/// A probe connection: one silence to try.
+struct Probe {
+    ip: Ipv4Addr,
+    idx: u32,
+    path: PathId,
+    nonce: u64,
+    ring_at: Instant,
+    rung: bool,
 }
 
 /// One SECRET message of a rotation that is waiting for its time.
@@ -948,6 +1014,9 @@ struct NodeRec {
     epoch: Option<u32>,
     /// The last SECRET sent to the node: its epoch, the session, and when.
     secret_sent: Option<(u32, u32, Instant)>,
+    rest: Option<Rest>,
+    /// Nodes whose PEER push waits for the next ring.
+    held: BTreeSet<Ipv4Addr>,
 }
 
 /// Where a node is sent to: the path its latest authenticated packet came
@@ -1021,6 +1090,8 @@ struct Core {
     /// a revoked node's connections.
     conn_nodes: HashMap<u64, Ipv4Addr>,
     per_node_conns: usize,
+    /// Probe connections (not in `conn_nodes`), by connection.
+    probes: HashMap<u64, Probe>,
     obfs: Arc<Obfs>,
     drops: Arc<Drops>,
     dir: PathBuf,
@@ -1303,6 +1374,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let core = Core {
         tcp: hub.clone(),
         conn_nodes: HashMap::new(),
+        probes: HashMap::new(),
         per_node_conns: opts.tcp.per_node.max(1),
         mesh_key: None,
         web_listening: false,
@@ -1606,11 +1678,24 @@ impl Core {
 
     /// A TCP connection ended.
     fn on_tcp_closed(&mut self, conn: u64) {
+        if let Some(probe) = self.probes.remove(&conn) {
+            self.sessions.remove(&probe.idx);
+            return;
+        }
         let Some(ip) = self.conn_nodes.remove(&conn) else {
             return;
         };
-        let (conns, sessions, now) = (&self.conn_nodes, &self.sessions, Instant::now());
+        let now = Instant::now();
         let fresh = self.timing.alt_fresh;
+        if self
+            .nodes
+            .get(&ip)
+            .and_then(|r| r.rest.as_ref())
+            .is_some_and(|r| r.path.conn == conn)
+        {
+            self.end_rest(now, ip);
+        }
+        let (conns, sessions) = (&self.conn_nodes, &self.sessions);
         if let Some(rec) = self.nodes.get_mut(&ip) {
             if rec.route.conn_closed(conn, |p, i| {
                 sessions.get(&i).is_some_and(|s| {
@@ -1653,7 +1738,16 @@ impl Core {
         }
         mine.sort_unstable();
         let excess = mine.len() - self.per_node_conns;
-        for c in mine.into_iter().filter(|c| *c != src.conn).take(excess) {
+        let doorbell = self
+            .nodes
+            .get(&ip)
+            .and_then(|r| r.rest.as_ref())
+            .map(|r| r.path.conn);
+        for c in mine
+            .into_iter()
+            .filter(|c| *c != src.conn && Some(*c) != doorbell)
+            .take(excess)
+        {
             self.conn_nodes.remove(&c);
             if let Some(h) = self.tcp.get() {
                 h.close(c);
@@ -1676,6 +1770,256 @@ impl Core {
             if let Some(h) = self.tcp.get() {
                 h.close(c);
                 bump(&self.ctr.tcp_closed_revoked);
+            }
+        }
+        let probes: Vec<u64> = self
+            .probes
+            .iter()
+            .filter(|(_, p)| p.ip == ip)
+            .map(|(c, _)| *c)
+            .collect();
+        for c in probes {
+            self.close_probe(c);
+        }
+    }
+
+    fn close_probe(&mut self, conn: u64) {
+        let Some(probe) = self.probes.remove(&conn) else {
+            return;
+        };
+        self.sessions.remove(&probe.idx);
+        if let Some(h) = self.tcp.get() {
+            h.close(conn);
+        }
+    }
+
+    // ---------- stealth: resting nodes and probes ----------
+
+    /// The node `ip` is not resting any more (if it was): whoever sends it
+    /// something now does so as usual.
+    fn end_rest(&mut self, now: Instant, ip: Ipv4Addr) {
+        let Some(rec) = self.nodes.get_mut(&ip) else {
+            return;
+        };
+        let Some(rest) = rec.rest.take() else {
+            return;
+        };
+        rec.held.clear();
+        if let Some(s) = self.sessions.get_mut(&rest.idx) {
+            s.hold_until = None;
+            s.last_rx = now;
+        }
+        if let Some(h) = self.tcp.get() {
+            h.rest(rest.path.conn, None);
+        }
+    }
+
+    /// Should a packet of session `idx` be handled without moving the node's
+    /// route, because the node is resting and this is not the end of it?
+    /// (Ends the rest if it is.) `msg`: what the packet carries.
+    fn rest_holds(
+        &mut self,
+        now: Instant,
+        ip: Ipv4Addr,
+        src: PathId,
+        idx: u32,
+        counter: u64,
+        msg: Option<&Message>,
+    ) -> bool {
+        let Some(rest) = self.nodes.get(&ip).and_then(|r| r.rest.as_ref()) else {
+            return false;
+        };
+        // sent after the `Rest`, so not a straggler
+        let after = idx == rest.idx && counter > rest.counter;
+        let newer = idx != rest.idx
+            && self
+                .sessions
+                .get(&idx)
+                .is_some_and(|s| s.created > rest.created);
+        match msg {
+            // the next rest: `on_rest` replaces this one
+            Some(Message::Rest { .. }) if src.is_tcp() && (after || newer) => false,
+            _ => {
+                let woke = (after
+                    && (src != rest.path
+                        || matches!(
+                            msg,
+                            Some(Message::Register { .. } | Message::Relay { .. })
+                        )))
+                    // (epoch 0: `meshd rekey` beside the daemon)
+                    || (newer
+                        && matches!(msg, Some(Message::Register { epoch, .. }) if *epoch != 0));
+                if woke {
+                    self.end_rest(now, ip);
+                }
+                !woke
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_rest(
+        &mut self,
+        now: Instant,
+        ip: Ipv4Addr,
+        src: PathId,
+        idx: u32,
+        counter: u64,
+        nonce: u64,
+        answers: u64,
+        ring_in: u32,
+    ) {
+        if !src.is_tcp() || !(1..=MAX_RING_IN).contains(&ring_in) {
+            return;
+        }
+        let Some(created) = self.sessions.get(&idx).map(|s| s.created) else {
+            return;
+        };
+        let ring_at = now + Duration::from_secs(ring_in.into());
+        let deadline = ring_at + self.timing.rest_grace;
+        let Some(rec) = self.nodes.get_mut(&ip) else {
+            return;
+        };
+        let old = rec.rest.replace(Rest {
+            path: src,
+            idx,
+            counter,
+            created,
+            nonce,
+            ring_at,
+            deadline,
+            rung: false,
+        });
+        if let Some(old) = old {
+            if let Some(s) = self.sessions.get_mut(&old.idx) {
+                s.hold_until = None;
+            }
+            if let (true, Some(h)) = (old.path.conn != src.conn, self.tcp.get()) {
+                h.rest(old.path.conn, None);
+            }
+        }
+        if let Some(s) = self.sessions.get_mut(&idx) {
+            s.hold_until = Some(deadline);
+        }
+        if let Some(h) = self.tcp.get() {
+            h.rest(src.conn, Some(deadline));
+        }
+        if answers == 0 {
+            self.send_on(idx, src, &Message::RestAck(nonce));
+        }
+    }
+
+    fn on_rest_probe(
+        &mut self,
+        now: Instant,
+        ip: Ipv4Addr,
+        src: PathId,
+        idx: u32,
+        nonce: u64,
+        ring_in: u32,
+    ) {
+        if !src.is_tcp() || !(1..=MAX_RING_IN).contains(&ring_in) {
+            return;
+        }
+        let Some(h) = self.tcp.get() else {
+            return;
+        };
+        // not one of the node's connections: it takes no place among them
+        if self.conn_nodes.remove(&src.conn).is_none() && !h.bind(src.conn, Bind::Node) {
+            return;
+        }
+        let ring_at = now + Duration::from_secs(ring_in.into());
+        let until = ring_at + self.timing.rest_grace;
+        if let Some(s) = self.sessions.get_mut(&idx) {
+            s.probe = true;
+            s.hold_until = Some(until);
+        }
+        h.rest(src.conn, Some(until));
+        self.probes.insert(
+            src.conn,
+            Probe {
+                ip,
+                idx,
+                path: src,
+                nonce,
+                ring_at,
+                rung: false,
+            },
+        );
+        let mut mine: Vec<u64> = self
+            .probes
+            .iter()
+            .filter(|(_, p)| p.ip == ip)
+            .map(|(c, _)| *c)
+            .collect();
+        mine.sort_unstable();
+        for c in mine
+            .iter()
+            .take(mine.len().saturating_sub(MAX_PROBES_PER_NODE))
+        {
+            self.close_probe(*c);
+        }
+    }
+
+    /// Ring what is due, and give up on nodes that did not answer.
+    fn ring(&mut self, now: Instant) {
+        let due: Vec<Ipv4Addr> = self
+            .nodes
+            .iter()
+            .filter(|(_, r)| {
+                r.rest
+                    .as_ref()
+                    .is_some_and(|x| now >= x.deadline || (!x.rung && now >= x.ring_at))
+            })
+            .map(|(ip, _)| *ip)
+            .collect();
+        for ip in due {
+            let Some(rec) = self.nodes.get_mut(&ip) else {
+                continue;
+            };
+            let Some(rest) = rec.rest.as_mut() else {
+                continue;
+            };
+            let (idx, path) = (rest.idx, rest.path);
+            if now >= rest.deadline {
+                self.end_rest(now, ip);
+                if let Some(h) = self.tcp.get() {
+                    h.close(path.conn);
+                }
+                continue;
+            }
+            rest.rung = true;
+            let nonce = rest.nonce;
+            // the news that waited goes with the ring
+            let held = std::mem::take(&mut rec.held);
+            let news: Vec<Message> = held
+                .iter()
+                .filter_map(|o| self.nodes.get(o))
+                .map(|r| self.peer_message(r))
+                .collect();
+            for m in &news {
+                if self.send_on(idx, path, m) {
+                    bump(&self.ctr.peer_pushes);
+                }
+            }
+            self.send_on(idx, path, &Message::Ring(nonce));
+        }
+        let due: Vec<u64> = self
+            .probes
+            .iter()
+            .filter(|(_, p)| now >= p.ring_at)
+            .map(|(c, _)| *c)
+            .collect();
+        for conn in due {
+            let Some(p) = self.probes.get_mut(&conn) else {
+                continue;
+            };
+            if !p.rung {
+                p.rung = true;
+                let (idx, path, nonce) = (p.idx, p.path, p.nonce);
+                self.send_on(idx, path, &Message::ProbeRing(nonce));
+            } else if now >= p.ring_at + self.timing.probe_linger {
+                self.close_probe(conn);
             }
         }
     }
@@ -1859,6 +2203,7 @@ impl Core {
             .get(&ip)
             .is_some_and(|r| r.cert.pubkey != ident.cert.pubkey);
         if replace {
+            self.end_rest(now, ip);
             let old: Vec<u32> = self
                 .sessions
                 .iter()
@@ -1887,15 +2232,28 @@ impl Core {
                 hs_src: src,
                 rx_epoch: self.cur_epoch,
                 not_after: ident.cert.not_after,
+                hold_until: None,
+                probe: false,
             },
         );
+        // Does the handshake alone move the node? Not a resting one (a
+        // packet of the session says whether that ends), and not, over TCP,
+        // one with a session in use: the connection may turn out to be a
+        // probe, which nothing must be sent down. The first packet on it
+        // moves the node otherwise, a round trip later.
+        let moves = self.nodes.get(&ip).is_none_or(|r| {
+            r.rest.is_none()
+                && !(src.is_tcp() && self.sessions.get(&r.route.current).is_some_and(|s| s.heard))
+        });
         match self.nodes.get_mut(&ip) {
             Some(rec) => {
                 if ident.cert.serial >= rec.cert.serial {
                     rec.cert = ident.cert;
                     rec.cert_bytes = ident.cert_bytes;
                 }
-                rec.route.to(src, idx);
+                if moves {
+                    rec.route.to(src, idx);
+                }
                 rec.last_seen = now;
             }
             None => {
@@ -1917,12 +2275,16 @@ impl Core {
                         push_trigger: 0,
                         epoch: None,
                         secret_sent: None,
+                        rest: None,
+                        held: BTreeSet::new(),
                     },
                 );
             }
         }
-        self.trim_sessions(ip);
-        self.bind_conn(ip, src);
+        self.trim_sessions(ip, idx);
+        if moves {
+            self.bind_conn(ip, src);
+        }
         self.update_online(now);
         // Confirms the session to the initiator (which resends HS3 until it
         // hears from us).
@@ -1936,7 +2298,7 @@ impl Core {
     /// them in a row. (A count of packets would not do: a dead earlier run
     /// has sent more than a daemon that has just started.) A session not
     /// heard for `peer_fresh` counts as never used.
-    fn trim_sessions(&mut self, ip: Ipv4Addr) {
+    fn trim_sessions(&mut self, ip: Ipv4Addr, new: u32) {
         let current = self.nodes.get(&ip).map(|r| r.route.current);
         let fresh = self.timing.peer_fresh;
         let now = Instant::now();
@@ -1946,14 +2308,16 @@ impl Core {
             }
             _ => Duration::ZERO,
         };
-        let mut mine: Vec<(Duration, Instant, u32)> = self
-            .sessions
-            .iter()
-            .filter(|(i, s)| s.ip == ip && Some(**i) != current)
+        // (probe sessions have their own limit and end with their probe)
+        let others = self.sessions.iter().filter(|(_, s)| s.ip == ip && !s.probe);
+        let kept = |i: u32| Some(i) == current || i == new;
+        let mut mine: Vec<(Duration, Instant, u32)> = others
+            .clone()
+            .filter(|(i, _)| !kept(**i))
             .map(|(i, s)| (used_for(s), s.created, *i))
             .collect();
         mine.sort();
-        let excess = (mine.len() + 1).saturating_sub(MAX_SESSIONS_PER_NODE);
+        let excess = others.count().saturating_sub(MAX_SESSIONS_PER_NODE);
         for (_, _, i) in mine.into_iter().take(excess) {
             self.sessions.remove(&i);
         }
@@ -2003,7 +2367,8 @@ impl Core {
     }
 
     fn is_fresh(&self, rec: &NodeRec, now: Instant) -> bool {
-        now.saturating_duration_since(rec.last_seen) <= self.timing.peer_fresh
+        rec.rest.as_ref().is_some_and(|r| now < r.deadline)
+            || now.saturating_duration_since(rec.last_seen) <= self.timing.peer_fresh
     }
 
     fn on_data(
@@ -2028,9 +2393,19 @@ impl Core {
         s.rx_epoch = self.cur_epoch.or(s.rx_epoch);
         let ip = s.ip;
         let created = s.created;
+        let probe = s.probe;
+        let msg = Message::decode(&plain).ok();
+        if let Some(Message::RestProbe { nonce, ring_in }) = msg {
+            self.on_rest_probe(now, ip, src, idx, nonce, ring_in);
+            return;
+        }
         let Some(rec) = self.nodes.get_mut(&ip) else {
             return;
         };
+        // a probe connection says nothing else
+        if probe {
+            return;
+        }
         rec.last_seen = now;
         // Is this packet a reordered straggler of an older session? The
         // session the lighthouse sends on is then still the one that spoke
@@ -2046,12 +2421,15 @@ impl Core {
             self.bind_conn(ip, src);
             return;
         }
+        let held = self.rest_holds(now, ip, src, idx, counter, msg.as_ref());
         // Every authenticated packet refreshes the node's address (or its
         // TCP connection: the latest authenticated path wins).
         let Some(rec) = self.nodes.get_mut(&ip) else {
             return;
         };
-        rec.route.to(src, idx);
+        if !held {
+            rec.route.to(src, idx);
+        }
         // ... and its session: another process with the same identity (a
         // `meshd rekey` next to the daemon, an earlier run that was killed)
         // may have completed a handshake after this one; what the lighthouse
@@ -2059,10 +2437,15 @@ impl Core {
         // session somebody is still using, or the node hears nothing until
         // the dead one times out.
         self.bind_conn(ip, src);
-        let Ok(msg) = Message::decode(&plain) else {
+        let Some(msg) = msg else {
             return;
         };
         match msg {
+            Message::Rest {
+                nonce,
+                answers,
+                ring_in,
+            } if !held => self.on_rest(now, ip, src, idx, counter, nonce, answers, ring_in),
             Message::Ping(nonce) => {
                 self.send_on(idx, src, &Message::Pong(nonce));
             }
@@ -2200,8 +2583,12 @@ impl Core {
         let Some(rec) = self.nodes.get_mut(&ip) else {
             return;
         };
-        rec.reported = reported;
-        rec.epoch = Some(node_epoch);
+        // (a resting node's state is not rewritten by another process of
+        // the same identity)
+        if rec.rest.is_none() {
+            rec.reported = reported;
+            rec.epoch = Some(node_epoch);
+        }
         let name = rec.cert.name.clone();
         if node_epoch > self.secrets.epoch() {
             bump(&self.ctr.registers_ahead);
@@ -2209,10 +2596,9 @@ impl Core {
         }
         // Other nodes hear about a change by a push (below, or from
         // housekeeping), at most once per `peer_push_gap` per node.
-        let changed = self
-            .nodes
-            .get(&ip)
-            .is_some_and(|rec| Some(self.endpoints_of(rec)) != rec.advertised);
+        let changed = self.nodes.get(&ip).is_some_and(|rec| {
+            rec.rest.is_none() && Some(self.endpoints_of(rec)) != rec.advertised
+        });
         if let Some(rec) = self.nodes.get_mut(&ip) {
             rec.push_pending = changed;
             if changed {
@@ -2628,7 +3014,11 @@ impl Core {
             // size of the REGISTER that caused it.
             let outer = std::mem::replace(&mut self.bound, Bound::Reply(trigger));
             for o in others {
-                if self.send_msg(o, &msg) {
+                // a resting node is not woken for this: it goes with the
+                // next ring
+                if let Some(rec) = self.nodes.get_mut(&o).filter(|r| r.rest.is_some()) {
+                    rec.held.insert(ip);
+                } else if self.send_msg(o, &msg) {
                     bump(&self.ctr.peer_pushes);
                 }
             }
@@ -2707,8 +3097,14 @@ impl Core {
         self.ctr.nodes_online.store(n, Ordering::Relaxed);
         self.ctr.since.get_or_init(Instant::now);
         let (mut names, mut plain, mut web) = (Vec::new(), Vec::new(), Vec::new());
+        let mut resting = Vec::new();
         for rec in self.nodes.values().filter(|r| self.is_fresh(r, now)) {
             names.push(rec.cert.name.clone());
+            if let Some(rest) = &rec.rest {
+                let left = rest.ring_at.saturating_duration_since(now).as_secs();
+                resting.push((rec.cert.name.clone(), left));
+                continue;
+            }
             let path = rec.route.observed;
             if let (true, Some(h)) = (path.is_tcp(), self.tcp.get()) {
                 let list = if h.is_web(path.conn) {
@@ -2720,6 +3116,12 @@ impl Core {
             }
         }
         names.sort();
+        resting.sort();
+        *self
+            .ctr
+            .resting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = resting;
         plain.sort();
         web.sort();
         *self
@@ -2752,6 +3154,21 @@ impl Core {
             return;
         };
         let ip = s.ip;
+        if s.probe {
+            let conn = self.probes.iter().find(|(_, p)| p.idx == idx);
+            if let Some(conn) = conn.map(|(c, _)| *c) {
+                self.close_probe(conn);
+            }
+            return;
+        }
+        if self
+            .nodes
+            .get(&ip)
+            .and_then(|r| r.rest.as_ref())
+            .is_some_and(|r| r.idx == idx)
+        {
+            self.end_rest(Instant::now(), ip);
+        }
         let Some(rec) = self.nodes.get_mut(&ip) else {
             return;
         };
@@ -2762,7 +3179,7 @@ impl Core {
         let next = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.ip == ip)
+            .filter(|(_, s)| s.ip == ip && !s.probe)
             .max_by_key(|(_, s)| s.created)
             .map(|(i, _)| *i);
         match next {
@@ -2780,12 +3197,16 @@ impl Core {
         let dead: Vec<u32> = self
             .sessions
             .iter()
-            .filter(|(_, s)| now.saturating_duration_since(s.last_rx) >= idle)
+            .filter(|(_, s)| {
+                now.saturating_duration_since(s.last_rx) >= idle
+                    && s.hold_until.is_none_or(|t| now >= t)
+            })
             .map(|(i, _)| *i)
             .collect();
         for i in dead {
             self.remove_session(i);
         }
+        self.ring(now);
         self.check_crl(now);
         self.check_secrets(now);
         self.flush_secret_pushes(now);

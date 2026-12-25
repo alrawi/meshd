@@ -41,6 +41,37 @@ pub(crate) fn set_int(
     }
 }
 
+/// `tcpi_segs_in` of `TCP_INFO`: how many TCP segments the connection has
+/// received. `None` where the system does not say.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn tcp_segments_in(sock: &std::net::TcpStream) -> Option<u32> {
+    // the offset of `tcpi_segs_in` in `struct tcp_info` (part of the ABI,
+    // since Linux 4.2)
+    const SEGS_IN: usize = 140;
+    let mut buf = [0u8; SEGS_IN + 4];
+    let mut len = buf.len() as libc::socklen_t;
+    // SAFETY: the pointer and length describe `buf`, which outlives the call;
+    // the kernel writes at most `len` bytes and says how many in `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || (len as usize) < buf.len() {
+        return None;
+    }
+    buf[SEGS_IN..].try_into().ok().map(u32::from_ne_bytes)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn tcp_segments_in(_sock: &std::net::TcpStream) -> Option<u32> {
+    None
+}
+
 /// Ask for [`UDP_SOCK_BUF`] bytes of receive and of send buffer, and log the
 /// receive buffer the kernel then reports. Best effort: a refusal leaves the
 /// socket usable with the buffers it has.

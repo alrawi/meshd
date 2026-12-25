@@ -26,6 +26,7 @@ pub mod obfs;
 pub mod out;
 pub mod pad;
 pub mod platform;
+pub mod probe;
 pub mod routing;
 pub mod secrets;
 pub mod session;

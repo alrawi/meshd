@@ -476,6 +476,9 @@ pub struct Conn {
     told: AtomicBool,
     /// The epoch of the mesh secret the connection's stream key derives from.
     key_epoch: u32,
+    /// Until when its silence is expected (a resting node's doorbell, or a
+    /// probe of one): not idle, and no TCP keepalives.
+    rest_until: Mutex<Option<Instant>>,
     /// Its place in the web listener's waiting room, if it came that way.
     web: Option<u64>,
 }
@@ -799,6 +802,23 @@ impl TcpHub {
         stale.len()
     }
 
+    /// Connection `conn` will be silent until `until` (`None`: no longer):
+    /// it is not closed as idle meanwhile, and no TCP keepalive is sent on
+    /// it, which would defeat what the silence is for.
+    pub fn rest(&self, conn: u64, until: Option<Instant>) {
+        let Some(c) = lock(&self.inner.conns).get(&conn).cloned() else {
+            return;
+        };
+        let was = std::mem::replace(&mut *lock(&c.rest_until), until);
+        match (was.is_some(), until.is_some()) {
+            (false, true) => {
+                let _ = socket2::SockRef::from(&c.stream).set_keepalive(false);
+            }
+            (true, false) => keepalive(&c.stream),
+            _ => {}
+        }
+    }
+
     /// Close connection `conn` (it ends its threads and says so through
     /// [`TcpEvent::Closed`]).
     pub fn close(&self, conn: u64) {
@@ -1049,6 +1069,10 @@ fn tune(stream: &TcpStream, send_buffer: Option<usize>) {
     if let Some(n) = send_buffer {
         let _ = socket2::SockRef::from(stream).set_send_buffer_size(n);
     }
+    keepalive(stream);
+}
+
+fn keepalive(stream: &TcpStream) {
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
@@ -1197,6 +1221,7 @@ fn serve_stream(
         node: AtomicBool::new(false),
         told: AtomicBool::new(false),
         key_epoch: authed.key.epoch,
+        rest_until: Mutex::new(None),
         web,
     });
     lock(&inner.conns).insert(id, conn.clone());
@@ -1338,7 +1363,9 @@ fn read_loop(
             inner.stats.enroll_expired.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if last_rx.elapsed() >= inner.limits.idle_timeout {
+        if last_rx.elapsed() >= inner.limits.idle_timeout
+            && !lock(&conn.rest_until).is_some_and(|t| now < t)
+        {
             inner.stats.idle_closed.fetch_add(1, Ordering::Relaxed);
             return;
         }
