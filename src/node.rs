@@ -1051,6 +1051,8 @@ struct Engine {
     /// Since when this node has been silent towards its peers, while their
     /// sessions may still be alive.
     quiet_since: Option<Instant>,
+    /// When peers that still send to a resting node have given up.
+    peers_gone: Option<Instant>,
     /// TCP segments received on the doorbell when last looked, and how often
     /// something else sends some (a web server's keepalives).
     segments: Option<u32>,
@@ -1227,6 +1229,7 @@ impl Engine {
             rekeyed: None,
             stealth,
             quiet_since: None,
+            peers_gone: None,
             segments: None,
             keepalives: None,
             timing,
@@ -3220,6 +3223,7 @@ impl Engine {
             None => {}
             Some(Action::Open) => {
                 self.quiet_since = Some(now);
+                self.peers_gone = Some(now + self.timing.peer_dead_after);
                 self.ctl.rest();
             }
             Some(Action::Rest {
@@ -3346,8 +3350,15 @@ impl Engine {
             unit: rand::random(),
         };
         let (action, silence) = st.ring(now, nonce, renew, draw);
+        // what peers sent before giving up is not a keepalive: such a
+        // silence is not measured, only counted from
         if action.is_some() {
-            out.segments = silence.map(Some);
+            out.segments = silence.map(|s| {
+                Some(s).filter(|s| {
+                    self.peers_gone
+                        .is_some_and(|t| now.checked_sub(*s).is_some_and(|from| from >= t))
+                })
+            });
         }
         self.stealth_act(action, now, out);
     }
@@ -6751,10 +6762,8 @@ mod stealth_tests {
         let now = at(&n, t);
         let out = from_bell(&mut n, &mut bell, now, &Message::Ring(nonce));
         assert!(out.udp.is_empty());
-        assert_eq!(
-            out.segments,
-            Some(Some(Duration::from_secs(ring_in.into())))
-        );
+        // peers may still have been sending: counted from, not measured
+        assert_eq!(out.segments, Some(None));
         let msgs = tcp_msgs(&mut bell, &out);
         assert!(
             matches!(msgs[..], [Message::Rest { answers, .. }] if answers == nonce),

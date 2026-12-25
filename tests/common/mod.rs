@@ -287,6 +287,9 @@ pub struct NodeCfg {
     pub lighthouse_tcp: Option<String>,
     /// `lighthouse_web` of the node's configuration.
     pub lighthouse_web: Option<String>,
+    /// `stealth` on, with this `stealth_ladder` (and the shortest gap and
+    /// quiet time a configuration can ask for).
+    pub stealth: Option<Vec<u64>>,
 }
 
 impl NodeCfg {
@@ -591,6 +594,12 @@ impl Mesh {
                 .filter(|_| config.transport != meshd::transport::TransportMode::Udp)
         });
         config.lighthouse_web = cfg.lighthouse_web.clone();
+        if let Some(ladder) = &cfg.stealth {
+            config.stealth = true;
+            config.stealth_ladder = Some(ladder.clone());
+            config.stealth_min_gap = Some(1);
+            config.stealth_quiet_after = Some(1);
+        }
         let (dev, os) = mem_pair(&format!("mem-{name}"));
         let secrets = cfg
             .secrets

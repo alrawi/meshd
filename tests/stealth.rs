@@ -3,9 +3,10 @@
 
 mod common;
 
-use std::net::{SocketAddr, SocketAddrV4};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -335,4 +336,177 @@ fn revocation_ends_a_rest_and_its_probes_at_once() {
     wait_until("forgotten", WAIT, || {
         resting(&mesh).is_empty() && mesh.lh().stats().nodes_online == 0
     });
+}
+
+// ------------------------------------------------- behind a forgetful router
+
+/// A TCP proxy that behaves as a home router does with an idle connection:
+/// what follows a silence longer than it keeps, in either direction, goes
+/// nowhere, and neither end is told.
+struct Router {
+    port: u16,
+    keeps_ms: Arc<AtomicU64>,
+    forgotten: Arc<AtomicU64>,
+    /// Chunks passed on, either way.
+    passed: Arc<AtomicU64>,
+}
+
+impl Router {
+    fn start(to: SocketAddr, keeps: Duration) -> Router {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let router = Router {
+            port: listener.local_addr().unwrap().port(),
+            keeps_ms: Arc::new(AtomicU64::new(keeps.as_millis() as u64)),
+            forgotten: Arc::default(),
+            passed: Arc::default(),
+        };
+        let (keeps, forgotten, passed) = (
+            router.keeps_ms.clone(),
+            router.forgotten.clone(),
+            router.passed.clone(),
+        );
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = TcpStream::connect(to) else {
+                    continue;
+                };
+                // when something last passed, and whether it was forgotten
+                let state = Arc::new(Mutex::new((Instant::now(), false)));
+                for (mut from, mut into) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    let (state, keeps, forgotten, passed) = (
+                        state.clone(),
+                        keeps.clone(),
+                        forgotten.clone(),
+                        passed.clone(),
+                    );
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            let n = from.read(&mut buf).unwrap_or(0);
+                            let mut st = state.lock().unwrap();
+                            let limit = Duration::from_millis(keeps.load(Ordering::SeqCst));
+                            if !st.1 && st.0.elapsed() > limit {
+                                st.1 = true;
+                                if n > 0 {
+                                    forgotten.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            if st.1 {
+                                if n == 0 {
+                                    return;
+                                }
+                                continue;
+                            }
+                            st.0 = Instant::now();
+                            drop(st);
+                            if n == 0 || into.write_all(&buf[..n]).is_err() {
+                                let _ = into.shutdown(Shutdown::Both);
+                                return;
+                            }
+                            passed.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            }
+        });
+        router
+    }
+}
+
+fn quick_stealth() -> meshd::stealth::Timing {
+    meshd::stealth::Timing {
+        ring_margin: SEC,
+        ack_timeout: 2 * SEC,
+        open_timeout: 5 * SEC,
+        probe_margin: 2 * SEC,
+        check_margin: 2 * SEC,
+        stagger: (SEC / 10, SEC / 5),
+        ..meshd::stealth::Timing::default()
+    }
+}
+
+fn state(n: &TestNode) -> String {
+    n.status().stealth.unwrap_or_default()
+}
+
+#[test]
+fn a_node_behind_a_forgetful_router_learns_its_limit_rests_and_stays_reachable() {
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| {
+        t.rest_grace = 2 * SEC;
+        t.probe_linger = SEC;
+    });
+    let router = Router::start(mesh.tcp_addr(), 8 * SEC);
+    let tap = Tap::start(mesh.lh().local_addr());
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            stealth: Some(vec![2, 4, 6, 10]),
+            lighthouse_host: Some(tap.addr.to_string()),
+            lighthouse_tcp: Some(format!("127.0.0.1:{}", router.port)),
+            timing: Some(meshd::node::Timing {
+                stealth: quick_stealth(),
+                ..fast_timing()
+            }),
+            ..NodeCfg::default()
+        },
+    );
+    mesh.wait_peers(&[&a, &b]);
+    let pkt = |from: &TestNode, to: &TestNode, tag| packet(from.ip(), to.ip(), tag);
+    deliver_eventually(&a.os, &b.os, &pkt(&a, &b, 1), WAIT);
+    deliver_eventually(&b.os, &a.os, &pkt(&b, &a, 2), WAIT);
+
+    // the profile: 6 s is kept, 10 s is not
+    wait_until("the profile", 3 * WAIT, || {
+        std::fs::read_to_string(a.dir.join("stealth.toml"))
+            .is_ok_and(|t| t.contains("limit_secs = 6"))
+    });
+    wait_until("a to rest", WAIT, || {
+        state(&a).starts_with("resting") && state(&a).ends_with("at least 6 s")
+    });
+    // once the peer has given up on the session, a resting node sends nothing
+    // over UDP, and next to nothing over TCP
+    std::thread::sleep(6 * SEC);
+    let (udp, tcp, lost) = (
+        tap.up().len(),
+        router.passed.load(Ordering::SeqCst),
+        router.forgotten.load(Ordering::SeqCst),
+    );
+    std::thread::sleep(12 * SEC);
+    assert!(state(&a).starts_with("resting"), "{}", state(&a));
+    assert_eq!(tap.up().len(), udp, "UDP from a resting node");
+    let tcp = router.passed.load(Ordering::SeqCst) - tcp;
+    // a ring and its answer, every 1 to 4 s
+    assert!((6..=26).contains(&tcp), "{tcp} chunks in 12 s");
+    assert_eq!(router.forgotten.load(Ordering::SeqCst), lost);
+    assert_eq!(
+        a.status().peer("b").unwrap().path,
+        meshd::node::PathState::Idle
+    );
+
+    // a peer reaches it while it rests
+    deliver_eventually(&b.os, &a.os, &pkt(&b, &a, 3), WAIT);
+    assert!(tap.up().len() > udp, "awake and on UDP again");
+
+    // the router gets stingier: rings are lost, the range shrinks, and the
+    // node is reachable again
+    wait_until("a to rest", WAIT, || state(&a).starts_with("resting"));
+    router.keeps_ms.store(2500, Ordering::SeqCst);
+    wait_until("a lost ring", 3 * WAIT, || {
+        router.forgotten.load(Ordering::SeqCst) > lost
+    });
+    // gaps of at most 2 s from then on: nothing more is lost
+    let mut settled = (router.forgotten.load(Ordering::SeqCst), Instant::now());
+    wait_until("the range to settle", 6 * WAIT, || {
+        let now = router.forgotten.load(Ordering::SeqCst);
+        if now != settled.0 {
+            settled = (now, Instant::now());
+        }
+        settled.1.elapsed() > 8 * SEC && state(&a).starts_with("resting")
+    });
+    deliver_eventually(&b.os, &a.os, &pkt(&b, &a, 4), WAIT);
+    deliver_eventually(&a.os, &b.os, &pkt(&a, &b, 5), WAIT);
 }

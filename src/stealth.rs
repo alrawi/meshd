@@ -950,7 +950,7 @@ impl Stealth {
             )
         };
         if let Phase::Resting { due, .. } = self.phase {
-            let left = due.saturating_duration_since(now).as_secs();
+            let left = due.saturating_duration_since(now).as_secs_f64().ceil() as u64;
             let within = if left >= 60 {
                 format!("{} min", left.div_ceil(60))
             } else {
