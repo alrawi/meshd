@@ -43,6 +43,7 @@ use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
 use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
+use crate::platform::sys;
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::secrets::{self, SecretSet};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
@@ -308,7 +309,9 @@ fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
     }
     let _ = opts;
     s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
-    Ok(s.into())
+    let sock: UdpSocket = s.into();
+    sys::enlarge_udp_buffers(&sock);
+    Ok(sock)
 }
 
 /// Print a message at most once per `every`, counting what was held back.

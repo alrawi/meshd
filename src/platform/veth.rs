@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 
 use crate::device::Device;
 use crate::platform::cmd::{failure_text, Cmd, Runner};
-use crate::platform::sys;
+use crate::platform::sys::{self, set_int};
 use crate::platform::tun::MTU;
 
 /// How long `recv` waits before returning `TimedOut`.
@@ -526,25 +526,6 @@ struct Queue {
     ready: VecDeque<Vec<u8>>,
     /// Where one frame is read to.
     frame: Vec<u8>,
-}
-
-fn set_int(fd: RawFd, level: libc::c_int, opt: libc::c_int, v: libc::c_int) -> io::Result<()> {
-    // SAFETY: the pointer is to a `c_int` that outlives the call, and the
-    // length passed is its size.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            opt,
-            std::ptr::addr_of!(v).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 fn link_address(index: u32, mac: [u8; 6]) -> libc::sockaddr_ll {
