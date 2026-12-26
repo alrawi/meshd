@@ -39,10 +39,11 @@
 //!   Without traffic both deadlines end.
 //! * Now and then (the engine's tick): `tx.expire(now)`, `rx.expire(now)`,
 //!   which free the buffers after 30 s without data.
-//! * `tx.path_changed()` when the peer's path changes.
+//! * `tx.path_changed()` when the peer's path changes; `tx.stop()` and
+//!   `rx.stop(&mut packets)` when nothing may be sent or held for a while.
 //!
-//! The engine decides what repair traffic means for stealth and liveness: a
-//! `Report` or a `Repair` is no "traffic".
+//! The engine (`node/coding.rs`) decides what repair traffic means for stealth
+//! and liveness: a `Report` or a `Repair` is no "traffic".
 //!
 //! [`next_counter`]: crate::session::Session::next_counter
 
@@ -383,14 +384,19 @@ impl Tx {
         self.stats
     }
 
+    /// The session the packets go on.
+    pub fn session(&self) -> Option<u32> {
+        self.session
+    }
+
     /// The path to the peer is another one: what was measured is void.
     pub fn path_changed(&mut self) {
         self.path = Path::new();
         self.stop();
     }
 
-    /// Nothing more to send unasked.
-    fn stop(&mut self) {
+    /// Nothing more to send of what is waiting, or unasked.
+    pub fn stop(&mut self) {
         self.pending.clear();
         self.tail_at = None;
         self.credit = 0.0;
@@ -1428,6 +1434,16 @@ impl Rx {
             bitmap,
         };
         Some((session, report))
+    }
+
+    /// Repairing with this peer ends for now: hand over all that is held and
+    /// free the buffers.
+    pub fn stop(&mut self, out: &mut Vec<Vec<u8>>) {
+        if let Some(b) = &mut self.buffers {
+            b.flush(0, out);
+        }
+        self.buffers = None;
+        (self.unreported, self.unreported_since, self.gap_at) = (0, None, None);
     }
 
     /// Free the buffers if no data came for a while.
