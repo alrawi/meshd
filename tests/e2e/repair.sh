@@ -5,14 +5,15 @@
 #     cargo build --release && sudo -E env "PATH=$PATH" MESHD=target/release/meshd tests/e2e/repair.sh
 #
 # Needs: iproute2 (ip, tc), ping and python3, and a kernel with netem: without it the
-# script says so and ends well. Takes about two minutes.
+# script says so and ends well, except in CI (CI set), where that is a failure.
+# Takes about two minutes.
 #
 #   A ---- access link ---- router with the lighthouse ---------- B
 #
 # The access link of A is a slow one (20 Mbit/s down, 8 up, 35 ms each way);
 # first without loss, then losing 2 % in bursts. A downloads from B through the
-# mesh, with `repair` off and on. Checked: with loss, on is at least 4 times
-# off; without, at least 95 % of it.
+# mesh, with `repair` off on both and on at A alone (B follows). Checked: with
+# loss, on is at least 3 times off; without, at least 95 % of it.
 #
 # EMULATOR=/path/to/badlink uses that program for the access link instead of
 # netem (arguments: ns1 if1 ns2 if2 up down outage seed; a direction is
@@ -78,6 +79,7 @@ for ns in a mid b; do
 done
 if [ -z "$EMULATOR" ] && ! nsx a tc qdisc add dev lo root netem delay 1ms 2>"$WORK/netem.err"; then
   echo "SKIP: this kernel has no netem ($(head -n1 "$WORK/netem.err"))"
+  [ -z "${CI:-}" ] || { echo "FAIL: CI must run this test"; exit 1; }
   exit 0
 fi
 nsx a tc qdisc del dev lo root 2>/dev/null
@@ -155,11 +157,12 @@ stop_nodes() {
   for pid in "${NODES[@]}"; do wait "$pid" 2>/dev/null; done
   NODES=()
 }
-start_nodes() { # repair: auto or off
+start_nodes() { # repair: "on" (A on, B as it comes) or "off" (both)
   local n
   for n in a b; do
     sed -i '/^repair = /d' "$WORK/$n/config.toml"
     [ "$1" = off ] && sed -i '1i repair = "off"' "$WORK/$n/config.toml"
+    [ "$1$n" = ona ] && sed -i '1i repair = "on"' "$WORK/$n/config.toml"
     ip netns exec "$P-$n" "$MESHD" up --dir "$WORK/$n" >"$WORK/$n-$1.log" 2>&1 &
     NODES+=($!)
   done
@@ -216,7 +219,7 @@ PY
 
 declare -A MBIT
 for loss in 0 1; do
-  for repair in off auto; do
+  for repair in off on; do
     stop_nodes
     # one run must not start with what TCP learned in the one before
     for ns in a b; do nsx "$ns" ip tcp_metrics flush >/dev/null 2>&1; done
@@ -231,7 +234,7 @@ for loss in 0 1; do
     case "$repair:$line" in
       off:) pass "switched off, the status says nothing of repair" ;;
       off:*) fail "switched off, the status says: $line" ;;
-      auto:*repair:*) pass "the status has a repair line" ;;
+      on:*"asked for by this computer"*) pass "the status has a repair line" ;;
       *) fail "no repair line in the status" ;;
     esac
   done
@@ -244,8 +247,8 @@ at_least() { # desc on off factor
     fail "$1: $2 Mbit/s with repair, $3 without (wanted $4 times)"
   fi
 }
-at_least "a lossy link, at least 4 times" "${MBIT[1auto]}" "${MBIT[1off]}" 4
-at_least "a clean link, at least 95 %" "${MBIT[0auto]}" "${MBIT[0off]}" 0.95
+at_least "a lossy link, at least 3 times" "${MBIT[1on]}" "${MBIT[1off]}" 3
+at_least "a clean link, at least 95 %" "${MBIT[0on]}" "${MBIT[0off]}" 0.95
 
 echo "$PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]

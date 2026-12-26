@@ -79,10 +79,13 @@ jobs:
         run: |
           sudo -E env "PATH=$PATH" tests/e2e/stealth.sh
       # Adaptive repair over lossy and clean links (namespaces and netem); a
-      # release build, as it measures speed. Skips where there is no netem.
+      # release build, as it measures speed. It needs netem, which the runner's
+      # kernel has in its extra modules.
       - name: End-to-end, adaptive repair
         if: runner.os == 'Linux'
         run: |
+          sudo modprobe sch_netem || sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          sudo modprobe sch_netem
           cargo build --release --locked
           sudo -E env "PATH=$PATH" MESHD=target/release/meshd tests/e2e/repair.sh
       # The HTTPS fallback through Ubuntu's Caddy, with UDP cut (namespaces too).
