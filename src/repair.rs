@@ -84,7 +84,8 @@ const GROUP: usize = 32;
 /// be late.
 const NEWEST: u64 = 3;
 /// Repairs are longer than the packets they repair. They are judged against
-/// them over at least this many of each, or this many when none arrived.
+/// them over at least this many of each, or this many while none has ever
+/// arrived.
 const JUDGED: u32 = 20;
 const JUDGED_ALL_LOST: u32 = 8;
 /// A path that loses them is left alone this long, then twice as long, up to
@@ -267,6 +268,10 @@ struct Path {
     burst: f64,
     guard: Guard,
     fate: Fate,
+    /// A repair has got through on this path.
+    repairs_arrive: bool,
+    /// The last judgement was against them.
+    repairs_doubted: bool,
     /// Repairs do not get through: none before this, and how long the next
     /// time is.
     blocked: Option<Instant>,
@@ -292,6 +297,8 @@ impl Path {
             burst: 2.0,
             guard: Guard::new(),
             fate: Fate::default(),
+            repairs_arrive: false,
+            repairs_doubted: false,
             blocked: None,
             block_for: BLOCK_FOR.0,
             latest_rtt: FIRST_RTT,
@@ -820,17 +827,26 @@ impl Tx {
         }
         fate.from = fate.from.max(to);
         let ([repairs, lost_repairs], [packets, lost_packets]) = (fate.repairs, fate.packets);
-        let none_arrived = repairs >= JUDGED_ALL_LOST && lost_repairs == repairs;
+        // (a few in a row can all be lost to an outage, so this says something
+        // only on a path that has delivered none yet)
+        self.path.repairs_arrive |= lost_repairs < repairs;
+        let none_arrived = !self.path.repairs_arrive && repairs >= JUDGED_ALL_LOST;
         if (repairs >= JUDGED || none_arrived) && packets >= JUDGED {
             let shares = (
                 f64::from(lost_repairs) / f64::from(repairs),
                 f64::from(lost_packets) / f64::from(packets),
             );
-            if shares.0 > 0.4 && shares.0 > 2.0 * shares.1 {
+            let bad = shares.0 > 0.4 && shares.0 > 2.0 * shares.1;
+            // an outage can make one judgement look like that; a path that is
+            // too narrow makes every one
+            if bad && (none_arrived || self.path.repairs_doubted) {
                 self.path.blocked = Some(now + self.path.block_for);
                 self.path.block_for = (self.path.block_for * 2).min(BLOCK_FOR.1);
+                self.path.repairs_doubted = false;
                 // those losses were not the link's
                 self.path.loss = self.path.loss.min(shares.1);
+            } else {
+                self.path.repairs_doubted = bad;
             }
             fate = Fate {
                 from: fate.from,

@@ -731,6 +731,42 @@ fn an_old_peer_stops_getting_reports() {
     assert!(count(true) >= 75);
 }
 
+/// Repairs that stop getting through while packets do are given up, but not
+/// for one spell of it, such as an outage makes.
+#[test]
+fn repairs_are_given_up_when_twice_in_a_row_they_are_lost() {
+    let mut p = Pair::new(0.3);
+    let mut out = Vec::new();
+    let (mut seq, mut repairs) = (0, 0);
+    // packets all arrive; of the repairs, those from the `from`th to the
+    // `to`th do not
+    let mut run = |p: &mut Pair, packets: u32, from: u32, to: u32| {
+        for _ in 0..packets {
+            p.now += ms(2);
+            for d in p.send(tcp_packet(1, 100, seq, 0)) {
+                let repair = matches!(d.1, Message::Repair { .. });
+                repairs += u32::from(repair);
+                if !repair || !(from..to).contains(&repairs) {
+                    p.arrive(&d, &mut out);
+                }
+            }
+            seq += 1;
+            if let Some(r) = p.report(&mut out) {
+                p.tx.on_report(p.now, S, &r);
+                // the loss these repairs are sent for stays
+                p.tx.path.loss = 0.3;
+            }
+        }
+        (p.tx.blocked(), repairs)
+    };
+    let (blocked, so_far) = run(&mut p, 100, 0, 0);
+    assert!(!blocked && so_far > 20, "{so_far}");
+    let (blocked, so_far) = run(&mut p, 200, so_far + 1, so_far + 18);
+    assert!(!blocked, "one spell");
+    let (blocked, _) = run(&mut p, 200, so_far, u32::MAX);
+    assert!(blocked);
+}
+
 /// `repair = "auto"`: a receiver that waits to be asked says nothing until the
 /// peer has used a new message on the session, and again on the next one.
 #[test]

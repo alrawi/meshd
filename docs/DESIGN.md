@@ -2464,9 +2464,10 @@ The longest repair fits the 1472 bytes of the relayed path; a packet too long
 for that (only with a raised MTU) is sent but not repaired.
 A repair is up to 45 bytes longer than any datagram without repairing, so a
 path can pass the packets and drop the repairs. The sender counts both from the
-reports: of at least 20 repairs (or 8 that are all lost) and 20 packets, more
-than 40 % of the repairs lost and more than twice the share of the packets, and
-it stops repairing on that path for 30 s, then 1 min, up to 10 min.
+reports: it judges 20 repairs and 20 packets at a time, and when twice in a row
+more than 40 % of the repairs are lost and more than twice the share of the
+packets (or, on a path that has delivered no repair yet, 8 of 8), it stops
+repairing on that path for 30 s, then 1 min, up to 10 min.
 
 ### Sender
 
@@ -2482,6 +2483,9 @@ it stops repairing on that path for 30 s, then 1 min, up to 10 min.
 
 It decides open (`FlowIp`, repairs) or closed (`Ip`, none), so that a loss a
 full queue caused still reaches TCP.
+A calibration counts only if the sender was slower than the link while it ran
+(at most 0.85 of the most that arrived in a round trip in the last 5 to 10 s);
+otherwise it may only lower `base`, and more than 3 % lost closes the guard.
 
 - It starts open, assuming the link loses `base` = 2 % by itself.
 - It closes when the round trip has grown by half its minimum (15 to 150 ms),
