@@ -78,6 +78,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo -E env "PATH=$PATH" tests/e2e/stealth.sh
+      # Adaptive repair over lossy and clean links (namespaces and netem); a
+      # release build, as it measures speed. Skips where there is no netem.
+      - name: End-to-end, adaptive repair
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          sudo -E env "PATH=$PATH" MESHD=target/release/meshd tests/e2e/repair.sh
       # The HTTPS fallback through Ubuntu's Caddy, with UDP cut (namespaces too).
       - name: End-to-end, HTTPS fallback
         if: runner.os == 'Linux'
