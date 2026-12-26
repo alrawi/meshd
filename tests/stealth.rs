@@ -1205,3 +1205,70 @@ fn a_node_that_slept_wakes_and_connects_again() {
     rests(&a);
     answered_after(&b, &a, 1);
 }
+
+/// One packet, injected once: did it arrive?
+fn sent_once(from: &TestNode, to: &TestNode, tag: u32) -> bool {
+    let pkt = packet(from.ip(), to.ip(), tag);
+    let start = Instant::now();
+    from.os.inject(&pkt);
+    while start.elapsed() < 9 * SEC {
+        if to.os.recv_timeout(SEC / 20).is_some_and(|p| p == pkt) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The packet that wakes a node is sent once, and whichever of its answers
+/// reaches the lighthouse last, over TCP or UDP, it arrives.
+#[test]
+fn no_packet_that_wakes_a_resting_node_is_lost() {
+    const PAIRS: u32 = 6;
+    const EACH: u32 = 50;
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| {
+        t.probe_ask = SEC;
+        // (all behind one address)
+        t.handshake_per_ip = meshd::limiter::Limit {
+            burst: 1000.0,
+            per_sec: 1000.0,
+        };
+    });
+    let dead = 2 * SEC;
+    let pairs: Vec<(TestNode, TestNode)> = (0..PAIRS)
+        .map(|i| {
+            let mut s = sleeper(dead);
+            s.stealth = Some(vec![2]);
+            (
+                mesh.node(&format!("a{i}"), s),
+                mesh.node(&format!("c{i}"), awake_peer(dead)),
+            )
+        })
+        .collect();
+    for (a, c) in &pairs {
+        mesh.wait_peers(&[a, c]);
+        answered_after(a, c, 1);
+    }
+    let lost = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for (i, (a, c)) in pairs.iter().enumerate() {
+            let lost = &lost;
+            scope.spawn(move || {
+                for n in 0..EACH {
+                    let end = Instant::now() + 3 * WAIT;
+                    while !state(a).starts_with("resting") {
+                        assert!(Instant::now() < end, "pair {i}, wake {n}: {}", state(a));
+                        std::thread::sleep(SEC / 20);
+                    }
+                    // (long enough for the sessions to have lapsed, mostly)
+                    std::thread::sleep(Duration::from_millis(500 + u64::from(n % 5) * 400));
+                    if !sent_once(c, a, 1000 * (i as u32 + 1) + n) {
+                        println!("lost: pair {i}, wake {n}");
+                        lost.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    let lost = lost.load(Ordering::SeqCst);
+    assert_eq!(lost, 0, "of {} packets that woke a node", PAIRS * EACH);
+}

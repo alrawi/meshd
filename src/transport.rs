@@ -114,6 +114,10 @@ const PROBE_AFTER_CHANGE: Duration = Duration::from_secs(3);
 /// After a rest, an answer over TCP does not make TCP the active transport
 /// this long: UDP, where it works, answers first or a moment later.
 const UDP_FIRST: Duration = Duration::from_secs(5);
+/// Once UDP has taken over after a rest, how long the TCP connection is kept,
+/// for receiving only: what the lighthouse sent on it before it knew is still
+/// on its way.
+const LINGER: Duration = Duration::from_secs(2);
 
 /// A round of UDP probing while on TCP.
 #[derive(Debug)]
@@ -174,6 +178,8 @@ pub struct TransportCtl {
     resting: bool,
     /// Just woken: see [`UDP_FIRST`].
     udp_first: Option<Instant>,
+    /// Until when the TCP connection is kept for receiving: see [`LINGER`].
+    linger: Option<Instant>,
 }
 
 /// A round of UDP probing that did not confirm UDP (for the log).
@@ -201,6 +207,7 @@ impl TransportCtl {
             failed: None,
             resting: false,
             udp_first: None,
+            linger: None,
         }
     }
 
@@ -216,13 +223,20 @@ impl TransportCtl {
 
     /// Should a TCP connection to the lighthouse exist?
     pub fn tcp_wanted(&self) -> bool {
-        self.tcp_wanted || self.resting
+        self.tcp_wanted || self.resting || self.linger.is_some()
+    }
+
+    /// The TCP connection is only kept to receive what is still on its way:
+    /// whatever is sent on it would take the lighthouse back to it.
+    pub fn lingering(&self) -> bool {
+        self.linger.is_some()
     }
 
     /// `stealth`: bring TCP up and, once it is, send nothing over UDP. What
     /// is heard meanwhile changes no choice of transport.
     pub fn rest(&mut self) {
         self.resting = true;
+        self.linger = None;
         self.proof = None;
         self.udp_first = None;
     }
@@ -292,6 +306,9 @@ impl TransportCtl {
         if self.udp_first.is_some_and(|t| now >= t) {
             self.udp_first = None;
         }
+        if self.linger.is_some_and(|t| now >= t) {
+            self.linger = None;
+        }
         if session || self.resting {
             self.no_session_since = now;
             return;
@@ -328,11 +345,14 @@ impl TransportCtl {
 
     /// An authenticated packet of the lighthouse arrived on `t`. `jf` is a
     /// random factor around 1 for the interval until the next UDP probe.
-    pub fn heard(&mut self, t: Transport, now: Instant, jf: f64) {
+    /// True: UDP has just taken over after a rest, and the lighthouse is to
+    /// hear from us over it alone.
+    pub fn heard(&mut self, t: Transport, now: Instant, jf: f64) -> bool {
         self.jf = jf;
         if self.resting || (t == Transport::Tcp && self.udp_first.is_some_and(|u| now < u)) {
-            return;
+            return false;
         }
+        let woken = self.udp_first.is_some();
         match (self.mode, t) {
             (TransportMode::Auto, Transport::Udp) => {
                 if self.tcp_up && self.active == Some(Transport::Tcp) {
@@ -356,6 +376,11 @@ impl TransportCtl {
             (TransportMode::Tcp, Transport::Tcp) => self.active = Some(Transport::Tcp),
             _ => {}
         }
+        let took_over = woken && self.active == Some(Transport::Udp);
+        if took_over && self.tcp_up {
+            self.linger = Some(now + LINGER);
+        }
+        took_over
     }
 
     fn interval(&self) -> Duration {
@@ -419,6 +444,7 @@ impl TransportCtl {
     /// The TCP connection is gone.
     pub fn tcp_lost(&mut self) {
         self.tcp_up = false;
+        self.linger = None;
         if self.active == Some(Transport::Tcp) && self.mode == TransportMode::Auto {
             self.active = None;
             self.next_probe = None;
@@ -526,6 +552,22 @@ mod tests {
     }
 
     const FIRST_PROBE: u64 = 11 + 300;
+
+    #[test]
+    fn resting_again_ends_the_lingering_and_keeps_the_connection() {
+        let t0 = Instant::now();
+        let mut c = TransportCtl::new(TransportMode::Auto, AutoTiming::default(), t0);
+        c.heard(Transport::Udp, t0, 1.0);
+        c.rest();
+        c.tcp_connected();
+        c.wake(t0);
+        assert!(c.heard(Transport::Udp, t0, 1.0));
+        assert!(c.lingering() && c.tcp_wanted());
+        c.rest();
+        assert!(!c.lingering() && c.tcp_wanted());
+        c.tick(t0 + LINGER * 2, true);
+        assert!(c.tcp_wanted());
+    }
 
     #[test]
     fn auto_starts_on_udp_and_stays_there_while_the_lighthouse_answers() {

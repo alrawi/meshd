@@ -2217,7 +2217,9 @@ from outside tests the direction that matters.
 - **Active:** as without stealth. Whenever the doorbell cannot be used, the
   node is active. A doorbell that died without a word is known only when its
   ring is overdue. After waking, a node on UDP sends on both until UDP answers,
-  then closes the TCP connection.
+  then says so over UDP alone and keeps the TCP connection 2 s longer, to
+  receive what was still on its way. It sends nothing on it: that would take the
+  lighthouse back to a connection about to close.
 - **Profiling**, beside Active (and later Resting): one TCP connection per
   step of a ladder of silences, all at once, started a few seconds apart. Each
   asks to be rung after its step. The limit is the longest step that was rung

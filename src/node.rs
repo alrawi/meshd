@@ -1464,7 +1464,10 @@ impl Engine {
         match path {
             NetPath::Direct(a) => out.udp.push((a, wire, kind)),
             NetPath::LhTcp => {
-                if self.lh.tcp_hello && self.ctl.tcp_is_up() {
+                // (nothing goes on a connection kept for receiving only)
+                if self.ctl.lingering() {
+                    self.push_lh(wire, kind, false, out);
+                } else if self.lh.tcp_hello && self.ctl.tcp_is_up() {
                     out.tcp.push((wire, kind));
                 }
             }
@@ -2327,13 +2330,13 @@ impl Engine {
     }
 
     /// An authenticated packet of the lighthouse arrived on `path`.
-    fn heard_lighthouse(&mut self, path: NetPath, now: Instant) {
+    fn heard_lighthouse(&mut self, path: NetPath, now: Instant) -> bool {
         let t = match path {
             NetPath::LhTcp => Transport::Tcp,
             _ => Transport::Udp,
         };
         let jf = self.jitter_factor();
-        self.ctl.heard(t, now, jf);
+        self.ctl.heard(t, now, jf)
     }
 
     /// The lighthouse was heard, authenticated, on `path`. Through the web
@@ -2366,7 +2369,7 @@ impl Engine {
     ) {
         self.lh.last_rx = Some(now);
         self.lh.heard_at = Some(now);
-        self.heard_lighthouse(path, now);
+        let took_over = self.heard_lighthouse(path, now);
         self.doorbell_answered(now, out);
         self.note_https_works(path, out);
         let newest = self
@@ -2382,6 +2385,11 @@ impl Engine {
             }
             // register right away
             self.lh.next_register = None;
+        }
+        // What was sent over both since waking may reach the lighthouse over
+        // TCP last, and take it back to a connection that is about to close.
+        if took_over {
+            self.send_lighthouse(&Message::Ping(rand::random()), PacketKind::Control, out);
         }
         if self.mode == NodeMode::Rekey {
             // only what `meshd rekey` is for: the secret, and a revocation
@@ -7543,6 +7551,53 @@ mod stealth_tests {
         from_bell(&mut n, &mut bell, now, &Message::Pong(1));
         assert!(n.f.e.doubt.is_none());
         assert!(!tick(&mut n.f.e, woke + Duration::from_secs(102 - 100)).tcp_replace);
+    }
+
+    /// Woken, and then heard over UDP: returns the doorbell and what went out.
+    fn wake_onto_udp(n: &mut Net) -> (FakeLh, Out) {
+        let cert = n.x.cert.encode().unwrap();
+        let now = at(n, 1);
+        n.f.e.on_peer_msg(now, vec![], &cert);
+        let (mut bell, ..) = go_to_rest(n, 60);
+        let pkt = ip_packet(n.f.e.policy.ip, n.x.ip());
+        let now = at(n, 100);
+        n.f.e.on_device_packet(now, &pkt, &mut Out::default());
+        let answer = bell.seal(&Message::Pong(1));
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &answer);
+        (bell, out)
+    }
+
+    #[test]
+    fn when_udp_takes_over_the_doorbell_is_kept_only_to_receive() {
+        let mut n = resting_net();
+        let (mut bell, out) = wake_onto_udp(&mut n);
+        assert!(out.tcp.is_empty());
+        assert!(
+            bell.read(&out)
+                .iter()
+                .any(|m| matches!(m, Message::Ping(_))),
+            "nothing over UDP alone"
+        );
+        assert!(n.f.e.ctl.lingering() && n.f.e.ctl.tcp_wanted());
+        // what was on its way is received, and answered over UDP
+        let now = at(&n, 101);
+        let out = from_bell(&mut n, &mut bell, now, &Message::Ping(7));
+        assert!(out.tcp.is_empty(), "something on the doorbell");
+        assert!(bell.read(&out).contains(&Message::Pong(7)));
+        let now = at(&n, 103);
+        let out = tick(&mut n.f.e, now);
+        assert!(out.tcp.is_empty());
+        assert!(!n.f.e.ctl.lingering() && !n.f.e.ctl.tcp_wanted());
+    }
+
+    #[test]
+    fn a_doorbell_that_dies_while_it_lingers_is_not_made_again() {
+        let mut n = resting_net();
+        wake_onto_udp(&mut n);
+        let now = at(&n, 101);
+        n.f.e.on_tcp_down(now, &mut Out::default());
+        assert!(!n.f.e.ctl.lingering() && !n.f.e.ctl.tcp_wanted());
+        assert!(!n.f.e.quiet());
     }
 
     #[test]
