@@ -2472,8 +2472,9 @@ repairing on that path for 30 s, then 1 min, up to 10 min.
 ### Sender
 
 - Protected: every IP packet except pure TCP acknowledgements. Held in order at
-  the receiver: TCP, and bulk UDP (100 packets a second, mostly over 1000
-  bytes). Other traffic is never delayed.
+  the receiver: TCP, and bulk UDP that looks like QUIC (port 443 on one side,
+  bit 0x40 of the first byte set; 100 packets a second, mostly over 1000
+  bytes). Everything else is delivered at once, repaired packets late.
 - Loss is taken from the reports, dropouts excluded. Before need, a repair goes
   every few packets at a little over the loss rate, and one or two after the
   last packet of a burst. What a report shows missing is repaired in groups of

@@ -24,6 +24,13 @@ fn udp_packet(port: u16, len: usize, mark: u8) -> Vec<u8> {
     p
 }
 
+/// One that looks like QUIC: from a port 443, the fixed bit set.
+fn quic_packet(port: u16, len: usize) -> Vec<u8> {
+    let mut p = udp_packet(443, len, 0x40);
+    p[22..24].copy_from_slice(&port.to_be_bytes());
+    p
+}
+
 /// A sender and a receiver with nothing between them but what the test does.
 struct Pair {
     tx: Tx,
@@ -114,10 +121,15 @@ fn classification() {
         ack[33] = flags;
         assert_eq!(classify(&ack), classify(&data), "{flags:#x}");
     }
-    assert!(matches!(
-        classify(&udp_packet(9, 100, 0)),
-        Class::Protected { udp: true, flow } if flow != 0
-    ));
+    // of UDP only what looks like QUIC may be held
+    let held = |p: &[u8]| matches!(classify(p), Class::Protected { udp: true, flow } if flow != 0);
+    assert!(held(&quic_packet(9, 100)));
+    let mut to_443 = udp_packet(9, 100, 0x40);
+    to_443[22..24].copy_from_slice(&443u16.to_be_bytes());
+    assert!(held(&to_443));
+    // another port, or without the bit
+    assert!(!held(&udp_packet(9, 100, 0x40)));
+    assert!(!held(&udp_packet(443, 100, 0x80)));
     // ICMP, a fragment of TCP without ports, rubbish
     let mut icmp = udp_packet(9, 100, 0);
     icmp[9] = 1;
@@ -188,11 +200,11 @@ fn what_goes_in_a_flow() {
     // the longest packet that is repaired, the relayed path's longest repair
     let d = p.send(tcp_packet(1, MAX_REPAIRED_PACKET, 1, 2));
     assert!(matches!(d[0].1, Message::FlowIp { flow, .. } if flow != 0));
-    // UDP: at once, until it is fast and long
+    // QUIC: at once, until it is fast and long
     let mut flows = Vec::new();
     for _ in 0..200 {
         p.now += ms(2);
-        match &p.send(udp_packet(7, 1200, 0))[0].1 {
+        match &p.send(quic_packet(7, 1200))[0].1 {
             Message::FlowIp { flow, .. } => flows.push(*flow),
             m => panic!("{m:?}"),
         }
@@ -202,10 +214,18 @@ fn what_goes_in_a_flow() {
     // small packets as fast: a call or a game
     for _ in 0..600 {
         p.now += ms(2);
-        p.send(udp_packet(8, 200, 0));
+        p.send(quic_packet(8, 200));
     }
-    let d = p.send(udp_packet(8, 200, 0));
+    let d = p.send(quic_packet(8, 200));
     assert!(matches!(d[0].1, Message::FlowIp { flow: 0, .. }));
+    // other UDP, however fast and long, is never held, and repaired all the same
+    let before = p.tx.stats().packets;
+    for _ in 0..600 {
+        p.now += ms(2);
+        let d = p.send(udp_packet(9, 1200, 0x40));
+        assert!(matches!(d[0].1, Message::FlowIp { flow: 0, .. }));
+    }
+    assert_eq!(p.tx.stats().packets, before + 600);
 }
 
 /// Random losses, packet sizes and spans, across the wrap of the low 32 bits

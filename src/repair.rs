@@ -106,7 +106,7 @@ const SPARE_EVERY: Duration = Duration::from_millis(8);
 /// How often, and how soon at the earliest, a report is repeated.
 const REPEATS: u8 = 4;
 const REPEAT_AFTER: Duration = Duration::from_millis(10);
-/// A UDP flow this fast, mostly of packets this long, is bulk (a download),
+/// A QUIC flow this fast, mostly of packets this long, is bulk (a download),
 /// and is delivered in order.
 const BULK_PACKETS_PER_S: u32 = 100;
 const BULK_LEN: usize = 1000;
@@ -202,8 +202,18 @@ fn classify(p: &[u8]) -> Class {
     {
         h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
     }
+    // Of UDP only what looks like QUIC may be held in order: port 443 and
+    // the bit that every QUIC packet has set. Anything else that runs over
+    // UDP copes with reordering or would rather have a packet late than all
+    // of them.
+    let quic = ports.is_some_and(|p| p[..2] == [1, 187] || p[2..] == [1, 187])
+        && p.get(header + 8).is_some_and(|b| b & 0x40 != 0);
     Class::Protected {
-        flow: ((h >> 24) as u8).max(1),
+        flow: if udp && !quic {
+            0
+        } else {
+            ((h >> 24) as u8).max(1)
+        },
         udp,
     }
 }
@@ -574,7 +584,7 @@ impl Tx {
                 }
             }
         };
-        if udp && !self.bulk(now, flow, packet.len()) {
+        if udp && flow != 0 && !self.bulk(now, flow, packet.len()) {
             flow = 0;
         }
         let mut fseq = 0;
