@@ -732,7 +732,7 @@ fn a_weak_mobile_link_is_several_times_faster() {
 /// Here the queue overflows again and again, and AIMD gains less.
 #[test]
 fn the_same_with_a_short_queue() {
-    lossy("weaksh", weak_short_queue(), 1.8, DURATION);
+    lossy("weaksh", weak_short_queue(), 1.8, LONG);
 }
 
 #[test]
