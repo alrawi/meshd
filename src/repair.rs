@@ -237,6 +237,11 @@ struct Path {
     loss: f64,
     burst: f64,
     guard: Guard,
+    /// The latest round-trip sample.
+    latest_rtt: f64,
+    /// How often a queue was taken for the path.
+    #[cfg(test)]
+    longer: u32,
 }
 
 impl Path {
@@ -250,10 +255,14 @@ impl Path {
             loss: 0.0,
             burst: 2.0,
             guard: Guard::new(),
+            latest_rtt: FIRST_RTT,
+            #[cfg(test)]
+            longer: 0,
         }
     }
 
     fn sample_rtt(&mut self, now: Instant, rtt: f64) {
+        self.latest_rtt = rtt;
         self.rtt += (rtt - self.rtt) / 8.0;
         self.fast_rtt = match self.min_since {
             None => rtt,
@@ -267,6 +276,16 @@ impl Path {
             self.min_since = Some(now);
         }
         self.min_rtt[0] = self.min_rtt[0].min(rtt);
+    }
+
+    /// The path is this long: not a queue, but its own.
+    fn got_longer(&mut self, rtt: Duration) {
+        self.min_rtt = [rtt.as_secs_f64(); 2];
+        self.congested = false;
+        #[cfg(test)]
+        {
+            self.longer += 1;
+        }
     }
 
     /// Is the queue above its threshold `T`? Also keeps `congested`.
@@ -678,6 +697,9 @@ impl Tx {
         let sample = Sample {
             rtt: self.rtt(),
             queue,
+            congested: self.path.congested,
+            fast_rtt: Duration::from_secs_f64(self.path.fast_rtt),
+            latest_rtt: Duration::from_secs_f64(self.path.latest_rtt),
             burst: self.path.burst,
             highest: r.highest,
             sent,
@@ -685,7 +707,9 @@ impl Tx {
             accounted: r.received.saturating_add(r.silent),
             next: self.next,
         };
-        self.path.guard.report(now, &sample);
+        if let Some(rtt) = self.path.guard.report(now, &sample) {
+            self.path.got_longer(rtt);
+        }
         if !self.path.guard.open() {
             self.stop();
         } else if open {

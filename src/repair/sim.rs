@@ -53,6 +53,12 @@ pub struct Scenario {
     pub down: Direction,
     /// Every so often nothing passes for so long (at the end of the period).
     pub dropouts: Option<(Duration, Duration)>,
+    /// From this time on the delay of both directions is that: a path that
+    /// changes under the same address.
+    pub step: Option<(Duration, Duration)>,
+    /// The share of its window the sender keeps after a loss: half as Reno
+    /// does, 0.7 as CUBIC.
+    pub keep: f64,
 }
 
 struct Link {
@@ -244,6 +250,7 @@ struct Flow {
     outstanding: BTreeMap<u32, Segment>,
     cwnd: f64,
     ssthresh: f64,
+    keep: f64,
     /// Losses below this belong to the decrease already made.
     recovery: u32,
     srtt: f64,
@@ -258,7 +265,7 @@ struct Flow {
 }
 
 impl Flow {
-    fn new(port: u16) -> Flow {
+    fn new(port: u16, keep: f64) -> Flow {
         Flow {
             port,
             next: 0,
@@ -266,6 +273,7 @@ impl Flow {
             outstanding: BTreeMap::new(),
             cwnd: 10.0,
             ssthresh: 1e9,
+            keep,
             recovery: 0,
             srtt: 0.0,
             rttvar: 0.0,
@@ -394,8 +402,7 @@ impl Flow {
         }
         // one decrease while recovering, however much is lost
         if lost.is_some() && self.una >= self.recovery {
-            self.ssthresh = (self.cwnd / 2.0).max(2.0);
-            self.ssthresh = (self.cwnd / 2.0).max(2.0);
+            self.ssthresh = (self.cwnd * self.keep).max(2.0);
             self.cwnd = self.ssthresh;
             self.recovery = self.next;
         }
@@ -442,6 +449,12 @@ pub struct Outcome {
     pub repairs_late: u64,
     /// Segments each flow got.
     pub per_flow: Vec<u32>,
+    /// The mean of the sender's smoothed round trip in the second half.
+    pub rtt_late: f64,
+    /// How often a queue was taken for the path, and the share of the time
+    /// the guard was open from 2 s after the step on.
+    pub longer: u32,
+    pub open_after: f64,
 }
 
 /// Run `flows` downloads over `scenario` for `seconds`. `change` replaces the
@@ -459,14 +472,23 @@ pub fn run(
     let (mut a, mut b) = (Node::new(repair), Node::new(repair));
     let mut down = Link::new(scenario.down);
     let mut up = Link::new(scenario.up);
-    let mut flows: Vec<Flow> = (0..flows).map(|i| Flow::new(5000 + i)).collect();
+    let mut flows: Vec<Flow> = (0..flows)
+        .map(|i| Flow::new(5000 + i, scenario.keep))
+        .collect();
     let t0 = Instant::now();
     let end = Duration::from_secs(seconds);
     let mut now = Duration::from_millis(1);
     let mut half = None;
     let mut delivered = Vec::new();
+    let (mut rtt_time, mut rtt_sum) = (0.0, 0.0);
+    let (mut after_time, mut after_open) = (0.0, 0.0);
+    let settled = scenario.step.map(|(t, _)| t + Duration::from_secs(2));
     while now < end {
         let at = t0 + now;
+        if let Some((_, delay)) = scenario.step.filter(|(t, _)| now >= *t) {
+            down.of.delay = delay;
+            up.of.delay = delay;
+        }
         if half.is_none() && now >= end / 2 {
             let got: u32 = flows.iter().map(|f| f.expected).sum();
             half = Some((got, a.repairs));
@@ -518,9 +540,19 @@ pub fn run(
             .min()
             .unwrap_or(end);
         // never stand still, and never skip the middle of the run
+        let was = now;
         now = next.max(now + Duration::from_micros(10));
         if half.is_none() {
             now = now.min(end / 2);
+        }
+        let passed = (now - was).as_secs_f64();
+        if half.is_some() {
+            rtt_time += passed;
+            rtt_sum += passed * flows[0].srtt;
+        }
+        if settled.is_some_and(|t| was >= t) {
+            after_time += passed;
+            after_open += passed * f64::from(u8::from(a.tx.repairing()));
         }
     }
     let got: u32 = flows.iter().map(|f| f.expected).sum();
@@ -535,6 +567,9 @@ pub fn run(
         repairs: a.repairs,
         repairs_late: a.repairs - repairs_half,
         per_flow: flows.iter().map(|f| f.expected).collect(),
+        rtt_late: rtt_sum / rtt_time,
+        longer: a.tx.path.longer,
+        open_after: after_open / after_time,
     }
 }
 
@@ -549,6 +584,8 @@ fn both(up: f64, down: f64, delay: u64, queue: u64, loss: f64, burst: f64) -> Sc
         up: direction(up, delay, queue, loss, burst),
         down: direction(down, delay, queue, loss, burst),
         dropouts: None,
+        step: None,
+        keep: 0.5,
     }
 }
 
@@ -733,6 +770,42 @@ fn loss_that_begins_or_ends_in_the_middle() {
     );
     assert!(ends.mbit_late >= 0.9 * plain.mbit_late);
     assert!(ends.repairs_late * 5 < ends.repairs);
+}
+
+/// A handover: the round trip grows under the same address. The sender
+/// slowing down does not shorten it, so the guard does not wait the 10 to 20 s
+/// until the old minimum is forgotten.
+#[test]
+fn a_path_that_gets_longer_is_not_taken_for_a_queue() {
+    // one way, in ms: round trips of 10 to 70, and of 40 to 70
+    for (before, after) in [(5, 35), (20, 35)] {
+        let mut s = both(8.0, 20.0, before, 200, 0.02, 3.0);
+        s.keep = 0.7;
+        s.step = Some((seconds(5), Duration::from_millis(after)));
+        let o = run(s, true, 1, 14, 1, None);
+        println!(
+            "{before} to {after} ms: {:.2} Mbit/s, open {:.0} % of the time from 2 s after",
+            o.mbit,
+            100.0 * o.open_after
+        );
+        assert!(o.longer >= 1);
+        // (without the rule: about half)
+        assert!(o.open_after > 0.85, "{}", o.open_after);
+    }
+}
+
+/// A queue of a usual length shortens when the sender slows down, or is empty
+/// again before that is asked: the round trip under load stays what it was.
+#[test]
+fn a_queue_of_our_own_is_never_taken_for_the_path() {
+    for keep in [0.5, 0.7] {
+        for (s, most_ms) in [(clean(), 200.0), (weak(), 100.0)] {
+            let o = run(Scenario { keep, ..s }, true, 1, DURATION, 1, None);
+            println!("keep {keep}: {:.0} ms under load", 1e3 * o.rtt_late);
+            assert_eq!(o.longer, 0);
+            assert!(o.rtt_late * 1e3 < most_ms, "{}", o.rtt_late);
+        }
+    }
 }
 
 #[test]

@@ -7,6 +7,12 @@
 //! from what is still lost just after TCP has seen a loss and slowed down.
 //!
 //! It works on counters and counts, from the receiver's reports.
+//!
+//! A queue is told by a round trip longer than the shortest one of late. A
+//! path can get longer without changing its address (a handover), and that
+//! looks the same, except that slowing down does not shorten it. So when the
+//! round trip has twice in a row not fallen after TCP saw a loss, it is taken
+//! for the path's own.
 
 use std::time::{Duration, Instant};
 
@@ -25,6 +31,10 @@ const MIN_CALIBRATION: u64 = 20;
 /// The most loss one calibration counts. The guard may reopen before TCP has
 /// slowed down, and what a queue still drops then is not the radio's.
 const MAX_CALIBRATION: f64 = 0.1;
+/// A queue of our own shrinks by about what TCP cuts off its window (30 % or
+/// half) after a loss. A round trip that stays above this share of what it was
+/// has not.
+const DID_NOT_FALL: f64 = 0.9;
 
 /// What one report says, for the guard.
 pub(super) struct Sample {
@@ -32,6 +42,12 @@ pub(super) struct Sample {
     pub rtt: Duration,
     /// The queue on the way is longer than the threshold `T`.
     pub queue: bool,
+    /// The queue flag: set by that, cleared at a lower threshold.
+    pub congested: bool,
+    /// The fast round-trip time, which the queue is told by, and the latest
+    /// sample.
+    pub fast_rtt: Duration,
+    pub latest_rtt: Duration,
     /// Mean length of a run of losses.
     pub burst: f64,
     /// Highest counter the report has, and how many more that is than the
@@ -75,6 +91,19 @@ enum Calibration {
     },
 }
 
+/// Has slowing down shortened the round trip? Kept while the queue flag is
+/// set without a break.
+#[derive(Clone, Copy, Debug)]
+struct Doubt {
+    /// The fast round trip at the last loss TCP saw, until that loss has been
+    /// judged.
+    at_loss: Option<Duration>,
+    /// The loss before did not help.
+    once: bool,
+    /// The shortest round trip since the first of these losses.
+    lowest: Duration,
+}
+
 #[derive(Debug)]
 pub(super) struct Guard {
     open: bool,
@@ -86,6 +115,7 @@ pub(super) struct Guard {
     closed_at: Option<Instant>,
     closed_from: u64,
     calibration: Calibration,
+    doubt: Option<Doubt>,
     /// Sent and lost in the window of the "more than the link does" rule.
     window_sent: u64,
     window_lost: u64,
@@ -102,6 +132,7 @@ impl Guard {
             closed_at: None,
             closed_from: 0,
             calibration: Calibration::Idle,
+            doubt: None,
             window_sent: 0,
             window_lost: 0,
             window_since: None,
@@ -121,7 +152,15 @@ impl Guard {
         self.window_since = None;
     }
 
-    pub fn report(&mut self, now: Instant, s: &Sample) {
+    /// Take a report. `Some` says that what looked like a queue is the path:
+    /// that is its shortest round trip now, and the queue flag is to be
+    /// cleared.
+    pub fn report(&mut self, now: Instant, s: &Sample) -> Option<Duration> {
+        if !s.congested {
+            self.doubt = None;
+        } else if let Some(d) = &mut self.doubt {
+            d.lowest = d.lowest.min(s.latest_rtt);
+        }
         let too_much = self.more_than_the_link(now, s);
         self.calibrate(now, s);
         if self.open && self.base < MIN_BASE {
@@ -130,11 +169,36 @@ impl Guard {
         if self.open {
             let recent = self.since_loss(now).is_some_and(|t| t <= s.rtt * 3);
             if !recent && (s.queue || too_much) {
-                self.close(now, s.next);
+                // (more lost than the link loses closes it whatever the
+                // round trip says)
+                let path = s.queue.then(|| self.path_got_longer(s)).flatten();
+                if path.is_none() || too_much {
+                    self.close(now, s.next);
+                }
+                return path;
             }
         } else {
             self.while_closed(now, s);
         }
+        None
+    }
+
+    /// It would close for a queue: did slowing down after the last loss
+    /// shorten the round trip?
+    fn path_got_longer(&mut self, s: &Sample) -> Option<Duration> {
+        let d = self.doubt.as_mut()?;
+        let before = d.at_loss.take()?;
+        if s.fast_rtt <= before.mul_f64(DID_NOT_FALL) {
+            self.doubt = None;
+            return None;
+        }
+        if !d.once {
+            d.once = true;
+            return None;
+        }
+        let lowest = d.lowest;
+        self.doubt = None;
+        Some(lowest)
     }
 
     fn since_loss(&self, now: Instant) -> Option<Duration> {
@@ -235,6 +299,14 @@ impl Guard {
             && long_ago
         {
             self.saw_loss = Some(now);
+            if s.congested {
+                let d = self.doubt.get_or_insert(Doubt {
+                    at_loss: None,
+                    once: false,
+                    lowest: s.latest_rtt,
+                });
+                d.at_loss = Some(s.fast_rtt);
+            }
             self.calibration = Calibration::Start {
                 from: now + s.rtt * 2,
                 to: now + s.rtt * 7,
@@ -275,6 +347,9 @@ mod tests {
         ms: u64,
         highest: u64,
         accounted: u64,
+        rtt_now: Duration,
+        /// What the guard last took for the path's own round trip.
+        path: Option<Duration>,
     }
 
     impl Feed {
@@ -285,6 +360,8 @@ mod tests {
                 ms: 0,
                 highest: 0,
                 accounted: 0,
+                rtt_now: RTT,
+                path: None,
             }
         }
 
@@ -295,6 +372,9 @@ mod tests {
             let s = Sample {
                 rtt: RTT,
                 queue,
+                congested: queue,
+                fast_rtt: self.rtt_now,
+                latest_rtt: self.rtt_now,
                 burst: 2.0,
                 highest: self.highest,
                 sent: 20,
@@ -302,8 +382,8 @@ mod tests {
                 accounted: self.accounted,
                 next: self.highest + 1,
             };
-            self.guard
-                .report(self.t0 + Duration::from_millis(self.ms), &s);
+            let now = self.t0 + Duration::from_millis(self.ms);
+            self.path = self.guard.report(now, &s).or(self.path);
         }
 
         fn run(&mut self, ms: u64, lost: i64, queue: bool) {
@@ -435,6 +515,76 @@ mod tests {
         f.run(1000, 1, false);
         assert!(f.guard.base >= MIN_BASE);
         assert!(f.guard.open());
+    }
+
+    /// One loss TCP sees while closed by a queue, then long enough for the
+    /// guard to judge it, with the round trip at `after` ms.
+    fn slow_down(f: &mut Feed, after: u64) {
+        f.rtt_now = RTT * 2;
+        f.run(20, 0, true);
+        f.report(1, true);
+        f.rtt_now = Duration::from_millis(after);
+        // 7 RTT of calibrating (on a link that loses, or the guard stays
+        // closed for good), and closed again 3 RTT after the loss
+        f.run(700, 1, true);
+        f.run(300, 0, true);
+    }
+
+    #[test]
+    fn a_round_trip_that_slowing_down_does_not_shorten_is_the_paths() {
+        let mut f = Feed::new();
+        f.run(100, 0, false);
+        slow_down(&mut f, 195);
+        assert!(!f.guard.open() && f.path.is_none(), "once is chance");
+        f.rtt_now = RTT * 2;
+        f.report(1, true);
+        f.rtt_now = Duration::from_millis(190);
+        for _ in 0..40 {
+            f.report(0, true);
+            if f.path.is_some() {
+                break;
+            }
+        }
+        // the lowest sample since the first of the two
+        assert_eq!(f.path, Some(Duration::from_millis(190)));
+        assert!(f.guard.open());
+    }
+
+    #[test]
+    fn a_queue_that_slowing_down_shortens_keeps_it_closed() {
+        let mut f = Feed::new();
+        for _ in 0..5 {
+            slow_down(&mut f, 140);
+            assert!(!f.guard.open());
+        }
+        // once helped, once not, and so on: never two in a row
+        for after in [195, 140, 195, 140, 195] {
+            slow_down(&mut f, after);
+        }
+        assert_eq!(f.path, None);
+    }
+
+    #[test]
+    fn an_emptied_queue_starts_the_count_anew() {
+        let mut f = Feed::new();
+        slow_down(&mut f, 195);
+        f.report(0, false);
+        slow_down(&mut f, 195);
+        assert_eq!(f.path, None);
+        assert!(!f.guard.open());
+    }
+
+    #[test]
+    fn more_lost_than_the_link_does_still_closes_it() {
+        let mut f = Feed::new();
+        slow_down(&mut f, 195);
+        f.rtt_now = RTT * 2;
+        f.report(1, true);
+        f.rtt_now = Duration::from_millis(195);
+        // open again, and then far more is lost than the link does
+        f.until(true, 0, true, 100);
+        f.run(1000, 5, true);
+        assert!(!f.guard.open());
     }
 
     #[test]

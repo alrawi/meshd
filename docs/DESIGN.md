@@ -2481,6 +2481,18 @@ full queue caused still reaches TCP.
 - `base` is measured over what was sent from 2 to 7 round trips after a loss
   TCP saw, when TCP has slowed down; one such measurement counts at most 10 %.
   Below 0.3 % the guard stays closed until more is measured.
+- A path can grow longer under the same address (a cell or satellite
+  handover), which looks like a queue until the minimum is forgotten, 10 to
+  20 s later. A queue of our own would shorten when TCP slows down, by about
+  what TCP cuts off its window: 30 % (CUBIC) or half. So at a loss TCP saw
+  while the queue flag is set the fast round trip is remembered, and judged when
+  the guard would next close for the queue: still above 0.9 of it, with the flag
+  set all the while, is "did not help". The second in a row does not close: the
+  lowest round trip since the first of the two losses becomes the minimum, and
+  the flag is cleared. With several flows, or a BBR sender, this can happen
+  although the queue is ours; the rule "more is lost than the link loses" still
+  holds then. On a simulated link a handover at 2 % loss is over within 2 s, and
+  a queue of usual length under one flow never triggers it.
 
 ### Receiver
 
