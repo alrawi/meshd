@@ -31,9 +31,9 @@ const GIVE_UP: u32 = 3;
 /// Connections lost before the ring was due, in a row, that count as a failed
 /// gap after all.
 const EARLY_LOSSES: u32 = 3;
-/// A probe step that ends for another reason than silence is tried again
-/// this often.
-const PROBE_RETRIES: u32 = 2;
+/// Nodes that measure at a time: each holds up to a dozen connections to
+/// the lighthouse for up to an hour.
+pub const PROFILE_SLOTS: usize = 2;
 /// Saved profiles kept (one per network).
 const MAX_PROFILES: usize = 8;
 
@@ -73,6 +73,8 @@ pub struct Timing {
     pub probe_margin: Duration,
     /// The first probe (does the lighthouse know probes?) waits this long.
     pub check_margin: Duration,
+    /// A probe that was lost, or never connected, is made again after this.
+    pub probe_retry: Duration,
     /// After a wake that no packet on the doorbell caused: with nothing
     /// heard from the lighthouse this long, it is pinged over the doorbell,
     pub wake_ping: Duration,
@@ -98,6 +100,7 @@ impl Default for Timing {
             ack_timeout: Duration::from_secs(10),
             open_timeout: Duration::from_secs(20),
             probe_margin: Duration::from_secs(45),
+            probe_retry: Duration::from_secs(180),
             check_margin: Duration::from_secs(14),
             wake_ping: Duration::from_secs(1),
             wake_replace: Duration::from_secs(2),
@@ -209,6 +212,9 @@ pub enum ProbeResult {
     Lost,
     /// No connection, or no handshake: says nothing about the router.
     NoWay(String),
+    /// Other nodes are measuring: the lighthouse says to ask again in
+    /// `ask_in`, and that the turn is about `about` away.
+    Wait { ask_in: Duration, about: Duration },
 }
 
 /// What to do with probe connections.
@@ -241,8 +247,11 @@ struct Profiler {
     run: u32,
     ladder: Vec<Duration>,
     steps: Vec<Step>,
-    tries: Vec<u32>,
+    /// A step that has to be made again is not before this.
+    not_before: Vec<Instant>,
     next_start: Instant,
+    /// Waiting for a turn, which is expected then.
+    waiting: Option<Instant>,
 }
 
 /// Where a profile run stands.
@@ -259,8 +268,9 @@ impl Profiler {
             run,
             ladder: ladder.to_vec(),
             steps: vec![Step::Pending; ladder.len() + 1],
-            tries: vec![0; ladder.len() + 1],
+            not_before: vec![now; ladder.len() + 1],
             next_start: now,
+            waiting: None,
         }
     }
 
@@ -312,10 +322,11 @@ impl Profiler {
         if now < self.next_start {
             return None;
         }
+        let due = |p: &Profiler, i: usize| p.steps[i] == Step::Pending && now >= p.not_before[i];
         if self.steps[0] != Step::Ok {
-            return (self.steps[0] == Step::Pending).then(|| self.start(0, timing));
+            return due(self, 0).then(|| self.start(0, timing));
         }
-        let i = (1..self.first_failed()).find(|i| self.steps[*i] == Step::Pending)?;
+        let i = (1..self.first_failed()).find(|i| due(self, *i))?;
         let (lo, hi) = timing.stagger;
         self.next_start = now + lo + hi.saturating_sub(lo).mul_f64(unit.clamp(0.0, 1.0));
         Some(self.start(i, timing))
@@ -323,23 +334,36 @@ impl Profiler {
 
     /// Record what probe `id` found; `false` if it is not one of this run's
     /// running ones.
-    fn result(&mut self, id: u32, r: &ProbeResult, now: Instant, stop: &mut Vec<ProbeCmd>) -> bool {
+    fn result(
+        &mut self,
+        id: u32,
+        r: &ProbeResult,
+        now: Instant,
+        timing: &Timing,
+        stop: &mut Vec<ProbeCmd>,
+    ) -> bool {
         let i = (id & 0xff) as usize;
         if id >> 8 != self.run || self.steps.get(i) != Some(&Step::Running) {
             return false;
         }
         stop.push(ProbeCmd::Stop { id });
         self.steps[i] = match r {
-            ProbeResult::Rang => Step::Ok,
+            ProbeResult::Rang => {
+                self.waiting = None;
+                Step::Ok
+            }
             ProbeResult::Silent => Step::Failed,
+            ProbeResult::Wait { ask_in, about } => {
+                self.not_before[i] = now + *ask_in;
+                self.next_start = self.next_start.max(now + *ask_in);
+                self.waiting = Some(now + *about);
+                Step::Pending
+            }
             _ if i == 0 => Step::Failed,
-            _ => {
-                self.tries[i] += 1;
-                if self.tries[i] > PROBE_RETRIES {
-                    Step::Failed
-                } else {
-                    Step::Pending
-                }
+            // says nothing about the router: not a result, however often
+            ProbeResult::Lost | ProbeResult::NoWay(_) => {
+                self.not_before[i] = now + timing.probe_retry;
+                Step::Pending
             }
         };
         if i == 0 && self.steps[0] == Step::Ok {
@@ -358,6 +382,7 @@ impl Profiler {
         if self.steps[0] == Step::Failed {
             return Verdict::Unavailable(match last {
                 ProbeResult::NoWay(why) => format!("no TCP way to the lighthouse ({why})"),
+                ProbeResult::Lost => "the check of the lighthouse was cut off".to_owned(),
                 _ => "the lighthouse is older than 0.8".to_owned(),
             });
         }
@@ -396,6 +421,86 @@ fn spans(list: &[Duration]) -> String {
     } else {
         let s: Vec<String> = list.iter().map(|d| d.as_secs().to_string()).collect();
         format!("{} s", s.join(", "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// whose turn it is to measure (the lighthouse's side)
+// ---------------------------------------------------------------------------
+
+/// The times of [`Turns`]; tests shorten them.
+#[derive(Clone, Copy, Debug)]
+pub struct TurnTiming {
+    /// A turn ends after this long at the latest.
+    pub slot: Duration,
+    /// A node that waits asks again at least this often.
+    pub ask: Duration,
+    /// And loses its place this long after it should have.
+    pub grace: Duration,
+}
+
+/// At most [`PROFILE_SLOTS`] nodes measure at a time, the others first come,
+/// first served. Nothing is held open for a place, and none of it outlasts
+/// the lighthouse process.
+#[derive(Debug, Default)]
+pub struct Turns {
+    /// Who measures, and until when at most.
+    held: Vec<(Ipv4Addr, Instant)>,
+    /// Who waits, in order, and when each was told to ask again.
+    queue: Vec<(Ipv4Addr, Instant)>,
+}
+
+impl Turns {
+    /// Node `ip` wants to probe. `None`: it may. Otherwise, when to ask
+    /// again and roughly how long the wait is.
+    pub fn ask(
+        &mut self,
+        ip: Ipv4Addr,
+        now: Instant,
+        t: &TurnTiming,
+    ) -> Option<(Duration, Duration)> {
+        self.held.retain(|(_, until)| now < *until);
+        self.queue.retain(|(_, due)| now < *due + t.grace);
+        if self.held.iter().any(|(n, _)| *n == ip) {
+            return None;
+        }
+        let at = match self.queue.iter().position(|(n, _)| *n == ip) {
+            Some(at) => at,
+            None => {
+                self.queue.push((ip, now));
+                self.queue.len() - 1
+            }
+        };
+        let free = PROFILE_SLOTS.saturating_sub(self.held.len());
+        if at < free {
+            self.queue.remove(at);
+            self.held.push((ip, now + t.slot));
+            return None;
+        }
+        // when each turn is over at the latest, with those ahead taking theirs
+        let mut turns: Vec<Instant> = self.held.iter().map(|(_, until)| *until).collect();
+        turns.resize(PROFILE_SLOTS, now);
+        for _ in 0..at {
+            if let Some(first) = turns.iter_mut().min() {
+                *first += t.slot;
+            }
+        }
+        let about = turns.into_iter().min().map_or(t.slot, |x| x - now);
+        let ask_in = about.min(t.ask).max(t.ask / 10);
+        self.queue[at].1 = now + ask_in;
+        Some((ask_in, about))
+    }
+
+    /// Node `ip` is done, or gone.
+    pub fn done(&mut self, ip: Ipv4Addr) {
+        self.held.retain(|(n, _)| *n != ip);
+        self.queue.retain(|(n, _)| *n != ip);
+    }
+
+    /// Who measures now, and how many wait.
+    pub fn report(&self, now: Instant) -> (Vec<Ipv4Addr>, usize) {
+        let held = self.held.iter().filter(|(_, until)| now < *until);
+        (held.map(|(n, _)| *n).collect(), self.queue.len())
     }
 }
 
@@ -584,6 +689,8 @@ pub struct Stealth {
     /// The lighthouse has confirmed a rest at least once.
     acked: bool,
     early_losses: u32,
+    /// A profile run ended: the lighthouse is to be told.
+    done: bool,
 }
 
 impl Stealth {
@@ -612,6 +719,7 @@ impl Stealth {
             unavailable: None,
             acked: false,
             early_losses: 0,
+            done: false,
         };
         s.use_saved(unix);
         s
@@ -880,6 +988,7 @@ impl Stealth {
         let Some(p) = self.profiler.take() else {
             return Vec::new();
         };
+        self.done = true;
         (0..p.steps.len())
             .filter(|i| p.steps[*i] == Step::Running)
             .map(|i| ProbeCmd::Stop { id: p.id(i) })
@@ -903,6 +1012,7 @@ impl Stealth {
                 return None;
             }
             self.run = self.run.wrapping_add(1) & 0x00ff_ffff;
+            self.done = false;
             self.profiler = Some(Profiler::new(self.run, &self.settings.ladder, now));
         }
         self.profiler.as_mut()?.tick(now, unit, &self.timing)
@@ -921,7 +1031,7 @@ impl Stealth {
         let Some(p) = self.profiler.as_mut() else {
             return (cmds, false, None, None);
         };
-        if !p.result(id, result, now, &mut cmds) {
+        if !p.result(id, result, now, &self.timing, &mut cmds) {
             return (cmds, false, None, None);
         }
         // what is fine so far may be used at once
@@ -945,11 +1055,25 @@ impl Stealth {
                 cmds.extend(self.stop_profile());
                 self.profiles.forget(&self.network);
                 self.policy = None;
-                let news = self.give_up(now, self.timing.retry, why);
+                let retry = match result {
+                    ProbeResult::Lost | ProbeResult::NoWay(_) => self.timing.probe_retry,
+                    _ => self.timing.retry,
+                };
+                let news = self.give_up(now, retry, why);
                 let said = self.said(news);
                 (cmds, true, said, self.wake(false))
             }
         }
+    }
+
+    /// Is the lighthouse to be told that the last profile run is over?
+    pub fn owes_done(&self) -> bool {
+        self.done
+    }
+
+    /// It has been told.
+    pub fn done_told(&mut self) {
+        self.done = false;
     }
 
     /// The one line of `meshd status`.
@@ -982,6 +1106,14 @@ impl Stealth {
             return format!("unavailable: {why}");
         }
         if self.policy.is_none() {
+            let turn = self.profiler.as_ref().and_then(|p| p.waiting);
+            if let Some(turn) = turn {
+                let left = turn.saturating_duration_since(now).as_secs();
+                return format!(
+                    "waiting for its turn to measure the router (about {} min)",
+                    left.div_ceil(60).max(1)
+                );
+            }
             return match &self.profiler {
                 Some(p) if !p.fine().is_empty() => {
                     format!("learning ({} fine so far)", spans(p.fine()))
@@ -1369,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn what_says_nothing_about_the_router_is_tried_again() {
+    fn what_says_nothing_about_the_router_is_tried_again_and_never_a_result() {
         let t0 = Instant::now();
         let mut s = unknown(t0);
         let start = |s: &mut Stealth, t| match s.profile_tick(t, UNIX, true, 0.0) {
@@ -1378,28 +1510,99 @@ mod tests {
         };
         let (id, _) = start(&mut s, t0);
         s.probe_result(t0, UNIX, id, &ProbeResult::Rang);
-        for k in 0..3 {
-            let (id, ring_in) = start(&mut s, t0 + secs(30 * k));
-            assert_eq!(ring_in, secs(270));
-            let lost = if k == 1 {
+        let (first, ring_in) = start(&mut s, t0);
+        assert_eq!(ring_in, secs(270));
+        s.probe_result(t0, UNIX, first, &ProbeResult::Lost);
+        // the longer ones go on; the lost one is not made again at once
+        let (_, ring_in) = start(&mut s, t0 + secs(10));
+        assert_eq!(ring_in, secs(390));
+        for k in 0..20u64 {
+            let t = t0 + secs(180 * (k + 1));
+            let (again, ring_in) = start(&mut s, t);
+            assert_eq!(ring_in, secs(270), "round {k}");
+            let lost = if k % 2 == 1 {
                 ProbeResult::NoWay("x".into())
             } else {
                 ProbeResult::Lost
             };
-            let said = s.probe_result(t0 + secs(30 * k), UNIX, id, &lost).2;
-            assert_eq!(said.is_some(), k == 2, "{said:?}");
+            let (_, changed, said, _) = s.probe_result(t, UNIX, again, &lost);
+            assert!(!changed && said.is_none(), "{said:?}");
         }
+        assert_eq!(s.profiles().get("net", UNIX, secs(10)), None);
+    }
+
+    #[test]
+    fn a_node_waits_for_its_turn_and_says_when_it_is_done() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        let start = |s: &mut Stealth, t| s.profile_tick(t, UNIX, true, 0.0);
+        let Some(ProbeCmd::Start { id, .. }) = start(&mut s, t0) else {
+            panic!("no check");
+        };
+        let wait = ProbeResult::Wait {
+            ask_in: secs(300),
+            about: mins(40),
+        };
+        s.probe_result(t0, UNIX, id, &wait);
         assert_eq!(
-            s.describe(t0 + secs(61), false),
-            "unavailable: an idle connection does not last 4.5 min here"
+            s.describe(t0, false),
+            "waiting for its turn to measure the router (about 40 min)"
         );
+        assert_eq!(start(&mut s, t0 + secs(299)), None);
+        // it stays an ordinary node meanwhile
+        assert_eq!(s.tick(t0 + secs(299), idle(), draw(1)).0, None);
+        assert!(!s.owes_done());
+        let t = t0 + secs(300);
+        let Some(ProbeCmd::Start { id, ring_in, .. }) = start(&mut s, t) else {
+            panic!("did not ask again");
+        };
+        assert_eq!(ring_in, secs(1));
+        s.probe_result(t, UNIX, id, &ProbeResult::Rang);
+        assert_eq!(s.describe(t, false), "learning (nothing measured yet)");
+        let (.., end) = profile(&mut s, t, mins(30));
+        assert!(s.owes_done(), "{end:?}");
+        s.done_told();
+        assert!(!s.owes_done());
+    }
+
+    #[test]
+    fn two_nodes_measure_and_the_others_take_their_turns_in_order() {
+        let t = TurnTiming {
+            slot: mins(65),
+            ask: mins(5),
+            grace: mins(3),
+        };
+        let ip = |n| Ipv4Addr::new(10, 0, 0, n);
+        let t0 = Instant::now();
+        let at = |m| t0 + mins(m);
+        let mut turns = Turns::default();
+        assert_eq!(turns.ask(ip(1), at(0), &t), None);
+        assert_eq!(turns.ask(ip(2), at(1), &t), None);
+        let wait = |about| Some((mins(5), mins(about)));
+        assert_eq!(turns.ask(ip(3), at(25), &t), wait(40));
+        assert_eq!(turns.ask(ip(4), at(25), &t), wait(41));
+        // behind both of them: a turn after the first is free again
+        assert_eq!(turns.ask(ip(5), at(25), &t), wait(105));
+        // who measures asks as often as it likes, without getting longer
+        assert_eq!(turns.ask(ip(1), at(26), &t), None);
+        assert_eq!(turns.report(at(26)), (vec![ip(1), ip(2)], 3));
+        // one is done: the first in line is next, not who asks first
+        turns.done(ip(2));
+        assert!(turns.ask(ip(4), at(27), &t).is_some());
+        assert_eq!(turns.ask(ip(3), at(28), &t), None);
+        // the longest a turn lasts, then to the back of the queue
+        assert!(turns.ask(ip(4), at(32), &t).is_some());
+        assert_eq!(turns.ask(ip(4), at(65), &t), None);
+        assert!(turns.ask(ip(1), at(66), &t).is_some());
+        // who does not come back loses the place (node 5 is long gone)
+        assert_eq!(turns.report(at(66)).1, 1);
     }
 
     #[test]
     fn an_old_lighthouse_and_a_blocked_tcp_port_are_named() {
         for (result, why) in [
             (ProbeResult::Silent, "the lighthouse is older than 0.8"),
-            (ProbeResult::Lost, "the lighthouse is older than 0.8"),
+            (ProbeResult::Lost, "the check of the lighthouse was cut off"),
             (
                 ProbeResult::NoWay("refused".into()),
                 "no TCP way to the lighthouse (refused)",
@@ -1414,17 +1617,19 @@ mod tests {
             assert!(changed);
             assert_eq!(said.as_deref(), Some(why));
             assert_eq!(s.describe(t0, false), format!("unavailable: {why}"));
-            // said once; tried again after six hours, or on another network
-            assert_eq!(
-                s.profile_tick(t0 + secs(6 * 3600 - 1), UNIX, true, 0.0),
-                None
-            );
+            // said once; tried again after six hours (after minutes when
+            // nothing was learned), or on another network
+            let after = match result {
+                ProbeResult::Silent => 6 * 3600,
+                _ => 180,
+            };
+            assert_eq!(s.profile_tick(t0 + secs(after - 1), UNIX, true, 0.0), None);
             let Some(ProbeCmd::Start { id, .. }) =
-                s.profile_tick(t0 + secs(6 * 3600), UNIX, true, 0.0)
+                s.profile_tick(t0 + secs(after), UNIX, true, 0.0)
             else {
                 panic!("not tried again");
             };
-            let said = s.probe_result(t0 + secs(6 * 3600), UNIX, id, &result).2;
+            let said = s.probe_result(t0 + secs(after), UNIX, id, &result).2;
             assert_eq!(said, None, "not again");
             s.network_changed(t0 + secs(6 * 3600), UNIX, "other".into());
             assert!(s

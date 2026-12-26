@@ -472,6 +472,8 @@ pub struct Conn {
     life: Mutex<Option<Instant>>,
     /// It was bound as a node's (never has a bounded life again).
     node: AtomicBool,
+    /// It was bound as a probe's: counted against no authenticated cap.
+    probe: AtomicBool,
     /// [`TcpEvent::Closed`] has been sent.
     told: AtomicBool,
     /// The epoch of the mesh secret the connection's stream key derives from.
@@ -491,6 +493,10 @@ pub enum Bind {
     Node,
     /// An enrollment request was accepted on it (not rate limited, queued).
     Enroll,
+    /// A node's probe (`stealth`): there are a dozen per node that measures,
+    /// so they take no place among its, or its address's, other connections.
+    /// The lighthouse bounds how many nodes measure at a time.
+    Probe,
 }
 
 impl Conn {
@@ -732,7 +738,27 @@ impl TcpHub {
         if c.closed.load(Ordering::Relaxed) {
             return false;
         }
-        if !c.bound.load(Ordering::Relaxed) {
+        if what == Bind::Probe {
+            if !c.probe.swap(true, Ordering::Relaxed) {
+                let ip = *c.peer.ip();
+                if c.bound.load(Ordering::Relaxed) {
+                    match c.web {
+                        Some(_) => lock(&self.inner.web_caps).release_auth(ip),
+                        None => caps.release_auth(ip),
+                    }
+                } else {
+                    match c.web {
+                        Some(seq) => lock(&self.inner.waiting).leave(seq),
+                        None => caps.release_unauth(ip),
+                    }
+                    c.bound.store(true, Ordering::Relaxed);
+                    self.inner
+                        .stats
+                        .authenticated
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else if !c.bound.load(Ordering::Relaxed) {
             let promoted = match c.web {
                 Some(seq) => {
                     let promoted = lock(&self.inner.web_caps).promote(*c.peer.ip());
@@ -759,7 +785,7 @@ impl TcpHub {
         drop(caps);
         let mut life = c.life.lock().unwrap_or_else(PoisonError::into_inner);
         match what {
-            Bind::Node => {
+            Bind::Node | Bind::Probe => {
                 c.node.store(true, Ordering::Relaxed);
                 *life = None;
             }
@@ -1219,6 +1245,7 @@ fn serve_stream(
         deadline,
         life: Mutex::new(None),
         node: AtomicBool::new(false),
+        probe: AtomicBool::new(false),
         told: AtomicBool::new(false),
         key_epoch: authed.key.epoch,
         rest_until: Mutex::new(None),
@@ -1258,6 +1285,7 @@ fn serve_stream(
         let mut caps = lock(&inner.caps);
         let bound = conn.bound.load(Ordering::Relaxed);
         match web {
+            _ if conn.probe.load(Ordering::Relaxed) => {}
             Some(_) if bound => lock(&inner.web_caps).release_auth(ip),
             Some(_) => {}
             None if bound => caps.release_auth(ip),

@@ -2220,7 +2220,19 @@ from outside tests the direction that matters.
   with every shorter one. The ladder is 4.5, 6.5, 9.5, 14, 19, 24, 29, 42 and
   59 minutes, each just under a round limit that routers use. The node may rest
   on the first steps while longer ones still run. The result is kept per
-  network (`stealth.toml`, a hash of the local subnets) for 7 days.
+  network (`stealth.toml`, a hash of the local subnets) for 7 days. A step
+  whose connection was lost early, or never came up, is made again 3 minutes
+  later, as often as it takes: only silence says something about the router,
+  so only that ends a ladder short.
+- **Turns:** at most two nodes profile at a time, so that a network full of new
+  nodes behind one router does not open a hundred connections. A node that
+  asks while both places are taken is told when to ask again (within 5
+  minutes) and roughly how long the wait is; it stays an ordinary active node
+  meanwhile, and `meshd status` says so. First come, first served; nothing is
+  held open for a place in the queue, and a place is lost 3 minutes after the
+  node should have asked. A turn ends when the node says it has measured, and
+  after 65 minutes at the latest. The queue is empty after a lighthouse
+  restart; the nodes ask again.
 - **Resting:** entered after 60 s without user traffic, never while the node
   uses an exit node. The TCP connection is brought up beside UDP first (make
   before break), then UDP stops and the node asks to rest.
@@ -2283,6 +2295,8 @@ know, so there is no wire version change.
 | `Ring(nonce)` | lighthouse | the check-in |
 | `RestProbe{nonce, ring_in}` | node, on a profile connection | ring this connection once, and send nothing else on it |
 | `ProbeRing(nonce)` | lighthouse | that ring |
+| `ProbeWait{nonce, ask_in, about}` | lighthouse | instead of serving a probe: not this node's turn |
+| `ProbeDone` | node | it has measured: the next one's turn |
 
 A check-in is three packets: Ring, Rest, TCP ACK.
 
@@ -2292,7 +2306,9 @@ TCP keepalives off on it. Relayed traffic goes down the doorbell at once. Peer
 address updates are not pushed to it (see below); revocations and secret rotations are
 sent at once. A datagram sent before the Rest that arrives after it does not
 end the rest. Profile connections never carry relayed traffic, do not count
-against the two connections a node may have, and are capped at 12.
+against the two connections a node may have nor against the listener's caps for
+nodes (`auth_per_ip`, `max_auth`), and are capped at 12 a node, two nodes at a
+time.
 
 ### Catching up at a check-in
 

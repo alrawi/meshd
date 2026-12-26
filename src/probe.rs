@@ -234,6 +234,16 @@ pub fn run(d: &Dialer, ring_in: Duration, margin: Duration, stop: &AtomicBool) -
         }
         match stream.recv(left.min(POLL)) {
             Ok(Some(Message::ProbeRing(n))) if n == nonce => return ProbeResult::Rang,
+            Ok(Some(Message::ProbeWait {
+                nonce: n,
+                ask_in,
+                about,
+            })) if n == nonce => {
+                return ProbeResult::Wait {
+                    ask_in: Duration::from_secs(ask_in.into()),
+                    about: Duration::from_secs(about.into()),
+                }
+            }
             Ok(_) => {}
             // an end when the ring was due: that is how a reset looks
             Err(Closed) if asked.elapsed() >= ring_in => return ProbeResult::Silent,

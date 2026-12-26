@@ -811,3 +811,53 @@ fn going_to_rest_and_waking_pushes_nothing_to_the_others() {
     assert!(registers >= 5, "{registers}");
     assert_eq!(pushes, 0);
 }
+
+/// Probes are by turns, two nodes at a time, and take nothing from the caps
+/// that ordinary connections are counted against.
+#[test]
+fn nodes_behind_one_address_measure_in_turn_and_nobody_is_refused() {
+    // room for the doorbells and the ordinary node, not for probes as well
+    let limits = TcpLimits {
+        auth_per_ip: 14,
+        ..TcpLimits::default()
+    };
+    let mesh = Mesh::with_tcp_custom(limits, |t| {
+        t.probe_linger = SEC;
+        t.probe_ask = SEC;
+    });
+    let ordinary = mesh.node("o", NodeCfg::tcp());
+    let ladder = vec![2, 3, 4, 5, 6, 7, 8, 9];
+    let nodes: Vec<TestNode> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| {
+            mesh.node(
+                name,
+                NodeCfg {
+                    stealth: Some(ladder.clone()),
+                    timing: Some(meshd::node::Timing {
+                        stealth: quick_stealth(),
+                        ..fast_timing()
+                    }),
+                    ..NodeCfg::default()
+                },
+            )
+        })
+        .collect();
+    let measured = |n: &TestNode| {
+        std::fs::read_to_string(n.dir.join("stealth.toml"))
+            .is_ok_and(|t| t.contains("limit_secs = 9"))
+    };
+    let waiting = "waiting for its turn to measure the router";
+    wait_until("somebody to wait", WAIT, || {
+        nodes.iter().any(|n| state(n).starts_with(waiting))
+    });
+    wait_until("all to be measured", 6 * WAIT, || {
+        assert!(mesh.lh().stats().measuring.0.len() <= 2);
+        nodes.iter().all(measured)
+    });
+    assert_eq!(mesh.lh().stats().tcp_rejected_cap, 0);
+    wait_until("the turns to be given back", WAIT, || {
+        mesh.lh().stats().measuring == (Vec::new(), 0)
+    });
+    answered_after(&ordinary, &nodes[0], 1);
+}

@@ -37,6 +37,8 @@ pub const MSG_RING: u8 = 20;
 pub const MSG_REST_PROBE: u8 = 21;
 pub const MSG_PROBE_RING: u8 = 22;
 pub const MSG_PEER_LIST: u8 = 23;
+pub const MSG_PROBE_WAIT: u8 = 24;
+pub const MSG_PROBE_DONE: u8 = 25;
 
 /// The longest silence `ring_in` (of [`Message::Rest`] and
 /// [`Message::RestProbe`]) may ask for, in seconds; the shortest is 1. The
@@ -294,6 +296,12 @@ pub enum Message {
     /// Lighthouse to a resting node, after the PEER messages that bring its
     /// node list up to date: the mesh addresses on it. Others are gone.
     PeerList(Vec<Ipv4Addr>),
+    /// Lighthouse to node, instead of serving a `RestProbe`: other nodes are
+    /// measuring. Ask again in `ask_in` seconds; the turn is expected in
+    /// about `about`.
+    ProbeWait { nonce: u64, ask_in: u32, about: u32 },
+    /// Node to lighthouse: I have measured; the next node's turn.
+    ProbeDone,
 }
 
 /// What a resting node has of what the lighthouse gives out, so that a
@@ -401,6 +409,17 @@ impl Message {
                 b.extend_from_slice(&epoch.to_be_bytes());
                 put_endpoints(&mut b, endpoints)?;
             }
+            Message::ProbeWait {
+                nonce,
+                ask_in,
+                about,
+            } => {
+                b.push(MSG_PROBE_WAIT);
+                b.extend_from_slice(&nonce.to_be_bytes());
+                b.extend_from_slice(&ask_in.to_be_bytes());
+                b.extend_from_slice(&about.to_be_bytes());
+            }
+            Message::ProbeDone => b.push(MSG_PROBE_DONE),
             Message::PeerList(ips) => {
                 if ips.len() > MAX_PEER_LIST {
                     return Err(Error::invalid("peer list too long"));
@@ -603,6 +622,21 @@ impl Message {
                     ring_in,
                     have,
                 })
+            }
+            MSG_PROBE_WAIT => {
+                let nonce = r.u64()?;
+                let ask_in = r.u32()?;
+                let about = r.u32()?;
+                r.finish()?;
+                Ok(Message::ProbeWait {
+                    nonce,
+                    ask_in,
+                    about,
+                })
+            }
+            MSG_PROBE_DONE => {
+                r.finish()?;
+                Ok(Message::ProbeDone)
             }
             MSG_REST_PROBE => {
                 let nonce = r.u64()?;
@@ -861,6 +895,15 @@ mod tests {
             SECRET_MSG_LEN,
         );
         check_msg(Message::PeerList(vec![Ipv4Addr::new(10, 77, 0, 2)]), 1);
+        check_msg(
+            Message::ProbeWait {
+                nonce: 1,
+                ask_in: 300,
+                about: 2400,
+            },
+            1 + 8 + 4 + 4,
+        );
+        check_msg(Message::ProbeDone, 1);
         check_msg(Message::PadData(PadData::Off), 3);
         check_msg(Message::PadData(PadData::Bucket(256)), 3);
         check_msg(Message::PadData(PadData::Mtu), 3);

@@ -39,6 +39,7 @@ use crate::pad::{Link, PadData};
 use crate::platform::sys;
 use crate::secrets::{self, SecretSet};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
+use crate::stealth::{TurnTiming, Turns};
 use crate::tcp::{Bind, TcpEvent, TcpHub, TcpLimits, TcpServer};
 use crate::web::WebConfig;
 use crate::wire::{
@@ -160,6 +161,11 @@ pub struct Timing {
     pub rest_grace: Duration,
     /// How long a probe connection stays open after its ring.
     pub probe_linger: Duration,
+    /// Probing is by turns (see [`Turns`]): the longest one lasts, how often
+    /// a waiting node asks again, and how late it may be.
+    pub probe_slot: Duration,
+    pub probe_ask: Duration,
+    pub probe_queue_grace: Duration,
     /// Padding the lighthouse adds of its own to relayed packets (beyond
     /// the padding their sender asked for), in bytes, per sending node:
     /// the burst, and the refill per second. When a node's budget cannot
@@ -210,6 +216,9 @@ impl Default for Timing {
             peer_push_gap: Duration::from_secs(1),
             rest_grace: Duration::from_secs(30),
             probe_linger: Duration::from_secs(5),
+            probe_slot: Duration::from_secs(65 * 60),
+            probe_ask: Duration::from_secs(5 * 60),
+            probe_queue_grace: Duration::from_secs(3 * 60),
             relay_pad_budget: Limit {
                 burst: 256.0 * 1024.0,
                 per_sec: 64.0 * 1024.0,
@@ -327,6 +336,8 @@ struct Counters {
     previous_until: AtomicU64,
     nodes_online: AtomicUsize,
     web_names: Mutex<Vec<String>>,
+    /// The nodes measuring their router, and how many wait to.
+    measuring: Mutex<(Vec<String>, usize)>,
     /// The resting nodes, and how long until each is rung.
     resting: Mutex<Vec<(String, u64)>>,
     /// When this run began.
@@ -353,6 +364,16 @@ fn names(list: &[String]) -> String {
         [] => "none".to_owned(),
         l => l.join(", "),
     }
+}
+
+fn measuring_line((names, waiting): &(Vec<String>, usize)) -> String {
+    if names.is_empty() && *waiting == 0 {
+        return String::new();
+    }
+    format!(
+        "\x20 measuring their router: {} ({waiting} waiting)\n",
+        names.join(", ")
+    )
 }
 
 fn resting_line(list: &[(String, u64)]) -> String {
@@ -445,7 +466,7 @@ impl Stats {
                 ),
                 (None, None) => String::new(),
             },
-            resting_line(&self.resting),
+            measuring_line(&self.measuring) + &resting_line(&self.resting),
             self.tcp_connections,
             self.tcp_unauthenticated,
             self.tcp_accepted,
@@ -589,6 +610,8 @@ pub struct Stats {
     pub connected_names: Vec<String>,
     pub plain_tcp_names: Vec<String>,
     pub web_tcp_names: Vec<String>,
+    /// The nodes that measure their router now, and how many wait to.
+    pub measuring: (Vec<String>, usize),
     /// The resting nodes (silent until rung; they count as online), with
     /// the seconds until each one's ring.
     pub resting: Vec<(String, u64)>,
@@ -810,6 +833,11 @@ impl LighthouseHandle {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
             up_secs: c.since.get().map_or(0, |t| t.elapsed().as_secs()),
+            measuring: c
+                .measuring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             resting: c
                 .resting
                 .lock()
@@ -1092,6 +1120,8 @@ struct Core {
     conn_nodes: HashMap<u64, Ipv4Addr>,
     per_node_conns: usize,
     started: Instant,
+    /// Whose turn it is to probe.
+    turns: Turns,
     /// Probe connections (not in `conn_nodes`), by connection.
     probes: HashMap<u64, Probe>,
     obfs: Arc<Obfs>,
@@ -1377,6 +1407,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         tcp: hub.clone(),
         conn_nodes: HashMap::new(),
         started: now,
+        turns: Turns::default(),
         probes: HashMap::new(),
         per_node_conns: opts.tcp.per_node.max(1),
         mesh_key: None,
@@ -1762,6 +1793,7 @@ impl Core {
     /// Close every TCP connection that belongs to node `ip` (it was revoked,
     /// or timed out).
     fn close_conns_of(&mut self, ip: Ipv4Addr) {
+        self.turns.done(ip);
         let conns: Vec<u64> = self
             .conn_nodes
             .iter()
@@ -1994,10 +2026,22 @@ impl Core {
             return;
         };
         // not one of the node's connections: it takes no place among them
-        if self.conn_nodes.remove(&src.conn).is_none() && !h.bind(src.conn, Bind::Node) {
+        self.conn_nodes.remove(&src.conn);
+        if !h.bind(src.conn, Bind::Probe) {
             return;
         }
-        let ring_at = now + Duration::from_secs(ring_in.into());
+        let turns = TurnTiming {
+            slot: self.timing.probe_slot,
+            ask: self.timing.probe_ask,
+            grace: self.timing.probe_queue_grace,
+        };
+        // (a node that has to wait is told so, and the connection goes like
+        // one that has rung)
+        let wait = self.turns.ask(ip, now, &turns);
+        let ring_at = match wait {
+            None => now + Duration::from_secs(ring_in.into()),
+            Some(_) => now,
+        };
         let until = ring_at + self.timing.rest_grace;
         if let Some(s) = self.sessions.get_mut(&idx) {
             s.probe = true;
@@ -2012,9 +2056,18 @@ impl Core {
                 path: src,
                 nonce,
                 ring_at,
-                rung: false,
+                rung: wait.is_some(),
             },
         );
+        if let Some((ask_in, about)) = wait {
+            let secs = |d: Duration| u32::try_from(d.as_secs()).unwrap_or(u32::MAX);
+            let msg = Message::ProbeWait {
+                nonce,
+                ask_in: secs(ask_in),
+                about: secs(about),
+            };
+            self.send_on(idx, src, &msg);
+        }
         let mut mine: Vec<u64> = self
             .probes
             .iter()
@@ -2520,6 +2573,7 @@ impl Core {
                 pad,
             } => self.on_relay(now, ip, dst, inner, pad),
             Message::WebAck(address) => self.on_web_ack(ip, &address),
+            Message::ProbeDone => self.turns.done(ip),
             // PONG just proves liveness; nodes may not send anything else.
             _ => {}
         }
@@ -3178,6 +3232,18 @@ impl Core {
         }
         names.sort();
         resting.sort();
+        let (held, waiting) = self.turns.report(now);
+        let mut measuring: Vec<String> = held
+            .iter()
+            .filter_map(|ip| self.nodes.get(ip))
+            .map(|r| r.cert.name.clone())
+            .collect();
+        measuring.sort();
+        *self
+            .ctr
+            .measuring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (measuring, waiting);
         *self
             .ctr
             .resting

@@ -3523,6 +3523,7 @@ impl Engine {
             return;
         };
         let probe = st.profile_tick(now, now_unix(), lighthouse, rand::random());
+        let done = st.owes_done();
         let draw = Draw {
             nonce: rand::random(),
             unit: rand::random(),
@@ -3532,6 +3533,11 @@ impl Engine {
         stealth_said(said);
         self.order_probes(probe.into_iter().collect(), out);
         self.stealth_act(action, now, out);
+        if done && self.send_lighthouse(&Message::ProbeDone, PacketKind::Control, out) {
+            if let Some(st) = self.stealth.as_mut() {
+                st.done_told();
+            }
+        }
         // the doorbell needs a session made on it
         let waiting = self.lh.init.is_some()
             || self

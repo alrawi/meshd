@@ -355,9 +355,10 @@ one run.
 
 - At first, and then once a week for each network, the computer measures how
   long your router keeps a silent connection. That takes up to an hour; it
-  starts resting after the first few minutes.
-- `sudo meshd status` has a `stealth:` line: `learning`, `resting`, `active`,
-  or `unavailable` with the reason.
+  starts resting after the first few minutes. Two computers measure at a time:
+  with many new ones, the others wait their turn and work as usual meanwhile.
+- `sudo meshd status` has a `stealth:` line: `learning`, `waiting for its turn`,
+  `resting`, `active`, or `unavailable` with the reason.
 - It rests after a minute without traffic, and never while it uses an exit
   node. Anything that sends packets counts as traffic, an open SSH session with
   keepalives included.

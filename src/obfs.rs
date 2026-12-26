@@ -141,6 +141,8 @@ pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
         | Message::Pong(_)
         | Message::Register { .. }
         | Message::PeerList(_)
+        | Message::ProbeWait { .. }
+        | Message::ProbeDone
         | Message::Peer { .. }
         | Message::Crl(_)
         | Message::PadData(_)
