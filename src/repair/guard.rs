@@ -1,0 +1,434 @@
+//! The guard: may losses be hidden from the senders inside the tunnel?
+//!
+//! TCP takes a loss for a sign of a full queue and slows down. A loss that a
+//! full queue caused must reach it; one that the radio caused should not. The
+//! guard is open (packets go as `FlowIp` and are repaired) or closed (`Ip`,
+//! no repairs), and it learns how much the link loses on its own (`base`)
+//! from what is still lost just after TCP has seen a loss and slowed down.
+//!
+//! It works on counters and counts, from the receiver's reports.
+
+use std::time::{Duration, Instant};
+
+/// The radio loss assumed before anything is measured, and the number of
+/// packets that assumption weighs.
+const PRIOR: f64 = 0.02;
+const PRIOR_WEIGHT: f64 = 100.0;
+/// The most packets the mean of `base` weighs, so that it follows the link.
+const MAX_WEIGHT: f64 = 600.0;
+/// Below this a link does not lose by itself: closed until measured higher.
+const MIN_BASE: f64 = 0.003;
+/// Fewest packets the "more is lost than the link does" rule looks at.
+const WINDOW: u64 = 300;
+/// Fewest packets a calibration is worth.
+const MIN_CALIBRATION: u64 = 20;
+
+/// What one report says, for the guard.
+pub(super) struct Sample {
+    /// The smoothed round-trip time.
+    pub rtt: Duration,
+    /// The queue on the way is longer than the threshold `T`.
+    pub queue: bool,
+    /// Mean length of a run of losses.
+    pub burst: f64,
+    /// Highest counter the report has, and how many more that is than the
+    /// last report had.
+    pub highest: u64,
+    pub sent: u64,
+    /// Newly lost, dropouts excluded; negative when late packets arrived.
+    pub lost: i64,
+    /// All that arrived or fell into a dropout, over the session.
+    pub accounted: u64,
+    /// The counter the next datagram will have.
+    pub next: u64,
+}
+
+/// Measuring `base` over the packets sent from 2 to 7 RTT after a loss TCP
+/// saw: by then it has slowed down.
+#[derive(Clone, Copy, Debug)]
+enum Calibration {
+    Idle,
+    /// Waiting for the time the measurement starts.
+    Start {
+        from: Instant,
+        to: Instant,
+    },
+    /// Waiting for the report of the first packet sent from then on.
+    First {
+        counter: u64,
+        to: Instant,
+    },
+    /// Measuring: what the report that began it said.
+    Running {
+        highest: u64,
+        accounted: u64,
+        to: Instant,
+    },
+    /// Waiting for the report of the first packet sent after the end.
+    Last {
+        highest: u64,
+        accounted: u64,
+        counter: u64,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct Guard {
+    open: bool,
+    base: f64,
+    weight: f64,
+    /// When TCP last saw a loss.
+    saw_loss: Option<Instant>,
+    /// When it last closed, and the first counter sent closed.
+    closed_at: Option<Instant>,
+    closed_from: u64,
+    calibration: Calibration,
+    /// Sent and lost in the window of the "more than the link does" rule.
+    window_sent: u64,
+    window_lost: u64,
+    window_since: Option<Instant>,
+}
+
+impl Guard {
+    pub fn new() -> Guard {
+        Guard {
+            open: true,
+            base: PRIOR,
+            weight: PRIOR_WEIGHT,
+            saw_loss: None,
+            closed_at: None,
+            closed_from: 0,
+            calibration: Calibration::Idle,
+            window_sent: 0,
+            window_lost: 0,
+            window_since: None,
+        }
+    }
+
+    pub fn open(&self) -> bool {
+        self.open
+    }
+
+    /// A new session: its counters start again. What was learned stays.
+    pub fn new_counters(&mut self) {
+        self.closed_from = 0;
+        self.calibration = Calibration::Idle;
+        self.window_sent = 0;
+        self.window_lost = 0;
+        self.window_since = None;
+    }
+
+    pub fn report(&mut self, now: Instant, s: &Sample) {
+        let too_much = self.more_than_the_link(now, s);
+        self.calibrate(now, s);
+        if self.open && self.base < MIN_BASE {
+            self.close(now, s.next);
+        }
+        if self.open {
+            let recent = self.since_loss(now).is_some_and(|t| t <= s.rtt * 3);
+            if !recent && (s.queue || too_much) {
+                self.close(now, s.next);
+            }
+        } else {
+            self.while_closed(now, s);
+        }
+    }
+
+    fn since_loss(&self, now: Instant) -> Option<Duration> {
+        self.saw_loss.map(|t| now.saturating_duration_since(t))
+    }
+
+    fn close(&mut self, now: Instant, next: u64) {
+        self.open = false;
+        self.closed_from = next;
+        self.closed_at = Some(now);
+    }
+
+    /// Over at least [`WINDOW`] packets and one RTT, is more lost than the
+    /// link loses by itself, with room for chance and for bursts?
+    fn more_than_the_link(&mut self, now: Instant, s: &Sample) -> bool {
+        self.window_sent += s.sent;
+        // a negative loss is a late packet taken back
+        let corrected = self.window_lost.checked_add_signed(s.lost);
+        self.window_lost = corrected.unwrap_or(self.window_lost);
+        let since = *self.window_since.get_or_insert(now);
+        if self.window_sent < WINDOW || now.saturating_duration_since(since) < s.rtt {
+            return false;
+        }
+        let sent = self.window_sent as f64;
+        let mean = self.base.max(0.01) * sent;
+        let spread = 4.0 * (mean * (2.0 * s.burst - 1.0)).sqrt();
+        let too_much = self.window_lost as f64 > mean + spread + 0.02 * sent;
+        self.window_sent = 0;
+        self.window_lost = 0;
+        self.window_since = Some(now);
+        too_much
+    }
+
+    /// Take `lost` of `n` packets into the mean.
+    fn measured(&mut self, lost: f64, n: u64) {
+        let n = n as f64;
+        self.base = (self.base * self.weight + lost * n) / (self.weight + n);
+        self.weight = (self.weight + n).min(MAX_WEIGHT);
+    }
+
+    fn calibrate(&mut self, now: Instant, s: &Sample) {
+        use Calibration::*;
+        if let Start { from, to } = self.calibration {
+            if now >= from {
+                self.calibration = First {
+                    counter: s.next,
+                    to,
+                };
+            }
+        }
+        if let First { counter, to } = self.calibration {
+            if s.highest >= counter {
+                self.calibration = Running {
+                    highest: s.highest,
+                    accounted: s.accounted,
+                    to,
+                };
+            }
+        }
+        if let Running {
+            highest,
+            accounted,
+            to,
+        } = self.calibration
+        {
+            if now >= to {
+                self.calibration = Last {
+                    highest,
+                    accounted,
+                    counter: s.next,
+                };
+            }
+        }
+        if let Last {
+            highest,
+            accounted,
+            counter,
+        } = self.calibration
+        {
+            if s.highest >= counter {
+                let n = s.highest.saturating_sub(highest);
+                if n >= MIN_CALIBRATION {
+                    let arrived = s.accounted.saturating_sub(accounted) as f64;
+                    self.measured((1.0 - arrived / n as f64).max(0.0), n);
+                }
+                self.calibration = Idle;
+            }
+        }
+    }
+
+    fn while_closed(&mut self, now: Instant, s: &Sample) {
+        // A loss of a packet sent closed is one that TCP sees.
+        let long_ago = self.since_loss(now).is_none_or(|t| t > s.rtt * 2);
+        if s.lost > 0
+            && s.highest >= self.closed_from
+            && matches!(self.calibration, Calibration::Idle)
+            && long_ago
+        {
+            self.saw_loss = Some(now);
+            self.calibration = Calibration::Start {
+                from: now + s.rtt * 2,
+                to: now + s.rtt * 7,
+            };
+        }
+        if self.base < MIN_BASE {
+            return;
+        }
+        let Some(closed_at) = self.closed_at else {
+            return;
+        };
+        match self.saw_loss.filter(|t| *t > closed_at) {
+            Some(t) => self.open = now >= t + s.rtt / 2,
+            None if now.saturating_duration_since(closed_at) > s.rtt * 3 && !s.queue => {
+                // nothing was lost all that while: measured as such
+                let n = s.highest.saturating_sub(self.closed_from);
+                if n > 0 {
+                    self.weight = self.weight.max(PRIOR_WEIGHT);
+                    self.measured(0.0, n);
+                }
+                self.open = true;
+            }
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RTT: Duration = Duration::from_millis(100);
+
+    /// A link seen through reports every 10 ms, 20 packets each.
+    struct Feed {
+        guard: Guard,
+        t0: Instant,
+        ms: u64,
+        highest: u64,
+        accounted: u64,
+    }
+
+    impl Feed {
+        fn new() -> Feed {
+            Feed {
+                guard: Guard::new(),
+                t0: Instant::now(),
+                ms: 0,
+                highest: 0,
+                accounted: 0,
+            }
+        }
+
+        fn report(&mut self, lost: i64, queue: bool) {
+            self.ms += 10;
+            self.highest += 20;
+            self.accounted = self.accounted.wrapping_add_signed(20 - lost);
+            let s = Sample {
+                rtt: RTT,
+                queue,
+                burst: 2.0,
+                highest: self.highest,
+                sent: 20,
+                lost,
+                accounted: self.accounted,
+                next: self.highest + 1,
+            };
+            self.guard
+                .report(self.t0 + Duration::from_millis(self.ms), &s);
+        }
+
+        fn run(&mut self, ms: u64, lost: i64, queue: bool) {
+            for _ in 0..ms / 10 {
+                self.report(lost, queue);
+            }
+        }
+
+        /// Reports until the guard is as said; the milliseconds that took.
+        fn until(&mut self, open: bool, lost: i64, queue: bool, limit: u64) -> u64 {
+            let start = self.ms;
+            while self.guard.open() != open {
+                self.report(lost, queue);
+                assert!(self.ms - start <= limit, "not {open} within {limit} ms");
+            }
+            self.ms - start
+        }
+    }
+
+    #[test]
+    fn starts_open_and_stays_open_on_a_link_that_loses_as_assumed() {
+        let mut f = Feed::new();
+        assert!(f.guard.open());
+        for i in 0..1000 {
+            // 2 %: one in every 50
+            f.report(i64::from(i % 5 == 0) * 2, false);
+            assert!(f.guard.open(), "report {i}");
+        }
+    }
+
+    #[test]
+    fn a_queue_closes_it() {
+        let mut f = Feed::new();
+        f.run(100, 0, false);
+        f.report(0, true);
+        assert!(!f.guard.open());
+    }
+
+    #[test]
+    fn more_loss_than_the_link_does_closes_it() {
+        let mut f = Feed::new();
+        // 15 %, without a queue: closed after the first full window
+        let took = f.until(false, 3, false, 200);
+        assert!(took >= 150, "needs {WINDOW} packets, {took} ms");
+    }
+
+    #[test]
+    fn late_packets_take_their_loss_back() {
+        let mut f = Feed::new();
+        for _ in 0..200 {
+            f.report(3, false);
+            f.report(-3, false);
+        }
+        assert!(f.guard.open());
+    }
+
+    /// Closed by a queue, then the first loss is one TCP sees: open again
+    /// half an RTT later, and not closed again within 3 RTT of it.
+    #[test]
+    fn reopens_half_an_rtt_after_tcp_saw_a_loss() {
+        let mut f = Feed::new();
+        f.run(100, 0, false);
+        f.report(0, true);
+        f.report(1, true);
+        assert!(!f.guard.open());
+        let took = f.until(true, 0, true, 100);
+        assert!((50..=60).contains(&took), "{took}");
+        // still a queue, but TCP has only just heard
+        f.run(240, 0, true);
+        assert!(f.guard.open());
+        f.run(20, 0, true);
+        assert!(!f.guard.open());
+    }
+
+    #[test]
+    fn reopens_without_a_loss_once_the_queue_is_empty() {
+        let mut f = Feed::new();
+        f.report(0, true);
+        f.run(400, 0, true);
+        assert!(!f.guard.open(), "the queue is still there");
+        let before = f.guard.base;
+        f.report(0, false);
+        assert!(f.guard.open());
+        assert!(f.guard.base < before, "what was sent counts as lossless");
+    }
+
+    #[test]
+    fn base_is_measured_after_a_loss_tcp_saw() {
+        let mut f = Feed::new();
+        f.report(0, true);
+        f.report(1, false);
+        // 2 to 7 RTT after that, 10 % is lost
+        f.run(1000, 2, false);
+        assert!(f.guard.base > 0.05, "{}", f.guard.base);
+        assert!(f.guard.weight <= MAX_WEIGHT);
+    }
+
+    /// Losses that stop when TCP slows down were the queue's: after a few such
+    /// episodes the guard stays closed, and opens again when the link is
+    /// measured to lose.
+    #[test]
+    fn a_link_that_does_not_lose_keeps_it_closed() {
+        let mut f = Feed::new();
+        f.report(0, true);
+        for _ in 0..30 {
+            f.report(1, false);
+            f.run(1000, 0, false);
+            if f.guard.base < MIN_BASE {
+                break;
+            }
+        }
+        assert!(f.guard.base < MIN_BASE, "{}", f.guard.base);
+        f.run(100, 0, false);
+        assert!(!f.guard.open());
+        f.run(5000, 0, false);
+        assert!(!f.guard.open(), "no queue and no loss change nothing");
+        // losses are still measured while closed
+        f.report(1, false);
+        f.run(1000, 1, false);
+        assert!(f.guard.base >= MIN_BASE);
+        assert!(f.guard.open());
+    }
+
+    #[test]
+    fn a_new_session_keeps_what_was_learned() {
+        let mut f = Feed::new();
+        f.report(0, true);
+        f.guard.new_counters();
+        assert!(!f.guard.open());
+        assert_eq!(f.guard.base, PRIOR);
+    }
+}

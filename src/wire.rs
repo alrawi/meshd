@@ -63,6 +63,8 @@ pub const MAX_RELAYED_MESSAGE: usize =
     crate::lighthouse::MAX_RELAY_INNER - DATA_HEADER_LEN - AEAD_TAG_LEN;
 /// Bytes of a [`Message::FlowIp`] before the packet: type, flow, sequence.
 pub const FLOW_IP_HEADER_LEN: usize = 1 + 1 + 2;
+/// The longest IP packet that fits the relayed path as a [`Message::FlowIp`].
+pub const MAX_FLOW_PACKET: usize = MAX_RELAYED_MESSAGE - FLOW_IP_HEADER_LEN;
 /// The most counters a [`Message::Repair`] spans.
 pub const MAX_SPAN: usize = 240;
 /// Bytes of the bitmap of a [`Set`].
