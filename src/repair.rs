@@ -1387,3 +1387,6 @@ impl Rx {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
