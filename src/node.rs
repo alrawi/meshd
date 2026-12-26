@@ -1110,6 +1110,8 @@ struct Engine {
     /// TCP segments received on the doorbell when last looked, and how often
     /// something else sends some (a web server's keepalives).
     segments: Option<u32>,
+    /// The doorbell has carried more than check-ins since then.
+    news: bool,
     keepalives: Option<Duration>,
     /// And has just stopped doing so.
     keepalives_stopped: bool,
@@ -1300,6 +1302,7 @@ impl Engine {
             peers_gone: None,
             doubt: None,
             segments: None,
+            news: false,
             keepalives: None,
             keepalives_stopped: false,
             network,
@@ -2425,6 +2428,7 @@ impl Engine {
             }
             return;
         }
+        self.news |= !matches!(msg, Message::Ring(_) | Message::RestAck(_));
         match msg {
             Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
             Message::Pong(_) => {}
@@ -3469,6 +3473,7 @@ impl Engine {
             }
             Some(Action::Rested) => {
                 self.segments = None;
+                self.news = false;
                 out.segments = Some(None);
             }
             Some(Action::Wake { reconnect }) => self.stealth_wake(now, reconnect, out),
@@ -3674,13 +3679,17 @@ impl Engine {
             unit: rand::random(),
         };
         let (action, silence) = st.ring(now, nonce, renew, draw);
-        // what peers sent before giving up is not a keepalive: such a
-        // silence is not measured, only counted from
+        // what peers sent before giving up, or what the lighthouse had to
+        // say, is not a keepalive: such a silence is not measured, only
+        // counted from
         if action.is_some() {
+            let news = std::mem::take(&mut self.news);
             out.segments = silence.map(|s| {
                 Some(s).filter(|s| {
-                    self.peers_gone
-                        .is_some_and(|t| now.checked_sub(*s).is_some_and(|from| from >= t))
+                    !news
+                        && self
+                            .peers_gone
+                            .is_some_and(|t| now.checked_sub(*s).is_some_and(|from| from >= t))
                 })
             });
         }
@@ -7170,6 +7179,49 @@ mod stealth_tests {
         assert!(
             matches!(msgs[..], [Message::Rest { answers, .. }] if answers == nonce),
             "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn a_silence_with_news_in_it_is_not_measured() {
+        let mut n = resting_net();
+        let (mut bell, ring_in, mut nonce) = go_to_rest(&mut n, 60);
+        let mut t = 61 + u64::from(ring_in);
+        // (long past what peers may still have been sending)
+        t += 1000;
+        let mut ring = |n: &mut Net, bell: &mut FakeLh, t| {
+            let now = at(n, t);
+            let out = from_bell(n, bell, now, &Message::Ring(nonce));
+            let Some(Message::Rest {
+                nonce: next,
+                ring_in,
+                ..
+            }) = tcp_msgs(bell, &out).pop()
+            else {
+                panic!("no Rest");
+            };
+            nonce = next;
+            from_bell(n, bell, now, &Message::RestAck(nonce));
+            (out.segments.expect("a reading"), u64::from(ring_in))
+        };
+        let (_, gap) = ring(&mut n, &mut bell, t);
+        t += gap;
+        let (silence, gap) = ring(&mut n, &mut bell, t);
+        assert!(silence.is_some(), "a quiet one is measured");
+        let now = at(&n, t + 1);
+        from_bell(
+            &mut n,
+            &mut bell,
+            now,
+            &Message::PadData(PadData::default()),
+        );
+        t += gap;
+        let (silence, gap) = ring(&mut n, &mut bell, t);
+        assert_eq!(silence, None);
+        t += gap;
+        assert!(
+            ring(&mut n, &mut bell, t).0.is_some(),
+            "and the next one is"
         );
     }
 
