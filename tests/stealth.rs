@@ -5,8 +5,8 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -878,10 +878,8 @@ fn nodes_behind_one_address_measure_in_turn_and_nobody_is_refused() {
     answered_after(&ordinary, &nodes[0], 1);
 }
 
-/// Make `n` handshakes on one connection, sending `msg` in each new session,
-/// then `old` in the first one; what comes back to that.
-fn answers_of_an_old_session(mesh: &Mesh, n: u32, msg: Message, old: Message) -> Vec<Message> {
-    let id = Ident::new(mesh, "a");
+/// A TCP connection to the lighthouse, datagram by datagram.
+fn tcp_datagrams(mesh: &Mesh) -> (TcpClient, Receiver<ClientEvent>, Arc<Obfs>) {
     let obfs = Arc::new(Obfs::new(&secret_of(&mesh.ca_dir)));
     let (tx, rx) = channel();
     let keys = obfs.clone();
@@ -899,6 +897,14 @@ fn answers_of_an_old_session(mesh: &Mesh, n: u32, msg: Message, old: Message) ->
     client.set_route(Some(target), None);
     client.set_wanted(true);
     assert!(matches!(rx.recv_timeout(WAIT), Ok(ClientEvent::Up(_))));
+    (client, rx, obfs)
+}
+
+/// Make `n` handshakes on one connection, sending `msg` in each new session,
+/// then `old` in the first one; what comes back to that.
+fn answers_of_an_old_session(mesh: &Mesh, n: u32, msg: Message, old: Message) -> Vec<Message> {
+    let id = Ident::new(mesh, "a");
+    let (client, rx, obfs) = tcp_datagrams(mesh);
     let send = |kind, p: &Packet| {
         let bytes = seal_as(&obfs, kind, &p.encode().unwrap()).unwrap();
         assert!(client.send(bytes, false));
@@ -1068,5 +1074,134 @@ fn what_others_keep_alive_is_not_saved_as_the_routers_limit() {
         state(&a).starts_with("resting") && state(&a).contains("keepalives")
     });
     assert!(!a.dir.join("stealth.toml").exists());
+    answered_after(&b, &a, 1);
+}
+
+/// A datagram sent before the `Rest`, over UDP, that arrives after it: only
+/// its counter says that it is no sign of life.
+#[test]
+fn a_late_packet_over_udp_does_not_end_the_rest() {
+    let mesh = Mesh::with_tcp();
+    let (a, b) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "b"));
+    let mut peer = b.udp(&mesh);
+    let mut udp = a.udp(&mesh);
+    let mut seal = |msg: &Message| {
+        let (counter, ciphertext) = udp.sess.seal(&msg.encode().unwrap()).unwrap();
+        let data = Packet::Data {
+            receiver_idx: udp.remote_idx,
+            counter,
+            ciphertext,
+        };
+        seal_as(&udp.obfs, PacketKind::Control, &data.encode().unwrap()).unwrap()
+    };
+    let late = seal(&Message::Ping(1));
+    let rest = seal(&Message::Rest {
+        nonce: 1,
+        answers: 0,
+        ring_in: 600,
+        have: Have::default(),
+    });
+    // the same session's `Rest`, on a connection
+    let (client, rx, obfs) = tcp_datagrams(&mesh);
+    let cert = a.cert.encode().unwrap();
+    let msg = Initiator::new(&a.key, cert).unwrap().write_msg1().unwrap();
+    let hs1 = Packet::Hs1 { init_idx: 9, msg };
+    let hs1 = seal_as(&obfs, PacketKind::Handshake, &hs1.encode().unwrap()).unwrap();
+    assert!(client.send(hs1, false));
+    assert!(client.send(rest, false));
+    wait_until("a to rest", WAIT, || resting(&mesh) == ["a"]);
+    while rx.recv_timeout(SEC).is_ok() {}
+    udp.sock.send_to(&late, udp.peer).unwrap();
+    std::thread::sleep(SEC);
+    assert_eq!(resting(&mesh), ["a"]);
+    relay(&mut peer, &a);
+    let came = std::iter::from_fn(|| rx.recv_timeout(2 * SEC).ok())
+        .any(|e| matches!(e, ClientEvent::Datagram(_)));
+    assert!(came, "what is relayed still goes down the doorbell");
+}
+
+/// A node may hold two TCP connections; the one it rests on is not the one
+/// that goes when more come.
+#[test]
+fn the_doorbell_is_not_closed_for_the_nodes_other_connections() {
+    let mesh = Mesh::with_tcp();
+    let (a, b) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "b"));
+    let mut peer = b.udp(&mesh);
+    let mut bell = a.tcp(&mesh);
+    rest(&mut bell, 1, 600);
+    let others: Vec<LhStream> = (0..3)
+        .map(|i| {
+            let mut s = a.tcp(&mesh);
+            s.send(&Message::Ping(i)).unwrap();
+            assert!(next(&mut s, WAIT, |m| *m == Message::Pong(i)).is_some());
+            s
+        })
+        .collect();
+    relay(&mut peer, &a);
+    assert!(next(&mut bell, WAIT, is_relay).is_some());
+    drop(others);
+}
+
+/// Two nodes with stealth on, one without UDP: both rest, call each other,
+/// and one is restarted while it rests.
+#[test]
+fn two_resting_nodes_reach_each_other_also_after_a_restart_and_without_udp() {
+    let mesh = Mesh::with_tcp();
+    let tap = Tap::start(mesh.lh().local_addr());
+    let dead = 4 * SEC;
+    let (cert, key) = issue(&mesh.ca_dir, "a", &[], false);
+    let start = || mesh.node_with("a", cert.clone(), key, &mesh.ca_pub, sleeper(dead));
+    let a = start();
+    let b = mesh.node(
+        "b",
+        NodeCfg {
+            relay_only: true,
+            lighthouse_host: Some(tap.addr.to_string()),
+            ..sleeper(dead)
+        },
+    );
+    mesh.wait_peers(&[&a, &b]);
+    tap.set_blocked(true);
+    for round in 0..2 {
+        rests(&a);
+        rests(&b);
+        std::thread::sleep(dead);
+        answered_after(&a, &b, 10 * round + 1);
+        rests(&a);
+        rests(&b);
+        answered_after(&b, &a, 10 * round + 2);
+    }
+    rests(&a);
+    drop(a);
+    let a = start();
+    answered_after(&b, &a, 30);
+    rests(&a);
+    answered_after(&b, &a, 31);
+}
+
+/// The wall clock jumps ahead of the monotonic one: the machine slept, and
+/// what it rested on is gone.
+#[test]
+fn a_node_that_slept_wakes_and_connects_again() {
+    let mesh = Mesh::with_tcp();
+    let router = Router::start(mesh.tcp_addr(), 600 * SEC);
+    let ahead = Arc::new(AtomicU32::new(0));
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            wall_ahead: Some(ahead.clone()),
+            lighthouse_tcp: Some(format!("127.0.0.1:{}", router.port)),
+            ..sleeper(4 * SEC)
+        },
+    );
+    mesh.wait_peers(&[&a, &b]);
+    rests(&a);
+    let before = router.conns.lock().unwrap().len();
+    ahead.store(600, Ordering::SeqCst);
+    wait_until("another doorbell", WAIT, || {
+        router.conns.lock().unwrap().len() > before
+    });
+    rests(&a);
     answered_after(&b, &a, 1);
 }

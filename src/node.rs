@@ -271,6 +271,9 @@ pub struct NodeOpts {
     /// in-process tests run every node on 127.0.0.1. Defaults to false and is
     /// deliberately not read from `config.toml` or the command line.
     pub allow_loopback_endpoints: bool,
+    /// Test-only: the wall clock reads this many seconds later, as it does
+    /// after the machine has slept.
+    pub wall_ahead: Option<Arc<AtomicU32>>,
     /// Name resolution for the lighthouse address (default: the system
     /// resolver). Replaceable so tests can make it slow.
     pub resolver: Option<Resolver>,
@@ -390,6 +393,7 @@ impl NodeOpts {
             network: None,
             timing: Timing::default(),
             allow_loopback_endpoints: false,
+            wall_ahead: None,
             resolver: None,
             socket: SocketOpts::default(),
             bound_socket: None,
@@ -3933,6 +3937,8 @@ struct Shared {
     /// [`NodeMode::Rekey`]: write nothing to the node directory or the
     /// runtime directory.
     ephemeral: bool,
+    /// See [`NodeOpts::wall_ahead`].
+    wall_ahead: Option<Arc<AtomicU32>>,
     /// The TCP connection to the lighthouse (not with `transport = "udp"`).
     tcp: Option<TcpClient>,
     /// `SO_MARK` of the sockets, for a TCP socket made later.
@@ -4545,8 +4551,13 @@ fn timer_loop(sh: Arc<Shared>) {
     while !sh.stopping() {
         thread::sleep(sh.timing.tick);
         let now = Instant::now();
-        let wall = SystemTime::now().duration_since(UNIX_EPOCH);
-        if sleep.slept(now, wall.unwrap_or_default()) {
+        let mut wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        if let Some(ahead) = &sh.wall_ahead {
+            wall += Duration::from_secs(ahead.load(Ordering::Relaxed).into());
+        }
+        if sleep.slept(now, wall) {
             sh.with(|e, now, out| e.on_slept(now, out));
         }
         // Name resolution may block for seconds; it happens on its own
@@ -4687,6 +4698,7 @@ impl Node {
             bound_socket,
             lighthouse_hint,
             mode,
+            wall_ahead,
         } = opts;
         let engine_dir = dir;
         config.validate()?;
@@ -4808,6 +4820,7 @@ impl Node {
                 runtime_dir: config.runtime_dir.clone(),
                 timing,
                 ephemeral: mode == NodeMode::Rekey,
+                wall_ahead,
             }
         });
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
