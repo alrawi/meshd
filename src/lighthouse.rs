@@ -2048,6 +2048,25 @@ impl Core {
             s.hold_until = Some(until);
         }
         h.rest(src.conn, Some(until));
+        // Never the node's route, which the handshake made it if the node had
+        // none (this lighthouse has just started): back to the other one, or
+        // the node is not known until it speaks properly.
+        if let Some(rec) = self.nodes.get_mut(&ip) {
+            rec.route.alt = rec.route.alt.filter(|(p, i)| *p != src && *i != idx);
+            if rec.route.observed == src || rec.route.current == idx {
+                match rec
+                    .route
+                    .alt
+                    .take()
+                    .filter(|(_, i)| self.sessions.contains_key(i))
+                {
+                    Some((p, i)) => (rec.route.observed, rec.route.current) = (p, i),
+                    None => {
+                        self.nodes.remove(&ip);
+                    }
+                }
+            }
+        }
         // one session a connection: another probe on it ends the one before
         if let Some(old) = self.probes.remove(&src.conn).filter(|p| p.idx != idx) {
             self.sessions.remove(&old.idx);

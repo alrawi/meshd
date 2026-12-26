@@ -993,3 +993,22 @@ fn a_new_rest_on_a_connection_leaves_the_old_sessions_to_be_dropped() {
     let got = answers_of_an_old_session(&Mesh::with_tcp(), 20, rest, Message::Ping(1));
     assert_eq!(got, []);
 }
+
+#[test]
+fn a_probe_is_never_where_a_nodes_traffic_goes() {
+    let mesh = Mesh::with_tcp();
+    let (a, b) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "b"));
+    let mut peer = b.udp(&mesh);
+    // the only connection this lighthouse has had from `a`, as after it was
+    // restarted
+    let mut probe = a.tcp(&mesh);
+    probe
+        .send(&Message::RestProbe {
+            nonce: 1,
+            ring_in: 60,
+        })
+        .unwrap();
+    std::thread::sleep(SEC);
+    relay(&mut peer, &a);
+    assert_eq!(next(&mut probe, 2 * SEC, is_relay), None);
+}
