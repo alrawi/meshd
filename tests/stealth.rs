@@ -1532,6 +1532,52 @@ fn a_list_that_is_never_taken_is_not_sent_at_every_check_in() {
     assert_eq!(check_in(&mut bell, 7, 0), 0);
 }
 
+/// `Rest` after `Rest` costs the lighthouse no more than the allowance: past
+/// it, not even a list that is news is worked out and sent.
+#[test]
+fn catching_up_is_rate_limited() {
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| {
+        t.register_per_session = meshd::limiter::Limit {
+            burst: 3.0,
+            per_sec: 0.001,
+        };
+    });
+    let (a, b) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "b"));
+    let mut peer = b.udp(&mesh);
+    peer.send(&Message::Ping(1));
+    let mut bell = a.tcp(&mesh);
+    wait_until("online", WAIT, || mesh.lh().stats().nodes_online == 2);
+    while bell.recv(SEC).unwrap().is_some() {}
+    let mut check_in = |nonce: u64| {
+        bell.send(&Message::Rest {
+            nonce,
+            answers: nonce - 1,
+            ring_in: 1,
+            have: Have {
+                epoch: 1,
+                crl: 0,
+                nodes: [7; 16],
+            },
+        })
+        .unwrap();
+        let mut peers = 0;
+        loop {
+            match bell.recv(WAIT).unwrap().expect("no ring") {
+                Message::Ring(n) if n == nonce => return peers,
+                Message::Peer { .. } => peers += 1,
+                _ => {}
+            }
+        }
+    };
+    assert_eq!(check_in(1), 1);
+    assert_eq!((check_in(2), check_in(3)), (0, 0));
+    let c = Ident::new(&mesh, "c");
+    let mut new = c.udp(&mesh);
+    new.send(&Message::Ping(1));
+    wait_until("online", WAIT, || mesh.lh().stats().nodes_online == 3);
+    assert_eq!(check_in(4), 0);
+}
+
 /// A resting peer whose doorbell is closed and made again (a new stream key,
 /// a router that resets) is not gone; one that does not come back is.
 #[test]
