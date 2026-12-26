@@ -7299,7 +7299,17 @@ mod stealth_tests {
                 if sess.open(&inner) == Some(Message::Ip(pkt.clone())))
         });
         assert!(got, "the packet that woke the node was lost");
-        // over UDP alone again
+        // over UDP alone again; the doorbell is kept 2 s more, and nothing
+        // goes on it
+        assert!(out.tcp.is_empty());
+        for ms in [125_100, 126_000, 126_999] {
+            let now = n.w.at(ms);
+            let out = tick(&mut n.f.e, now);
+            assert!(out.tcp.is_empty(), "something on the doorbell at {ms}");
+            assert!(n.f.e.ctl.tcp_wanted(), "gone at {ms}");
+        }
+        let now = n.w.at(127_001);
+        let out = tick(&mut n.f.e, now);
         assert!(out.tcp.is_empty());
         assert!(!n.f.e.ctl.tcp_wanted());
     }

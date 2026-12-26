@@ -954,14 +954,19 @@ mod tests {
         c.heard(Transport::Tcp, s(1001), 1.0);
         assert_eq!(c.active(), None, "too soon for TCP to win");
         c.heard(Transport::Udp, s(1001), 1.0);
-        assert_eq!(
-            c.route(),
-            Route {
-                udp: true,
-                tcp: false
-            }
-        );
-        assert!(!c.tcp_wanted());
+        // nothing is sent on the connection from here on; it is kept for 2 s
+        let udp_alone = Route {
+            udp: true,
+            tcp: false,
+        };
+        assert_eq!(c.route(), udp_alone);
+        let ms = Duration::from_millis(1);
+        c.tick(s(1003) - ms, true);
+        assert_eq!(c.route(), udp_alone);
+        assert!(c.tcp_wanted() && c.lingering());
+        c.tick(s(1003) + ms, true);
+        assert_eq!(c.route(), udp_alone);
+        assert!(!c.tcp_wanted() && !c.lingering());
         // UDP blocked meanwhile: TCP takes over after a moment
         c.rest();
         c.tcp_connected();
