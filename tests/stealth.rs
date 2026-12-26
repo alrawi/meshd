@@ -781,6 +781,8 @@ fn a_check_in_brings_only_what_the_node_lacks() {
     }
     let mut peer = b.udp(&mesh);
     peer.send(&Message::Ping(1));
+    // (it comes by another way than the `Rest`, which may not overtake it)
+    wait_until("b online", WAIT, || mesh.lh().stats().nodes_online == 2);
     let got = check_in(&mut bell, 5, nothing);
     assert!(
         matches!(got[..], [Message::Peer { .. }]),
@@ -1271,4 +1273,126 @@ fn no_packet_that_wakes_a_resting_node_is_lost() {
     });
     let lost = lost.load(Ordering::SeqCst);
     assert_eq!(lost, 0, "of {} packets that woke a node", PAIRS * EACH);
+}
+
+/// How many node lists a resting node is sent in `secs` s of check-ins, once
+/// the first ones have told it what is new.
+fn lists_sent(mesh: &Mesh, a: &TestNode, secs: u32) -> u64 {
+    rests(a);
+    std::thread::sleep(8 * SEC);
+    let before = mesh.lh().stats().peer_pushes;
+    std::thread::sleep(secs * SEC);
+    assert!(state(a).starts_with("resting"), "{}", state(a));
+    mesh.lh().stats().peer_pushes - before
+}
+
+/// A node on the lighthouse's own machine reports the machine's address. The
+/// lighthouse does not know that address as its own (mesh.toml names a host
+/// that means something else there); every node does, and refuses it.
+#[test]
+fn an_endpoint_only_the_node_refuses_is_not_sent_at_every_check_in() {
+    // an address of this machine that is not loopback (nothing is sent)
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let host = match probe.connect("198.51.100.1:9").and(probe.local_addr()) {
+        Ok(SocketAddr::V4(a)) if !a.ip().is_loopback() => *a.ip(),
+        _ => return println!("skipped: this machine has no address but loopback"),
+    };
+    let mesh = Mesh::with_tcp_opts(|o| {
+        o.listen = SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0);
+        o.listen_tcp = vec![SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0)];
+        o.timing.peer_fresh = 3 * SEC;
+    });
+    let udp = mesh.lh().local_addr().port();
+    let tcp = mesh.tcp_addr().port();
+    let _b = mesh.node(
+        "b",
+        NodeCfg {
+            lighthouse_host: Some(format!("127.0.0.1:{udp}")),
+            local_ips: vec![host],
+            ..NodeCfg::default()
+        },
+    );
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(format!("{host}:{udp}")),
+            lighthouse_tcp: Some(format!("{host}:{tcp}")),
+            ..sleeper(4 * SEC)
+        },
+    );
+    assert_eq!(lists_sent(&mesh, &a, 10), 0);
+}
+
+/// A peer whose certificate has run out while its session goes on: a node
+/// that has not got it already refuses it.
+#[test]
+fn a_peer_with_an_expired_certificate_is_not_sent_at_every_check_in() {
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| t.peer_fresh = 3 * SEC);
+    let (mut cert, key) = issue(&mesh.ca_dir, "b", &[], false);
+    cert.not_after = meshd::cert::now_unix() + 4;
+    cert.sign(&ca::load_ca_key(&mesh.ca_dir).unwrap()).unwrap();
+    let _b = mesh.node_with("b", cert, key, &mesh.ca_pub, NodeCfg::default());
+    wait_until("b online", WAIT, || mesh.lh().stats().nodes_online == 1);
+    std::thread::sleep(6 * SEC);
+    assert_eq!(mesh.lh().stats().nodes_online, 1, "b goes on");
+    let a = mesh.node("a", sleeper(4 * SEC));
+    assert_eq!(lists_sent(&mesh, &a, 10), 0);
+}
+
+/// A node that never comes to have what the lighthouse has, whatever the
+/// cause (more nodes than it holds or than a `PeerList` names): the list goes
+/// again only when it changes.
+#[test]
+fn a_list_that_is_never_taken_is_not_sent_at_every_check_in() {
+    let mesh = Mesh::with_tcp();
+    let (a, b, c) = (
+        Ident::new(&mesh, "a"),
+        Ident::new(&mesh, "b"),
+        Ident::new(&mesh, "c"),
+    );
+    let online = |n| {
+        wait_until("online", WAIT, || mesh.lh().stats().nodes_online == n);
+    };
+    let mut peer = b.udp(&mesh);
+    peer.send(&Message::Ping(1));
+    let never = Have {
+        epoch: 1,
+        crl: 0,
+        nodes: [7; 16],
+    };
+    let check_in = |bell: &mut LhStream, nonce, answers| {
+        bell.send(&Message::Rest {
+            nonce,
+            answers,
+            ring_in: 1,
+            have: never,
+        })
+        .unwrap();
+        let mut peers = 0;
+        loop {
+            match bell.recv(WAIT).unwrap().expect("no ring") {
+                Message::Ring(n) if n == nonce => return peers,
+                Message::Peer { .. } => peers += 1,
+                _ => {}
+            }
+        }
+    };
+    let mut bell = a.tcp(&mesh);
+    online(2);
+    while bell.recv(SEC).unwrap().is_some() {}
+    assert_eq!(check_in(&mut bell, 1, 0), 1);
+    // the node still says the same: not sent again
+    for nonce in 2..5 {
+        assert_eq!(check_in(&mut bell, nonce, nonce - 1), 0, "check-in {nonce}");
+    }
+    // until there is another
+    let mut new = c.udp(&mesh);
+    new.send(&Message::Ping(1));
+    online(3);
+    assert_eq!(check_in(&mut bell, 5, 4), 2);
+    assert_eq!(check_in(&mut bell, 6, 5), 0);
+    // nor on another connection
+    let mut bell = a.tcp(&mesh);
+    std::thread::sleep(SEC);
+    assert_eq!(check_in(&mut bell, 7, 0), 0);
 }

@@ -977,6 +977,8 @@ struct LhSess {
     last_dup_ping: Option<Instant>,
     /// REGISTER budget of this session.
     reg: TokenBucket,
+    /// The same budget for what a `Rest` has us work out and send.
+    catch_up: TokenBucket,
     /// Where the node's authenticated HS3 came from: the only path a
     /// repeated HS3 may be answered on.
     hs_src: PathId,
@@ -1009,6 +1011,18 @@ struct Rest {
     deadline: Instant,
     rung: bool,
 }
+
+/// The node list last sent to a quiet node. One that still says it has another
+/// at its next check-in is not sent the same one again: the two may never
+/// agree (more nodes than it holds, more than a `PeerList` names). It goes
+/// again when this side's list changes, or after [`LIST_AGAIN`].
+struct SentList {
+    /// The digest of what was sent.
+    digest: [u8; 16],
+    at: Instant,
+}
+
+const LIST_AGAIN: Duration = Duration::from_secs(3600);
 
 /// A probe connection: one silence to try.
 struct Probe {
@@ -1046,6 +1060,7 @@ struct NodeRec {
     /// The last SECRET sent to the node: its epoch, the session, and when.
     secret_sent: Option<(u32, u32, Instant)>,
     rest: Option<Rest>,
+    sent_list: Option<SentList>,
 }
 
 /// Where a node is sent to: the path its latest authenticated packet came
@@ -1897,9 +1912,20 @@ impl Core {
     }
 
     /// A resting node said what it has: send it, down its doorbell, what it
-    /// lacks, however it came to lack it. Nothing is remembered about what was
-    /// sent; the next check-in says whether it arrived.
+    /// lacks, however it came to lack it. The next check-in says whether it
+    /// arrived (see [`SentList`] for a list that never does).
     fn bring_up_to_date(&mut self, now: Instant, ip: Ipv4Addr, idx: u32, src: PathId, have: Have) {
+        // the limit first: what follows costs, however often it is asked for
+        // (no more often than a REGISTER is answered)
+        let limit = self.timing.register_per_session;
+        if !self
+            .sessions
+            .get_mut(&idx)
+            .is_some_and(|s| s.catch_up.allow(limit, now))
+        {
+            bump(&self.ctr.registers_limited);
+            return;
+        }
         if let Some(rec) = self.nodes.get_mut(&ip) {
             rec.epoch = Some(have.epoch);
         }
@@ -1914,7 +1940,14 @@ impl Core {
             .map(|r| (r.cert.ip, r.cert_bytes.clone(), self.endpoints_of(r)))
             .collect();
         let mut news: Vec<Message> = Vec::new();
-        if list_digest(list) != have.nodes {
+        let digest = list_digest(list);
+        let differs = digest != have.nodes;
+        let sent = self.nodes.get(&ip).and_then(|r| r.sent_list.as_ref());
+        let send = differs
+            && !sent.is_some_and(|l| {
+                l.digest == digest && now.saturating_duration_since(l.at) < LIST_AGAIN
+            });
+        if send {
             news.extend(others.iter().map(|r| self.peer_message(r)));
             // (a lighthouse that has just started has not heard from all
             // nodes yet: it cannot say who is gone)
@@ -1934,17 +1967,14 @@ impl Core {
         let secret = (have.epoch < self.secrets.epoch() && !self.secret_just_sent(ip, idx, now))
             .then(|| self.secret_message_for(ip, idx))
             .flatten();
-        if news.is_empty() && secret.is_none() {
-            return;
+        if let Some(rec) = self.nodes.get_mut(&ip) {
+            if send {
+                rec.sent_list = Some(SentList { digest, at: now });
+            } else if !differs {
+                rec.sent_list = None;
+            }
         }
-        // (no more often than a REGISTER is answered)
-        let limit = self.timing.register_per_session;
-        if !self
-            .sessions
-            .get_mut(&idx)
-            .is_some_and(|s| s.reg.allow(limit, now))
-        {
-            bump(&self.ctr.registers_limited);
+        if news.is_empty() && secret.is_none() {
             return;
         }
         // over a TCP connection, whose request set no size to hold to
@@ -2367,6 +2397,7 @@ impl Core {
                 heard: false,
                 last_dup_ping: None,
                 reg: TokenBucket::new(self.timing.register_per_session, now),
+                catch_up: TokenBucket::new(self.timing.register_per_session, now),
                 hs_src: src,
                 rx_epoch: self.cur_epoch,
                 not_after: ident.cert.not_after,
@@ -2400,6 +2431,7 @@ impl Core {
                     NodeRec {
                         cert: ident.cert,
                         cert_bytes: ident.cert_bytes,
+                        sent_list: None,
                         route: Route {
                             observed: src,
                             current: idx,

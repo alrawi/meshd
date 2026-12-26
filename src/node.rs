@@ -1108,6 +1108,11 @@ struct Engine {
     keepalives_stopped: bool,
     /// The default route's network, where the platform says.
     network: Option<Vec<(Ipv4Addr, u8)>>,
+    /// `stealth`: the node list as the lighthouse sent it, whether taken or
+    /// refused: what a check-in's digest is of. At most [`MAX_PEERS`] of it;
+    /// a longer list never matches, and is not sent for ever (see the
+    /// lighthouse's `SentList`).
+    listed: HashMap<Ipv4Addr, (Vec<u8>, Vec<SocketAddrV4>)>,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -1289,6 +1294,7 @@ impl Engine {
             keepalives: None,
             keepalives_stopped: false,
             network,
+            listed: HashMap::new(),
             timing,
         })
     }
@@ -2413,16 +2419,19 @@ impl Engine {
             Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
             Message::Pong(_) => {}
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
-            // (an active node forgets who is gone in its own time)
-            Message::PeerList(listed) if path == NetPath::LhTcp && self.quiet() => {
-                let gone: Vec<Ipv4Addr> = self
-                    .peers
-                    .keys()
-                    .filter(|ip| !listed.contains(ip))
-                    .copied()
-                    .collect();
-                for ip in gone {
-                    self.remove_peer(ip);
+            Message::PeerList(listed) if path == NetPath::LhTcp => {
+                self.listed.retain(|ip, _| listed.contains(ip));
+                // (an active node forgets who is gone in its own time)
+                if self.quiet() {
+                    let gone: Vec<Ipv4Addr> = self
+                        .peers
+                        .keys()
+                        .filter(|ip| !listed.contains(ip))
+                        .copied()
+                        .collect();
+                    for ip in gone {
+                        self.remove_peer(ip);
+                    }
                 }
             }
             Message::Crl(bytes) => self.on_crl(&bytes, out),
@@ -2874,6 +2883,12 @@ impl Engine {
         let Ok(cert) = Cert::decode(cert_bytes) else {
             return;
         };
+        if self.stealth.is_some()
+            && (self.listed.len() < MAX_PEERS || self.listed.contains_key(&cert.ip))
+        {
+            self.listed
+                .insert(cert.ip, (cert_bytes.to_vec(), endpoints.clone()));
+        }
         // A certificate we already hold and verified needs no second
         // Ed25519 check (revocations remove peers when the CRL arrives).
         let known = self.peers.get(&cert.ip).is_some_and(|p| p.cert == cert);
@@ -3004,6 +3019,7 @@ impl Engine {
         if self.peers.remove(&ip).is_some() {
             self.dirty = true;
         }
+        self.listed.remove(&ip);
     }
 
     // ----- timers -----
@@ -3433,9 +3449,9 @@ impl Engine {
     /// What this node has of what the lighthouse gives out.
     fn have(&self) -> Have {
         let peers = self
-            .peers
-            .values()
-            .filter_map(|p| Some((p.cert.ip, p.cert.encode().ok()?, p.endpoints.clone())));
+            .listed
+            .iter()
+            .map(|(ip, (cert, endpoints))| (*ip, cert.clone(), endpoints.clone()));
         Have {
             epoch: self.secrets.epoch(),
             crl: self.crl.as_ref().map_or(0, |c| c.version),
@@ -7608,6 +7624,38 @@ mod stealth_tests {
         n.f.e.on_tcp_down(now, &mut Out::default());
         assert!(!n.f.e.ctl.lingering() && !n.f.e.ctl.tcp_wanted());
         assert!(!n.f.e.quiet());
+    }
+
+    /// The digest a node sends is of the list as it was sent to it, whatever
+    /// it made of it.
+    #[test]
+    fn what_is_refused_counts_as_had() {
+        let mut n = resting_net();
+        let now = at(&n, 1);
+        let peer = |n: &Net, name: &str, last, edit: fn(&mut Cert)| {
+            let cert = n.w.party_kind(name, last, Kind::Node, edit).cert;
+            (cert.ip, cert.encode().unwrap())
+        };
+        // an endpoint that is the lighthouse's own address
+        let good = peer(&n, "p", 10, |_| {});
+        let refused_ep = vec![LH_ADDR];
+        // a certificate that has run out
+        let expired = peer(&n, "q", 11, |c| c.not_after = c.not_before + 1);
+        // an older certificate of a peer already held, as after a restart of
+        // the lighthouse
+        let newer = peer(&n, "r", 12, |c| c.serial = 9);
+        let older = peer(&n, "r", 12, |c| c.serial = 8);
+        n.f.e.on_peer_msg(now, vec![], &newer.1);
+        n.f.e.on_peer_msg(now, refused_ep.clone(), &good.1);
+        n.f.e.on_peer_msg(now, vec![], &expired.1);
+        n.f.e.on_peer_msg(now, vec![], &older.1);
+        assert!(!n.f.e.peers.contains_key(&expired.0));
+        let sent = vec![
+            (good.0, good.1, refused_ep),
+            (expired.0, expired.1, vec![]),
+            (older.0, older.1, vec![]),
+        ];
+        assert_eq!(n.f.e.have().nodes, list_digest(sent));
     }
 
     #[test]

@@ -2325,15 +2325,19 @@ knowing yet, or the lighthouse restarted. So every `Rest` (the first of a rest,
 the one after a reconnect, each answer to a ring) says what the node has: the
 mesh secret's epoch, the revocation list's version and a digest of the node
 list (SHA-256, cut to 16 bytes, over each other node's certificate and
-endpoints as in its PEER message, in address order). The lighthouse sends down
-the doorbell what differs and nothing else: the PEER messages followed by
-`PeerList`, the CRL, the SECRET. It remembers nothing about what it sent; the
-next check-in shows what arrived, so anything missed for any reason is there
-one gap later. A node that cannot apply something is sent it once per check-in,
-no oftener, and within the REGISTER limit. None of it wakes the node or ends
-the rest. A new secret or revocation list is still pushed at once; news of
-other nodes is not pushed to a resting one at all. Traffic for a mesh address
-the node does not know still wakes it at once.
+endpoints as in its PEER message, in address order). The node computes it over
+the PEER messages as they arrived, one it refused (an expired certificate, an
+endpoint it will not use) included, so that what it refuses does not differ for
+ever. The lighthouse sends down the doorbell what differs and nothing else: the
+PEER messages followed by `PeerList`, the CRL, the SECRET. The next check-in
+shows what arrived. One thing it remembers: a node list that still does not
+match at the next check-in (more nodes than the node holds, or more than a
+`PeerList` names) is not sent again until the lighthouse's own list changes, or
+an hour has passed. All of this is within a limit like the REGISTER one, which
+comes before the list is worked out. None of it wakes the node or ends the
+rest. A new secret or revocation list is still pushed at once; news of other
+nodes is not pushed to a resting one at all. Traffic for a mesh address the node
+does not know still wakes it at once.
 
 A node that rests does not reconnect for a new secret (that would wake it):
 the connection keeps its stream key until the node wakes or the old secret
