@@ -20,7 +20,8 @@
 # certificate also carries the route 203.0.113.0/28, which covers the
 # lighthouse: nodes must refuse to install it.
 #
-# Phases: 1 mesh, routing in meshd's own table, subnet-route precedence;
+# Phases: 1 mesh, routing in meshd's own table, subnet-route precedence, a
+# node killed (-9) and started again that a peer in use reaches within 5 s;
 # 2 exit node (policy rules, direct paths while the exit is in use, firewall:
 # nothing initiated outside the mesh gets in, uplink flap, rules removed
 # behind meshd's back, a route covering the lighthouse, IPv6 warning);
