@@ -31,6 +31,14 @@ const MIN_CALIBRATION: u64 = 20;
 /// The most loss one calibration counts. The guard may reopen before TCP has
 /// slowed down, and what a queue still drops then is not the radio's.
 const MAX_CALIBRATION: f64 = 0.1;
+/// A calibration measures the link's own losses only if the sender was slower
+/// than the link while it ran: at most this share of the most that arrived in
+/// a round trip of late. Otherwise more than [`STILL_FULL`] lost says that a
+/// queue is still dropping.
+const SLOWED: f64 = 0.85;
+const STILL_FULL: f64 = 0.03;
+/// "Of late": this long, to twice as long.
+const RATE_WINDOW: Duration = Duration::from_secs(5);
 /// A queue of our own shrinks by about what TCP cuts off its window (30 % or
 /// half) after a loss. A round trip that stays above this share of what it was
 /// has not.
@@ -79,12 +87,14 @@ enum Calibration {
     },
     /// Measuring: what the report that began it said.
     Running {
+        at: Instant,
         highest: u64,
         accounted: u64,
         to: Instant,
     },
     /// Waiting for the report of the first packet sent after the end.
     Last {
+        at: Instant,
         highest: u64,
         accounted: u64,
         counter: u64,
@@ -120,6 +130,12 @@ pub(super) struct Guard {
     window_sent: u64,
     window_lost: u64,
     window_since: Option<Instant>,
+    /// Since when and from how much arrived the current round trip counts,
+    /// and the highest rates, per second, of this [`RATE_WINDOW`] and the one
+    /// before.
+    round: Option<(Instant, u64)>,
+    fastest: [f64; 2],
+    fastest_since: Option<Instant>,
 }
 
 impl Guard {
@@ -136,6 +152,9 @@ impl Guard {
             window_sent: 0,
             window_lost: 0,
             window_since: None,
+            round: None,
+            fastest: [0.0; 2],
+            fastest_since: None,
         }
     }
 
@@ -150,6 +169,7 @@ impl Guard {
         self.window_sent = 0;
         self.window_lost = 0;
         self.window_since = None;
+        self.round = None;
     }
 
     /// Take a report. `Some` says that what looked like a queue is the path:
@@ -161,6 +181,7 @@ impl Guard {
         } else if let Some(d) = &mut self.doubt {
             d.lowest = d.lowest.min(s.latest_rtt);
         }
+        self.measure_rate(now, s);
         let too_much = self.more_than_the_link(now, s);
         self.calibrate(now, s);
         if self.open && self.base < MIN_BASE {
@@ -232,6 +253,24 @@ impl Guard {
         too_much
     }
 
+    fn measure_rate(&mut self, now: Instant, s: &Sample) {
+        let (since, from) = *self.round.get_or_insert((now, s.accounted));
+        let span = now.saturating_duration_since(since);
+        if span < s.rtt || span.is_zero() {
+            return;
+        }
+        self.round = Some((now, s.accounted));
+        if self
+            .fastest_since
+            .is_none_or(|t| now.saturating_duration_since(t) >= RATE_WINDOW)
+        {
+            self.fastest = [0.0, self.fastest[0]];
+            self.fastest_since = Some(now);
+        }
+        let rate = s.accounted.saturating_sub(from) as f64 / span.as_secs_f64();
+        self.fastest[0] = self.fastest[0].max(rate);
+    }
+
     /// Take `lost` of `n` packets into the mean.
     fn measured(&mut self, lost: f64, n: u64) {
         let n = n as f64;
@@ -252,6 +291,7 @@ impl Guard {
         if let First { counter, to } = self.calibration {
             if s.highest >= counter {
                 self.calibration = Running {
+                    at: now,
                     highest: s.highest,
                     accounted: s.accounted,
                     to,
@@ -259,6 +299,7 @@ impl Guard {
             }
         }
         if let Running {
+            at,
             highest,
             accounted,
             to,
@@ -266,6 +307,7 @@ impl Guard {
         {
             if now >= to {
                 self.calibration = Last {
+                    at,
                     highest,
                     accounted,
                     counter: s.next,
@@ -273,6 +315,7 @@ impl Guard {
             }
         }
         if let Last {
+            at,
             highest,
             accounted,
             counter,
@@ -282,8 +325,16 @@ impl Guard {
                 let n = s.highest.saturating_sub(highest);
                 if n >= MIN_CALIBRATION {
                     let arrived = s.accounted.saturating_sub(accounted) as f64;
-                    let lost = 1.0 - arrived / n as f64;
-                    self.measured(lost.clamp(0.0, MAX_CALIBRATION), n);
+                    let lost = (1.0 - arrived / n as f64).clamp(0.0, MAX_CALIBRATION);
+                    let rate = arrived / now.saturating_duration_since(at).as_secs_f64();
+                    let slowed = rate <= SLOWED * self.fastest[0].max(self.fastest[1]);
+                    // it may always fall
+                    if slowed || lost < self.base {
+                        self.measured(lost, n);
+                    }
+                    if !slowed && lost > STILL_FULL && self.open {
+                        self.close(now, s.next);
+                    }
                 }
                 self.calibration = Idle;
             }
@@ -348,6 +399,8 @@ mod tests {
         highest: u64,
         accounted: u64,
         rtt_now: Duration,
+        /// Packets per report.
+        each: u64,
         /// What the guard last took for the path's own round trip.
         path: Option<Duration>,
     }
@@ -361,14 +414,16 @@ mod tests {
                 highest: 0,
                 accounted: 0,
                 rtt_now: RTT,
+                each: 20,
                 path: None,
             }
         }
 
         fn report(&mut self, lost: i64, queue: bool) {
             self.ms += 10;
-            self.highest += 20;
-            self.accounted = self.accounted.wrapping_add_signed(20 - lost);
+            self.highest += self.each;
+            let arrived = self.each as i64 - lost;
+            self.accounted = self.accounted.wrapping_add_signed(arrived);
             let s = Sample {
                 rtt: RTT,
                 queue,
@@ -377,7 +432,7 @@ mod tests {
                 latest_rtt: self.rtt_now,
                 burst: 2.0,
                 highest: self.highest,
-                sent: 20,
+                sent: self.each,
                 lost,
                 accounted: self.accounted,
                 next: self.highest + 1,
@@ -473,8 +528,11 @@ mod tests {
     #[test]
     fn base_is_measured_after_a_loss_tcp_saw() {
         let mut f = Feed::new();
+        f.run(300, 0, false);
         f.report(0, true);
         f.report(1, false);
+        // TCP has slowed down
+        f.each = 14;
         // 2 to 7 RTT after that, 10 % is lost
         f.run(1000, 2, false);
         assert!(f.guard.base > 0.05, "{}", f.guard.base);
@@ -484,11 +542,26 @@ mod tests {
     #[test]
     fn a_calibration_counts_at_most_a_tenth_as_lost() {
         let mut f = Feed::new();
+        f.run(300, 0, false);
         f.report(0, true);
         f.report(1, false);
-        // half is lost: a queue that TCP has not yet heard of
+        // half is lost
         f.run(1000, 10, false);
         assert!(f.guard.base > PRIOR && f.guard.base <= MAX_CALIBRATION);
+    }
+
+    /// Losses while the sender goes on as fast as before are a queue's.
+    #[test]
+    fn a_sender_that_has_not_slowed_down_measures_nothing() {
+        let mut f = Feed::new();
+        f.run(300, 0, false);
+        f.report(0, true);
+        f.report(1, false);
+        // open again half an RTT later, and 5 % lost all the while
+        f.until(true, 0, false, 100);
+        let took = f.until(false, 1, false, 800);
+        assert!(took > 500, "by the calibration, not before: {took}");
+        assert_eq!(f.guard.base, PRIOR);
     }
 
     /// Losses that stop when TCP slows down were the queue's: after a few such
@@ -512,6 +585,7 @@ mod tests {
         assert!(!f.guard.open(), "no queue and no loss change nothing");
         // losses are still measured while closed
         f.report(1, false);
+        f.each = 14;
         f.run(1000, 1, false);
         assert!(f.guard.base >= MIN_BASE);
         assert!(f.guard.open());
