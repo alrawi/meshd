@@ -762,6 +762,9 @@ const UNKNOWN_SESSION_EVERY: Duration = Duration::from_secs(3);
 /// ours alone: after handshakes that crossed, each end sends on a different
 /// session, and an outage can leave one of them at one end only.
 const UNKNOWN_SESSION_FRESH: Duration = Duration::from_secs(15);
+/// What a direct address has left when the lighthouse unlists it again within
+/// a PING round: long enough for a PONG, if it still answers.
+const UNLISTED_GRACE: Duration = Duration::from_secs(1);
 /// How long relayed packets are held for a doorbell that does not answer.
 const DOUBT_MAX: Duration = Duration::from_secs(10);
 
@@ -2099,6 +2102,9 @@ impl Engine {
         now: Instant,
         out: &mut Out,
     ) -> bool {
+        if !relayed {
+            self.widen_handshake(ip, now);
+        }
         let Some(p) = self.peers.get(&ip) else {
             return false;
         };
@@ -2112,6 +2118,37 @@ impl Engine {
         }
         self.start_handshake_restart(Target::Peer(ip), 0, relayed, now, out);
         true
+    }
+
+    /// A handshake of our own is wanted while the one under way goes through
+    /// the relay only (it answers stray data): let that one go every way, at
+    /// the next tick. The lighthouse may be gone, and the two ends may reach
+    /// each other directly.
+    fn widen_handshake(&mut self, ip: Ipv4Addr, now: Instant) {
+        let Some(p) = self.peers.get(&ip) else {
+            return;
+        };
+        let last = self.timing.handshake_tries.saturating_sub(1);
+        if let Some(i) = p.hs.and_then(|h| self.inits.get_mut(&h)) {
+            if i.relayed {
+                i.relayed = false;
+                i.next = now;
+                i.tries = i.tries.min(last);
+            }
+        }
+        for idx in &p.sessions {
+            let unanswered = self
+                .sessions
+                .get_mut(idx)
+                .filter(|s| s.initiator && !s.heard);
+            if let Some(h) = unanswered.and_then(|s| s.hs3.as_mut()) {
+                if h.relayed {
+                    h.relayed = false;
+                    h.next = now;
+                    h.tries = h.tries.min(HS3_MAX_TRIES - 1);
+                }
+            }
+        }
     }
 
     /// Say (at most once every 30 s) that a handshake we started was refused
@@ -2713,6 +2750,8 @@ impl Engine {
         let src_ok = matches!(path, NetPath::Direct(a) if self.endpoint_ok(&a));
         let quiet = self.quiet();
         let lapsed = self.sessions.get(&idx).is_some_and(|s| s.lapsed.is_some());
+        // the session our data to this peer is sent on
+        let current = self.best_session(ip) == Some(idx);
         let Some(p) = self.peers.get_mut(&ip) else {
             return;
         };
@@ -2741,8 +2780,12 @@ impl Engine {
                 // PONG that arrived on the underlay from a usable address
                 // and echoes the nonce of a PING we sent to that very
                 // address a moment ago. (A peer could otherwise have a PONG
-                // it holds the key for sent from a spoofed source.)
-                if let (NetPath::Direct(a), true, false) = (path, src_ok, relay_only) {
+                // it holds the key for sent from a spoofed source.) And it
+                // must be on the session our data uses: a peer that answers
+                // on an old one may have lost that one, and would ignore
+                // what we then send straight to it.
+                if !current {
+                } else if let (NetPath::Direct(a), true, false) = (path, src_ok, relay_only) {
                     if p.take_ping(nonce, a, now, nonce_ttl) {
                         let changed = p.direct.is_none_or(|(old, until)| old != a || until <= now);
                         p.direct = Some((a, now + direct_window));
@@ -2803,6 +2846,9 @@ impl Engine {
             return;
         }
         p.last_triggered_ping = Some(now);
+        // on the session our data uses, not the one the packet came on: only
+        // its PONG says the peer can read what we would send there
+        let idx = self.best_session(ip).unwrap_or(idx);
         self.send_ping(ip, idx, NetPath::Direct(a), now, out);
     }
 
@@ -3008,18 +3054,25 @@ impl Engine {
                 // is proven direct again, rather than send into the old
                 // address until the window ends. (A list with nothing says
                 // nothing, and an address it never had is not its to drop.)
-                // Not again within a PING round: a lighthouse that swaps
-                // two lists back and forth must not hold the pair on the
-                // relay.
-                if p.direct.is_some_and(|(a, _)| {
-                    !eps.is_empty() && p.endpoints.contains(&a) && !eps.contains(&a)
-                }) && p
-                    .unlisted_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= every)
-                {
-                    p.unlisted_at = Some(now);
-                    p.direct = None;
-                    p.next_ping = Some(now);
+                // Not at once again within a PING round: a lighthouse that
+                // swaps two lists back and forth must not hold the pair on
+                // the relay. Then the address is only suspected: it has a
+                // moment to answer, which a healthy one does.
+                let gone = p.direct.filter(|(a, _)| {
+                    !eps.is_empty() && p.endpoints.contains(a) && !eps.contains(a)
+                });
+                if let Some((a, until)) = gone {
+                    let soonest = now + UNLISTED_GRACE;
+                    if p.unlisted_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= every)
+                    {
+                        p.unlisted_at = Some(now);
+                        p.direct = None;
+                        p.next_ping = Some(now);
+                    } else if until > soonest {
+                        p.direct = Some((a, soonest));
+                        p.next_ping = Some(now);
+                    }
                 }
                 p.endpoints = eps;
                 self.dirty = true;
@@ -6264,6 +6317,9 @@ mod tests {
         lost: bool,
         /// When each node got an IP packet.
         got: [Vec<u64>; 2],
+        /// How often each node sends while there is traffic (ms; 0: never).
+        every: [u64; 2],
+        seed: u64,
     }
 
     impl TwoNodes {
@@ -6272,13 +6328,7 @@ mod tests {
             let nodes = [(2, "a", "198.51.100.2:4000"), (3, "b", "198.51.100.3:4000")].map(
                 |(host, name, addr)| {
                     let party = w.party(name, host);
-                    let patient = |t: &mut Timing| {
-                        t.lighthouse_dead_after = Duration::from_secs(86_400);
-                        t.jitter = DEFAULT_FRACTION;
-                        t.jitter_seed = Some(seed * 8 + u64::from(host));
-                    };
-                    let mut f = engine_with(&w, &party, |_| {}, patient);
-                    let lh = FakeLh::connect(&w, &mut f.e, w.t0);
+                    let (f, lh) = Self::start(&w, &party, seed * 8 + u64::from(host), w.t0);
                     (f, lh, party, sa(addr))
                 },
             );
@@ -6290,15 +6340,56 @@ mod tests {
                 t: 0,
                 lost: false,
                 got: Default::default(),
+                every: [1000, 1000],
+                seed,
             };
             // the lighthouse tells each of the other
             for i in 0..2 {
-                let (_, _, other, addr) = &p.nodes[1 - i];
-                let (addr, cert) = (*addr, other.cert.encode().unwrap());
-                let now = p.w.at(0);
-                p.nodes[i].0.e.on_peer_msg(now, vec![addr], &cert);
+                p.listed(i);
             }
             p
+        }
+
+        fn start(w: &World, party: &Party, jitter_seed: u64, now: Instant) -> (Fixture, FakeLh) {
+            let patient = |t: &mut Timing| {
+                t.lighthouse_dead_after = Duration::from_secs(86_400);
+                t.jitter = DEFAULT_FRACTION;
+                t.jitter_seed = Some(jitter_seed);
+            };
+            let mut f = engine_with(w, party, |_| {}, patient);
+            let lh = FakeLh::connect(w, &mut f.e, now);
+            (f, lh)
+        }
+
+        /// The lighthouse tells the other node where node `i` is.
+        fn listed(&mut self, i: usize) {
+            let (_, _, node, addr) = &self.nodes[i];
+            let (addr, cert) = (*addr, node.cert.encode().unwrap());
+            let now = self.w.at(self.t);
+            self.nodes[1 - i].0.e.on_peer_msg(now, vec![addr], &cert);
+        }
+
+        /// Node `i` moves to another port, notices and registers.
+        fn moved(&mut self, i: usize, port: u16) {
+            self.nodes[i].3.set_port(port);
+            let now = self.w.at(self.t);
+            for p in self.nodes[i].0.e.peers.values_mut() {
+                p.next_ping = Some(now);
+            }
+            self.listed(i);
+        }
+
+        /// Node `i` is killed, and started again on another port.
+        fn restart(&mut self, i: usize, port: u16) {
+            self.wire.retain(|(from, ..)| *from != i);
+            self.answers.retain(|(to, _)| *to != i);
+            let now = self.w.at(self.t);
+            let jitter_seed = self.seed * 8 + u64::from(port);
+            let (f, lh) = Self::start(&self.w, &self.nodes[i].2, jitter_seed, now);
+            (self.nodes[i].0, self.nodes[i].1) = (f, lh);
+            self.nodes[i].3.set_port(port);
+            self.listed(i);
+            self.listed(1 - i);
         }
 
         fn take(&mut self, from: usize, out: Out) {
@@ -6331,19 +6422,34 @@ mod tests {
             }
         }
 
+        /// Node `i` sends the other a packet.
+        fn send_from(&mut self, i: usize) {
+            let dst = self.nodes[1 - i].2.cert.ip;
+            let pkt = ip_packet(self.nodes[i].2.cert.ip, dst);
+            let now = self.w.at(self.t);
+            let mut out = Out::default();
+            self.nodes[i].0.e.on_device_packet(now, &pkt, &mut out);
+            self.take(i, out);
+        }
+
         /// Both send each other a packet.
         fn send(&mut self) {
             for i in 0..2 {
-                let dst = self.nodes[1 - i].2.cert.ip;
-                let pkt = ip_packet(self.nodes[i].2.cert.ip, dst);
-                let now = self.w.at(self.t);
-                let mut out = Out::default();
-                self.nodes[i].0.e.on_device_packet(now, &pkt, &mut out);
-                self.take(i, out);
+                self.send_from(i);
             }
         }
 
-        /// Run for `ms`, with a packet each way every second if `traffic`.
+        /// The longest node `i` heard nothing from `since` until now.
+        fn silence(&self, i: usize, since: u64) -> u64 {
+            let (mut last, mut longest) = (since, 0);
+            for &t in self.got[i].iter().filter(|t| **t >= since) {
+                longest = longest.max(t - last);
+                last = t;
+            }
+            longest.max(self.t - last)
+        }
+
+        /// Run for `ms`, with packets as `every` says if `traffic`.
         fn run(&mut self, ms: u64, traffic: bool) {
             for _ in 0..ms {
                 let now = self.w.at(self.t);
@@ -6384,8 +6490,10 @@ mod tests {
                         self.take(i, out);
                     }
                 }
-                if traffic && self.t.is_multiple_of(1000) {
-                    self.send();
+                for i in 0..2 {
+                    if traffic && self.every[i] > 0 && self.t.is_multiple_of(self.every[i]) {
+                        self.send_from(i);
+                    }
                 }
                 self.t += 1;
             }
@@ -6529,6 +6637,66 @@ mod tests {
         }
     }
 
+    /// Stray data from `x` at `now`; the HS1 that answers it.
+    fn stray_from_x(n: &mut Net, now: Instant) -> Vec<u8> {
+        let cert = n.x.cert.encode().unwrap();
+        n.f.e.on_peer_msg(now, vec![sa(X_ADDR)], &cert);
+        let w = n.lh.relay_to_engine(n.x.ip(), stray_data());
+        let out = feed(&mut n.f.e, now, direct("203.0.113.1:51820"), &w);
+        sent(&out, Some(&mut n.lh))
+            .into_iter()
+            .find_map(|s| match s {
+                Sent::Relayed(_, p @ Packet::Hs1 { .. }) => p.encode().ok(),
+                _ => None,
+            })
+            .expect("an HS1 through the relay")
+    }
+
+    /// A packet of our own for `x` at `now`; what the next tick sends straight
+    /// to it.
+    fn want_x(n: &mut Net, now: Instant) -> Vec<Packet> {
+        let pkt = ip_packet(Ipv4Addr::new(10, 77, 0, 2), n.x.ip());
+        let mut out = Out::default();
+        n.f.e.on_device_packet(now, &pkt, &mut out);
+        let out = tick(&mut n.f.e, now + Duration::from_millis(100));
+        out.udp
+            .iter()
+            .filter(|(to, ..)| *to == sa(X_ADDR))
+            .filter_map(|(_, w, _)| Packet::decode(w).ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_relay_only_hs1_is_widened_when_we_want_a_session_ourselves() {
+        let mut n = net();
+        let now = n.w.at(10);
+        stray_from_x(&mut n, now);
+        let straight = want_x(&mut n, now);
+        assert!(matches!(straight[..], [Packet::Hs1 { .. }]), "{straight:?}");
+    }
+
+    #[test]
+    fn a_relay_only_hs3_is_widened_when_we_want_a_session_ourselves() {
+        let mut n = net();
+        let now = n.w.at(10);
+        let hs1 = stray_from_x(&mut n, now);
+        let Ok(Packet::Hs1 { init_idx, msg }) = Packet::decode(&hs1) else {
+            unreachable!();
+        };
+        let mut x = Responder::new(&n.x.key, n.x.cert.encode().unwrap()).unwrap();
+        x.read_msg1(&msg).unwrap();
+        let hs2 = Packet::Hs2 {
+            resp_idx: 99,
+            init_idx,
+            msg: x.write_msg2().unwrap(),
+        };
+        let w = n.lh.relay_to_engine(n.x.ip(), hs2.encode().unwrap());
+        let out = feed(&mut n.f.e, now, direct("203.0.113.1:51820"), &w);
+        assert!(out.udp.iter().all(|(to, ..)| *to == LH_ADDR));
+        let straight = want_x(&mut n, now);
+        assert!(matches!(straight[..], [Packet::Hs3 { .. }]), "{straight:?}");
+    }
+
     /// A source address is anyone's to write: nothing comes of data for an
     /// unknown session that did not come through the lighthouse.
     #[test]
@@ -6576,6 +6744,26 @@ mod tests {
     }
 
     #[test]
+    fn a_late_pong_of_a_replaced_session_does_not_keep_a_peer_direct() {
+        let (mut n, mut xs, t0) = direct_session();
+        let x_ip = n.x.ip();
+        let at = |s| t0 + Duration::from_secs(s);
+        let out = tick(&mut n.f.e, at(5));
+        let nonce = pings_to(&mut xs, &out, sa(X_ADDR))[0];
+        // a newer session, which the PING was not sent on
+        let mut rx = Remote::new(clone_party(&n.x), 101);
+        let out = feed(&mut n.f.e, at(5), direct(X_ADDR), &rx.hs1());
+        let (hs3, _) = rx.hs3(&n.w, hs2_of(&sent(&out, None)).unwrap());
+        feed(&mut n.f.e, at(5), direct(X_ADDR), &hs3);
+        let pong = xs.seal(&Message::Pong(nonce));
+        feed(&mut n.f.e, at(5), direct(X_ADDR), &pong);
+        // the first PONG still counts, this one did not add to it
+        let window = n.f.e.timing.direct_window;
+        assert!(n.f.e.direct_endpoint(x_ip, at(14)).is_some());
+        assert!(n.f.e.direct_endpoint(x_ip, t0 + window).is_none());
+    }
+
+    #[test]
     fn swapping_two_lists_drops_the_direct_address_once_a_ping_interval() {
         let (mut n, mut xs, t0) = direct_session();
         let x_ip = n.x.ip();
@@ -6588,13 +6776,18 @@ mod tests {
             n.f.e.on_peer_msg(at(ms), vec![other], &cert);
             let direct_now = n.f.e.direct_endpoint(x_ip, at(ms)).is_some();
             assert_eq!(!direct_now, dropped, "at {ms} ms");
-            if dropped {
-                let out = tick(&mut n.f.e, at(ms + 100));
-                let nonce = pings_to(&mut xs, &out, sa(X_ADDR))[0];
-                let pong = xs.seal(&Message::Pong(nonce));
-                feed(&mut n.f.e, at(ms + 100), direct(X_ADDR), &pong);
-            }
+            let out = tick(&mut n.f.e, at(ms + 100));
+            let nonce = pings_to(&mut xs, &out, sa(X_ADDR))[0];
+            let pong = xs.seal(&Message::Pong(nonce));
+            feed(&mut n.f.e, at(ms + 100), direct(X_ADDR), &pong);
+            // it answered, so it stays
+            assert_eq!(n.f.e.direct_endpoint(x_ip, at(ms + 2000)), Some(sa(X_ADDR)));
         }
+        // one that does not answer is given a second
+        n.f.e.on_peer_msg(at(6000), vec![sa(X_ADDR)], &cert);
+        n.f.e.on_peer_msg(at(6000), vec![other], &cert);
+        assert!(n.f.e.direct_endpoint(x_ip, at(6900)).is_some());
+        assert!(n.f.e.direct_endpoint(x_ip, at(7000)).is_none());
     }
 
     /// Two nodes that begin their handshakes at once send on different
@@ -6622,6 +6815,59 @@ mod tests {
                 "node {i} heard nothing until {after:?} ms (outage over at {back})"
             );
         }
+    }
+
+    #[test]
+    fn a_session_lost_at_one_end_does_not_stay_dead_under_dense_traffic_the_other_way() {
+        let waits: Vec<u64> = (0..12)
+            .map(|seed| {
+                let mut p = TwoNodes::new(seed);
+                p.run(45, false);
+                p.send();
+                p.run(20_000, false);
+                assert!(p.newest_differ(), "the handshakes did not cross");
+                // node 1 loses the session node 0 sends on
+                let ip = |i: usize| p.nodes[i].2.cert.ip;
+                let (a, b) = (ip(0), ip(1));
+                let best = p.nodes[0].0.e.best_session(b).unwrap();
+                let theirs = p.nodes[0].0.e.sessions[&best].remote_idx;
+                p.nodes[1].0.e.remove_session(theirs);
+                assert!(p.nodes[1].0.e.best_session(a).is_some());
+                p.every = [1000, 20];
+                let lost = p.t;
+                p.run(30_000, true);
+                let first = p.got[1].iter().find(|t| **t >= lost);
+                first.map_or(u64::MAX, |t| t - lost)
+            })
+            .collect();
+        assert!(waits.iter().all(|w| *w < 20_000), "{waits:?}");
+    }
+
+    #[test]
+    fn a_second_change_of_address_soon_after_the_first_is_followed() {
+        let mut silences = Vec::new();
+        for restart in [false, true] {
+            for apart in [500, 1500, 3000, 4500] {
+                let mut p = TwoNodes::new(1);
+                p.every = [200, 0];
+                p.run(45, false);
+                p.run(8_000, true);
+                let ip = p.nodes[1].2.cert.ip;
+                let at = p.w.at(p.t);
+                assert!(p.nodes[0].0.e.direct_endpoint(ip, at).is_some());
+                let change = |p: &mut TwoNodes, port| match restart {
+                    false => p.moved(1, port),
+                    true => p.restart(1, port),
+                };
+                change(&mut p, 4001);
+                p.run(apart, true);
+                let second = p.t;
+                change(&mut p, 4002);
+                p.run(20_000, true);
+                silences.push((restart, apart, p.silence(1, second)));
+            }
+        }
+        assert!(silences.iter().all(|s| s.2 < 3_000), "{silences:?}");
     }
 
     #[test]

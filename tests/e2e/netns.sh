@@ -556,15 +556,19 @@ ip netns exec "$P-b" ping -i 0.2 "$A_IP" >"$LOG/b-pings-a.log" 2>&1 &
 PINGER=$!
 EXTRA_PIDS+=("$PINGER")
 eventually "B shows A direct before the kill" 40 direct_to b a
-kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
-started=$(date +%s%N)
-start_node a
-took=
-while (( ($(date +%s%N) - started) < 90000000000 )); do
-  if nsx b ping -c1 -W1 "$A_IP" >/dev/null 2>&1; then took=$((($(date +%s%N) - started) / 1000000)); break; fi
+# twice, the second time right after the first: B has then just had A's
+# address change, and does not yet trust a second change outright
+for start in "its start" "a second start, right after"; do
+  kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+  started=$(date +%s%N)
+  start_node a
+  took=
+  while (( ($(date +%s%N) - started) < 90000000000 )); do
+    if nsx b ping -c1 -W1 "$A_IP" >/dev/null 2>&1; then took=$((($(date +%s%N) - started) / 1000000)); break; fi
+  done
+  echo "  B reached A ${took:-never} ms after $start"
+  ok "B reaches A again within 5 s of $start" test "${took:-99999}" -le 5000
 done
-echo "  B reached A ${took:-never} ms after its start"
-ok "B reaches A again within 5 s of its start" test "${took:-99999}" -le 5000
 kill -TERM "$PINGER" 2>/dev/null; wait "$PINGER" 2>/dev/null
 eventually "A and B are direct again" 40 direct_to b a
 

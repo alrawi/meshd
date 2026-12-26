@@ -1100,11 +1100,14 @@ power it lacked.
   current endpoint, or to all candidates if it has none. A PING is answered by
   PONG over the path it came on. A peer is "direct" for 15 s after a PONG
   arrives directly from it that echoes the nonce of a PING sent to that
-  address a moment before (proves both directions, and the address). Otherwise traffic goes inside RELAY through the lighthouse.
+  address a moment before (proves both directions, and the address). The PONG
+  must be on the session our data is sent on: a peer may answer on an older one
+  and have lost the newer, and would then ignore what is sent straight to it.
+  Otherwise traffic goes inside RELAY through the lighthouse.
 - An authenticated packet that arrives directly from a usable address other
   than the peer's current direct endpoint is answered with a PING to that
-  address at once, so a peer that moved is direct again about one round trip
-  later (the PONG rule above is unchanged). Since a source address can be
+  address at once, on the session data is sent on, so a peer that moved is
+  direct again about one round trip later (the PONG rule above applies). Since a source address can be
   forged, a node sends at most one such PING per peer per ping interval.
 - When a node's own addresses change, its next PING round to every peer is
   due at once.
@@ -1115,7 +1118,10 @@ power it lacked.
   source of packets) is left to the 15 s. An address that still works is one of
   those the node has learned, so it is PINGed at the next tick and direct again
   with the PONG. This happens at most once per 5 s ping interval and peer, so a
-  lighthouse swapping two lists cannot hold a pair on the relay.
+  lighthouse swapping two lists cannot hold a pair on the relay. Within that
+  interval an address that leaves the list is only suspected: it is PINGed at
+  the next tick and, without a PONG, stops being direct 1 s later. So a peer
+  that moves or restarts twice in a row is followed too.
 - Data relayed by the lighthouse for a session the node does not have (it
   restarted, or the session is gone) starts a handshake with the sender, at
   most once in 3 s per peer, and none while one is under way or while the
@@ -1124,14 +1130,20 @@ power it lacked.
   be one the sender has not got: after handshakes that crossed, each end sends
   on a different one, and an outage of about a minute can leave one of them at
   one end only. The HS1 (and the HS3) of such a handshake go through the relay
-  only, the way the data came, not to the addresses the sender has listed.
+  only, the way the data came, not to the addresses the sender has listed. Once
+  the node wants that session for itself (it has something to send), the
+  handshake under way goes every way like any other, as the lighthouse may be
+  gone while the two ends reach each other directly.
   Without this the sender goes on into the old session until it gives up on
   it, 60 s later. A PING counts here, as it cannot be told from data. Data
   that arrives directly for an unknown session does nothing: its source
   address can be forged, and a restarted node has proven no address anyway.
   With the rule above, a peer in use reaches a restarted node within seconds.
   A peer that was still direct when the session went (it had a PONG just
-  before) finds out once that lapses, up to about 20 s.
+  before) finds out once that lapses, up to about 20 s. A restarted hub's
+  relay-only handshakes all draw on the lighthouse's budget for the handshake
+  packets it has relayed (32, then 8 per second), so with 60 to 100 peers in use the last
+  one is heard after about 13 to 26 s.
   A node with a fixed `listen_port` comes back on the same address, so its
   peer stays direct, and finds it only when the 15 s are over.
 - `relay_only = true` in the config disables direct paths: nothing is sent
