@@ -1012,3 +1012,19 @@ fn a_probe_is_never_where_a_nodes_traffic_goes() {
     relay(&mut peer, &a);
     assert_eq!(next(&mut probe, 2 * SEC, is_relay), None);
 }
+
+/// A node that was restarted and whose REGISTER was lost.
+#[test]
+fn what_a_new_session_relays_ends_the_rest() {
+    let mesh = Mesh::with_tcp();
+    let (a, b) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "b"));
+    let mut peer = b.udp(&mesh);
+    let mut bell = a.tcp(&mesh);
+    rest(&mut bell, 1, 600);
+    let mut again = a.udp(&mesh);
+    relay(&mut again, &b);
+    std::thread::sleep(SEC / 2);
+    relay(&mut peer, &a);
+    assert!(again.recv_all(SEC).iter().any(is_relay));
+    assert!(resting(&mesh).is_empty());
+}

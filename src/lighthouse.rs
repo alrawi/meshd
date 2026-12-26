@@ -1882,7 +1882,12 @@ impl Core {
                         )))
                     // (epoch 0: `meshd rekey` beside the daemon)
                     || (newer
-                        && matches!(msg, Some(Message::Register { epoch, .. }) if *epoch != 0));
+                        && match msg {
+                            Some(Message::Register { epoch, .. }) => *epoch != 0,
+                            // only the daemon itself sends for its peers
+                            Some(Message::Relay { .. }) => true,
+                            _ => false,
+                        });
                 if woke {
                     self.end_rest(now, ip);
                 }
