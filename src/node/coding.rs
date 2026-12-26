@@ -68,6 +68,9 @@ impl Link {
             tx.repair_bytes - tx0.repair_bytes,
             rx.repair_bytes - rx0.repair_bytes,
         );
+        if self.tx.blocked() {
+            return Some("off for now: longer packets do not get through here".to_owned());
+        }
         if repairs == (0, 0) {
             return Some("not needed".to_owned());
         }

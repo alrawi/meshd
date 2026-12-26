@@ -83,6 +83,13 @@ const GROUP: usize = 32;
 /// The newest counters that are not asked for before one RTT: they may only
 /// be late.
 const NEWEST: u64 = 3;
+/// Repairs are longer than the packets they repair. They are judged against
+/// them over at least this many of each, or this many when none arrived.
+const JUDGED: u32 = 20;
+const JUDGED_ALL_LOST: u32 = 8;
+/// A path that loses them is left alone this long, then twice as long, up to
+/// the second.
+const BLOCK_FOR: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(600));
 /// A UDP flow this fast, mostly of packets this long, is bulk (a download),
 /// and is delivered in order.
 const BULK_PACKETS_PER_S: u32 = 100;
@@ -195,6 +202,16 @@ struct Sent {
     asked: Option<Instant>,
     /// Empty when the datagram carried no protected packet.
     symbol: Vec<u8>,
+    repair: bool,
+}
+
+/// Do repairs get through as packets do? Of the counters judged so far: the
+/// repairs sent and lost, the packets sent and lost.
+#[derive(Clone, Copy, Default)]
+struct Fate {
+    from: u64,
+    repairs: [u32; 2],
+    packets: [u32; 2],
 }
 
 /// The packets of a UDP flow in the last [`BULK_WINDOW`].
@@ -243,6 +260,11 @@ struct Path {
     loss: f64,
     burst: f64,
     guard: Guard,
+    fate: Fate,
+    /// Repairs do not get through: none before this, and how long the next
+    /// time is.
+    blocked: Option<Instant>,
+    block_for: Duration,
     /// The latest round-trip sample.
     latest_rtt: f64,
     /// How often a queue was taken for the path.
@@ -263,6 +285,9 @@ impl Path {
             loss: 0.0,
             burst: 2.0,
             guard: Guard::new(),
+            fate: Fate::default(),
+            blocked: None,
+            block_for: BLOCK_FOR.0,
             latest_rtt: FIRST_RTT,
             #[cfg(test)]
             longer: 0,
@@ -403,7 +428,16 @@ impl Tx {
 
     /// Packets go as `FlowIp` and are repaired.
     pub fn repairing(&self) -> bool {
-        self.reported && self.path.guard.open()
+        self.reported && self.open()
+    }
+
+    fn open(&self) -> bool {
+        self.path.guard.open() && !self.blocked()
+    }
+
+    /// Repairs do not get through on this path, for now.
+    pub fn blocked(&self) -> bool {
+        self.path.blocked.is_some()
     }
 
     /// The smoothed round-trip time.
@@ -450,6 +484,7 @@ impl Tx {
         self.last = None;
         self.loss_from = None;
         self.path.guard.new_counters();
+        self.path.fate = Fate::default();
         self.stop();
     }
 
@@ -465,6 +500,7 @@ impl Tx {
             at: now,
             asked: None,
             symbol,
+            repair: false,
         }))
     }
 
@@ -673,7 +709,9 @@ impl Tx {
                 break repair;
             }
         };
-        self.record(now, counter);
+        if let Some(s) = self.record(now, counter) {
+            s.repair = true;
+        }
         self.stats.repairs += 1;
         if let Message::Repair { symbol, .. } = &repair {
             self.stats.repair_bytes += symbol.len() as u64;
@@ -707,7 +745,8 @@ impl Tx {
         let (sent, lost) = counts.since(self.last.unwrap_or(counts));
         self.last = Some(counts);
         self.measure_loss(counts);
-        let open = self.path.guard.open();
+        self.judge(now, r);
+        let open = self.open();
         if open {
             self.measure_bursts(r);
         }
@@ -727,13 +766,60 @@ impl Tx {
         if let Some(rtt) = self.path.guard.report(now, &sample) {
             self.path.got_longer(rtt);
         }
-        if !self.path.guard.open() {
+        if !self.open() {
             self.stop();
         } else if open {
             // (what went while it was closed cannot be repaired)
             self.ask(now, r);
         }
         self.since_report = 0;
+    }
+
+    /// Repairs that are lost far more often than packets are too long for
+    /// the path (or come in bursts that a queue drops): then they only do
+    /// harm, and sending more for the losses they make does more.
+    fn judge(&mut self, now: Instant, r: &Report) {
+        if self.path.blocked.is_some_and(|t| now >= t) {
+            self.path.blocked = None;
+        }
+        let mut fate = self.path.fate;
+        // the newest may still be on their way
+        let to = r
+            .highest
+            .saturating_sub(NEWEST)
+            .min(r.missing.saturating_add(REPORTED));
+        for c in fate.from.max(to.saturating_sub(RING as u64))..to {
+            let Some(s) = self.sent_at(c) else { continue };
+            let of = if s.repair {
+                &mut fate.repairs
+            } else if !s.symbol.is_empty() {
+                &mut fate.packets
+            } else {
+                continue;
+            };
+            of[0] += 1;
+            of[1] += u32::from(!has(r, c));
+        }
+        fate.from = fate.from.max(to);
+        let ([repairs, lost_repairs], [packets, lost_packets]) = (fate.repairs, fate.packets);
+        let none_arrived = repairs >= JUDGED_ALL_LOST && lost_repairs == repairs;
+        if (repairs >= JUDGED || none_arrived) && packets >= JUDGED {
+            let shares = (
+                f64::from(lost_repairs) / f64::from(repairs),
+                f64::from(lost_packets) / f64::from(packets),
+            );
+            if shares.0 > 0.4 && shares.0 > 2.0 * shares.1 {
+                self.path.blocked = Some(now + self.path.block_for);
+                self.path.block_for = (self.path.block_for * 2).min(BLOCK_FOR.1);
+                // those losses were not the link's
+                self.path.loss = self.path.loss.min(shares.1);
+            }
+            fate = Fate {
+                from: fate.from,
+                ..Fate::default()
+            };
+        }
+        self.path.fate = fate;
     }
 
     fn measure_loss(&mut self, counts: Counts) {

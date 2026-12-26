@@ -191,7 +191,9 @@ fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
     for (n, by) in [(&a, "this computer"), (&b, "the peer")] {
         let status = n.status().render();
         // (the line of the peer is indented, the one of the setting is not)
-        let line = status.lines().find(|l| l.starts_with(' ') && l.contains("repair: "));
+        let line = status
+            .lines()
+            .find(|l| l.starts_with(' ') && l.contains("repair: "));
         assert!(
             line.is_some_and(|l| l.contains("lost on the way") && l.contains(by)),
             "{status}"

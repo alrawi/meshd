@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 
 use meshd::ca::{self, ApproveOpts, WebChange, DEFAULT_DAYS, DEFAULT_DIR};
 use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, verification_code, Cert};
-use meshd::config::{self, Config, DeviceMode, DEFAULT_NODE_DIR, RepairMode};
+use meshd::config::{self, Config, DeviceMode, RepairMode, DEFAULT_NODE_DIR};
 use meshd::enroll::{self, JoinEvent, JoinOpts};
 use meshd::error::EXIT_NO_DEVICE;
 use meshd::lighthouse::LighthouseOpts;

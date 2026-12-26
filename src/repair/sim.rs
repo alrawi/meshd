@@ -62,6 +62,8 @@ pub struct Scenario {
     /// Each datagram waits up to this much longer, drawn anew every 30 ms;
     /// none overtakes another.
     pub jitter: Duration,
+    /// The longest message that gets through (none: any).
+    pub longest: Option<usize>,
 }
 
 struct Link {
@@ -73,6 +75,7 @@ struct Link {
     jitter: Duration,
     extra: Duration,
     drawn: Option<u128>,
+    longest: Option<usize>,
 }
 
 impl Link {
@@ -85,6 +88,7 @@ impl Link {
             bad: false,
             free_at: Duration::ZERO,
             queue: VecDeque::new(),
+            longest: None,
         }
     }
 
@@ -96,6 +100,9 @@ impl Link {
         dropouts: Option<(Duration, Duration)>,
         rng: &mut StdRng,
     ) {
+        if self.longest.is_some_and(|l| message.len() > l) {
+            return;
+        }
         self.free_at = self.free_at.max(now);
         if self.free_at - now > self.of.queue {
             return;
@@ -489,6 +496,7 @@ pub fn run(
     let (mut a, mut b) = (Node::new(repair), Node::new(repair));
     let mut down = Link::new(scenario.down, scenario.jitter);
     let mut up = Link::new(scenario.up, scenario.jitter);
+    (down.longest, up.longest) = (scenario.longest, scenario.longest);
     let mut flows: Vec<Flow> = (0..flows)
         .map(|i| Flow::new(5000 + i, scenario.keep))
         .collect();
@@ -604,6 +612,7 @@ fn both(up: f64, down: f64, delay: u64, queue: u64, loss: f64, burst: f64) -> Sc
         step: None,
         keep: 0.5,
         jitter: Duration::ZERO,
+        longest: None,
     }
 }
 
@@ -842,6 +851,26 @@ fn jitter_is_not_taken_for_a_queue() {
         steady.mbit, shaken.mbit
     );
     assert!(shaken.mbit > 0.75 * steady.mbit);
+}
+
+/// Repairs are longer than the packets: on a path that passes the one and not
+/// the other they are given up, and it is as if nothing were repaired.
+#[test]
+fn repairs_too_long_for_the_path_are_given_up() {
+    // `FlowIp` of a whole segment gets through, a repair of it does not
+    let narrow = || Scenario {
+        longest: Some(SEGMENT + 4),
+        ..weak()
+    };
+    let (plain, repaired) = (
+        run(narrow(), false, 1, LONG, 1, None),
+        run(narrow(), true, 1, LONG, 1, None),
+    );
+    println!(
+        "narrow path: plain {:.2}, repairing {:.2} Mbit/s",
+        plain.mbit, repaired.mbit
+    );
+    assert!(repaired.mbit > 0.75 * plain.mbit);
 }
 
 #[test]

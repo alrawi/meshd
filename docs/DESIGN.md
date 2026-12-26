@@ -2462,6 +2462,11 @@ up, and the sender knows which carried a protected packet.
 
 The longest repair fits the 1472 bytes of the relayed path; a packet too long
 for that (only with a raised MTU) is sent but not repaired.
+A repair is up to 45 bytes longer than any datagram without repairing, so a
+path can pass the packets and drop the repairs. The sender counts both from the
+reports: of at least 20 repairs (or 8 that are all lost) and 20 packets, more
+than 40 % of the repairs lost and more than twice the share of the packets, and
+it stops repairing on that path for 30 s, then 1 min, up to 10 min.
 
 ### Sender
 
