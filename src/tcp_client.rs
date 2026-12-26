@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use rand::Rng;
 
 use crate::obfs::StreamKey;
+use crate::platform::sys;
 use crate::stream::{Dir, FrameReader, FrameWriter, LenMask};
 use crate::tcp::{SendQueue, DEFAULT_QUEUE_BYTES};
 use crate::transport::Backoff;
@@ -137,7 +138,7 @@ struct State {
     web_failed: bool,
     /// An HTTPS connection made while the plain one was in use, waiting to
     /// take over, and the authority it was made for.
-    ready: Option<(Link, Vec<u8>, String)>,
+    ready: Option<(Dialled, Option<String>)>,
     /// When to try HTTPS next, and whether a try is under way.
     next_trial: Option<Instant>,
     trying: bool,
@@ -152,6 +153,10 @@ struct State {
     last_error: Option<String>,
     /// The socket of an attempt in progress, so that it can be cut short.
     connecting: Option<TcpStream>,
+    /// See [`TcpClient::set_silent`].
+    silent: bool,
+    /// The socket of the current connection, for its options.
+    sock: Option<TcpStream>,
     /// Bumped by `reconnect` and by changes the current connection cannot
     /// keep (interface).
     generation: u64,
@@ -385,6 +390,30 @@ impl TcpClient {
         self.inner.cv.notify_all();
     }
 
+    /// `true`: the connection is to carry nothing of its own accord: no TCP
+    /// keepalives on it or on the next ones, and no try of HTTPS beside it.
+    /// For a resting node, whose silence is the point.
+    pub fn set_silent(&self, silent: bool) {
+        let mut st = self.inner.lock();
+        if st.silent != silent {
+            st.silent = silent;
+            if let Some(s) = &st.sock {
+                if silent {
+                    let _ = socket2::SockRef::from(s).set_keepalive(false);
+                } else {
+                    keepalive(s);
+                }
+            }
+        }
+    }
+
+    /// The TCP segments received on the current connection, where the system
+    /// counts them (Linux).
+    pub fn segments_in(&self) -> Option<u32> {
+        let st = self.inner.lock();
+        st.sock.as_ref().and_then(sys::tcp_segments_in)
+    }
+
     /// The node adopted a new mesh secret: the connection's stream key still
     /// derives from the old one. After a random delay (`rekey_delay`) the
     /// connection is replaced, gracefully (what is queued is written first)
@@ -414,6 +443,71 @@ impl TcpClient {
         st.changed += 1;
         drop(st);
         self.inner.cv.notify_all();
+    }
+
+    /// Make another connection beside the current one, which may be dead
+    /// without showing it, and move to it as soon as it is made: no backoff,
+    /// and nothing is closed before the new one is there (or has failed).
+    pub fn replace(&self) {
+        let inner = &self.inner;
+        let (made, fwmark, bound_if, generation) = {
+            let mut st = inner.lock();
+            let (Some(target), true) = (st.target, st.wanted) else {
+                return;
+            };
+            if st.trying {
+                // (a try of HTTPS is under way: replace the plain way)
+                st.generation += 1;
+                st.no_backoff = true;
+                st.changed += 1;
+                drop(st);
+                inner.cv.notify_all();
+                return;
+            }
+            if !st.up {
+                // it is being made already: do not wait out the backoff
+                st.changed += 1;
+                drop(st);
+                inner.cv.notify_all();
+                return;
+            }
+            let plain = st.web.as_ref().and_then(WebRoute::fallback);
+            let made = match plain.filter(|_| st.web_failed) {
+                Some(addr) => Made { addr, web: None },
+                None => Made {
+                    addr: target,
+                    web: st.web.as_ref().map(|w| w.addr.clone()),
+                },
+            };
+            st.trying = true;
+            (made, st.fwmark, st.bound_if, st.generation)
+        };
+        let inner2 = inner.clone();
+        let spawned = thread::Builder::new()
+            .name("meshd-tcp-new".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let res = dial(&inner2, &made, fwmark, bound_if);
+                let mut st = inner2.lock();
+                st.trying = false;
+                // the settings or the connection may have moved on meanwhile
+                if !made.fits(&st) || st.generation != generation {
+                    return;
+                }
+                if let Ok(dialled) = res {
+                    st.ready = Some((dialled, made.web.as_ref().map(WebAddr::authority)));
+                }
+                // (if it failed, the old one is given up all the same)
+                st.generation += 1;
+                st.changed += 1;
+                st.no_backoff = true;
+                drop(st);
+                inner2.cv.notify_all();
+            });
+        if spawned.is_err() {
+            inner.lock().trying = false;
+            self.reconnect();
+        }
     }
 
     /// Is a connection established?
@@ -511,11 +605,15 @@ fn connect(
     s.connect_timeout(&SocketAddr::V4(addr).into(), t)?;
     let stream: TcpStream = s.into();
     let _ = stream.set_nodelay(true);
+    keepalive(&stream);
+    Ok(stream)
+}
+
+fn keepalive(stream: &TcpStream) {
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
-    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&ka);
-    Ok(stream)
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
 }
 
 fn manager(inner: &Arc<Inner>) {
@@ -531,7 +629,8 @@ fn manager(inner: &Arc<Inner>) {
             let ready = st.ready.take();
             let made = st.target.filter(|_| st.wanted).map(|target| {
                 let plain = st.web.as_ref().and_then(WebRoute::fallback);
-                match plain.filter(|_| st.web_failed && ready.is_none()) {
+                let plain_next = ready.as_ref().is_none_or(|(_, a)| a.is_none());
+                match plain.filter(|_| st.web_failed && plain_next) {
                     Some(addr) => Made { addr, web: None },
                     None => Made {
                         addr: target,
@@ -555,14 +654,14 @@ fn manager(inner: &Arc<Inner>) {
         let started = Instant::now();
         let networks = inner.lock().networks;
         let authority = made.web.as_ref().map(WebAddr::authority);
-        let ready = ready.filter(|(_, _, a)| authority.as_ref() == Some(a));
+        let ready = ready.filter(|(_, a)| *a == authority);
         let res = match ready {
-            Some((link, early, _)) => Ok((link, early)),
+            Some((dialled, _)) => Ok(dialled),
             None => dial(inner, &made, fwmark, bound_if),
         };
         inner.lock().connecting = None;
         let (lived, mut at_once) = match res {
-            Ok((link, early)) => {
+            Ok(dialled) => {
                 inner.stats.connects.fetch_add(1, Ordering::Relaxed);
                 {
                     let mut st = inner.lock();
@@ -574,7 +673,7 @@ fn manager(inner: &Arc<Inner>) {
                         st.web_error = None;
                     }
                 }
-                session(inner, link, early, &made, generation);
+                session(inner, dialled, &made, generation);
                 let mut st = inner.lock();
                 let mut at_once = false;
                 if made.web.is_none() {
@@ -651,6 +750,14 @@ fn manager(inner: &Arc<Inner>) {
     }
 }
 
+/// A connection just made: the stream, what the server already sent of it,
+/// and its socket.
+struct Dialled {
+    link: Link,
+    early: Vec<u8>,
+    sock: Option<TcpStream>,
+}
+
 /// Connect to what `made` says: the TCP connection and, for HTTPS, the
 /// handshake and the upgrade.
 fn dial(
@@ -658,9 +765,11 @@ fn dial(
     made: &Made,
     fwmark: Option<u32>,
     bound_if: Option<u32>,
-) -> io::Result<(Link, Vec<u8>)> {
-    connect(made.addr, fwmark, bound_if, inner.timing.connect_timeout)
-        .and_then(|stream| link(inner, stream, made.web.as_ref()))
+) -> io::Result<Dialled> {
+    let stream = connect(made.addr, fwmark, bound_if, inner.timing.connect_timeout)?;
+    let sock = stream.try_clone().ok();
+    let (link, early) = link(inner, stream, made.web.as_ref())?;
+    Ok(Dialled { link, early, sock })
 }
 
 /// While the plain stream is in use and HTTPS has never worked: try HTTPS
@@ -672,7 +781,7 @@ fn maybe_try_web(inner: &Arc<Inner>) {
         let (Some(w), Some(target)) = (&st.web, st.target) else {
             return;
         };
-        if st.trying || !due || w.proven || st.ready.is_some() {
+        if st.trying || !due || w.proven || st.ready.is_some() || st.silent {
             return;
         }
         let made = Made {
@@ -696,9 +805,9 @@ fn maybe_try_web(inner: &Arc<Inner>) {
                 return;
             }
             match (res, &made.web) {
-                (Ok((link, early)), Some(w)) => {
+                (Ok(dialled), Some(w)) => {
                     st.web_failed = false;
-                    st.ready = Some((link, early, w.authority()));
+                    st.ready = Some((dialled, Some(w.authority())));
                 }
                 (Err(e), _) => {
                     st.web_error = Some(e.to_string());
@@ -783,7 +892,12 @@ fn link(inner: &Inner, stream: TcpStream, web: Option<&WebAddr>) -> io::Result<(
 }
 
 /// One connection, until it ends.
-fn session(inner: &Arc<Inner>, stream: Link, early: Vec<u8>, made: &Made, generation: u64) {
+fn session(inner: &Arc<Inner>, dialled: Dialled, made: &Made, generation: u64) {
+    let Dialled {
+        link: stream,
+        early,
+        sock,
+    } = dialled;
     let Some(key) = (inner.key)() else {
         return;
     };
@@ -807,6 +921,10 @@ fn session(inner: &Arc<Inner>, stream: Link, early: Vec<u8>, made: &Made, genera
         st.queue = Some(q.clone());
         st.started = false;
         st.up = true;
+        if let (true, Some(s)) = (st.silent, &sock) {
+            let _ = socket2::SockRef::from(s).set_keepalive(false);
+        }
+        st.sock = sock;
     }
     (inner.on_event)(ClientEvent::Up(made.web.as_ref().map(WebAddr::authority)));
     read_loop(inner, &stream, early, &key, made, generation, &dead, &q);
@@ -816,6 +934,7 @@ fn session(inner: &Arc<Inner>, stream: Link, early: Vec<u8>, made: &Made, genera
         let mut st = inner.lock();
         st.queue = None;
         st.up = false;
+        st.sock = None;
     }
     q.close();
     stream.shutdown();

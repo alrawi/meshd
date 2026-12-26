@@ -111,6 +111,13 @@ impl Default for AutoTiming {
 
 /// How long after a network change UDP is probed again.
 const PROBE_AFTER_CHANGE: Duration = Duration::from_secs(3);
+/// After a rest, an answer over TCP does not make TCP the active transport
+/// this long: UDP, where it works, answers first or a moment later.
+const UDP_FIRST: Duration = Duration::from_secs(5);
+/// Once UDP has taken over after a rest, how long the TCP connection is kept,
+/// for receiving only: what the lighthouse sent on it before it knew is still
+/// on its way.
+const LINGER: Duration = Duration::from_secs(2);
 
 /// A round of UDP probing while on TCP.
 #[derive(Debug)]
@@ -167,6 +174,12 @@ pub struct TransportCtl {
     jf: f64,
     /// A round that failed and has not been reported yet.
     failed: Option<FailedRound>,
+    /// `stealth`: the node rests behind one TCP connection.
+    resting: bool,
+    /// Just woken: see [`UDP_FIRST`].
+    udp_first: Option<Instant>,
+    /// Until when the TCP connection is kept for receiving: see [`LINGER`].
+    linger: Option<Instant>,
 }
 
 /// A round of UDP probing that did not confirm UDP (for the log).
@@ -192,6 +205,9 @@ impl TransportCtl {
             proof: None,
             jf: 1.0,
             failed: None,
+            resting: false,
+            udp_first: None,
+            linger: None,
         }
     }
 
@@ -207,7 +223,37 @@ impl TransportCtl {
 
     /// Should a TCP connection to the lighthouse exist?
     pub fn tcp_wanted(&self) -> bool {
-        self.tcp_wanted
+        self.tcp_wanted || self.resting || self.linger.is_some()
+    }
+
+    /// The TCP connection is only kept to receive what is still on its way:
+    /// whatever is sent on it would take the lighthouse back to it.
+    pub fn lingering(&self) -> bool {
+        self.linger.is_some()
+    }
+
+    /// `stealth`: bring TCP up and, once it is, send nothing over UDP. What
+    /// is heard meanwhile changes no choice of transport.
+    pub fn rest(&mut self) {
+        self.resting = true;
+        self.linger = None;
+        self.proof = None;
+        self.udp_first = None;
+    }
+
+    /// The rest is over. In auto mode, a node that was on UDP sends on both
+    /// until the lighthouse answers, so that nothing is lost where UDP
+    /// turns out to be blocked.
+    pub fn wake(&mut self, now: Instant) {
+        if !std::mem::take(&mut self.resting) {
+            return;
+        }
+        self.no_session_since = now;
+        if self.mode == TransportMode::Auto && self.active != Some(Transport::Tcp) {
+            self.active = None;
+            self.tcp_wanted = true;
+            self.udp_first = Some(now + UDP_FIRST);
+        }
     }
 
     pub fn tcp_is_up(&self) -> bool {
@@ -223,6 +269,12 @@ impl TransportCtl {
     /// Where lighthouse-bound packets go: the active transport, or, while
     /// none is established, every transport that is in play.
     pub fn route(&self) -> Route {
+        if self.resting && self.tcp_up {
+            return Route {
+                udp: false,
+                tcp: true,
+            };
+        }
         match (self.mode, self.active) {
             (TransportMode::Udp, _) => Route {
                 udp: true,
@@ -251,7 +303,13 @@ impl TransportCtl {
     /// lighthouse exists.
     pub fn tick(&mut self, now: Instant, session: bool) {
         self.check_round(now);
-        if session {
+        if self.udp_first.is_some_and(|t| now >= t) {
+            self.udp_first = None;
+        }
+        if self.linger.is_some_and(|t| now >= t) {
+            self.linger = None;
+        }
+        if session || self.resting {
             self.no_session_since = now;
             return;
         }
@@ -287,8 +345,14 @@ impl TransportCtl {
 
     /// An authenticated packet of the lighthouse arrived on `t`. `jf` is a
     /// random factor around 1 for the interval until the next UDP probe.
-    pub fn heard(&mut self, t: Transport, now: Instant, jf: f64) {
+    /// True: UDP has just taken over after a rest, and the lighthouse is to
+    /// hear from us over it alone.
+    pub fn heard(&mut self, t: Transport, now: Instant, jf: f64) -> bool {
         self.jf = jf;
+        if self.resting || (t == Transport::Tcp && self.udp_first.is_some_and(|u| now < u)) {
+            return false;
+        }
+        let woken = self.udp_first.is_some();
         match (self.mode, t) {
             (TransportMode::Auto, Transport::Udp) => {
                 if self.tcp_up && self.active == Some(Transport::Tcp) {
@@ -312,6 +376,11 @@ impl TransportCtl {
             (TransportMode::Tcp, Transport::Tcp) => self.active = Some(Transport::Tcp),
             _ => {}
         }
+        let took_over = woken && self.active == Some(Transport::Udp);
+        if took_over && self.tcp_up {
+            self.linger = Some(now + LINGER);
+        }
+        took_over
     }
 
     fn interval(&self) -> Duration {
@@ -321,6 +390,7 @@ impl TransportCtl {
     fn use_udp(&mut self) {
         self.active = Some(Transport::Udp);
         self.tcp_wanted = false;
+        self.udp_first = None;
         self.next_probe = None;
         self.proof = None;
         self.fell_back = false;
@@ -374,6 +444,7 @@ impl TransportCtl {
     /// The TCP connection is gone.
     pub fn tcp_lost(&mut self) {
         self.tcp_up = false;
+        self.linger = None;
         if self.active == Some(Transport::Tcp) && self.mode == TransportMode::Auto {
             self.active = None;
             self.next_probe = None;
@@ -386,7 +457,7 @@ impl TransportCtl {
     /// `reprobe_interval`), then one per `confirm_gap` while the round lasts.
     pub fn probe_udp_due(&mut self, now: Instant, jf: f64) -> u32 {
         self.jf = jf;
-        if self.mode != TransportMode::Auto || self.active != Some(Transport::Tcp) {
+        if self.resting || self.mode != TransportMode::Auto || self.active != Some(Transport::Tcp) {
             return 0;
         }
         self.check_round(now);
@@ -481,6 +552,22 @@ mod tests {
     }
 
     const FIRST_PROBE: u64 = 11 + 300;
+
+    #[test]
+    fn resting_again_ends_the_lingering_and_keeps_the_connection() {
+        let t0 = Instant::now();
+        let mut c = TransportCtl::new(TransportMode::Auto, AutoTiming::default(), t0);
+        c.heard(Transport::Udp, t0, 1.0);
+        c.rest();
+        c.tcp_connected();
+        c.wake(t0);
+        assert!(c.heard(Transport::Udp, t0, 1.0));
+        assert!(c.lingering() && c.tcp_wanted());
+        c.rest();
+        assert!(!c.lingering() && c.tcp_wanted());
+        c.tick(t0 + LINGER * 2, true);
+        assert!(c.tcp_wanted());
+    }
 
     #[test]
     fn auto_starts_on_udp_and_stays_there_while_the_lighthouse_answers() {
@@ -834,5 +921,83 @@ mod tests {
         }
         assert!("TCP".parse::<TransportMode>().is_err());
         assert!("both".parse::<TransportMode>().is_err());
+    }
+
+    #[test]
+    fn a_rest_keeps_udp_quiet_and_waking_tries_both_and_prefers_udp() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut c = TransportCtl::new(TransportMode::Auto, AutoTiming::default(), t0);
+        c.heard(Transport::Udp, s(1), 1.0);
+        c.rest();
+        assert!(c.tcp_wanted());
+        c.tcp_connected();
+        assert_eq!(
+            c.route(),
+            Route {
+                udp: false,
+                tcp: true
+            }
+        );
+        c.heard(Transport::Tcp, s(2), 1.0);
+        c.tick(s(100), false);
+        assert_eq!(c.active(), Some(Transport::Udp));
+        assert_eq!(c.probe_udp_due(s(1000), 1.0), 0);
+        c.wake(s(1000));
+        assert_eq!(
+            c.route(),
+            Route {
+                udp: true,
+                tcp: true
+            }
+        );
+        c.heard(Transport::Tcp, s(1001), 1.0);
+        assert_eq!(c.active(), None, "too soon for TCP to win");
+        c.heard(Transport::Udp, s(1001), 1.0);
+        // nothing is sent on the connection from here on; it is kept for 2 s
+        let udp_alone = Route {
+            udp: true,
+            tcp: false,
+        };
+        assert_eq!(c.route(), udp_alone);
+        let ms = Duration::from_millis(1);
+        c.tick(s(1003) - ms, true);
+        assert_eq!(c.route(), udp_alone);
+        assert!(c.tcp_wanted() && c.lingering());
+        c.tick(s(1003) + ms, true);
+        assert_eq!(c.route(), udp_alone);
+        assert!(!c.tcp_wanted() && !c.lingering());
+        // UDP blocked meanwhile: TCP takes over after a moment
+        c.rest();
+        c.tcp_connected();
+        c.wake(s(2000));
+        c.tick(s(2006), false);
+        c.heard(Transport::Tcp, s(2006), 1.0);
+        assert_eq!(
+            c.route(),
+            Route {
+                udp: false,
+                tcp: true
+            }
+        );
+        assert_eq!(c.active(), Some(Transport::Tcp));
+    }
+
+    #[test]
+    fn a_node_on_tcp_stays_on_it_through_a_rest() {
+        let t0 = Instant::now();
+        let mut c = TransportCtl::new(TransportMode::Tcp, AutoTiming::default(), t0);
+        c.tcp_connected();
+        c.heard(Transport::Tcp, t0, 1.0);
+        c.rest();
+        c.wake(t0);
+        assert_eq!(
+            c.route(),
+            Route {
+                udp: false,
+                tcp: true
+            }
+        );
+        assert_eq!(c.active(), Some(Transport::Tcp));
     }
 }

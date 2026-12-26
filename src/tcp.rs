@@ -472,10 +472,15 @@ pub struct Conn {
     life: Mutex<Option<Instant>>,
     /// It was bound as a node's (never has a bounded life again).
     node: AtomicBool,
+    /// It was bound as a probe's: counted against no authenticated cap.
+    probe: AtomicBool,
     /// [`TcpEvent::Closed`] has been sent.
     told: AtomicBool,
     /// The epoch of the mesh secret the connection's stream key derives from.
     key_epoch: u32,
+    /// Until when its silence is expected (a resting node's doorbell, or a
+    /// probe of one): not idle, and no TCP keepalives.
+    rest_until: Mutex<Option<Instant>>,
     /// Its place in the web listener's waiting room, if it came that way.
     web: Option<u64>,
 }
@@ -488,6 +493,10 @@ pub enum Bind {
     Node,
     /// An enrollment request was accepted on it (not rate limited, queued).
     Enroll,
+    /// A node's probe (`stealth`): there are a dozen per node that measures,
+    /// so they take no place among its, or its address's, other connections.
+    /// The lighthouse bounds how many nodes measure at a time.
+    Probe,
 }
 
 impl Conn {
@@ -729,7 +738,27 @@ impl TcpHub {
         if c.closed.load(Ordering::Relaxed) {
             return false;
         }
-        if !c.bound.load(Ordering::Relaxed) {
+        if what == Bind::Probe {
+            if !c.probe.swap(true, Ordering::Relaxed) {
+                let ip = *c.peer.ip();
+                if c.bound.load(Ordering::Relaxed) {
+                    match c.web {
+                        Some(_) => lock(&self.inner.web_caps).release_auth(ip),
+                        None => caps.release_auth(ip),
+                    }
+                } else {
+                    match c.web {
+                        Some(seq) => lock(&self.inner.waiting).leave(seq),
+                        None => caps.release_unauth(ip),
+                    }
+                    c.bound.store(true, Ordering::Relaxed);
+                    self.inner
+                        .stats
+                        .authenticated
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else if !c.bound.load(Ordering::Relaxed) {
             let promoted = match c.web {
                 Some(seq) => {
                     let promoted = lock(&self.inner.web_caps).promote(*c.peer.ip());
@@ -756,7 +785,7 @@ impl TcpHub {
         drop(caps);
         let mut life = c.life.lock().unwrap_or_else(PoisonError::into_inner);
         match what {
-            Bind::Node => {
+            Bind::Node | Bind::Probe => {
                 c.node.store(true, Ordering::Relaxed);
                 *life = None;
             }
@@ -797,6 +826,23 @@ impl TcpHub {
             .stale_key_closed
             .fetch_add(stale.len() as u64, Ordering::Relaxed);
         stale.len()
+    }
+
+    /// Connection `conn` will be silent until `until` (`None`: no longer):
+    /// it is not closed as idle meanwhile, and no TCP keepalive is sent on
+    /// it, which would defeat what the silence is for.
+    pub fn rest(&self, conn: u64, until: Option<Instant>) {
+        let Some(c) = lock(&self.inner.conns).get(&conn).cloned() else {
+            return;
+        };
+        let was = std::mem::replace(&mut *lock(&c.rest_until), until);
+        match (was.is_some(), until.is_some()) {
+            (false, true) => {
+                let _ = socket2::SockRef::from(&c.stream).set_keepalive(false);
+            }
+            (true, false) => keepalive(&c.stream),
+            _ => {}
+        }
     }
 
     /// Close connection `conn` (it ends its threads and says so through
@@ -1049,6 +1095,10 @@ fn tune(stream: &TcpStream, send_buffer: Option<usize>) {
     if let Some(n) = send_buffer {
         let _ = socket2::SockRef::from(stream).set_send_buffer_size(n);
     }
+    keepalive(stream);
+}
+
+fn keepalive(stream: &TcpStream) {
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
@@ -1195,8 +1245,10 @@ fn serve_stream(
         deadline,
         life: Mutex::new(None),
         node: AtomicBool::new(false),
+        probe: AtomicBool::new(false),
         told: AtomicBool::new(false),
         key_epoch: authed.key.epoch,
+        rest_until: Mutex::new(None),
         web,
     });
     lock(&inner.conns).insert(id, conn.clone());
@@ -1233,6 +1285,7 @@ fn serve_stream(
         let mut caps = lock(&inner.caps);
         let bound = conn.bound.load(Ordering::Relaxed);
         match web {
+            _ if conn.probe.load(Ordering::Relaxed) => {}
             Some(_) if bound => lock(&inner.web_caps).release_auth(ip),
             Some(_) => {}
             None if bound => caps.release_auth(ip),
@@ -1338,7 +1391,9 @@ fn read_loop(
             inner.stats.enroll_expired.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if last_rx.elapsed() >= inner.limits.idle_timeout {
+        if last_rx.elapsed() >= inner.limits.idle_timeout
+            && !lock(&conn.rest_until).is_some_and(|t| now < t)
+        {
             inner.stats.idle_closed.fetch_add(1, Ordering::Relaxed);
             return;
         }

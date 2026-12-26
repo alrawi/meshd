@@ -12,6 +12,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -209,6 +210,20 @@ pub struct Config {
     /// older than 0.7.0 does not start with it: remove the line first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lighthouse_web: Option<String>,
+    /// While there is no user traffic, go silent towards peers and the
+    /// lighthouse, and be rung by the lighthouse on one TCP connection. See
+    /// DESIGN.md, "Stealth". Needs `transport` `"auto"` or `"tcp"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stealth: bool,
+    /// The silences `stealth` measures the router with, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stealth_ladder: Option<Vec<u64>>,
+    /// The shortest silence between two check-ins, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stealth_min_gap: Option<u64>,
+    /// Seconds without user traffic before the node rests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stealth_quiet_after: Option<u64>,
 }
 
 fn is_default_transport(t: &TransportMode) -> bool {
@@ -256,7 +271,60 @@ impl Config {
             transport: TransportMode::Auto,
             lighthouse_tcp: None,
             lighthouse_web: None,
+            stealth: false,
+            stealth_ladder: None,
+            stealth_min_gap: None,
+            stealth_quiet_after: None,
         }
+    }
+
+    /// What `stealth` is to do; `None` with it off.
+    pub fn stealth_settings(&self) -> Option<crate::stealth::Settings> {
+        let secs = Duration::from_secs;
+        let d = crate::stealth::Settings::default();
+        self.stealth.then(|| crate::stealth::Settings {
+            ladder: match &self.stealth_ladder {
+                Some(l) => l.iter().map(|s| secs(*s)).collect(),
+                None => d.ladder,
+            },
+            min_gap: self.stealth_min_gap.map_or(d.min_gap, secs),
+            quiet_after: self.stealth_quiet_after.map_or(d.quiet_after, secs),
+        })
+    }
+
+    fn validate_stealth(&self) -> Result<()> {
+        let max = u64::from(crate::wire::MAX_RING_IN);
+        let bad = |what: String| Err(Error::state(format!("config: {what}")));
+        if let Some(l) = &self.stealth_ladder {
+            if !(1..=crate::stealth::MAX_LADDER).contains(&l.len())
+                || !l.windows(2).all(|w| w[0] < w[1])
+                || !l.iter().all(|s| (1..=max).contains(s))
+            {
+                return bad(format!(
+                    "stealth_ladder must be 1 to {} ascending numbers of seconds, at most {max}",
+                    crate::stealth::MAX_LADDER
+                ));
+            }
+        }
+        if self
+            .stealth_min_gap
+            .is_some_and(|s| !(1..=max).contains(&s))
+        {
+            return bad(format!("stealth_min_gap must be 1 to {max} seconds"));
+        }
+        if self
+            .stealth_quiet_after
+            .is_some_and(|s| !(1..=86_400).contains(&s))
+        {
+            return bad("stealth_quiet_after must be 1 to 86400 seconds".into());
+        }
+        if self.stealth && self.transport == TransportMode::Udp {
+            return bad(
+                "stealth needs TCP to the lighthouse: it cannot be used with transport = \"udp\""
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     pub fn ca_pub(&self) -> Result<[u8; 32]> {
@@ -296,7 +364,7 @@ impl Config {
         if let Some(n) = &self.exit_node {
             validate_name(n).map_err(|e| Error::state(format!("config: exit_node: {e}")))?;
         }
-        Ok(())
+        self.validate_stealth()
     }
 
     pub fn load(path: &Path) -> Result<Config> {
@@ -348,6 +416,33 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
             doc.remove("lighthouse_tcp");
         }
         Some(w) => doc["lighthouse_tcp"] = toml_edit::value(w.as_str()),
+    }
+    let new_text = doc.to_string();
+    // never write a file meshd could not start from
+    let new: Config =
+        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    new.validate()?;
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
+}
+
+/// Turn `stealth` on or off in `config.toml`; whether that changed it.
+pub fn set_stealth(dir: &Path, on: bool) -> Result<bool> {
+    let path = config_path(dir);
+    // before the lock: that would create node.lock in any directory named here
+    fs::metadata(&path).map_err(|e| io_ctx(&path, e))?;
+    let _lock = lock_node(dir)?;
+    if Config::load(&path)?.stealth == on {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    if on {
+        doc["stealth"] = toml_edit::value(true);
+    } else {
+        doc.remove("stealth");
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
@@ -430,6 +525,11 @@ pub fn cert_path(dir: &Path) -> PathBuf {
 
 pub fn config_path(dir: &Path) -> PathBuf {
     dir.join("config.toml")
+}
+
+/// What `stealth` measured, per network.
+pub fn stealth_path(dir: &Path) -> PathBuf {
+    dir.join("stealth.toml")
 }
 
 pub fn crl_path(dir: &Path) -> PathBuf {
@@ -920,5 +1020,37 @@ mod tests {
         // an existing config stays as it was when it is written again
         let c = parse("").unwrap();
         assert!(!toml::to_string(&c).unwrap().contains("device"));
+    }
+
+    #[test]
+    fn stealth_is_off_by_default_and_checked() {
+        let mut c = Config::new("h:1", &[0; 32]);
+        assert_eq!(c.stealth_settings(), None);
+        assert!(!toml::to_string(&c).unwrap().contains("stealth"));
+        c.stealth = true;
+        c.validate().unwrap();
+        assert_eq!(c.stealth_settings(), Some(Default::default()));
+        c.stealth_ladder = Some(vec![2, 4]);
+        c.stealth_min_gap = Some(1);
+        c.stealth_quiet_after = Some(3);
+        c.validate().unwrap();
+        let s = c.stealth_settings().unwrap();
+        assert_eq!(s.ladder.len(), 2);
+        assert_eq!(s.min_gap.as_secs(), 1);
+        for ladder in [
+            vec![],
+            vec![4, 4],
+            vec![9, 4],
+            vec![0],
+            vec![7201],
+            vec![1; 13],
+        ] {
+            c.stealth_ladder = Some(ladder);
+            assert!(c.validate().is_err(), "{:?}", c.stealth_ladder);
+        }
+        c.stealth_ladder = None;
+        c.transport = TransportMode::Udp;
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("stealth") && e.contains("udp"), "{e}");
     }
 }

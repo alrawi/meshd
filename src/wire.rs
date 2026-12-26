@@ -9,6 +9,7 @@ use crate::codec::Reader;
 use crate::error::{Error, Result};
 use crate::pad::PadData;
 use crate::web::MAX_ADDR;
+use sha2::{Digest, Sha256};
 
 pub const PKT_HS1: u8 = 0x01;
 pub const PKT_HS2: u8 = 0x02;
@@ -30,6 +31,19 @@ pub const MSG_PAD_DATA: u8 = 14;
 pub const MSG_SECRET: u8 = 15;
 pub const MSG_WEB: u8 = 16;
 pub const MSG_WEB_ACK: u8 = 17;
+pub const MSG_REST: u8 = 18;
+pub const MSG_REST_ACK: u8 = 19;
+pub const MSG_RING: u8 = 20;
+pub const MSG_REST_PROBE: u8 = 21;
+pub const MSG_PROBE_RING: u8 = 22;
+pub const MSG_PEER_LIST: u8 = 23;
+pub const MSG_PROBE_WAIT: u8 = 24;
+pub const MSG_PROBE_DONE: u8 = 25;
+
+/// The longest silence `ring_in` (of [`Message::Rest`] and
+/// [`Message::RestProbe`]) may ask for, in seconds; the shortest is 1. The
+/// lighthouse ignores a message outside these.
+pub const MAX_RING_IN: u32 = 7200;
 
 /// Bytes before the ciphertext in a DATA packet: type, receiver index,
 /// counter.
@@ -258,6 +272,70 @@ pub enum Message {
     /// setting, still on its way when that changed, is not taken for one to
     /// the new.
     WebAck(String),
+    /// Node to lighthouse, on the TCP connection the node will rest on (see
+    /// DESIGN.md, "Stealth"): ring me on this connection in `ring_in`
+    /// seconds. `answers` is the nonce of the [`Message::Ring`] this answers,
+    /// 0 when resting begins.
+    Rest {
+        nonce: u64,
+        answers: u64,
+        ring_in: u32,
+        have: Have,
+    },
+    /// Lighthouse to node, for a `Rest` that answers nothing only: the
+    /// lighthouse knows what resting is. Carries that `Rest`'s nonce.
+    RestAck(u64),
+    /// Lighthouse to node: the check-in, carrying the `Rest`'s nonce.
+    Ring(u64),
+    /// Node to lighthouse, on a connection made to measure how long a silent
+    /// one lasts: send [`Message::ProbeRing`] here in `ring_in` seconds, and
+    /// nothing else.
+    RestProbe { nonce: u64, ring_in: u32 },
+    /// Lighthouse to node: the answer to a `RestProbe`, with its nonce.
+    ProbeRing(u64),
+    /// Lighthouse to a resting node, after the PEER messages that bring its
+    /// node list up to date: the mesh addresses on it. Others are gone.
+    PeerList(Vec<Ipv4Addr>),
+    /// Lighthouse to node, instead of serving a `RestProbe`: other nodes are
+    /// measuring. Ask again in `ask_in` seconds; the turn is expected in
+    /// about `about`.
+    ProbeWait { nonce: u64, ask_in: u32, about: u32 },
+    /// Node to lighthouse: I have measured; the next node's turn.
+    ProbeDone,
+}
+
+/// What a resting node has of what the lighthouse gives out, so that a
+/// check-in sends what is missing and nothing else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Have {
+    /// The mesh secret's epoch.
+    pub epoch: u32,
+    /// The revocation list's version, 0 with none.
+    pub crl: u64,
+    /// [`list_digest`] of the other nodes.
+    pub nodes: [u8; 16],
+}
+
+/// The most addresses a [`Message::PeerList`] holds: one datagram.
+pub const MAX_PEER_LIST: usize = 300;
+
+/// A digest of a node list: for every node its certificate and endpoints, as
+/// in its PEER message, in the order of the mesh addresses.
+pub fn list_digest(mut nodes: Vec<(Ipv4Addr, Vec<u8>, Vec<SocketAddrV4>)>) -> [u8; 16] {
+    nodes.sort_by_key(|n| n.0);
+    let mut h = Sha256::new();
+    for (_, cert, endpoints) in nodes {
+        h.update((cert.len() as u64).to_be_bytes());
+        h.update(&cert);
+        h.update((endpoints.len() as u64).to_be_bytes());
+        for e in endpoints {
+            h.update(e.ip().octets());
+            h.update(e.port().to_be_bytes());
+        }
+    }
+    let mut out = [0; 16];
+    out.copy_from_slice(&h.finalize()[..16]);
+    out
 }
 
 /// 32 bytes of mesh secret that never show up in `Debug` output (a message
@@ -331,6 +409,26 @@ impl Message {
                 b.extend_from_slice(&epoch.to_be_bytes());
                 put_endpoints(&mut b, endpoints)?;
             }
+            Message::ProbeWait {
+                nonce,
+                ask_in,
+                about,
+            } => {
+                b.push(MSG_PROBE_WAIT);
+                b.extend_from_slice(&nonce.to_be_bytes());
+                b.extend_from_slice(&ask_in.to_be_bytes());
+                b.extend_from_slice(&about.to_be_bytes());
+            }
+            Message::ProbeDone => b.push(MSG_PROBE_DONE),
+            Message::PeerList(ips) => {
+                if ips.len() > MAX_PEER_LIST {
+                    return Err(Error::invalid("peer list too long"));
+                }
+                b.push(MSG_PEER_LIST);
+                for ip in ips {
+                    b.extend_from_slice(&ip.octets());
+                }
+            }
             Message::Peer { endpoints, cert } => {
                 b.push(MSG_PEER);
                 put_endpoints(&mut b, endpoints)?;
@@ -378,6 +476,37 @@ impl Message {
                 b.push(MSG_WEB_ACK);
                 b.extend_from_slice(address.as_bytes());
             }
+            Message::Rest {
+                nonce,
+                answers,
+                ring_in,
+                have,
+            } => {
+                b.push(MSG_REST);
+                b.extend_from_slice(&nonce.to_be_bytes());
+                b.extend_from_slice(&answers.to_be_bytes());
+                b.extend_from_slice(&ring_in.to_be_bytes());
+                b.extend_from_slice(&have.epoch.to_be_bytes());
+                b.extend_from_slice(&have.crl.to_be_bytes());
+                b.extend_from_slice(&have.nodes);
+            }
+            Message::RestAck(nonce) => {
+                b.push(MSG_REST_ACK);
+                b.extend_from_slice(&nonce.to_be_bytes());
+            }
+            Message::Ring(nonce) => {
+                b.push(MSG_RING);
+                b.extend_from_slice(&nonce.to_be_bytes());
+            }
+            Message::RestProbe { nonce, ring_in } => {
+                b.push(MSG_REST_PROBE);
+                b.extend_from_slice(&nonce.to_be_bytes());
+                b.extend_from_slice(&ring_in.to_be_bytes());
+            }
+            Message::ProbeRing(nonce) => {
+                b.push(MSG_PROBE_RING);
+                b.extend_from_slice(&nonce.to_be_bytes());
+            }
         }
         Ok(b)
     }
@@ -401,6 +530,16 @@ impl Message {
                 let endpoints = get_endpoints(&mut r)?;
                 r.finish()?;
                 Ok(Message::Register { epoch, endpoints })
+            }
+            MSG_PEER_LIST => {
+                let rest = r.rest();
+                if !rest.len().is_multiple_of(4) || rest.len() > 4 * MAX_PEER_LIST {
+                    return Err(Error::invalid("bad peer list"));
+                }
+                let (ips, _) = rest.as_chunks::<4>();
+                Ok(Message::PeerList(
+                    ips.iter().map(|c| Ipv4Addr::from(*c)).collect(),
+                ))
             }
             MSG_PEER => {
                 let endpoints = get_endpoints(&mut r)?;
@@ -465,6 +604,53 @@ impl Message {
                 Ok(match t {
                     MSG_WEB => Message::Web(address.to_owned()),
                     _ => Message::WebAck(address.to_owned()),
+                })
+            }
+            MSG_REST => {
+                let nonce = r.u64()?;
+                let answers = r.u64()?;
+                let ring_in = r.u32()?;
+                let have = Have {
+                    epoch: r.u32()?,
+                    crl: r.u64()?,
+                    nodes: r.array::<16>()?,
+                };
+                r.finish()?;
+                Ok(Message::Rest {
+                    nonce,
+                    answers,
+                    ring_in,
+                    have,
+                })
+            }
+            MSG_PROBE_WAIT => {
+                let nonce = r.u64()?;
+                let ask_in = r.u32()?;
+                let about = r.u32()?;
+                r.finish()?;
+                Ok(Message::ProbeWait {
+                    nonce,
+                    ask_in,
+                    about,
+                })
+            }
+            MSG_PROBE_DONE => {
+                r.finish()?;
+                Ok(Message::ProbeDone)
+            }
+            MSG_REST_PROBE => {
+                let nonce = r.u64()?;
+                let ring_in = r.u32()?;
+                r.finish()?;
+                Ok(Message::RestProbe { nonce, ring_in })
+            }
+            t @ (MSG_REST_ACK | MSG_RING | MSG_PROBE_RING) => {
+                let nonce = r.u64()?;
+                r.finish()?;
+                Ok(match t {
+                    MSG_REST_ACK => Message::RestAck(nonce),
+                    MSG_RING => Message::Ring(nonce),
+                    _ => Message::ProbeRing(nonce),
                 })
             }
             t => Err(Error::invalid(format!("unknown message type {t}"))),
@@ -614,6 +800,49 @@ mod tests {
         assert!(Packet::decode(&[]).is_err());
     }
 
+    /// The layout of the stealth messages, and nothing shorter or longer.
+    #[test]
+    fn stealth_messages_are_decoded_strictly() {
+        let rest = Message::Rest {
+            nonce: 1,
+            answers: 2,
+            ring_in: 3,
+            have: Have {
+                epoch: 4,
+                crl: 5,
+                nodes: [6; 16],
+            },
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            rest,
+            [
+                [18, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3].as_slice(),
+                &[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 5],
+                &[6; 16],
+            ]
+            .concat()
+        );
+        let probe = Message::RestProbe {
+            nonce: 1,
+            ring_in: 3,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(probe, [21, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3]);
+        let mut all = vec![rest, probe];
+        for m in [Message::RestAck(1), Message::Ring(1), Message::ProbeRing(1)] {
+            all.push(m.encode().unwrap());
+        }
+        for e in all {
+            for n in 0..e.len() {
+                assert!(Message::decode(&e[..n]).is_err(), "{e:?} cut to {n}");
+            }
+            assert!(Message::decode(&[&e[..], &[0]].concat()).is_err(), "{e:?}");
+        }
+    }
+
     #[test]
     fn messages_roundtrip() {
         check_msg(Message::Ping(0x0102_0304_0506_0708), 9);
@@ -665,6 +894,16 @@ mod tests {
             },
             SECRET_MSG_LEN,
         );
+        check_msg(Message::PeerList(vec![Ipv4Addr::new(10, 77, 0, 2)]), 1);
+        check_msg(
+            Message::ProbeWait {
+                nonce: 1,
+                ask_in: 300,
+                about: 2400,
+            },
+            1 + 8 + 4 + 4,
+        );
+        check_msg(Message::ProbeDone, 1);
         check_msg(Message::PadData(PadData::Off), 3);
         check_msg(Message::PadData(PadData::Bucket(256)), 3);
         check_msg(Message::PadData(PadData::Mtu), 3);
@@ -672,6 +911,29 @@ mod tests {
         check_msg(Message::Web("a.example/x".into()), 1);
         check_msg(Message::WebAck("a.example/x".into()), 1);
         assert!(Message::WebAck("a".repeat(MAX_ADDR + 1)).encode().is_err());
+        check_msg(
+            Message::Rest {
+                nonce: 1,
+                answers: u64::MAX,
+                ring_in: MAX_RING_IN,
+                have: Have {
+                    epoch: 2,
+                    crl: 3,
+                    nodes: [4; 16],
+                },
+            },
+            1 + 8 + 8 + 4 + 4 + 8 + 16,
+        );
+        check_msg(Message::RestAck(2), 9);
+        check_msg(Message::Ring(3), 9);
+        check_msg(
+            Message::RestProbe {
+                nonce: 4,
+                ring_in: 300,
+            },
+            1 + 8 + 4,
+        );
+        check_msg(Message::ProbeRing(5), 9);
         assert!(Message::Web("a".repeat(MAX_ADDR + 1)).encode().is_err());
         assert!(Message::decode(&[&[MSG_WEB][..], &[b'a'; MAX_ADDR + 1]].concat()).is_err());
         assert!(Message::decode(&[MSG_WEB, 0xff]).is_err());
@@ -802,7 +1064,8 @@ mod tests {
     fn decoders_never_panic_on_garbage() {
         let mut rng = StdRng::seed_from_u64(0x6d65_7368);
         let types: Vec<u8> = vec![
-            1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 10, 11, 12, 13, 14, 15, 99,
+            1, 2, 3, 4, 0x10, 0x11, 0x12, 0x13, 0, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+            22, 99,
         ];
         for _ in 0..30_000 {
             let len = rng.gen_range(0..300);

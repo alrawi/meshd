@@ -41,6 +41,7 @@ ROLE="${MESHD_ROLE:-}"
 ENDPOINT="${MESHD_ENDPOINT:-}"
 PORT="${MESHD_PORT:-}"
 TCP_OPT="${MESHD_TCP_PORT:-}"
+STEALTH_OPT="${MESHD_STEALTH:-}"
 TCP_WANT=off
 TCP_LISTEN=""
 TCP_ADV=""
@@ -207,6 +208,9 @@ Scripting (no questions are asked when every answer is given):
                                   that you added to the Caddyfile by hand
   --network CIDR                  lighthouse: mesh network (default 10.77.0.0/24)
   --name NAME                     node: this computer's name (a-z, 0-9, -)
+  --stealth on|off                node: while idle, send nothing but a rare
+                                  check-in over one TCP connection (off unless
+                                  set). The lighthouse needs this version too
   --join-string-file PATH         node: file that holds the join string
   --join-string -                 node: read the join string from stdin
                                   (not with `curl | sh`: use the file)
@@ -240,10 +244,10 @@ USAGE
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--web|--path|--network|--name|--join-string-file|--join-string|--service|--open-firewall)
+      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--web|--path|--network|--name|--join-string-file|--join-string|--service|--open-firewall|--stealth)
         [ $# -ge 2 ] || die "$1 needs a value"
         pa_opt="$1"; pa_val="$2"; shift 2 ;;
-      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--web=*|--path=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*)
+      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--web=*|--path=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*|--stealth=*)
         pa_opt="${1%%=*}"; pa_val="${1#*=}"; shift ;;
       --keep) KEEP=1; shift; continue ;;
       --upgrade) UPGRADE=1; shift; continue ;;
@@ -261,6 +265,7 @@ parse_args() {
       --endpoint) ENDPOINT="$pa_val" ;;
       --port) PORT="$pa_val" ;;
       --tcp-port) TCP_OPT="$pa_val" ;;
+      --stealth) STEALTH_OPT="$pa_val"; [ -n "$pa_val" ] || die "--stealth takes on or off" ;;
       --web) WEB_OPT="$pa_val"; [ -n "$pa_val" ] || die "--web needs a domain, or off" ;;
       --path) WEB_PATH_OPT="$pa_val"; web_path_ok "$pa_val" || die "--path takes the path of the reverse_proxy line that you added" ;;
       --network) NETWORK="$pa_val" ;;
@@ -1362,6 +1367,28 @@ node_tcp_menu() {
   node_finish
 }
 
+# a computer: stealth on or off; restarts a service that runs, if it changed
+node_stealth_set() { # on|off
+  "$MESHD" stealth --help >/dev/null 2>&1 || die "this meshd has no stealth setting" "run the installer again to upgrade, then run:  $SETUP_CMD --stealth $1"
+  # (the second line, "restart meshd to apply this", is on stderr: a change)
+  ns_out=$(priv "$MESHD" stealth "$1" --dir "$NODE_DIR" 2>&1) || die "could not set stealth: $ns_out"
+  ok "stealth: $1"
+  case "$ns_out" in
+    *"restart meshd"*) did "turned stealth $1 in $NODE_DIR/config.toml" ;;
+    # written before (meshd stealth, by hand), and the running meshd may not have it yet
+    *) node_stealth_stale "$1" || return 0 ;;
+  esac
+  ND_STEALTH_CHANGED=1
+}
+# does a running meshd still work with the other setting? (its status has a
+# "stealth:" line exactly when stealth is on in it)
+node_stealth_stale() { # on|off
+  nr_st=$(node_status_line) || return 1
+  case "$nr_st" in "node: "*) ;; *) return 1 ;; esac
+  if printf '%s\n' "$nr_st" | grep -q '^stealth: '; then [ "$1" = off ]; else [ "$1" = on ]; fi
+}
+ND_STEALTH_CHANGED=0
+
 # --- HTTPS fallback through the website ---------------------------------------------------
 # meshd-setup --web DOMAIN|off: one reverse_proxy line in the site's block of
 # the Caddyfile. That website is in use: everything is checked before and after,
@@ -1859,6 +1886,7 @@ web_on() { # DOMAIN[:PORT]
       if web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH"; then
         ok "the HTTPS fallback is on already, through https://$WEB_D, and it answers"
         web_report
+        web_stealth_note
         end_state running "The HTTPS fallback is on, through https://$WEB_D." ""
         return 0
       fi
@@ -1998,6 +2026,7 @@ web_on() { # DOMAIN[:PORT]
   [ "$wo_tcp_off" = 0 ] || say "  meshd's plain TCP on port $WEB_P is now off: computers older than 0.7.0 use UDP only."
   web_report
   [ "$wo_move" = 0 ] || web_drop_old "$wo_conn" "$wo_had"
+  web_stealth_note
   end_state running "The HTTPS fallback is on, through https://$WEB_D." ""
 }
 
@@ -2152,6 +2181,9 @@ web_off_caddy() {
   fi
 }
 
+web_stealth_note() {
+  say "  Computers with stealth on need  servers { keepalive_interval -1s }  in Caddy's global options (docs/INSTALL.md, Stealth)."
+}
 web_apply() {
   # A failure here puts its own changes back. It must not suggest uninstalling
   # because the program was upgraded a moment ago.
@@ -3128,6 +3160,9 @@ lh_status() {
     ls_online=$(printf '%s\n' "$ls_log" | sed -n 's/.*nodes online \([0-9]*\).*/\1/p' | tail -n 1)
     ls_drops=$(printf '%s\n' "$ls_log" | sed -n 's/.*obfuscation drops: \([0-9]*\) without a valid tag, \([0-9]*\) from another meshd wire version, \([0-9]*\) stale.*/\1 \2 \3/p' | tail -n 1)
     if [ -n "$ls_online" ]; then say "  computers online now: $ls_online"; fi
+    # (from the latest report only: an older one may name nodes long awake)
+    ls_rest=$(printf '%s\n' "$ls_log" | awk '/lighthouse statistics/ { r = "" } sub(/^ *resting nodes: /, "") { r = $0 } END { print r }')
+    [ -z "$ls_rest" ] || say "  resting (stealth), and reachable: $ls_rest"
     if [ -n "$ls_drops" ]; then
       # shellcheck disable=SC2086
       set -- $ls_drops
@@ -3420,8 +3455,9 @@ do_node() {
     did "joined the mesh as $NAME (keys and certificate in $NODE_DIR)"
     [ -z "$TCP_OPT" ] || node_tcp_set "$TCP_OPT"
   fi
+  [ -z "$STEALTH_OPT" ] || node_stealth_set "$STEALTH_OPT"
   node_service_step
-  [ "$ND_TCP_CHANGED" = 0 ] || [ "$ND_RESTARTED" = 1 ] || node_tcp_restart
+  [ "$ND_TCP_CHANGED$ND_STEALTH_CHANGED" = 00 ] || [ "$ND_RESTARTED" = 1 ] || node_tcp_restart
   node_finish
 }
 
@@ -3858,9 +3894,15 @@ main() {
     [ "$WEB_OPT" = off ] || web_domain_ok "$WEB_OPT" || die "--web needs your website's domain (like example.org), or off"
     case "$ROLE" in ''|lighthouse) ;; *) die "--web is for the lighthouse; on a computer there is nothing to set" ;; esac
   fi
+  case "$STEALTH_OPT" in
+    '') ;;
+    on|off) case "$ROLE" in ''|node) ;; *) die "--stealth is for a computer (a node)" ;; esac
+      [ -z "$WEB_OPT" ] || die "--stealth is for a computer, --web for the lighthouse: give one at a time" ;;
+    *) die "--stealth must be on or off" ;;
+  esac
   [ "$TCP_OPT" != off ] || [ "$ROLE" != node ] || die "--tcp-port off is for the lighthouse" "on a computer, leave it out (or set --transport udp by hand)"
   [ -z "$NETWORK" ] || valid_cidr "$NETWORK" || die "not a valid network: $NETWORK (like 10.77.0.0/24)"
-  if [ "$YES" = 1 ] && [ -z "$UNINSTALL$UPGRADE$WEB_OPT" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
+  if [ "$YES" = 1 ] && [ -z "$UNINSTALL$UPGRADE$WEB_OPT$STEALTH_OPT" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
     die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"
   fi
 
@@ -3896,7 +3938,7 @@ main() {
   if services_exist && can_be_root; then ensure_root; secure_files; fi
   restart_after_upgrade
 
-  if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT" ]; then
+  if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT" ]; then
     [ -n "$END_STATE" ] || say "meshd $("$MESHD" --version | awk 'NR==1{print $2}') is installed, and services that were running run it."
     print_summary
     mn_rc=0
@@ -3908,6 +3950,21 @@ main() {
     ensure_root
     if [ "$ROLE" = lighthouse ] && ! lh_exists; then do_lighthouse; fi
     web_apply "$WEB_OPT"
+    print_summary
+    mn_rc=0
+    [ "$END_STATE" != failed ] || mn_rc=1
+    final_box
+    exit "$mn_rc"
+  fi
+
+  # on a computer that is in the mesh already, the setting alone
+  if [ -n "$STEALTH_OPT" ] && [ -z "$ROLE" ] && ! join_given; then
+    ensure_root
+    node_exists || die "--stealth is for a computer that is in the mesh; this one is not" "add it with:  $SETUP_CMD --role node --stealth $STEALTH_OPT"
+    [ -z "$TCP_OPT" ] || node_tcp_set "$TCP_OPT"
+    node_stealth_set "$STEALTH_OPT"
+    if [ "$ND_STEALTH_CHANGED" = 1 ] || [ -n "$TCP_OPT" ]; then node_tcp_restart; fi
+    node_finish
     print_summary
     mn_rc=0
     [ "$END_STATE" != failed ] || mn_rc=1

@@ -197,6 +197,9 @@ enum Command {
         /// Never use direct paths; send everything through the lighthouse
         #[arg(long)]
         relay_only: bool,
+        /// Rest behind one TCP connection while idle (as `stealth = true`)
+        #[arg(long)]
+        stealth: bool,
         /// Seconds without a lighthouse session before TCP is brought up
         /// (testing)
         #[arg(long, hide = true, value_name = "SECONDS")]
@@ -208,6 +211,14 @@ enum Command {
         /// (testing)
         #[arg(long, hide = true, value_name = "SECONDS")]
         tcp_reprobe_cap_secs: Option<u64>,
+        #[command(flatten)]
+        dir: NodeDir,
+    },
+    /// Show or set whether this machine rests behind one TCP connection while
+    /// idle ("stealth", off unless set); restart meshd to apply
+    Stealth {
+        #[arg(value_name = "on|off", value_parser = ["on", "off"])]
+        set: Option<String>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -453,7 +464,8 @@ fn print_rotation(r: &ca::Rotation, grace_secs: u64, running: ca::Running) {
                     "The lighthouse daemon is running: it sends the new secret to every node \
                      that is online right now (three copies over a few seconds). Every node \
                      that is offline, or misses it, is cut off until `meshd rekey` is run on \
-                     it with the join string below."
+                     it with the join string below. That includes a resting (stealth) node \
+                     whose idle connection its router has dropped."
                 ),
                 ca::Running::No => outln!(
                     "NO lighthouse daemon seems to be running on this directory, so NO node \
@@ -835,6 +847,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Up {
             exit_node,
             relay_only,
+            stealth,
             tcp_fallback_secs,
             tcp_reprobe_secs,
             tcp_reprobe_cap_secs,
@@ -845,7 +858,7 @@ fn run(cli: Cli) -> Result<()> {
                 tcp_reprobe_secs.map(|s| Duration::from_secs(s.max(1))),
                 tcp_reprobe_cap_secs.map(|s| Duration::from_secs(s.max(1))),
             );
-            meshd::platform::run_up(&dir.dir, exit_node, relay_only)
+            meshd::platform::run_up(&dir.dir, exit_node, relay_only, stealth)
         }
         Command::RemoveDevice(d) => {
             if !platform::sys::is_root() {
@@ -876,6 +889,16 @@ fn run(cli: Cli) -> Result<()> {
             }
             let cfg = Config::load(&config::config_path(&dir.dir))?;
             outln!("lighthouse tcp: {}", cfg.tcp_endpoint());
+            Ok(())
+        }
+        Command::Stealth { set, dir } => {
+            if let Some(v) = set {
+                if config::set_stealth(&dir.dir, v == "on")? {
+                    errln!("meshd: restart meshd to apply this");
+                }
+            }
+            let cfg = Config::load(&config::config_path(&dir.dir))?;
+            outln!("stealth: {}", if cfg.stealth { "on" } else { "off" });
             Ok(())
         }
         Command::Status(d) => {

@@ -140,12 +140,20 @@ pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
         Message::Ping(_)
         | Message::Pong(_)
         | Message::Register { .. }
+        | Message::PeerList(_)
+        | Message::ProbeWait { .. }
+        | Message::ProbeDone
         | Message::Peer { .. }
         | Message::Crl(_)
         | Message::PadData(_)
         | Message::Secret { .. }
         | Message::Web(_)
-        | Message::WebAck(_) => PacketKind::Control,
+        | Message::WebAck(_)
+        | Message::Rest { .. }
+        | Message::RestAck(_)
+        | Message::Ring(_)
+        | Message::RestProbe { .. }
+        | Message::ProbeRing(_) => PacketKind::Control,
     }
 }
 

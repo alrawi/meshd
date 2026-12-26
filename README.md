@@ -277,6 +277,12 @@ recognise the traffic and ask to join (approval with `--code` is still the
 gate). The daemon never reads `ca.key`; only `approve` and `revoke` do.
 Clocks must agree to within two minutes (the handshake carries a timestamp).
 
+A computer that should stay quiet while idle can be set to stealth mode
+(`meshd-setup --stealth on`): a few hundred packets a day instead of about
+130,000, and still reachable. The lighthouse needs the same version and its TCP
+or HTTPS fallback on. It does not hide that the computer talks to your server.
+See [Stealth mode](docs/INSTALL.md#stealth-mode-a-quiet-computer).
+
 On each machine (as root, or give `--dir` a directory you own):
 
 ```sh

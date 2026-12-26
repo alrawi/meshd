@@ -321,6 +321,71 @@ never taken for meshd's.
 - What it does not hide is listed in
   [DESIGN.md](DESIGN.md#what-this-does-not-hide).
 
+### Stealth mode (a quiet computer)
+
+A computer that is doing nothing still sends about 130,000 packets a day, to
+keep its paths open. With stealth on it sends a few hundred: it holds one TCP
+connection to the lighthouse and says nothing on it until the lighthouse checks
+in, at a random time. Other computers can still reach it. The exception: if
+your router drops that connection sooner than it did when measured, the
+computer is out of reach until the next check-in finds out, under 50 minutes.
+
+```sh
+sudo meshd-setup --stealth on      # off: --stealth off
+```
+
+or `stealth = true` in `config.toml` and a restart, or `meshd up --stealth` for
+one run.
+When the computer wakes it works as without stealth again; with UDP working, it
+closes the TCP connection once the lighthouse has answered over UDP.
+
+**Before going back to an older release** (older than 0.8.0), turn stealth off:
+`sudo meshd-setup --stealth off`. Older meshd does not start with the line
+`stealth = true` in `config.toml`. Nothing writes the line back.
+
+- The lighthouse needs this version too, with the
+  [TCP fallback](#the-tcp-fallback) or the
+  [HTTPS fallback](#the-https-fallback-through-your-website) on. Other
+  computers need no change.
+- It does not work with `transport = "udp"`.
+- **If Caddy is in front of the lighthouse**, turn off its TCP keepalives, or
+  they make the quiet connection noisy (about 11,000 packets a day). Add the
+  line to the global block at the top of the Caddyfile, then
+  `sudo systemctl reload caddy`. It applies to all sites on that server:
+
+  ```
+  {
+      servers {
+          keepalive_interval -1s
+      }
+  }
+  ```
+
+- At first, and then once a week for each network, the computer measures how
+  long your router keeps a silent connection. That takes up to an hour; it
+  starts resting after the first few minutes. Where a proxy or firewall closes
+  quiet connections, the result is kept one day instead. Two computers measure at a time:
+  with many new ones, the others wait their turn and work as usual meanwhile.
+- `sudo meshd status` has a `stealth:` line: `learning`, `waiting for its turn`,
+  `resting`, `active`, or `unavailable` with the reason.
+- It rests after a minute without traffic, and never with an exit node
+  configured, whether that node is there or not. Anything that sends packets
+  counts as traffic, an open SSH session with keepalives included.
+- The first connection to or from a resting computer takes a moment longer. If
+  your router drops the quiet connection sooner than it was measured to, the
+  computer cannot be reached until it notices, within one check-in (under an
+  hour).
+- It does not hide that the computer talks to your server. Somebody who records
+  all your traffic sees that, only less of it.
+
+Advanced settings in `config.toml`, meant for tests; leave them out:
+
+| Setting | Meaning |
+| --- | --- |
+| `stealth_ladder` | the silences tried on the router, in seconds, ascending, at most 12 steps of at most 7200 |
+| `stealth_min_gap` | the shortest time between check-ins, in seconds (60) |
+| `stealth_quiet_after` | seconds without traffic before resting (60) |
+
 ### Containers and TUN
 
 A node creates a network interface through `/dev/net/tun` (a lighthouse does
@@ -361,6 +426,7 @@ pass options after `sh -s --`.
 | `--tcp-port PORT\|off` | lighthouse: the TCP fallback's port, or off (not given: unchanged, and off for a new one unless you answer yes); node: the port to try |
 | `--network CIDR` | lighthouse: the mesh network (default `10.77.0.0/24`, prefix 8 to 30) |
 | `--name NAME` | node: name on the mesh (`a-z`, `0-9`, `-`, up to 32) |
+| `--stealth on\|off` | node: [stealth mode](#stealth-mode-a-quiet-computer); on a joined computer it is enough by itself |
 | `--join-string-file PATH` | node: file holding the join string (not readable by others: `chmod 600`); on a joined node, the new one for `rekey` |
 | `--join-string -` | node: read the join string from stdin (not with `curl \| sh`, where stdin is the script: use the file) |
 | `--service yes\|no` | install, enable and start the service (default yes) |
@@ -613,6 +679,8 @@ web server. (Only there: the packets themselves are not QUIC.)
 
   `meshd-setup` warns when it finds UDP 443 taken, and does not change this
   itself. Or keep HTTP/3 and give the lighthouse another port (`--port`).
+  If computers use [stealth mode](#stealth-mode-a-quiet-computer) through this
+  Caddy, the same `servers` block takes `keepalive_interval -1s`.
 - **An existing mesh keeps its port.** Upgrading changes neither the
   lighthouse's service file port nor the address the computers have. Upgrade a
   lighthouse with the one-liner (`curl ... | sh -s -- --upgrade`, under

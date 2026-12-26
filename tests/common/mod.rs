@@ -272,6 +272,8 @@ pub struct NodeCfg {
     /// just before, or remembered from an earlier run).
     pub lighthouse_hint: Option<std::net::SocketAddrV4>,
     pub local_ips: Vec<Ipv4Addr>,
+    /// See `NodeOpts::wall_ahead`.
+    pub wall_ahead: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// A mesh secret other than the mesh's (a node that cannot talk to it).
     pub secret: Option<[u8; 32]>,
     /// `pad_data` of the node's configuration.
@@ -287,6 +289,9 @@ pub struct NodeCfg {
     pub lighthouse_tcp: Option<String>,
     /// `lighthouse_web` of the node's configuration.
     pub lighthouse_web: Option<String>,
+    /// `stealth` on, with this `stealth_ladder` (and the shortest gap and
+    /// quiet time a configuration can ask for).
+    pub stealth: Option<Vec<u64>>,
 }
 
 impl NodeCfg {
@@ -591,6 +596,12 @@ impl Mesh {
                 .filter(|_| config.transport != meshd::transport::TransportMode::Udp)
         });
         config.lighthouse_web = cfg.lighthouse_web.clone();
+        if let Some(ladder) = &cfg.stealth {
+            config.stealth = true;
+            config.stealth_ladder = Some(ladder.clone());
+            config.stealth_min_gap = Some(1);
+            config.stealth_quiet_after = Some(1);
+        }
         let (dev, os) = mem_pair(&format!("mem-{name}"));
         let secrets = cfg
             .secrets
@@ -601,6 +612,7 @@ impl Mesh {
         let mut opts = NodeOpts::new(dir.clone(), config, cert.clone(), key, secrets, dev);
         opts.timing = cfg.timing.unwrap_or_else(fast_timing);
         opts.local_subnets = cfg.local_subnets;
+        opts.wall_ahead = cfg.wall_ahead;
         opts.local_ips = cfg.local_ips;
         opts.resolver = cfg.resolver;
         opts.lighthouse_hint = cfg.lighthouse_hint;

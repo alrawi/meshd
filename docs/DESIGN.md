@@ -2175,3 +2175,235 @@ only. Not tested: the HTTPS link on macOS against a real server or with an exit
 node active there (it is the same socket, with the same options, as the plain
 TCP stream), networks that inspect TLS, and a public certificate authority's
 certificate from a node.
+
+## Stealth
+
+### Intent
+
+An idle node is noisy: a REGISTER every 10 s and a PING to every peer every
+5 s, about 130,000 packets a day. With `stealth = true` an idle node sends a
+few hundred, and can still be reached (but see Costs for a router that drops the
+doorbell early). Off by default; off, nothing on the wire or in behaviour
+changes. An older meshd does not start with `stealth` in `config.toml`: turn it
+off before a downgrade.
+
+It rests on one silent TCP connection to the lighthouse, the doorbell. No UDP,
+no PING or PONG to peers, no REGISTER. The lighthouse checks in at a time the
+node chose at random.
+
+### What was measured
+
+On one real network (router limits differ, and can change with load):
+
+- an idle UDP mapping is forgotten after 55 to 75 s;
+- an idle TCP connection after 30 minutes (30.0 min of silence survived, 31 did
+  not, day and night);
+- after that the router drops what comes in either direction, silently: no RST,
+  no FIN, and a packet from the node does not re-open the path.
+
+So a dead path shows only as silence. A write into a dead connection succeeds;
+only a ring that arrives says the path works, and a ring overdue by more than
+10 s is how a dead doorbell is found.
+
+### Why the lighthouse rings, not the node
+
+Some NATs re-open a dropped mapping for a packet from inside. A check-in sent
+by the node would then report a healthy path although nobody could have reached
+the node. (The one router measured was not seen doing this: it drops.) A ring
+from outside tests the direction that matters.
+
+### States
+
+- **Active:** as without stealth. Whenever the doorbell cannot be used, the
+  node is active. A doorbell that died without a word is known only when its
+  ring is overdue. After waking, a node on UDP sends on both until UDP answers,
+  then says so over UDP alone and keeps the TCP connection 2 s longer, to
+  receive what was still on its way. It sends nothing on it: that would take the
+  lighthouse back to a connection about to close.
+- **Profiling**, beside Active (and later Resting): one TCP connection per
+  step of a ladder of silences, all at once, started a few seconds apart. Each
+  asks to be rung after its step. The limit is the longest step that was rung
+  with every shorter one. The ladder is 4.5, 6.5, 9.5, 14, 19, 24, 29, 42 and
+  59 minutes, each just under a round limit that routers use; a probe asks for
+  up to 5% less, at random, and the limit kept is what was really tried. The
+  node may rest on the first steps while longer ones still run. The result is kept per
+  network (`stealth.toml`, a hash of the default route's subnet and next hop,
+  so that a container bridge or a VPN changes nothing) for 7 days. A step
+  whose connection was lost early, or never came up, is made again 3 minutes
+  later, as often as it takes: silence says something about the router, a
+  lost connection by itself does not. The exception: a step lost three times
+  after about the same silence (within 20 %) has failed, since something on
+  the way, a proxy or a firewall, closes idle connections. A limit found that
+  way is kept 1 day, not 7. If it is the first step, stealth is unavailable,
+  and `meshd status` says after how long the connections are closed.
+- **Turns:** at most two nodes profile at a time, so that a network full of new
+  nodes behind one router does not open a hundred connections. A node that
+  asks while both places are taken is told when to ask again (within 5
+  minutes) and roughly how long the wait is; it stays an ordinary active node
+  meanwhile, and `meshd status` says so. First come, first served; nothing is
+  held open for a place in the queue, and a place is lost 3 minutes after the
+  node should have asked: a waiting node whose ask fails once asks again a
+  minute later, not giving the place up. A turn ends when the node says it has
+  measured, after 5 minutes without a probe connection of it (the word may be
+  lost; between two probes it is 3 minutes and a few seconds at most), and
+  after 65 minutes at the latest. The queue is empty after a lighthouse
+  restart; the nodes ask again.
+- **Resting:** entered after 60 s without user traffic, never on a node
+  with an exit node configured. The TCP connection is brought up beside UDP first (make
+  before break), then UDP stops and the node asks to rest.
+
+User traffic means IP packets. PINGs and handshakes alone do not count, but an
+SSH session with keepalives does: its keepalives are IP packets.
+
+A resting node wakes for a packet of its own for a peer or for a mesh address
+it does not know (it may not hear of a new one before its next check-in), for a
+handshake or a packet from a peer that is relayed to it (a PING in a session it has does not
+count), and when its addresses change.
+
+### Peer sessions around a rest
+
+A node going quiet sends no more PINGs or PONGs, and its peers give up on it
+after 60 s (`peer_dead_after`). It stops sending on those sessions after 50 s,
+so as not to send into one the peer has dropped, but receives on them until
+75 s: the peer may use one until its own 60 s are up. Data that comes in that
+window wakes the node, is delivered, and starts a new handshake at once; the
+answer goes on the new session.
+
+With stealth on, data relayed by the lighthouse for a session the node does
+not have (it restarted, or the session is gone) starts a handshake with the
+sender, at most once in 3 s per peer. Without this the sender would go on into
+the old session until it gave up on it. A PING counts here, as it cannot be
+told from data.
+
+### Waking onto a dead doorbell
+
+A packet that has just come down the doorbell proves it alive. A wake for any
+other reason does not: the router may have dropped the connection silently.
+Until the lighthouse is heard, packets that would be relayed are held. With
+nothing heard after 1 s it is pinged over TCP alone; after 2 s a second
+connection is made beside the first, without backoff, and taken over as soon as
+it is up. With UDP working the answer comes over UDP within a round trip and
+nothing is replaced.
+
+### The gap
+
+Each gap is uniform between 60 s and a ceiling that starts at 0.8 of the
+limit. With only a range fixed, the uniform distribution has the highest
+entropy: no gap is more expected than another. A ring that comes widens a
+shrunken ceiling by 5%, up to where it started. A lost one (overdue, or the
+connection gone when it was due) leaves the lower 40% of the range, with a
+floor of 2 minutes; three losses at the floor give up for an hour. A connection
+closed well before the ring was due (a lighthouse restart, a rotation) does not
+shrink the range unless it happens three times running, and neither does a
+sleep of the machine.
+
+### Messages
+
+All inside authenticated sessions. An older meshd ignores types it does not
+know, so there is no wire version change.
+
+| Message | Direction | Meaning |
+| --- | --- | --- |
+| `Rest{nonce, answers, ring_in, have}` | node, on the doorbell | ring me here in `ring_in` seconds; `answers` is the ring being answered, 0 to begin; `have` is below |
+| `PeerList(addresses)` | lighthouse | the nodes there are; a resting node drops the others |
+| `RestAck(nonce)` | lighthouse | only for `answers = 0`: the lighthouse can do this |
+| `Ring(nonce)` | lighthouse | the check-in |
+| `RestProbe{nonce, ring_in}` | node, on a profile connection | ring this connection once, and send nothing else on it |
+| `ProbeRing(nonce)` | lighthouse | that ring |
+| `ProbeWait{nonce, ask_in, about}` | lighthouse | instead of serving a probe: not this node's turn |
+| `ProbeDone` | node | it has measured: the next one's turn |
+
+A check-in is three packets: Ring, Rest, TCP ACK.
+
+A resting node whose connection closes before its ring is due (a new stream key,
+a router that resets) counts as heard then, and has the usual time to make
+another. The lighthouse counts a resting node as online until 30 s after the
+ring was due, exempts the session and the connection from its idle limits, and switches
+TCP keepalives off on it. Relayed traffic goes down the doorbell at once. Peer
+address updates are not pushed to it (see below); revocations and secret rotations are
+sent at once. A datagram sent before the Rest that arrives after it does not
+end the rest. Profile connections never carry relayed traffic, do not count
+against the two connections a node may have nor against the listener's caps for
+nodes (`auth_per_ip`, `max_auth`), and are capped at 12 a node, two nodes at a
+time.
+
+### Catching up at a check-in
+
+A quiet node can miss what is pushed: its doorbell may be dead without anyone
+knowing yet, or the lighthouse restarted. So every `Rest` (the first of a rest,
+the one after a reconnect, each answer to a ring) says what the node has: the
+mesh secret's epoch, the revocation list's version and a digest of the node
+list (SHA-256, cut to 16 bytes, over each other node's certificate and
+endpoints as in its PEER message, in address order). The node computes it over
+the PEER messages as they arrived, one it refused (an expired certificate, an
+endpoint it will not use) included, so that what it refuses does not differ for
+ever. The lighthouse sends down the doorbell what differs and nothing else: the
+PEER messages followed by `PeerList`, the CRL, the SECRET. The next check-in
+shows what arrived. One thing it remembers: a node list that still does not
+match at the next check-in (more nodes than the node holds, or more than a
+`PeerList` names) is not sent again until the lighthouse's own list changes, or
+an hour has passed. All of this is within a limit like the REGISTER one, which
+comes before the list is worked out. None of it wakes the node or ends the
+rest. A new secret or revocation list is still pushed at once; news of other
+nodes is not pushed to a resting one, with one exception below. Traffic for a
+mesh address the node does not know still wakes it at once.
+
+A node that wakes says where it is over UDP and over the doorbell at once. For
+5 s after a rest, the doorbell's copy arriving first is not taken to mean that
+the node has lost its UDP address, so nothing is pushed for it. A node whose
+UDP is in fact blocked is announced at its next REGISTER.
+
+**What is away and comes back.** A resting node's system has no route to a
+subnet router or exit node that is not in its list, so no packet would ever wake
+it for one.
+
+- With `exit_node` configured a node does not rest, whether that node is there
+  or not. It hears of it like any active node, with the answer to its next
+  REGISTER.
+- When a node with routes comes (back), the lighthouse sends its PEER to the
+  resting nodes at once, at most one such a minute to each; anything more waits
+  for the check-in.
+- A packet the system does hand to the mesh interface for a destination with no
+  owner (an unknown mesh address, or no route) wakes the node, once in 5 minutes
+  for each destination. Multicast, broadcast and link-local never do.
+
+A node that rests does not reconnect for a new secret (that would wake it):
+the connection keeps its stream key until the node wakes or the old secret
+ends. For its first 60 s a lighthouse sends no `PeerList`, not having heard
+from every node yet; neither when there are more than 300. With `--grace 0` a
+node whose doorbell was dead at that moment still needs `meshd rekey`.
+
+### Keepalives from a web server
+
+Behind Caddy, the doorbell's far end is Caddy, and Go sends TCP keepalives
+every 15 s: about 11,000 packets a day. `servers { keepalive_interval -1s }`
+ends that (checked against Caddy 2.6.2: no keepalive timer on new connections,
+and a `reload` is enough). A node on Linux counts incoming TCP segments between
+rings and says so in its log and status when there are far more than a
+check-in brings.
+
+Keepalives during a profile would make every step ring, whatever the router
+does. A probe counts its segments too: a ladder that any step was kept alive in
+is used but not saved, and when the doorbell shows that the keepalives have
+stopped, the node forgets it and measures again.
+
+### Costs, and what this does not hide
+
+- The first connection after a quiet spell takes one more round trip (a new
+  handshake through the relay).
+- A node whose router drops the doorbell early is unreachable until the next
+  check-in fails, at most one gap and 10 s.
+- Peers go on pinging a node that has just gone quiet until they give up on it
+  (60 s).
+- Random gaps hide no packets. Somebody who samples traffic sees how many there
+  are; somebody who records every flow still sees two addresses talking, and
+  the sizes are those of small encrypted messages.
+
+### Tests
+
+Unit (`src/stealth.rs`, including a seeded simulation of weeks behind a router
+whose limit drops for part of each day; `src/node.rs`, `src/lighthouse.rs`),
+integration (`tests/stealth.rs`: a real lighthouse and nodes, with a proxy that
+forgets idle TCP silently) and `tests/e2e/stealth.sh` (the binary behind a NAT
+namespace whose connection tracking forgets idle TCP, packets counted on the
+wire).

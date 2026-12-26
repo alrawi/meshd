@@ -24,7 +24,7 @@ use crate::platform::nat::{
     LINUX_IP_FORWARD,
 };
 use crate::platform::net::Gateway;
-use crate::platform::net::{local_nets, network_of, LocalNets};
+use crate::platform::net::{default_network, local_nets, network_of, LocalNets};
 use crate::platform::routes::{ExitConfig, LinuxNet, MacNet, OsRoutes, RouteNet};
 use crate::platform::signals::Shutdown;
 use crate::platform::state::{
@@ -188,7 +188,12 @@ pub fn set_tcp_timing(
 }
 
 /// Bring the mesh up and run until SIGINT/SIGTERM. Requires root.
-pub fn run_up(dir: &Path, exit_node: Option<String>, relay_only: bool) -> Result<()> {
+pub fn run_up(
+    dir: &Path,
+    exit_node: Option<String>,
+    relay_only: bool,
+    stealth: bool,
+) -> Result<()> {
     // First of all: a signal during startup is then honoured at the first
     // check, instead of killing us half-configured.
     let shutdown = Shutdown::install()?;
@@ -204,6 +209,9 @@ pub fn run_up(dir: &Path, exit_node: Option<String>, relay_only: bool) -> Result
     }
     if relay_only {
         files.config.relay_only = true;
+    }
+    if stealth {
+        files.config.stealth = true;
     }
     files.config.validate()?;
     if files.config.exit_strict {
@@ -501,6 +509,11 @@ fn run_node(
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
     opts.local_subnets = local.subnets.clone();
+    let network_of_route = |local: &LocalNets| {
+        let gateway = net.default_gateway().ok().flatten()?;
+        Some(default_network(&gateway, &local.subnets))
+    };
+    opts.network = config.stealth.then(|| network_of_route(&local)).flatten();
     opts.socket = socket_opts;
     opts.bound_socket = Some(sock);
     opts.lighthouse_hint = lighthouse_hint;
@@ -577,6 +590,9 @@ fn run_node(
             continue;
         }
         next = Instant::now() + every;
+        if let Some(network) = config.stealth.then(|| network_of_route(&local)).flatten() {
+            handle.set_network(&network);
+        }
         // macOS: follow the default interface. The exit route goes out
         // *before* the socket is unbound and comes back only after it is
         // bound again.
