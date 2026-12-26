@@ -2524,6 +2524,9 @@ peer are held. Reports: every eighth of a round trip (8 to 25 ms) while coded
 data arrives and 4 ms after a gap; every 250 ms for plain data; the first data
 of a session at once, so that the sender can repair from the start of a
 download.
+While something is missing and no more data comes, the report is repeated after
+half a round trip (10 ms at least), at most 4 times. The round trip is the first
+sample's, then smoothed.
 
 ### Engine
 

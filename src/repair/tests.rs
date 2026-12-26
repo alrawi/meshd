@@ -310,6 +310,7 @@ fn a_held_flow_is_let_go_when_its_time_is_up() {
     let came = p.now;
     p.now += ms(2000);
     assert!(p.rx.poll(p.now, ms(100), &mut out).is_some());
+    said_it_all(&mut p, ms(100), &mut out);
     assert!(out.is_empty());
     assert_eq!(p.rx.deadline(ms(100)), Some(came + FIRST_HOLD + HOLD_GRACE));
     // with packets arriving, it does: 300 ms before any repair
@@ -342,7 +343,8 @@ fn the_deadline_of_a_hold_is_when_it_ends() {
     // reports first
     p.now += ms(20);
     assert!(p.rx.poll(p.now, rtt, &mut out).is_some());
-    for _ in 0..9 {
+    said_it_all(&mut p, ms(10), &mut out);
+    for _ in 0..8 {
         p.now += ms(30);
         let c = p.seal();
         p.rx.receive(p.now, S, c, Message::Pong(1), &mut out);
@@ -748,6 +750,62 @@ fn an_old_peer_stops_getting_reports() {
     // at least 3, over 3 s
     assert!((3..=14).contains(&count(false)), "{}", count(false));
     assert!(count(true) >= 75);
+}
+
+/// Let a receiver with something missing say so all the times it will.
+fn said_it_all(p: &mut Pair, rtt: Duration, out: &mut Vec<Vec<u8>>) {
+    for _ in 0..REPEATS {
+        p.now += REPEAT_AFTER.max(rtt / 2);
+        assert!(p.rx.poll(p.now, rtt, out).is_some());
+    }
+}
+
+/// Two packets back to back, the first lost, on a path of 20 ms: restored
+/// and handed over within 60 ms, also when the first report of it is lost.
+#[test]
+fn a_loss_with_little_after_it_is_restored_soon() {
+    for lose_a_report in [false, true] {
+        let mut p = Pair::new(0.0);
+        let mut out = Vec::new();
+        // a packet there and its report back: all that is known of the path
+        let first = p.send(tcp_packet(1, 500, 0, 0));
+        p.now += ms(10);
+        p.arrive(&first[0], &mut out);
+        let r = p.report(&mut out).unwrap();
+        p.now += ms(10);
+        p.tx.on_report(p.now, S, &r);
+        assert_eq!(p.tx.rtt(), ms(20), "the first sample counts");
+
+        p.now += ms(100);
+        let start = p.now;
+        let _lost = p.send(tcp_packet(1, 500, 1, 0));
+        let second = p.send(tcp_packet(1, 500, 2, 0));
+        // (when, what), there and back
+        let mut there = vec![(start + ms(10), second[0].clone())];
+        let mut back: Vec<(Instant, Report)> = Vec::new();
+        let mut reports = 0;
+        out.clear();
+        while out.len() < 2 {
+            p.now += ms(1);
+            assert!(p.now - start <= ms(60), "{lose_a_report}: {}", out.len());
+            while there.first().is_some_and(|(t, _)| *t <= p.now) {
+                let d = there.remove(0).1;
+                p.arrive(&d, &mut out);
+            }
+            if let Some(r) = p.report(&mut out) {
+                reports += 1;
+                if !(lose_a_report && reports == 1) {
+                    back.push((p.now + ms(10), r));
+                }
+            }
+            while back.first().is_some_and(|(t, _)| *t <= p.now) {
+                let r = back.remove(0).1;
+                p.tx.on_report(p.now, S, &r);
+                there.extend(p.repairs().into_iter().map(|d| (p.now + ms(10), d)));
+            }
+        }
+        assert_eq!(out.iter().map(|p| seq_of(p)).collect::<Vec<_>>(), [1, 2]);
+    }
 }
 
 /// Repairs that stop getting through while packets do are given up, but not

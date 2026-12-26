@@ -103,6 +103,9 @@ const BURST_GAP: Duration = Duration::from_millis(1);
 const ASK_AGAIN: Duration = Duration::from_millis(10);
 const SPARE: usize = 16;
 const SPARE_EVERY: Duration = Duration::from_millis(8);
+/// How often, and how soon at the earliest, a report is repeated.
+const REPEATS: u8 = 4;
+const REPEAT_AFTER: Duration = Duration::from_millis(10);
 /// A UDP flow this fast, mostly of packets this long, is bulk (a download),
 /// and is delivered in order.
 const BULK_PACKETS_PER_S: u32 = 100;
@@ -315,7 +318,9 @@ impl Path {
 
     fn sample_rtt(&mut self, now: Instant, rtt: f64) {
         self.latest_rtt = rtt;
-        self.rtt += (rtt - self.rtt) / 8.0;
+        // the first sample is all there is to go by
+        let weight = if self.min_since.is_none() { 1.0 } else { 0.125 };
+        self.rtt += (rtt - self.rtt) * weight;
         self.fast_rtt = match self.min_since {
             None => rtt,
             Some(_) => self.fast_rtt + (rtt - self.fast_rtt) * 0.3,
@@ -1257,6 +1262,8 @@ pub struct Rx {
     waits: bool,
     asked_on: Option<u32>,
     reports: u32,
+    /// Reports made since the last data, because something was still missing.
+    repeats: u8,
     first_report: Option<Instant>,
     stats: RxStats,
 }
@@ -1293,6 +1300,7 @@ impl Rx {
             waits: false,
             asked_on: None,
             reports: 0,
+            repeats: 0,
             first_report: None,
             stats: RxStats::default(),
         }
@@ -1378,6 +1386,7 @@ impl Rx {
             self.data_at = Some(now);
             self.unreported = self.unreported.saturating_add(1);
             self.unreported_since.get_or_insert(now);
+            self.repeats = 0;
         }
         let other = self.take(now, counter, restored_before, msg, out);
         if let (Some(b), Some(highest)) = (&mut self.buffers, self.highest) {
@@ -1540,10 +1549,12 @@ impl Rx {
     }
 
     fn report_due(&self, rtt: Duration) -> Option<Instant> {
-        let since = self.unreported_since?;
         if self.waits && !self.asked() {
             return None;
         }
+        let Some(since) = self.unreported_since else {
+            return self.repeat_due(rtt);
+        };
         // The first data of a session is reported at once: the peer then
         // knows that we can repair, and the round trip, before a download
         // starts.
@@ -1568,6 +1579,18 @@ impl Rx {
                 .first_report
                 .is_some_and(|t| due.saturating_duration_since(t) >= UNANSWERED_FOR);
         (!given_up).then_some(due)
+    }
+
+    /// While something is missing and nothing more comes, say so again a few
+    /// times: the report, or the repair it asks for, may have been lost, and
+    /// nothing else would bring the next one.
+    fn repeat_due(&self, rtt: Duration) -> Option<Instant> {
+        let b = self.buffers.as_ref()?;
+        let missing = b.holding() || self.highest.is_some_and(|h| b.floor <= h);
+        if !missing || !self.speaks || self.repeats >= REPEATS {
+            return None;
+        }
+        Some(self.reported_at? + (rtt / 2).max(REPEAT_AFTER))
     }
 
     /// When [`Rx::poll`] wants to run. None without traffic.
@@ -1634,6 +1657,9 @@ impl Rx {
         let age = self
             .highest_at
             .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        if self.unreported_since.is_none() {
+            self.repeats += 1;
+        }
         (self.unreported, self.unreported_since, self.gap_at) = (0, None, None);
         self.reported_at = Some(now);
         self.reports = self.reports.saturating_add(1);

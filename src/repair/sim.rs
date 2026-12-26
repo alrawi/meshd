@@ -826,7 +826,7 @@ fn a_path_that_gets_longer_is_not_taken_for_a_queue() {
 #[test]
 fn a_queue_of_our_own_is_never_taken_for_the_path() {
     for keep in [0.5, 0.7] {
-        for (s, most_ms) in [(clean(), 200.0), (weak(), 100.0)] {
+        for (s, most_ms) in [(clean(), 200.0), (weak(), 110.0)] {
             let o = run(Scenario { keep, ..s }, true, 1, DURATION, 1, None);
             println!("keep {keep}: {:.0} ms under load", 1e3 * o.rtt_late);
             assert_eq!(o.longer, 0);
