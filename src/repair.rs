@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use crate::gf256;
 use crate::wire::{
     Message, Report, Set, MAX_FLOW_PACKET, MAX_REPAIRED_PACKET, MAX_REPORT_BITMAP, MAX_SPAN,
-    MAX_SYMBOL, SYMBOL_HEADER_LEN,
+    SYMBOL_HEADER_LEN,
 };
 use guard::{Guard, Sample};
 use solver::{Solved, Solver};

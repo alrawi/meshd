@@ -4,6 +4,7 @@ use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
 use super::sim::tcp_packet;
 use super::*;
+use crate::wire::MAX_SYMBOL;
 
 const S: u32 = 7;
 
@@ -1120,7 +1121,7 @@ fn cost() {
     let encode = time(2000, &mut || {
         std::hint::black_box(p.tx.encode(&last));
     });
-    println!("a repair over 240 packets is made in {encode:?}");
+    crate::outln!("a repair over 240 packets is made in {encode:?}");
 
     // the receiver: a repair over 240 of which one is lost
     let mut p = Pair::new(0.0);
@@ -1142,7 +1143,7 @@ fn cost() {
         spent += start.elapsed();
         assert_eq!(rx.stats().restored, 1);
     }
-    println!("restoring one of 240 takes {:?}", spent / 500);
+    crate::outln!("restoring one of 240 takes {:?}", spent / 500);
 
     // the solver at its limit: all rows but one there, each to be
     // updated, and as many known symbols as the budget then allows. A
@@ -1163,7 +1164,7 @@ fn cost() {
         spent += start.elapsed();
         assert_eq!(solved.len(), rows + 1);
     }
-    println!(
+    crate::outln!(
         "a repair at the limit of {MAX_ROW_OPS} row operations takes {:?}",
         spent / 100
     );
@@ -1181,7 +1182,7 @@ fn cost() {
     let ring = p.tx.ring.as_ref().unwrap();
     let tx: usize = ring.iter().flatten().map(|s| s.symbol.capacity()).sum();
     let tx = tx + ring.len() * std::mem::size_of::<Option<Sent>>();
-    println!(
+    crate::outln!(
         "memory per peer, full-size packets: sender {} kB, receiver {} kB (with {} held), \
          at rest {} B + {} B; the solver's rows at most 420 kB, held packets 4 MB",
         tx / 1000,

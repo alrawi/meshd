@@ -674,7 +674,7 @@ fn compare(name: &str, s: Scenario, duration: u64) -> Vec<(Outcome, Outcome)> {
         .map(|&seed| {
             let plain = run(s, false, seed, duration, 1, None);
             let repaired = run(s, true, seed, duration, 1, None);
-            println!(
+            crate::outln!(
                 "{name:8} seed {seed}: plain {:6.2}  repair {:6.2} Mbit/s  extra {:5.1} %  \
                  ({} repairs, {} in the second half)",
                 plain.mbit,
@@ -766,7 +766,7 @@ fn several_flows_at_once() {
     for (name, s, times) in [("weak", weak(), 1.3), ("clean", clean(), 0.95)] {
         let plain = run(s, false, 1, DURATION, 4, None);
         let repaired = run(s, true, 1, DURATION, 4, None);
-        println!(
+        crate::outln!(
             "4 {name}: plain {:.2}  repair {:.2} Mbit/s  extra {:.1} %  {:?}",
             plain.mbit,
             repaired.mbit,
@@ -784,16 +784,21 @@ fn several_flows_at_once() {
 fn loss_that_begins_or_ends_in_the_middle() {
     let begins = run(clean(), true, 1, 2 * DURATION, 1, Some(0.02));
     let plain = run(clean(), false, 1, 2 * DURATION, 1, Some(0.02));
-    println!(
+    crate::outln!(
         "loss begins: second half plain {:.2}  repair {:.2} Mbit/s, {} repairs",
-        plain.mbit_late, begins.mbit_late, begins.repairs_late
+        plain.mbit_late,
+        begins.mbit_late,
+        begins.repairs_late
     );
     assert!(begins.mbit_late >= 3.0 * plain.mbit_late);
     let ends = run(weak(), true, 1, 2 * DURATION, 1, Some(0.0));
     let plain = run(weak(), false, 1, 2 * DURATION, 1, Some(0.0));
-    println!(
+    crate::outln!(
         "loss ends: second half plain {:.2}  repair {:.2} Mbit/s, {} of {} repairs",
-        plain.mbit_late, ends.mbit_late, ends.repairs_late, ends.repairs
+        plain.mbit_late,
+        ends.mbit_late,
+        ends.repairs_late,
+        ends.repairs
     );
     assert!(ends.mbit_late >= 0.9 * plain.mbit_late);
     assert!(ends.repairs_late * 5 < ends.repairs);
@@ -810,7 +815,7 @@ fn a_path_that_gets_longer_is_not_taken_for_a_queue() {
         s.keep = 0.7;
         s.step = Some((seconds(5), Duration::from_millis(after)));
         let o = run(s, true, 1, 14, 1, None);
-        println!(
+        crate::outln!(
             "{before} to {after} ms: {:.2} Mbit/s, open {:.0} % of the time from 2 s after",
             o.mbit,
             100.0 * o.open_after
@@ -828,7 +833,7 @@ fn a_queue_of_our_own_is_never_taken_for_the_path() {
     for keep in [0.5, 0.7] {
         for (s, most_ms) in [(clean(), 200.0), (weak(), 110.0)] {
             let o = run(Scenario { keep, ..s }, true, 1, DURATION, 1, None);
-            println!("keep {keep}: {:.0} ms under load", 1e3 * o.rtt_late);
+            crate::outln!("keep {keep}: {:.0} ms under load", 1e3 * o.rtt_late);
             assert_eq!(o.longer, 0);
             assert!(o.rtt_late * 1e3 < most_ms, "{}", o.rtt_late);
         }
@@ -846,9 +851,10 @@ fn jitter_is_not_taken_for_a_queue() {
         run(weak(), true, 1, LONG, 1, None),
         run(s, true, 1, LONG, 1, None),
     );
-    println!(
+    crate::outln!(
         "steady {:.2}, with 10 ms of jitter {:.2} Mbit/s",
-        steady.mbit, shaken.mbit
+        steady.mbit,
+        shaken.mbit
     );
     assert!(shaken.mbit > 0.75 * steady.mbit);
 }
@@ -866,9 +872,10 @@ fn repairs_too_long_for_the_path_are_given_up() {
         run(narrow(), false, 1, LONG, 1, None),
         run(narrow(), true, 1, LONG, 1, None),
     );
-    println!(
+    crate::outln!(
         "narrow path: plain {:.2}, repairing {:.2} Mbit/s",
-        plain.mbit, repaired.mbit
+        plain.mbit,
+        repaired.mbit
     );
     assert!(repaired.mbit > 0.75 * plain.mbit);
 }
