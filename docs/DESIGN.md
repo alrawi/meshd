@@ -2218,8 +2218,9 @@ from outside tests the direction that matters.
   step of a ladder of silences, all at once, started a few seconds apart. Each
   asks to be rung after its step. The limit is the longest step that was rung
   with every shorter one. The ladder is 4.5, 6.5, 9.5, 14, 19, 24, 29, 42 and
-  59 minutes, each just under a round limit that routers use. The node may rest
-  on the first steps while longer ones still run. The result is kept per
+  59 minutes, each just under a round limit that routers use; a probe asks for
+  up to 5% less, at random, and the limit kept is what was really tried. The
+  node may rest on the first steps while longer ones still run. The result is kept per
   network (`stealth.toml`, a hash of the default route's subnet and next hop,
   so that a container bridge or a VPN changes nothing) for 7 days. A step
   whose connection was lost early, or never came up, is made again 3 minutes

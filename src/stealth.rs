@@ -73,6 +73,9 @@ pub struct Timing {
     pub probe_margin: Duration,
     /// The first probe (does the lighthouse know probes?) waits this long.
     pub check_margin: Duration,
+    /// Each probe asks for up to this part less than its step, so that
+    /// connections do not end at exactly the same round times everywhere.
+    pub probe_fuzz: f64,
     /// A probe that was lost, or never connected, is made again after this.
     pub probe_retry: Duration,
     /// After a wake that no packet on the doorbell caused: with nothing
@@ -100,6 +103,7 @@ impl Default for Timing {
             ack_timeout: Duration::from_secs(10),
             open_timeout: Duration::from_secs(20),
             probe_margin: Duration::from_secs(45),
+            probe_fuzz: 0.05,
             probe_retry: Duration::from_secs(180),
             check_margin: Duration::from_secs(14),
             wake_ping: Duration::from_secs(1),
@@ -249,6 +253,8 @@ enum Step {
 struct Profiler {
     run: u32,
     ladder: Vec<Duration>,
+    /// What each step's latest probe really asked for.
+    tested: Vec<Duration>,
     steps: Vec<Step>,
     /// A step that has to be made again is not before this.
     not_before: Vec<Instant>,
@@ -272,6 +278,7 @@ impl Profiler {
         Profiler {
             run,
             ladder: ladder.to_vec(),
+            tested: ladder.to_vec(),
             steps: vec![Step::Pending; ladder.len() + 1],
             not_before: vec![now; ladder.len() + 1],
             next_start: now,
@@ -298,7 +305,7 @@ impl Profiler {
             .iter()
             .take_while(|s| **s == Step::Ok)
             .count();
-        ok.checked_sub(1).map(|i| self.ladder[i])
+        ok.checked_sub(1).map(|i| self.tested[i])
     }
 
     /// The steps known to be fine, in order.
@@ -310,11 +317,17 @@ impl Profiler {
         &self.ladder[..ok]
     }
 
-    fn start(&mut self, i: usize, timing: &Timing) -> ProbeCmd {
+    fn start(&mut self, i: usize, unit: f64, timing: &Timing) -> ProbeCmd {
         self.steps[i] = Step::Running;
         let (ring_in, margin) = match i {
             0 => (Duration::from_secs(1), timing.check_margin),
-            _ => (self.ladder[i - 1], timing.probe_margin),
+            _ => {
+                // (a number of its own from the one draw)
+                let less = timing.probe_fuzz * (unit * 9973.0).fract();
+                let secs = self.ladder[i - 1].as_secs_f64() * (1.0 - less);
+                self.tested[i - 1] = Duration::from_secs(secs.ceil() as u64);
+                (self.tested[i - 1], timing.probe_margin)
+            }
         };
         ProbeCmd::Start {
             id: self.id(i),
@@ -330,12 +343,12 @@ impl Profiler {
         }
         let due = |p: &Profiler, i: usize| p.steps[i] == Step::Pending && now >= p.not_before[i];
         if self.steps[0] != Step::Ok {
-            return due(self, 0).then(|| self.start(0, timing));
+            return due(self, 0).then(|| self.start(0, unit, timing));
         }
         let i = (1..self.first_failed()).find(|i| due(self, *i))?;
         let (lo, hi) = timing.stagger;
         self.next_start = now + lo + hi.saturating_sub(lo).mul_f64(unit.clamp(0.0, 1.0));
-        Some(self.start(i, timing))
+        Some(self.start(i, unit, timing))
     }
 
     /// Record what probe `id` found; `false` if it is not one of this run's
@@ -1225,7 +1238,11 @@ mod tests {
     fn unknown(t0: Instant) -> Stealth {
         Stealth::new(
             Settings::default(),
-            Timing::default(),
+            // (the steps as written)
+            Timing {
+                probe_fuzz: 0.0,
+                ..Timing::default()
+            },
             Profiles::default(),
             "net".into(),
             UNIX,
@@ -1569,6 +1586,28 @@ mod tests {
             assert!(!changed && said.is_none(), "{said:?}");
         }
         assert_eq!(s.profiles().get("net", UNIX, secs(10)), None);
+    }
+
+    #[test]
+    fn probes_ask_for_a_little_less_than_their_step_and_that_is_what_is_saved() {
+        let t0 = Instant::now();
+        let timing = Timing {
+            probe_fuzz: 0.05,
+            ..Timing::default()
+        };
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut p = Profiler::new(1, &[secs(270), secs(390)], t0);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let ProbeCmd::Start { ring_in, .. } = p.start(1, rng.gen(), &timing) else {
+                panic!("no probe");
+            };
+            assert!(secs(256) < ring_in && ring_in <= secs(270), "{ring_in:?}");
+            seen.insert(ring_in);
+            p.steps[1] = Step::Ok;
+            assert_eq!(p.limit(), Some(ring_in));
+        }
+        assert!(seen.len() > 5);
     }
 
     #[test]

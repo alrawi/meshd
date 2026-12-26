@@ -436,6 +436,7 @@ fn quick_stealth() -> meshd::stealth::Timing {
         ack_timeout: 2 * SEC,
         open_timeout: 5 * SEC,
         probe_margin: 2 * SEC,
+        probe_fuzz: 0.0,
         check_margin: 2 * SEC,
         stagger: (SEC / 10, SEC / 5),
         ..meshd::stealth::Timing::default()
