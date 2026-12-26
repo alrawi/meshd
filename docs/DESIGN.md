@@ -2220,7 +2220,8 @@ from outside tests the direction that matters.
   with every shorter one. The ladder is 4.5, 6.5, 9.5, 14, 19, 24, 29, 42 and
   59 minutes, each just under a round limit that routers use. The node may rest
   on the first steps while longer ones still run. The result is kept per
-  network (`stealth.toml`, a hash of the local subnets) for 7 days. A step
+  network (`stealth.toml`, a hash of the default route's subnet and next hop,
+  so that a container bridge or a VPN changes nothing) for 7 days. A step
   whose connection was lost early, or never came up, is made again 3 minutes
   later, as often as it takes: only silence says something about the router,
   so only that ends a ladder short.

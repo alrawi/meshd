@@ -263,6 +263,9 @@ pub struct NodeOpts {
     pub local_ips: Vec<Ipv4Addr>,
     /// Subnets of our interfaces: peers' routes overlapping them are skipped.
     pub local_subnets: Vec<(Ipv4Addr, u8)>,
+    /// The network of the default route, if known (see
+    /// [`NodeHandle::set_network`]); else `stealth` goes by all subnets.
+    pub network: Option<Vec<(Ipv4Addr, u8)>>,
     pub timing: Timing,
     /// Test-only: accept loopback addresses as peer endpoints, because the
     /// in-process tests run every node on 127.0.0.1. Defaults to false and is
@@ -384,6 +387,7 @@ impl NodeOpts {
             hooks: Arc::new(NoHooks),
             local_ips: Vec::new(),
             local_subnets: Vec::new(),
+            network: None,
             timing: Timing::default(),
             allow_loopback_endpoints: false,
             resolver: None,
@@ -1090,6 +1094,8 @@ struct Engine {
     keepalives: Option<Duration>,
     /// And has just stopped doing so.
     keepalives_stopped: bool,
+    /// The default route's network, where the platform says.
+    network: Option<Vec<(Ipv4Addr, u8)>>,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -1100,6 +1106,7 @@ struct EngineParams<'a> {
     config: &'a Config,
     local_ips: &'a [Ipv4Addr],
     local_subnets: &'a [(Ipv4Addr, u8)],
+    network: Option<Vec<(Ipv4Addr, u8)>>,
     crl: Option<Crl>,
     port: u16,
     timing: Timing,
@@ -1148,6 +1155,7 @@ impl Engine {
             config,
             local_ips,
             local_subnets,
+            network,
             crl,
             port,
             timing,
@@ -1167,7 +1175,7 @@ impl Engine {
                     settings,
                     timing.stealth,
                     profiles,
-                    stealth::network_key(local_subnets),
+                    stealth::network_key(network.as_deref().unwrap_or(local_subnets)),
                     now_unix(),
                     now,
                 ))
@@ -1268,6 +1276,7 @@ impl Engine {
             segments: None,
             keepalives: None,
             keepalives_stopped: false,
+            network,
             timing,
         })
     }
@@ -2452,6 +2461,10 @@ impl Engine {
         }
         eps.truncate(MAX_ENDPOINTS);
         let moved = eps != self.local_endpoints;
+        // an address went away, or there was none before (not: a bridge or a
+        // VPN appeared beside)
+        let left = self.local_endpoints.is_empty()
+            || self.local_endpoints.iter().any(|e| !eps.contains(e));
         if moved {
             // what was learned about UDP on the old network is void
             self.ctl.network_changed(now);
@@ -2461,10 +2474,14 @@ impl Engine {
         let other_subnets = self.policy.local_subnets != subnets;
         if moved || other_subnets {
             if let Some(st) = self.stealth.as_mut() {
-                let key = stealth::network_key(&subnets);
-                let (action, stop) = st.network_changed(now, now_unix(), key);
-                self.order_probes(stop, out);
-                self.stealth_act(action, now, out);
+                let key = stealth::network_key(self.network.as_deref().unwrap_or(&subnets));
+                // (without an address gone or another default route, the
+                // connections and what is being measured on them stand)
+                if left || key != st.network() {
+                    let (action, stop) = st.network_changed(now, now_unix(), key);
+                    self.order_probes(stop, out);
+                    self.stealth_act(action, now, out);
+                }
             }
         }
         if other_subnets {
@@ -2483,6 +2500,20 @@ impl Engine {
                 p.next_ping = Some(now);
             }
         }
+    }
+
+    /// The network of the default route, as just read.
+    fn set_network(&mut self, now: Instant, network: Vec<(Ipv4Addr, u8)>, out: &mut Out) {
+        if self.network.as_ref() == Some(&network) {
+            return;
+        }
+        let key = stealth::network_key(&network);
+        if let Some(st) = self.stealth.as_mut().filter(|st| key != st.network()) {
+            let (action, stop) = st.network_changed(now, now_unix(), key);
+            self.order_probes(stop, out);
+            self.stealth_act(action, now, out);
+        }
+        self.network = Some(network);
     }
 
     /// The lighthouse sent the mesh secret of a newer epoch. Taken only if
@@ -4616,6 +4647,7 @@ impl Node {
             hooks,
             local_ips,
             local_subnets,
+            network,
             timing,
             allow_loopback_endpoints: opts_allow_loopback,
             resolver,
@@ -4673,6 +4705,7 @@ impl Node {
             config: &config,
             local_ips: &local_ips,
             local_subnets: &local_subnets,
+            network,
             crl,
             port,
             timing: timing.clone(),
@@ -4821,6 +4854,13 @@ impl NodeHandle {
     pub fn set_local(&self, local_ips: &[Ipv4Addr], local_subnets: &[(Ipv4Addr, u8)]) {
         self.shared
             .with(|e, now, out| e.set_local(now, local_ips, local_subnets.to_vec(), out));
+    }
+
+    /// Which network the default route is on (its subnet and next hop, see
+    /// [`NodeOpts::network`]).
+    pub fn set_network(&self, network: &[(Ipv4Addr, u8)]) {
+        self.shared
+            .with(|e, now, out| e.set_network(now, network.to_vec(), out));
     }
 
     /// [`NodeMode::Rekey`]: the secrets the lighthouse answered with, once it
@@ -5176,6 +5216,7 @@ mod tests {
             config: &cfg,
             local_ips: &[],
             local_subnets: &[],
+            network: None,
             crl: None,
             port: 4000,
             timing,
@@ -7034,6 +7075,39 @@ mod stealth_tests {
         let out = from_bell(&mut n, &mut bell, now, &relay);
         assert!(n.f.e.quiet());
         assert!(out.udp.is_empty() && out.tcp.is_empty());
+    }
+
+    #[test]
+    fn another_interface_on_the_same_network_keeps_the_measurement() {
+        let mut n = resting_net();
+        let home = vec![(Ipv4Addr::new(192, 168, 1, 0), 24)];
+        let key = stealth::network_key(&home);
+        let docker = (Ipv4Addr::new(172, 17, 0, 0), 16);
+        let now = at(&n, 1);
+        let mut out = Out::default();
+        n.f.e.set_network(now, home.clone(), &mut out);
+        let st = n.f.e.stealth.as_mut().unwrap();
+        // (measured there)
+        let mut saved = Profiles::default();
+        saved.put(&key, Duration::from_secs(600), now_unix());
+        let timing = st.timing();
+        **st = Stealth::new(
+            stealth::Settings::default(),
+            timing,
+            saved,
+            key,
+            now_unix(),
+            now,
+        );
+        let range = st.range();
+        assert!(range.is_some());
+        let ips = [Ipv4Addr::new(192, 168, 1, 7), Ipv4Addr::new(172, 17, 0, 1)];
+        n.f.e.local_endpoints = vec![SocketAddrV4::new(ips[0], n.f.e.port)];
+        n.f.e.set_local(now, &ips, vec![docker, home[0]], &mut out);
+        assert_eq!(n.f.e.stealth.as_ref().unwrap().range(), range);
+        // another default route: not measured there
+        n.f.e.set_network(now, vec![docker], &mut out);
+        assert_eq!(n.f.e.stealth.as_ref().unwrap().range(), None);
     }
 
     #[test]

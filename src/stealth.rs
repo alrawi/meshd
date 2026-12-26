@@ -736,6 +736,11 @@ impl Stealth {
         s
     }
 
+    /// The [`network_key`] in use.
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
     pub fn profiles(&self) -> &Profiles {
         &self.profiles
     }

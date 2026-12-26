@@ -4,6 +4,8 @@
 
 use std::net::Ipv4Addr;
 
+use crate::cert::net_contains;
+
 /// The netmask for a prefix length (values above 32 count as 32).
 pub fn prefix_to_netmask(prefix: u8) -> Ipv4Addr {
     let p = u32::from(prefix.min(32));
@@ -253,6 +255,17 @@ pub fn local_nets(entries: &[IfEntry], exclude: &str) -> LocalNets {
     out
 }
 
+/// What `stealth` keeps its measurements by: the subnet and next hop of the
+/// default route, so that a bridge or a VPN that appears beside it changes
+/// nothing. Empty for a route without a next hop.
+pub fn default_network(gateway: &Gateway, subnets: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr, u8)> {
+    let Some(hop) = gateway.ip else {
+        return Vec::new();
+    };
+    let on = subnets.iter().filter(|(a, p)| net_contains(*a, *p, hop));
+    on.copied().chain([(hop, 32)]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +440,21 @@ default            link#22            UCSIg           bridge100      !\n\
             up,
             loopback: lo,
         }
+    }
+
+    #[test]
+    fn the_default_network_is_the_gateways() {
+        let via = |hop: &str| Gateway {
+            ip: Some(ip(hop)),
+            iface: "eth0".into(),
+        };
+        let home = (ip("192.168.1.0"), 24);
+        let docker = (ip("172.17.0.0"), 16);
+        let gw = via("192.168.1.1");
+        let want = vec![home, (ip("192.168.1.1"), 32)];
+        assert_eq!(default_network(&gw, &[home]), want);
+        assert_eq!(default_network(&gw, &[docker, home]), want);
+        assert_ne!(default_network(&via("192.168.1.254"), &[home]), want);
     }
 
     #[test]
