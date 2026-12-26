@@ -53,7 +53,7 @@ use crate::tcp_client::WebRoute;
 use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
 use crate::transport::{AutoTiming, Route, Transport, TransportCtl, TransportMode};
 use crate::web::WebAddr;
-use crate::wire::{Message, Packet, MAX_ENDPOINTS};
+use crate::wire::{list_digest, Have, Message, Packet, MAX_ENDPOINTS};
 
 pub use crate::routing::{ExitInfo, RouteEntry};
 
@@ -726,6 +726,10 @@ struct Out {
     /// The acknowledgement of a web address, to be sent once the address has
     /// been saved: session, path and the value.
     web_ack: Option<(u32, NetPath, String)>,
+    /// The new secrets do not yet call for a new TCP connection.
+    keep_stream: bool,
+    /// Replace the TCP connection if its stream key is not the newest.
+    rekey_stream: bool,
     /// Probe connections of `stealth` to start and to stop.
     probes: Vec<(ProbeCmd, Option<Box<Dialer>>)>,
     /// The new content of `stealth.toml`.
@@ -2380,6 +2384,18 @@ impl Engine {
             Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
             Message::Pong(_) => {}
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
+            // (an active node forgets who is gone in its own time)
+            Message::PeerList(listed) if path == NetPath::LhTcp && self.quiet() => {
+                let gone: Vec<Ipv4Addr> = self
+                    .peers
+                    .keys()
+                    .filter(|ip| !listed.contains(ip))
+                    .copied()
+                    .collect();
+                for ip in gone {
+                    self.remove_peer(ip);
+                }
+            }
             Message::Crl(bytes) => self.on_crl(&bytes, out),
             Message::PadData(p) => self.pad.advertised = Some(p),
             Message::Web(address) => {
@@ -2510,6 +2526,10 @@ impl Engine {
             }
         );
         self.secrets = next.clone();
+        // A new connection would wake a resting node, and end its rest: the
+        // one it rests on serves until it wakes, or the lighthouse closes it
+        // with the old secret.
+        out.keep_stream = self.quiet();
         out.secrets = Some((next, true));
     }
 
@@ -2531,12 +2551,11 @@ impl Engine {
     fn send_register(&mut self, now: Instant, out: &mut Out) {
         // (a resting node says nothing, and nothing over UDP)
         if !self.quiet() {
-            self.register(false, now, out);
+            self.register(now, out);
         }
     }
 
-    /// REGISTER, or with `resting` the one that goes just before a rest.
-    fn register(&mut self, resting: bool, now: Instant, out: &mut Out) {
+    fn register(&mut self, now: Instant, out: &mut Out) {
         let mut endpoints = self.local_endpoints.clone();
         endpoints.truncate(MAX_ENDPOINTS);
         // `meshd rekey` says "I have nothing" (epoch 0, which gets a SECRET
@@ -2548,12 +2567,11 @@ impl Engine {
         } else {
             self.secrets.epoch()
         };
-        let msg = if resting {
-            Message::RestRegister { epoch, endpoints }
-        } else {
-            Message::Register { epoch, endpoints }
-        };
-        if self.send_lighthouse(&msg, PacketKind::Control, out) {
+        if self.send_lighthouse(
+            &Message::Register { epoch, endpoints },
+            PacketKind::Control,
+            out,
+        ) {
             self.lh.next_register = Some(now + self.jit(self.timing.register_interval));
         }
     }
@@ -3344,12 +3362,9 @@ impl Engine {
                 answers,
                 ring_in,
             }) => {
-                if answers == 0 {
-                    // the lighthouse may be a new process, or have pushed into
-                    // a connection that was dead: ask for it all again
-                    self.register(true, now, out);
-                }
+                let have = self.have();
                 let msg = Message::Rest {
+                    have,
                     nonce,
                     answers,
                     ring_in,
@@ -3364,11 +3379,26 @@ impl Engine {
         }
     }
 
+    /// What this node has of what the lighthouse gives out.
+    fn have(&self) -> Have {
+        let peers = self
+            .peers
+            .values()
+            .filter_map(|p| Some((p.cert.ip, p.cert.encode().ok()?, p.endpoints.clone())));
+        Have {
+            epoch: self.secrets.epoch(),
+            crl: self.crl.as_ref().map_or(0, |c| c.version),
+            nodes: list_digest(peers.collect()),
+        }
+    }
+
     /// Back to ACTIVE: tell the lighthouse where we are (over both, until
     /// UDP answers) and take up the peers again.
     fn stealth_wake(&mut self, now: Instant, reconnect: bool, out: &mut Out) {
         self.lapse_peer_sessions(now);
         self.quiet_since = None;
+        // (the stream was not re-keyed while the node rested)
+        out.rekey_stream = true;
         self.ctl.wake(now);
         if reconnect {
             self.drop_tcp();
@@ -3888,6 +3918,9 @@ impl Shared {
             } else if out.tcp_replace {
                 c.replace();
             }
+            if out.rekey_stream {
+                c.rekey_stream();
+            }
         }
         // New mesh secrets first: everything sealed below, the REGISTER
         // that tells the lighthouse the new epoch included, uses them.
@@ -3895,7 +3928,7 @@ impl Shared {
             self.obfs.install(&set);
             // the TCP connection's stream key derives from the secret it
             // was opened under: replace it by one under the new secret
-            if let Some(c) = &self.tcp {
+            if let Some(c) = self.tcp.as_ref().filter(|_| !out.keep_stream) {
                 c.rekey_stream();
             }
             if persist {
@@ -6892,6 +6925,7 @@ mod stealth_tests {
             nonce,
             answers: 0,
             ring_in,
+            ..
         }) = tcp_msgs(&mut bell, &out).pop()
         else {
             panic!("no Rest");

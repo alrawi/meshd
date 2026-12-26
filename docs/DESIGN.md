@@ -2223,17 +2223,13 @@ from outside tests the direction that matters.
   network (`stealth.toml`, a hash of the local subnets) for 7 days.
 - **Resting:** entered after 60 s without user traffic, never while the node
   uses an exit node. The TCP connection is brought up beside UDP first (make
-  before break), then UDP stops and the node asks to rest. It registers on
-  that connection first, each time (`RestRegister`): a lighthouse that was
-  restarted, or pushed a secret or a revocation list into a connection that
-  was already dead, would otherwise not be asked for it before the node's next
-  wake. With `--grace 0` a secret lost that way still takes `meshd rekey`.
+  before break), then UDP stops and the node asks to rest.
 
 User traffic means IP packets. PINGs and handshakes alone do not count, but an
 SSH session with keepalives does: its keepalives are IP packets.
 
 A resting node wakes for a packet of its own for a peer or for a mesh address
-it does not know (the news of a new peer waits for its next ring), for a
+it does not know (it may not hear of a new one before its next check-in), for a
 handshake or a packet from a peer that is relayed to it (a PING in a session it has does not
 count), and when its addresses change.
 
@@ -2281,8 +2277,8 @@ know, so there is no wire version change.
 
 | Message | Direction | Meaning |
 | --- | --- | --- |
-| `RestRegister{epoch, endpoints}` | node, on the doorbell | a `Register` just before resting: answered the same, pushes nothing to other nodes |
-| `Rest{nonce, answers, ring_in}` | node, on the doorbell | ring me here in `ring_in` seconds; `answers` is the ring being answered, 0 to begin |
+| `Rest{nonce, answers, ring_in, have}` | node, on the doorbell | ring me here in `ring_in` seconds; `answers` is the ring being answered, 0 to begin; `have` is below |
+| `PeerList(addresses)` | lighthouse | the nodes there are; a resting node drops the others |
 | `RestAck(nonce)` | lighthouse | only for `answers = 0`: the lighthouse can do this |
 | `Ring(nonce)` | lighthouse | the check-in |
 | `RestProbe{nonce, ring_in}` | node, on a profile connection | ring this connection once, and send nothing else on it |
@@ -2293,10 +2289,33 @@ A check-in is three packets: Ring, Rest, TCP ACK.
 The lighthouse counts a resting node as online until 30 s after the ring was
 due, exempts the session and the connection from its idle limits, and switches
 TCP keepalives off on it. Relayed traffic goes down the doorbell at once. Peer
-address updates wait for the next ring; revocations and secret rotations are
+address updates are not pushed to it (see below); revocations and secret rotations are
 sent at once. A datagram sent before the Rest that arrives after it does not
 end the rest. Profile connections never carry relayed traffic, do not count
 against the two connections a node may have, and are capped at 12.
+
+### Catching up at a check-in
+
+A quiet node can miss what is pushed: its doorbell may be dead without anyone
+knowing yet, or the lighthouse restarted. So every `Rest` (the first of a rest,
+the one after a reconnect, each answer to a ring) says what the node has: the
+mesh secret's epoch, the revocation list's version and a digest of the node
+list (SHA-256, cut to 16 bytes, over each other node's certificate and
+endpoints as in its PEER message, in address order). The lighthouse sends down
+the doorbell what differs and nothing else: the PEER messages followed by
+`PeerList`, the CRL, the SECRET. It remembers nothing about what it sent; the
+next check-in shows what arrived, so anything missed for any reason is there
+one gap later. A node that cannot apply something is sent it once per check-in,
+no oftener, and within the REGISTER limit. None of it wakes the node or ends
+the rest. A new secret or revocation list is still pushed at once; news of
+other nodes is not pushed to a resting one at all. Traffic for a mesh address
+the node does not know still wakes it at once.
+
+A node that rests does not reconnect for a new secret (that would wake it):
+the connection keeps its stream key until the node wakes or the old secret
+ends. For its first 60 s a lighthouse sends no `PeerList`, not having heard
+from every node yet; neither when there are more than 300. With `--grace 0` a
+node whose doorbell was dead at that moment still needs `meshd rekey`.
 
 ### Keepalives from a web server
 

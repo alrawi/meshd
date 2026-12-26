@@ -9,6 +9,7 @@ use crate::codec::Reader;
 use crate::error::{Error, Result};
 use crate::pad::PadData;
 use crate::web::MAX_ADDR;
+use sha2::{Digest, Sha256};
 
 pub const PKT_HS1: u8 = 0x01;
 pub const PKT_HS2: u8 = 0x02;
@@ -35,7 +36,7 @@ pub const MSG_REST_ACK: u8 = 19;
 pub const MSG_RING: u8 = 20;
 pub const MSG_REST_PROBE: u8 = 21;
 pub const MSG_PROBE_RING: u8 = 22;
-pub const MSG_REST_REGISTER: u8 = 23;
+pub const MSG_PEER_LIST: u8 = 23;
 
 /// The longest silence `ring_in` (of [`Message::Rest`] and
 /// [`Message::RestProbe`]) may ask for, in seconds; the shortest is 1. The
@@ -277,6 +278,7 @@ pub enum Message {
         nonce: u64,
         answers: u64,
         ring_in: u32,
+        have: Have,
     },
     /// Lighthouse to node, for a `Rest` that answers nothing only: the
     /// lighthouse knows what resting is. Carries that `Rest`'s nonce.
@@ -289,14 +291,43 @@ pub enum Message {
     RestProbe { nonce: u64, ring_in: u32 },
     /// Lighthouse to node: the answer to a `RestProbe`, with its nonce.
     ProbeRing(u64),
-    /// Node to lighthouse: a [`Message::Register`] just before resting, so
-    /// that what it has missed (a secret, a revocation, new peers) reaches it
-    /// however long it then rests. Answered the same way; other nodes are not
-    /// pushed anything because of it.
-    RestRegister {
-        epoch: u32,
-        endpoints: Vec<SocketAddrV4>,
-    },
+    /// Lighthouse to a resting node, after the PEER messages that bring its
+    /// node list up to date: the mesh addresses on it. Others are gone.
+    PeerList(Vec<Ipv4Addr>),
+}
+
+/// What a resting node has of what the lighthouse gives out, so that a
+/// check-in sends what is missing and nothing else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Have {
+    /// The mesh secret's epoch.
+    pub epoch: u32,
+    /// The revocation list's version, 0 with none.
+    pub crl: u64,
+    /// [`list_digest`] of the other nodes.
+    pub nodes: [u8; 16],
+}
+
+/// The most addresses a [`Message::PeerList`] holds: one datagram.
+pub const MAX_PEER_LIST: usize = 300;
+
+/// A digest of a node list: for every node its certificate and endpoints, as
+/// in its PEER message, in the order of the mesh addresses.
+pub fn list_digest(mut nodes: Vec<(Ipv4Addr, Vec<u8>, Vec<SocketAddrV4>)>) -> [u8; 16] {
+    nodes.sort_by_key(|n| n.0);
+    let mut h = Sha256::new();
+    for (_, cert, endpoints) in nodes {
+        h.update((cert.len() as u64).to_be_bytes());
+        h.update(&cert);
+        h.update((endpoints.len() as u64).to_be_bytes());
+        for e in endpoints {
+            h.update(e.ip().octets());
+            h.update(e.port().to_be_bytes());
+        }
+    }
+    let mut out = [0; 16];
+    out.copy_from_slice(&h.finalize()[..16]);
+    out
 }
 
 /// 32 bytes of mesh secret that never show up in `Debug` output (a message
@@ -370,10 +401,14 @@ impl Message {
                 b.extend_from_slice(&epoch.to_be_bytes());
                 put_endpoints(&mut b, endpoints)?;
             }
-            Message::RestRegister { epoch, endpoints } => {
-                b.push(MSG_REST_REGISTER);
-                b.extend_from_slice(&epoch.to_be_bytes());
-                put_endpoints(&mut b, endpoints)?;
+            Message::PeerList(ips) => {
+                if ips.len() > MAX_PEER_LIST {
+                    return Err(Error::invalid("peer list too long"));
+                }
+                b.push(MSG_PEER_LIST);
+                for ip in ips {
+                    b.extend_from_slice(&ip.octets());
+                }
             }
             Message::Peer { endpoints, cert } => {
                 b.push(MSG_PEER);
@@ -426,11 +461,15 @@ impl Message {
                 nonce,
                 answers,
                 ring_in,
+                have,
             } => {
                 b.push(MSG_REST);
                 b.extend_from_slice(&nonce.to_be_bytes());
                 b.extend_from_slice(&answers.to_be_bytes());
                 b.extend_from_slice(&ring_in.to_be_bytes());
+                b.extend_from_slice(&have.epoch.to_be_bytes());
+                b.extend_from_slice(&have.crl.to_be_bytes());
+                b.extend_from_slice(&have.nodes);
             }
             Message::RestAck(nonce) => {
                 b.push(MSG_REST_ACK);
@@ -467,14 +506,21 @@ impl Message {
                 Ok(Message::Pong(nonce))
             }
             MSG_IP => Ok(Message::Ip(nonempty(r.rest())?)),
-            t @ (MSG_REGISTER | MSG_REST_REGISTER) => {
+            MSG_REGISTER => {
                 let epoch = r.u32()?;
                 let endpoints = get_endpoints(&mut r)?;
                 r.finish()?;
-                Ok(match t {
-                    MSG_REGISTER => Message::Register { epoch, endpoints },
-                    _ => Message::RestRegister { epoch, endpoints },
-                })
+                Ok(Message::Register { epoch, endpoints })
+            }
+            MSG_PEER_LIST => {
+                let rest = r.rest();
+                if !rest.len().is_multiple_of(4) || rest.len() > 4 * MAX_PEER_LIST {
+                    return Err(Error::invalid("bad peer list"));
+                }
+                let ips = rest.chunks_exact(4);
+                Ok(Message::PeerList(
+                    ips.map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3])).collect(),
+                ))
             }
             MSG_PEER => {
                 let endpoints = get_endpoints(&mut r)?;
@@ -545,11 +591,17 @@ impl Message {
                 let nonce = r.u64()?;
                 let answers = r.u64()?;
                 let ring_in = r.u32()?;
+                let have = Have {
+                    epoch: r.u32()?,
+                    crl: r.u64()?,
+                    nodes: r.array::<16>()?,
+                };
                 r.finish()?;
                 Ok(Message::Rest {
                     nonce,
                     answers,
                     ring_in,
+                    have,
                 })
             }
             MSG_REST_PROBE => {
@@ -721,12 +773,22 @@ mod tests {
             nonce: 1,
             answers: 2,
             ring_in: 3,
+            have: Have {
+                epoch: 4,
+                crl: 5,
+                nodes: [6; 16],
+            },
         }
         .encode()
         .unwrap();
         assert_eq!(
             rest,
-            [18, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3]
+            [
+                [18, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3].as_slice(),
+                &[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 5],
+                &[6; 16],
+            ]
+            .concat()
         );
         let probe = Message::RestProbe {
             nonce: 1,
@@ -798,13 +860,7 @@ mod tests {
             },
             SECRET_MSG_LEN,
         );
-        check_msg(
-            Message::RestRegister {
-                epoch: 2,
-                endpoints: eps(2),
-            },
-            1 + 4 + 1 + 2 * 6,
-        );
+        check_msg(Message::PeerList(vec![Ipv4Addr::new(10, 77, 0, 2)]), 1);
         check_msg(Message::PadData(PadData::Off), 3);
         check_msg(Message::PadData(PadData::Bucket(256)), 3);
         check_msg(Message::PadData(PadData::Mtu), 3);
@@ -817,8 +873,13 @@ mod tests {
                 nonce: 1,
                 answers: u64::MAX,
                 ring_in: MAX_RING_IN,
+                have: Have {
+                    epoch: 2,
+                    crl: 3,
+                    nodes: [4; 16],
+                },
             },
-            1 + 8 + 8 + 4,
+            1 + 8 + 8 + 4 + 4 + 8 + 16,
         );
         check_msg(Message::RestAck(2), 9);
         check_msg(Message::Ring(3), 9);

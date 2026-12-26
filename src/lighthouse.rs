@@ -41,7 +41,10 @@ use crate::secrets::{self, SecretSet};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
 use crate::tcp::{Bind, TcpEvent, TcpHub, TcpLimits, TcpServer};
 use crate::web::WebConfig;
-use crate::wire::{Message, Packet, SecretBytes, MAX_ENDPOINTS, MAX_RING_IN, PKT_DATA};
+use crate::wire::{
+    list_digest, Have, Message, Packet, SecretBytes, MAX_ENDPOINTS, MAX_PEER_LIST, MAX_RING_IN,
+    PKT_DATA,
+};
 
 /// Largest inner packet the lighthouse will relay: a DATA packet carrying an
 /// IP packet of [`crate::routing::MAX_IP_PACKET`] bytes (13 header + 16 tag +
@@ -1015,8 +1018,6 @@ struct NodeRec {
     /// The last SECRET sent to the node: its epoch, the session, and when.
     secret_sent: Option<(u32, u32, Instant)>,
     rest: Option<Rest>,
-    /// Nodes whose PEER push waits for the next ring.
-    held: BTreeSet<Ipv4Addr>,
 }
 
 /// Where a node is sent to: the path its latest authenticated packet came
@@ -1090,6 +1091,7 @@ struct Core {
     /// a revoked node's connections.
     conn_nodes: HashMap<u64, Ipv4Addr>,
     per_node_conns: usize,
+    started: Instant,
     /// Probe connections (not in `conn_nodes`), by connection.
     probes: HashMap<u64, Probe>,
     obfs: Arc<Obfs>,
@@ -1374,6 +1376,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let core = Core {
         tcp: hub.clone(),
         conn_nodes: HashMap::new(),
+        started: now,
         probes: HashMap::new(),
         per_node_conns: opts.tcp.per_node.max(1),
         mesh_key: None,
@@ -1804,7 +1807,6 @@ impl Core {
         let Some(rest) = rec.rest.take() else {
             return;
         };
-        rec.held.clear();
         if let Some(s) = self.sessions.get_mut(&rest.idx) {
             s.hold_until = None;
             s.last_rx = now;
@@ -1844,11 +1846,7 @@ impl Core {
                     && (src != rest.path
                         || matches!(
                             msg,
-                            Some(
-                                Message::Register { .. }
-                                    | Message::RestRegister { .. }
-                                    | Message::Relay { .. }
-                            )
+                            Some(Message::Register { .. } | Message::Relay { .. })
                         )))
                     // (epoch 0: `meshd rekey` beside the daemon)
                     || (newer
@@ -1859,6 +1857,73 @@ impl Core {
                 !woke
             }
         }
+    }
+
+    /// A resting node said what it has: send it, down its doorbell, what it
+    /// lacks, however it came to lack it. Nothing is remembered about what was
+    /// sent; the next check-in says whether it arrived.
+    fn bring_up_to_date(&mut self, now: Instant, ip: Ipv4Addr, idx: u32, src: PathId, have: Have) {
+        if let Some(rec) = self.nodes.get_mut(&ip) {
+            rec.epoch = Some(have.epoch);
+        }
+        let others: Vec<&NodeRec> = self
+            .nodes
+            .iter()
+            .filter(|(other, rec)| **other != ip && self.is_fresh(rec, now))
+            .map(|(_, rec)| rec)
+            .collect();
+        let list = others
+            .iter()
+            .map(|r| (r.cert.ip, r.cert_bytes.clone(), self.endpoints_of(r)))
+            .collect();
+        let mut news: Vec<Message> = Vec::new();
+        if list_digest(list) != have.nodes {
+            news.extend(others.iter().map(|r| self.peer_message(r)));
+            // (a lighthouse that has just started has not heard from all
+            // nodes yet: it cannot say who is gone)
+            if now.saturating_duration_since(self.started) >= self.timing.peer_fresh
+                && others.len() <= MAX_PEER_LIST
+            {
+                news.push(Message::PeerList(
+                    others.iter().map(|r| r.cert.ip).collect(),
+                ));
+            }
+        }
+        let peers = news.len();
+        let newer_crl = self.crl.as_ref().is_some_and(|c| c.version > have.crl);
+        if let (true, Some(crl)) = (newer_crl, &self.crl_msg) {
+            news.push(Message::Crl(crl.clone()));
+        }
+        let secret = (have.epoch < self.secrets.epoch() && !self.secret_just_sent(ip, idx, now))
+            .then(|| self.secret_message_for(ip, idx))
+            .flatten();
+        if news.is_empty() && secret.is_none() {
+            return;
+        }
+        // (no more often than a REGISTER is answered)
+        let limit = self.timing.register_per_session;
+        if !self
+            .sessions
+            .get_mut(&idx)
+            .is_some_and(|s| s.reg.allow(limit, now))
+        {
+            bump(&self.ctr.registers_limited);
+            return;
+        }
+        // over a TCP connection, whose request set no size to hold to
+        let outer = std::mem::replace(&mut self.bound, Bound::Free);
+        for m in &news {
+            self.send_on(idx, src, m);
+        }
+        for _ in 0..peers.min(1) {
+            bump(&self.ctr.peer_pushes);
+        }
+        // the secret last, as in the answer to a REGISTER
+        if let Some(m) = secret {
+            self.send_on(idx, src, &m);
+            self.note_secret_sent(ip, idx, now);
+        }
+        self.bound = outer;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1994,18 +2059,6 @@ impl Core {
             }
             rest.rung = true;
             let nonce = rest.nonce;
-            // the news that waited goes with the ring
-            let held = std::mem::take(&mut rec.held);
-            let news: Vec<Message> = held
-                .iter()
-                .filter_map(|o| self.nodes.get(o))
-                .map(|r| self.peer_message(r))
-                .collect();
-            for m in &news {
-                if self.send_on(idx, path, m) {
-                    bump(&self.ctr.peer_pushes);
-                }
-            }
             self.send_on(idx, path, &Message::Ring(nonce));
         }
         let due: Vec<u64> = self
@@ -2280,7 +2333,6 @@ impl Core {
                         epoch: None,
                         secret_sent: None,
                         rest: None,
-                        held: BTreeSet::new(),
                     },
                 );
             }
@@ -2449,15 +2501,18 @@ impl Core {
                 nonce,
                 answers,
                 ring_in,
-            } if !held => self.on_rest(now, ip, src, idx, counter, nonce, answers, ring_in),
+                have,
+            } if !held => {
+                if src.is_tcp() {
+                    self.bring_up_to_date(now, ip, idx, src, have);
+                }
+                self.on_rest(now, ip, src, idx, counter, nonce, answers, ring_in);
+            }
             Message::Ping(nonce) => {
                 self.send_on(idx, src, &Message::Pong(nonce));
             }
             Message::Register { epoch, endpoints } => {
-                self.on_register(now, ip, idx, src, epoch, endpoints, Some(datagram_len));
-            }
-            Message::RestRegister { epoch, endpoints } => {
-                self.on_register(now, ip, idx, src, epoch, endpoints, None);
+                self.on_register(now, ip, idx, src, epoch, endpoints, datagram_len);
             }
             Message::Relay {
                 ip: dst,
@@ -2568,9 +2623,7 @@ impl Core {
         src: PathId,
         node_epoch: u32,
         endpoints: Vec<SocketAddrV4>,
-        // the size of the REGISTER, which limits the pushes it may cause;
-        // none before a rest
-        push: Option<usize>,
+        datagram_len: usize,
     ) {
         let limit = self.timing.register_per_session;
         let allowed = self
@@ -2605,16 +2658,13 @@ impl Core {
         }
         // Other nodes hear about a change by a push (below, or from
         // housekeeping), at most once per `peer_push_gap` per node.
-        // (Nor before a rest: it registers over TCP, which only makes its UDP
-        // address look gone, at every rest.)
-        let changed = push.is_some()
-            && self.nodes.get(&ip).is_some_and(|rec| {
-                rec.rest.is_none() && Some(self.endpoints_of(rec)) != rec.advertised
-            });
+        let changed = self.nodes.get(&ip).is_some_and(|rec| {
+            rec.rest.is_none() && Some(self.endpoints_of(rec)) != rec.advertised
+        });
         if let Some(rec) = self.nodes.get_mut(&ip) {
             rec.push_pending = changed;
-            if let (true, Some(len)) = (changed, push) {
-                rec.push_trigger = len;
+            if changed {
+                rec.push_trigger = datagram_len;
             }
         }
         // Reply: one PEER per other node seen recently, the CRL if there is
@@ -3026,11 +3076,10 @@ impl Core {
             // size of the REGISTER that caused it.
             let outer = std::mem::replace(&mut self.bound, Bound::Reply(trigger));
             for o in others {
-                // a resting node is not woken for this: it goes with the
-                // next ring
-                if let Some(rec) = self.nodes.get_mut(&o).filter(|r| r.rest.is_some()) {
-                    rec.held.insert(ip);
-                } else if self.send_msg(o, &msg) {
+                // a resting node is not woken for this: its next check-in
+                // says what it has, and gets what differs
+                let rests = self.nodes.get(&o).is_some_and(|r| r.rest.is_some());
+                if !rests && self.send_msg(o, &msg) {
                     bump(&self.ctr.peer_pushes);
                 }
             }

@@ -18,7 +18,7 @@ use meshd::probe::{Closed, Dialer, LhStream};
 use meshd::tcp::TcpLimits;
 use meshd::tcp_client::ClientTiming;
 use meshd::transport::TransportMode;
-use meshd::wire::{Message, PKT_DATA};
+use meshd::wire::{Have, Message, PKT_DATA};
 
 const SEC: Duration = Duration::from_secs(1);
 
@@ -121,6 +121,7 @@ fn rest(s: &mut LhStream, nonce: u64, ring_in: u32) {
         nonce,
         answers: 0,
         ring_in,
+        have: Have::default(),
     })
     .unwrap();
     assert!(
@@ -177,6 +178,7 @@ fn a_resting_node_is_rung_when_it_asked_to_be_and_stays_online_until_then() {
         nonce: 12,
         answers: 11,
         ring_in: 2,
+        have: Have::default(),
     })
     .unwrap();
     let got = next(&mut s, WAIT, |m| {
@@ -200,6 +202,7 @@ fn a_rest_out_of_range_or_over_udp_is_ignored() {
             nonce: 1,
             answers: 0,
             ring_in,
+            have: Have::default(),
         })
         .ok();
     }
@@ -212,6 +215,7 @@ fn a_rest_out_of_range_or_over_udp_is_ignored() {
         nonce: 1,
         answers: 0,
         ring_in: 60,
+        have: Have::default(),
     });
     assert!(!u
         .recv_all(SEC)
@@ -294,27 +298,6 @@ fn a_node_holds_a_dozen_probes_at_most_and_they_take_no_other_connections_place(
     }
     assert!(!closed_within(&mut probes[2], SEC));
     assert!(!closed_within(&mut bell, SEC), "the doorbell stays");
-}
-
-#[test]
-fn news_of_other_nodes_waits_for_the_ring() {
-    let mesh = mesh_idle(60 * SEC);
-    let (a, c) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "c"));
-    let epoch = secrets_of(&mesh.ca_dir).epoch();
-    let mut bell = a.tcp(&mesh);
-    rest(&mut bell, 1, 3);
-    let asked = Instant::now();
-    let mut other = c.udp(&mesh);
-    other.send(&Message::Register {
-        epoch,
-        endpoints: vec!["127.0.0.1:4000".parse().unwrap()],
-    });
-    let first = next(&mut bell, WAIT, |m| {
-        matches!(m, Message::Peer { .. } | Message::Ring(_))
-    });
-    assert!(matches!(first, Some(Message::Peer { .. })), "{first:?}");
-    assert!(asked.elapsed() >= 3 * SEC - SEC / 4, "pushed at once");
-    assert!(next(&mut bell, WAIT, |m| *m == Message::Ring(1)).is_some());
 }
 
 #[test]
@@ -656,92 +639,153 @@ fn rests(n: &TestNode) {
     });
 }
 
-/// The secret is rotated while the lighthouse is down: nothing pushes it to
-/// a node that goes back to rest when the lighthouse returns.
-fn rotation_while_the_lighthouse_was_down(transport: TransportMode) {
+/// How a resting node comes to miss what the lighthouse gives out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Missed {
+    /// The router has dropped the doorbell: what is pushed goes nowhere.
+    DeadDoorbell,
+    LighthouseDown,
+    /// Not at all: a secret and a revocation are pushed, a new node is not.
+    Resting,
+}
+
+/// A rotated secret, a revocation and a new node, made while `a` rests: it
+/// has all three after its next check-in.
+fn a_resting_node_catches_up(missed: Missed, transport: TransportMode) {
     let mut mesh = Mesh::with_tcp();
-    let b = mesh.node("b", NodeCfg::default());
-    let a = mesh.node(
-        "a",
-        NodeCfg {
-            transport: Some(transport),
-            ..sleeper(4 * SEC)
-        },
-    );
-    mesh.wait_peers(&[&a, &b]);
-    rests(&a);
-    mesh.stop_lighthouse();
-    ca::rotate_secret(&mesh.ca_dir, 90, false).unwrap();
-    std::thread::sleep(SEC);
-    mesh.start_lighthouse_again();
-    wait_until("a to have the new secret", 2 * WAIT, || epoch_of(&a) == 2);
-    rests(&a);
-    answered_after(&b, &a, 1);
-}
-
-#[test]
-fn a_resting_node_gets_a_secret_rotated_while_the_lighthouse_was_down() {
-    rotation_while_the_lighthouse_was_down(TransportMode::Auto);
-}
-
-#[test]
-fn a_resting_node_on_tcp_only_gets_a_secret_rotated_while_the_lighthouse_was_down() {
-    rotation_while_the_lighthouse_was_down(TransportMode::Tcp);
-}
-
-/// The secret is rotated while the router has dropped the doorbell, so the
-/// lighthouse pushes it into nothing.
-fn rotation_into_a_dead_doorbell(transport: TransportMode) {
-    let mesh = Mesh::with_tcp();
     let router = Router::start(mesh.tcp_addr(), 600 * SEC);
     let tap = Tap::start(mesh.lh().local_addr());
     let b = mesh.node("b", NodeCfg::default());
-    let a = mesh.node(
-        "a",
-        NodeCfg {
-            transport: Some(transport),
-            relay_only: true,
-            lighthouse_host: Some(tap.addr.to_string()),
-            lighthouse_tcp: Some(format!("127.0.0.1:{}", router.port)),
-            ..sleeper(4 * SEC)
-        },
-    );
+    let mut cfg = sleeper(4 * SEC);
+    if missed == Missed::DeadDoorbell {
+        cfg.relay_only = true;
+        cfg.lighthouse_host = Some(tap.addr.to_string());
+        cfg.lighthouse_tcp = Some(format!("127.0.0.1:{}", router.port));
+    }
+    cfg.transport = Some(transport);
+    let a = mesh.node("a", cfg);
+    let _c = Ident::new(&mesh, "c");
     mesh.wait_peers(&[&a, &b]);
     rests(&a);
     std::thread::sleep(SEC);
-    tap.set_blocked(true);
-    router.cut();
+    match missed {
+        Missed::DeadDoorbell => {
+            tap.set_blocked(true);
+            router.cut();
+        }
+        Missed::LighthouseDown => mesh.stop_lighthouse(),
+        Missed::Resting => {}
+    }
     ca::rotate_secret(&mesh.ca_dir, 90, false).unwrap();
-    wait_until("a to have the new secret", 2 * WAIT, || epoch_of(&a) == 2);
+    ca::revoke(&mesh.ca_dir, "c").unwrap();
+    if missed == Missed::LighthouseDown {
+        std::thread::sleep(SEC);
+        mesh.start_lighthouse_again();
+    }
+    let _d = mesh.node("d", NodeCfg::default());
+    wait_until("a to have all three", 2 * WAIT, || {
+        // and, when nothing was lost, none of it wakes the node
+        if missed == Missed::Resting {
+            assert!(state(&a).starts_with("resting"), "{}", state(&a));
+        }
+        epoch_of(&a) == 2
+            && std::fs::read(meshd::config::crl_path(&a.dir)).is_ok_and(|c| !c.is_empty())
+            && a.status().peer("d").is_some()
+    });
     rests(&a);
     answered_after(&b, &a, 1);
 }
 
 #[test]
-fn a_secret_pushed_into_a_dead_doorbell_is_got_on_the_next_one() {
-    rotation_into_a_dead_doorbell(TransportMode::Auto);
-    rotation_into_a_dead_doorbell(TransportMode::Tcp);
+fn a_resting_node_catches_up_at_a_check_in() {
+    a_resting_node_catches_up(Missed::Resting, TransportMode::Auto);
 }
 
 #[test]
-fn a_resting_node_gets_a_revocation_made_while_the_lighthouse_was_down() {
-    let mut mesh = Mesh::with_tcp();
-    let b = mesh.node("b", NodeCfg::default());
-    let a = mesh.node("a", sleeper(4 * SEC));
-    let _c = Ident::new(&mesh, "c");
-    mesh.wait_peers(&[&a, &b]);
-    rests(&a);
-    mesh.stop_lighthouse();
-    ca::revoke(&mesh.ca_dir, "c").unwrap();
-    std::thread::sleep(SEC);
-    mesh.start_lighthouse_again();
-    wait_until("a to have the list", 2 * WAIT, || {
-        std::fs::read(meshd::config::crl_path(&a.dir)).is_ok_and(|c| !c.is_empty())
-    });
+fn a_resting_node_catches_up_after_the_lighthouse_was_down() {
+    a_resting_node_catches_up(Missed::LighthouseDown, TransportMode::Auto);
+    a_resting_node_catches_up(Missed::LighthouseDown, TransportMode::Tcp);
 }
 
-/// The REGISTER that goes before each rest is sent over TCP, where the node
-/// has no UDP address: the others are not to hear of that.
+#[test]
+fn a_resting_node_catches_up_after_its_doorbell_was_dead() {
+    a_resting_node_catches_up(Missed::DeadDoorbell, TransportMode::Auto);
+    a_resting_node_catches_up(Missed::DeadDoorbell, TransportMode::Tcp);
+}
+
+#[test]
+fn a_node_that_is_gone_leaves_a_resting_nodes_list() {
+    let mesh = mesh();
+    let b = mesh.node("b", NodeCfg::default());
+    let d = mesh.node("d", NodeCfg::default());
+    let a = mesh.node("a", sleeper(4 * SEC));
+    mesh.wait_peers(&[&a, &b, &d]);
+    rests(&a);
+    drop(d);
+    wait_until("d to be forgotten", 2 * WAIT, || {
+        assert!(state(&a).starts_with("resting"), "{}", state(&a));
+        a.status().peer("d").is_none()
+    });
+    assert!(a.status().peer("b").is_some());
+}
+
+/// A check-in of a node that has everything is the ring and nothing else.
+#[test]
+fn a_check_in_brings_only_what_the_node_lacks() {
+    let mesh = Mesh::with_tcp();
+    let (a, b) = (Ident::new(&mesh, "a"), Ident::new(&mesh, "b"));
+    let mut bell = a.tcp(&mesh);
+    let nothing = Have {
+        epoch: 1,
+        crl: 0,
+        nodes: meshd::wire::list_digest(Vec::new()),
+    };
+    // what is sent on the doorbell from a `Rest` on, up to the ring
+    let check_in = |bell: &mut LhStream, nonce, have| {
+        bell.send(&Message::Rest {
+            nonce,
+            answers: nonce - 1,
+            ring_in: 1,
+            have,
+        })
+        .unwrap();
+        let mut got = Vec::new();
+        loop {
+            match bell.recv(WAIT).unwrap().expect("no ring") {
+                Message::Ring(n) if n == nonce => return got,
+                m => got.push(m),
+            }
+        }
+    };
+    // (what the handshake left behind)
+    while bell.recv(SEC).unwrap().is_some() {}
+    for nonce in 1..4 {
+        let got = check_in(&mut bell, nonce, nothing);
+        assert!(got.iter().all(|m| *m == Message::RestAck(nonce)), "{got:?}");
+    }
+    let mut peer = b.udp(&mesh);
+    peer.send(&Message::Ping(1));
+    let got = check_in(&mut bell, 5, nothing);
+    assert!(
+        matches!(got[..], [Message::Peer { .. }]),
+        "the new node, and nothing else: {got:?}"
+    );
+    let Message::Peer { endpoints, cert } = got[0].clone() else {
+        unreachable!();
+    };
+    let has_it = Have {
+        nodes: meshd::wire::list_digest(vec![(b.cert.ip, cert, endpoints)]),
+        ..nothing
+    };
+    assert_eq!(check_in(&mut bell, 6, has_it), []);
+    ca::rotate_secret(&mesh.ca_dir, 90, false).unwrap();
+    // (the push)
+    while !matches!(bell.recv(WAIT).unwrap(), Some(Message::Secret { .. })) {}
+    let has_secret = Have { epoch: 2, ..has_it };
+    assert_eq!(check_in(&mut bell, 7, has_secret), []);
+}
+
+/// Resting and waking push the other nodes nothing.
 #[test]
 fn going_to_rest_and_waking_pushes_nothing_to_the_others() {
     let mesh = Mesh::with_tcp();
@@ -764,6 +808,6 @@ fn going_to_rest_and_waking_pushes_nothing_to_the_others() {
         after.peer_pushes - before.peer_pushes,
     );
     println!("5 rests: {registers} REGISTERs, {pushes} pushes");
-    assert!(registers >= 10, "{registers}");
+    assert!(registers >= 5, "{registers}");
     assert_eq!(pushes, 0);
 }
