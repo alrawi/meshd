@@ -1924,10 +1924,25 @@ a_log "systemctl restart meshd" "restarted"
 run_installer --stealth on --yes
 a_rc 0 "again: exit 0"
 a_nolog "systemctl restart" "no needless restart"
+# written by hand (meshd stealth on), and the running meshd has not read it yet
+grep -v '^stealth:' "$T/fake/status.txt" > "$T/fake/status.off"; cp "$T/fake/status.off" "$T/fake/status.txt"
+: > "$FAKE_LOG"
+run_installer --stealth on --yes
+a_rc 0 "written by hand: exit 0"
+a_log "systemctl restart meshd" "restarted, though the file did not change"
+printf 'stealth: learning (nothing measured yet)\n' >> "$T/fake/status.txt"
 run_installer --stealth=off --yes
 a_rc 0 "off: exit 0"
 a_nogrep 'stealth' "$T/node/config.toml" "removed"
 a_log "systemctl restart meshd" "restarted"
+# removed by hand, and the running meshd still rests
+: > "$FAKE_LOG"
+run_installer --stealth off --yes
+a_log "systemctl restart meshd" "off by hand: restarted"
+cp "$T/fake/status.off" "$T/fake/status.txt"
+: > "$FAKE_LOG"
+run_installer --stealth off --yes
+a_nolog "systemctl restart" "off, and running without it: left alone"
 run_installer --stealth maybe --yes
 a_rc 1 "only on or off"
 run_installer --role lighthouse --stealth on --yes

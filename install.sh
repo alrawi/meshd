@@ -1373,9 +1373,19 @@ node_stealth_set() { # on|off
   # (the second line, "restart meshd to apply this", is on stderr: a change)
   ns_out=$(priv "$MESHD" stealth "$1" --dir "$NODE_DIR" 2>&1) || die "could not set stealth: $ns_out"
   ok "stealth: $1"
-  case "$ns_out" in *"restart meshd"*) ;; *) return 0 ;; esac
-  did "turned stealth $1 in $NODE_DIR/config.toml"
+  case "$ns_out" in
+    *"restart meshd"*) did "turned stealth $1 in $NODE_DIR/config.toml" ;;
+    # written before (meshd stealth, by hand), and the running meshd may not have it yet
+    *) node_stealth_stale "$1" || return 0 ;;
+  esac
   ND_STEALTH_CHANGED=1
+}
+# does a running meshd still work with the other setting? (its status has a
+# "stealth:" line exactly when stealth is on in it)
+node_stealth_stale() { # on|off
+  nr_st=$(node_status_line) || return 1
+  case "$nr_st" in "node: "*) ;; *) return 1 ;; esac
+  if printf '%s\n' "$nr_st" | grep -q '^stealth: '; then [ "$1" = off ]; else [ "$1" = on ]; fi
 }
 ND_STEALTH_CHANGED=0
 
