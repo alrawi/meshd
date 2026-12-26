@@ -830,6 +830,31 @@ fn going_to_rest_and_waking_pushes_nothing_to_the_others() {
     assert_eq!(pushes, 0);
 }
 
+/// The `REGISTER` of a waking node goes out over UDP and over the doorbell.
+/// The doorbell's copy first is not news that the node has lost its address.
+#[test]
+fn a_waking_node_heard_over_tcp_first_is_not_announced_without_an_address() {
+    let mesh = Mesh::with_tcp();
+    let tap = Tap::start(mesh.lh().local_addr());
+    let b = mesh.node("b", NodeCfg::default());
+    let mut cfg = sleeper(4 * SEC);
+    cfg.lighthouse_host = Some(tap.addr.to_string());
+    let a = mesh.node("a", cfg);
+    mesh.wait_peers(&[&a, &b]);
+    answered_after(&a, &b, 1);
+    rests(&a);
+    std::thread::sleep(3 * SEC);
+    let before = mesh.lh().stats();
+    tap.set_blocked(true);
+    a.os.inject(&packet(a.ip(), b.ip(), 2));
+    std::thread::sleep(SEC / 2);
+    tap.set_blocked(false);
+    std::thread::sleep(2 * SEC);
+    let after = mesh.lh().stats();
+    assert!(after.registers > before.registers);
+    assert_eq!(after.peer_pushes, before.peer_pushes);
+}
+
 /// Probes are by turns, two nodes at a time, and take nothing from the caps
 /// that ordinary connections are counted against.
 #[test]

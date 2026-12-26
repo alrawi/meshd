@@ -2341,6 +2341,11 @@ rest. A new secret or revocation list is still pushed at once; news of other
 nodes is not pushed to a resting one, with one exception below. Traffic for a
 mesh address the node does not know still wakes it at once.
 
+A node that wakes says where it is over UDP and over the doorbell at once. For
+5 s after a rest, the doorbell's copy arriving first is not taken to mean that
+the node has lost its UDP address, so nothing is pushed for it. A node whose
+UDP is in fact blocked is announced at its next REGISTER.
+
 **What is away and comes back.** A resting node's system has no route to a
 subnet router or exit node that is not in its list, so no packet would ever wake
 it for one.

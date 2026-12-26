@@ -1025,6 +1025,9 @@ struct SentList {
 const LIST_AGAIN: Duration = Duration::from_secs(3600);
 /// How often at most a resting node is sent news of a node with routes.
 const ROUTE_NEWS_GAP: Duration = Duration::from_secs(60);
+/// A node that just woke says where it is over UDP and TCP at once: for this
+/// long, TCP first is not news that it has no address.
+const WAKE_SETTLE: Duration = Duration::from_secs(5);
 
 /// A probe connection: one silence to try.
 struct Probe {
@@ -1063,6 +1066,8 @@ struct NodeRec {
     secret_sent: Option<(u32, u32, Instant)>,
     rest: Option<Rest>,
     sent_list: Option<SentList>,
+    /// When its latest rest ended.
+    woke: Option<Instant>,
     /// It has registered since it was last found gone. A node with routes
     /// that comes (back) is told to resting nodes at once.
     up: bool,
@@ -1867,6 +1872,7 @@ impl Core {
         let Some(rest) = rec.rest.take() else {
             return;
         };
+        rec.woke = Some(now);
         if let Some(s) = self.sessions.get_mut(&rest.idx) {
             s.hold_until = None;
             s.last_rx = now;
@@ -2445,6 +2451,7 @@ impl Core {
                         cert: ident.cert,
                         cert_bytes: ident.cert_bytes,
                         sent_list: None,
+                        woke: None,
                         up: false,
                         route_news_at: None,
                         route: Route {
@@ -2788,7 +2795,11 @@ impl Core {
         // Other nodes hear about a change by a push (below, or from
         // housekeeping), at most once per `peer_push_gap` per node.
         let changed = self.nodes.get(&ip).is_some_and(|rec| {
-            rec.rest.is_none() && Some(self.endpoints_of(rec)) != rec.advertised
+            let settling = src.is_tcp()
+                && rec
+                    .woke
+                    .is_some_and(|t| now.saturating_duration_since(t) < WAKE_SETTLE);
+            rec.rest.is_none() && !settling && Some(self.endpoints_of(rec)) != rec.advertised
         });
         let mut came = false;
         if let Some(rec) = self.nodes.get_mut(&ip) {
