@@ -2048,6 +2048,10 @@ impl Core {
             s.hold_until = Some(until);
         }
         h.rest(src.conn, Some(until));
+        // one session a connection: another probe on it ends the one before
+        if let Some(old) = self.probes.remove(&src.conn).filter(|p| p.idx != idx) {
+            self.sessions.remove(&old.idx);
+        }
         self.probes.insert(
             src.conn,
             Probe {

@@ -6,19 +6,21 @@ mod common;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
 use meshd::ca;
 use meshd::cert::{Cert, Kind};
-use meshd::obfs::Obfs;
+use meshd::obfs::{Obfs, PacketKind};
 use meshd::pad::PadData;
 use meshd::probe::{Closed, Dialer, LhStream};
+use meshd::session::{Initiator, TrustAnchor};
 use meshd::tcp::TcpLimits;
-use meshd::tcp_client::ClientTiming;
+use meshd::tcp_client::{ClientEvent, ClientTiming, TcpClient};
 use meshd::transport::TransportMode;
-use meshd::wire::{Have, Message, PKT_DATA};
+use meshd::wire::{Have, Message, Packet, PKT_DATA};
 
 const SEC: Duration = Duration::from_secs(1);
 
@@ -860,4 +862,134 @@ fn nodes_behind_one_address_measure_in_turn_and_nobody_is_refused() {
         mesh.lh().stats().measuring == (Vec::new(), 0)
     });
     answered_after(&ordinary, &nodes[0], 1);
+}
+
+/// Make `n` handshakes on one connection, sending `msg` in each new session,
+/// then `old` in the first one; what comes back to that.
+fn answers_of_an_old_session(mesh: &Mesh, n: u32, msg: Message, old: Message) -> Vec<Message> {
+    let id = Ident::new(mesh, "a");
+    let obfs = Arc::new(Obfs::new(&secret_of(&mesh.ca_dir)));
+    let (tx, rx) = channel();
+    let keys = obfs.clone();
+    let client = TcpClient::start(
+        ClientTiming::default(),
+        move || Some(keys.newest_stream_key()),
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    let SocketAddr::V4(target) = mesh.tcp_addr() else {
+        panic!("not IPv4");
+    };
+    client.set_route(Some(target), None);
+    client.set_wanted(true);
+    assert!(matches!(rx.recv_timeout(WAIT), Ok(ClientEvent::Up(_))));
+    let send = |kind, p: &Packet| {
+        let bytes = seal_as(&obfs, kind, &p.encode().unwrap()).unwrap();
+        assert!(client.send(bytes, false));
+    };
+    let datagram = |wait| loop {
+        match rx.recv_timeout(wait) {
+            Ok(ClientEvent::Datagram(d)) => {
+                if let Ok(o) = obfs.open_at(&d, meshd::cert::now_unix()) {
+                    return Packet::decode(&o.packet).ok();
+                }
+            }
+            _ => return None,
+        }
+    };
+    let seal = |session: &mut meshd::session::Session, to, msg: &Message| {
+        let (counter, ciphertext) = session.seal(&msg.encode().unwrap()).unwrap();
+        let data = Packet::Data {
+            receiver_idx: to,
+            counter,
+            ciphertext,
+        };
+        send(PacketKind::Control, &data);
+    };
+    let mut sessions = Vec::new();
+    for init_idx in 1..=n {
+        let cert = id.cert.encode().unwrap();
+        let mut i = Initiator::new(&id.key, cert).unwrap();
+        let msg1 = i.write_msg1().unwrap();
+        send(
+            PacketKind::Handshake,
+            &Packet::Hs1 {
+                init_idx,
+                msg: msg1,
+            },
+        );
+        let (resp_idx, msg2) = loop {
+            match datagram(WAIT).expect("no HS2") {
+                Packet::Hs2 {
+                    resp_idx,
+                    init_idx: to,
+                    msg,
+                } if to == init_idx => break (resp_idx, msg),
+                _ => {}
+            }
+        };
+        let anchor = TrustAnchor {
+            ca_pub: &mesh.ca_pub,
+            crl: None,
+            now: meshd::cert::now_unix(),
+        };
+        let accepted = i
+            .read_msg2(&msg2, &anchor, |_| Ok(()))
+            .map_err(|e| e.into_error())
+            .unwrap();
+        let (msg3, mut session, _) = accepted.write_msg3().unwrap();
+        send(
+            PacketKind::Handshake,
+            &Packet::Hs3 {
+                resp_idx,
+                msg: msg3,
+            },
+        );
+        seal(&mut session, resp_idx, &msg);
+        sessions.push((init_idx, resp_idx, session));
+    }
+    // (everything sent so far has been dealt with)
+    while datagram(2 * SEC).is_some() {}
+    let (local, remote, first) = &mut sessions[0];
+    seal(first, *remote, &old);
+    let mut got = Vec::new();
+    while let Some(p) = datagram(2 * SEC) {
+        if let Packet::Data {
+            receiver_idx,
+            counter,
+            ciphertext,
+        } = p
+        {
+            if receiver_idx == *local {
+                let plain = first.open(counter, &ciphertext).unwrap();
+                got.push(Message::decode(&plain).unwrap());
+            }
+        }
+    }
+    got
+}
+
+/// A node could have the lighthouse keep any number of sessions otherwise.
+#[test]
+fn a_new_probe_on_a_connection_ends_the_session_of_the_one_before() {
+    let probe = Message::RestProbe {
+        nonce: 7,
+        ring_in: 1,
+    };
+    let got = answers_of_an_old_session(&Mesh::with_tcp(), 20, probe.clone(), probe);
+    assert_eq!(got, []);
+}
+
+#[test]
+fn a_new_rest_on_a_connection_leaves_the_old_sessions_to_be_dropped() {
+    let rest = Message::Rest {
+        nonce: 7,
+        answers: 0,
+        ring_in: 600,
+        have: Have::default(),
+    };
+    let got = answers_of_an_old_session(&Mesh::with_tcp(), 20, rest, Message::Ping(1));
+    assert_eq!(got, []);
 }
