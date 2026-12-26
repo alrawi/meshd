@@ -224,6 +224,26 @@ pub struct Config {
     /// Seconds without user traffic before the node rests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stealth_quiet_after: Option<u64>,
+    /// `"auto"` (the default): with a peer of 0.8 or later, repair what the
+    /// link loses, at the price of some extra data while it does. `"off"`:
+    /// never, and nothing on the wire differs from 0.7.
+    #[serde(default, skip_serializing_if = "is_default_repair")]
+    pub repair: RepairMode,
+}
+
+fn is_default_repair(r: &RepairMode) -> bool {
+    *r == RepairMode::Auto
+}
+
+/// Whether packets lost on the way to a peer are repaired: see DESIGN.md,
+/// "Adaptive repair".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepairMode {
+    /// Repaired when the link loses some.
+    #[default]
+    Auto,
+    Off,
 }
 
 fn is_default_transport(t: &TransportMode) -> bool {
@@ -275,6 +295,7 @@ impl Config {
             stealth_ladder: None,
             stealth_min_gap: None,
             stealth_quiet_after: None,
+            repair: RepairMode::Auto,
         }
     }
 
