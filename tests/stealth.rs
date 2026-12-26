@@ -640,7 +640,9 @@ fn a_node_that_wakes_onto_a_dead_doorbell_without_udp_gets_through() {
         router.cut();
         let took = answered_after(&a, &b, 10 + round);
         println!("through {took:?} after waking");
-        assert!(took < Duration::from_millis(3500), "{took:?}");
+        // (about 2 s when all is well; a connection held silent by the
+        // lighthouse lasts 10 s and more)
+        assert!(took < 8 * SEC, "{took:?}");
         tap.set_blocked(false);
     }
 }

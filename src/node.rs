@@ -795,6 +795,13 @@ fn keepalive_note(every: Duration) -> String {
     )
 }
 
+/// May `pkt` be the first frame of a TCP connection to the lighthouse? Only
+/// an HS1 of our own. A peer's handshake in a RELAY is a handshake too, for
+/// its padding, but the lighthouse takes it for a violation there.
+fn opens_connection(pkt: &[u8]) -> bool {
+    pkt.first() == Some(&crate::wire::PKT_HS1)
+}
+
 /// An admitted HS1 waiting for its HS2 to be computed.
 struct Hs1Job {
     path: NetPath,
@@ -4148,7 +4155,7 @@ impl Shared {
             c.send_checked(
                 datagram,
                 matches!(kind, PacketKind::Data | PacketKind::Sized),
-                kind == PacketKind::Handshake,
+                opens_connection(&pkt),
             );
         }
         for pkt in out.dev {
@@ -7453,6 +7460,26 @@ mod stealth_tests {
         // the range it rests with from now on is smaller
         let (_, hi) = n.f.e.stealth.as_ref().unwrap().range().unwrap();
         assert!(hi < Duration::from_secs(15 * 60), "{hi:?}");
+    }
+
+    #[test]
+    fn only_our_own_hs1_may_open_a_tcp_connection() {
+        let mut n = resting_net();
+        go_to_rest(&mut n, 60);
+        // a new connection to the lighthouse
+        let now = at(&n, 70);
+        let mut out = Out::default();
+        n.f.e.on_tcp_up(None, now, &mut out);
+        let (hs1, _) = out.tcp.first().expect("no HS1 on the new connection");
+        assert!(opens_connection(hs1), "{hs1:?}");
+        // a handshake with a peer, retried before that HS1 was queued
+        let peers = hs1.clone();
+        let mut out = Out::default();
+        n.f.e
+            .relay_wire(n.x.ip(), peers, PacketKind::Handshake, &mut out);
+        let (relayed, kind) = out.tcp.first().expect("not relayed over TCP");
+        assert_eq!(*kind, PacketKind::Handshake);
+        assert!(!opens_connection(relayed), "{relayed:?}");
     }
 
     #[test]
