@@ -2528,6 +2528,9 @@ download.
 While something is missing and no more data comes, the report is repeated after
 half a round trip (10 ms at least), at most 4 times. The round trip is the first
 sample's, then smoothed.
+A report covers 1024 counters from the oldest missing one, or, if that does not
+reach the newest, the last 1024. 16 packets of the session before with none of
+the newer one between move the receiver back to it.
 
 ### Engine
 

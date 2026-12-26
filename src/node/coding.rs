@@ -66,8 +66,8 @@ impl Link {
             return None;
         }
         let ((tx0, rx0), tx, rx) = (self.marks[0], self.tx.stats(), self.rx.stats());
-        let sent = tx.packet_bytes - tx0.packet_bytes;
-        let got = rx.packet_bytes - rx0.packet_bytes;
+        let sent = tx.all_bytes - tx0.all_bytes;
+        let got = rx.all_bytes - rx0.all_bytes;
         let repairs = (
             tx.repair_bytes - tx0.repair_bytes,
             rx.repair_bytes - rx0.repair_bytes,

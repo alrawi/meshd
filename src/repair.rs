@@ -103,6 +103,9 @@ const BURST_GAP: Duration = Duration::from_millis(1);
 const ASK_AGAIN: Duration = Duration::from_millis(10);
 const SPARE: usize = 16;
 const SPARE_EVERY: Duration = Duration::from_millis(8);
+/// This many packets of the session before, with none of the newer one between,
+/// say that the peer sends on it again.
+const NOT_STRAGGLERS: u8 = 16;
 /// How often, and how soon at the earliest, a report is repeated.
 const REPEATS: u8 = 4;
 const REPEAT_AFTER: Duration = Duration::from_millis(10);
@@ -389,6 +392,8 @@ pub struct TxStats {
     pub packet_bytes: u64,
     pub repairs: u64,
     pub repair_bytes: u64,
+    /// Bytes of all packets, protected or not, `Ip` too.
+    pub all_bytes: u64,
 }
 
 /// What goes to one peer.
@@ -407,6 +412,9 @@ pub struct Tx {
     /// The last report, and the last one the loss was taken from.
     last: Option<Counts>,
     loss_from: Option<Counts>,
+    /// Losses counted that turned out to be packets on their way, to be taken
+    /// off what comes next.
+    owed: i64,
     /// Protected packets a second.
     rate: f64,
     rate_since: Option<Instant>,
@@ -451,6 +459,7 @@ impl Tx {
             path: Path::new(),
             last: None,
             loss_from: None,
+            owed: 0,
             rate: 100.0,
             rate_since: None,
             rate_count: 0,
@@ -527,6 +536,7 @@ impl Tx {
         self.next = 0;
         self.last = None;
         self.loss_from = None;
+        self.owed = 0;
         self.path.guard.new_counters();
         self.path.fate = Fate::default();
         self.stop();
@@ -569,6 +579,7 @@ impl Tx {
             self.ring = Some(std::iter::repeat_with(|| None).take(RING).collect());
         }
         self.record(now, counter);
+        self.stats.all_bytes += packet.len() as u64;
         // too long for the relayed path as a FlowIp: only with an MTU that
         // was raised by hand
         if !self.repairing() || packet.len() > MAX_FLOW_PACKET {
@@ -897,6 +908,10 @@ impl Tx {
         if !self.path.guard.open() && self.path.congested {
             return;
         }
+        // fewer than none: late ones of the window before, which counted them
+        // as lost
+        let lost = lost.saturating_add(self.owed);
+        self.owed = lost.min(0);
         let sample = (lost as f64 / sent as f64).clamp(0.0, 0.3);
         let weight = (sent as f64 / 600.0).min(0.25);
         self.path.loss += (sample - self.path.loss) * weight;
@@ -1266,6 +1281,8 @@ pub struct RxStats {
     /// Bytes of packets and of repairs that arrived as `FlowIp` and `Repair`.
     pub packet_bytes: u64,
     pub repair_bytes: u64,
+    /// Bytes of all packets, `Ip` too.
+    pub all_bytes: u64,
 }
 
 /// What comes from one peer.
@@ -1275,8 +1292,10 @@ pub struct Rx {
     session: Option<u32>,
     /// The last coded data.
     coded_at: Option<Instant>,
-    /// The session before: its stragglers are only handed over.
+    /// The session before: its stragglers are only handed over. So many in a
+    /// row are none.
     previous: Option<u32>,
+    stragglers: u8,
     /// Counts of the session, for the reports; kept when the buffers go.
     highest: Option<u64>,
     highest_at: Option<Instant>,
@@ -1327,6 +1346,7 @@ impl Rx {
             coded_at: None,
             session: None,
             previous: None,
+            stragglers: 0,
             highest: None,
             highest_at: None,
             received: 0,
@@ -1415,10 +1435,18 @@ impl Rx {
         let counter = counter.min(u64::MAX - 1);
         if self.session != Some(session) {
             // only data moves us to another session
-            if !data || self.previous == Some(session) {
+            // (the peer may go back to the session before, when two were made
+            // at once: then nothing comes of the newer one any more)
+            let straggler = data && self.previous == Some(session) && {
+                self.stragglers += 1;
+                self.stragglers < NOT_STRAGGLERS
+            };
+            if !data || straggler {
                 return as_it_comes(msg, out);
             }
             self.new_session(session, out);
+        } else if data {
+            self.stragglers = 0;
         }
         if data && self.buffers.is_none() {
             if self.full {
@@ -1427,6 +1455,9 @@ impl Rx {
             self.buffers = Some(Box::new(Buffers::new(counter)));
         }
         let restored_before = self.account(now, counter);
+        if let Message::Ip(p) | Message::FlowIp { packet: p, .. } = &msg {
+            self.stats.all_bytes += p.len() as u64;
+        }
         if data {
             self.data_at = Some(now);
             self.unreported = self.unreported.saturating_add(1);
@@ -1698,7 +1729,21 @@ impl Rx {
             return None;
         }
         let b = self.buffers.as_ref()?;
-        let missing = b.floor.min(highest + 1);
+        // The oldest that is missing; but what a report cannot reach from
+        // there counts for more than what has long been missing (a lost
+        // report or acknowledgement among it, which nothing restores), so the
+        // window ends at the newest.
+        let mut missing = b.floor.min(highest + 1);
+        if highest.saturating_sub(missing) > REPORTED {
+            missing = highest - REPORTED;
+            while missing <= highest {
+                let s = &b.ring[(missing % RING as u64) as usize];
+                if !(s.used && s.counter == missing && s.arrived) {
+                    break;
+                }
+                missing += 1;
+            }
+        }
         let after = highest.saturating_sub(missing).min(REPORTED);
         let mut bitmap = vec![0u8; after.div_ceil(8) as usize];
         for i in 0..after {

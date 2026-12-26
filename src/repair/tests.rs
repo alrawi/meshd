@@ -479,6 +479,72 @@ fn a_new_session_hands_over_and_stragglers_do_not_go_back() {
     assert_eq!((out.len(), p.rx.session), (1, Some(S + 1)));
 }
 
+/// Two sessions made at once: the peer may send on the newer one for a moment
+/// and then on the other again.
+#[test]
+fn back_to_the_session_before_is_followed() {
+    let mut rx = Rx::new();
+    let now = Instant::now();
+    let mut out = Vec::new();
+    let ip = || Message::Ip(vec![0x45]);
+    rx.receive(now, S, 0, ip(), &mut out);
+    rx.receive(now, S + 1, 0, ip(), &mut out);
+    // a few late ones move nothing
+    for c in 1..10 {
+        rx.receive(now, S, c, ip(), &mut out);
+    }
+    rx.receive(now, S + 1, 1, ip(), &mut out);
+    for c in 10..25 {
+        rx.receive(now, S, c, ip(), &mut out);
+    }
+    assert_eq!(rx.session, Some(S + 1));
+    rx.receive(now, S, 25, ip(), &mut out);
+    assert_eq!(rx.session, Some(S));
+    assert!(rx.poll(now, ms(100), &mut out).is_some());
+    assert_eq!(out.len(), 28);
+}
+
+/// Long missing counters that nothing will restore do not keep the newest
+/// losses out of the report.
+#[test]
+fn the_report_reaches_the_newest_loss() {
+    let mut rx = Rx::new();
+    let now = Instant::now();
+    let mut out = Vec::new();
+    for c in (0..3000).filter(|c| ![5, 2990].contains(c)) {
+        let m = Message::FlowIp {
+            flow: 0,
+            fseq: 0,
+            packet: vec![0x45],
+        };
+        rx.receive(now, S, c, m, &mut out);
+    }
+    let (_, r) = rx.poll(now, ms(100), &mut out).unwrap();
+    assert_eq!((r.highest, r.missing), (2999, 2990));
+    assert!(!has(&r, 2990) && has(&r, 2991));
+}
+
+/// Packets that overtake each other are not taken for lost ones.
+#[test]
+fn reordering_does_not_bias_the_loss() {
+    let mut tx = Tx::new();
+    tx.use_session(S);
+    let count = |highest, received| Counts {
+        highest,
+        received,
+        silent: 0,
+    };
+    let (mut highest, mut received) = (100, 101);
+    tx.measure_loss(count(highest, received));
+    for i in 0..200 {
+        highest += 100;
+        // every other time 5 are still on their way, and then they are there
+        received += if i % 2 == 0 { 95 } else { 105 };
+        tx.measure_loss(count(highest, received));
+    }
+    assert!(tx.loss() < 0.005, "{}", tx.loss());
+}
+
 #[test]
 fn a_clean_link_costs_nothing_and_no_timer_runs_without_traffic() {
     let mut p = Pair::new(0.0);
