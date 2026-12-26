@@ -4,7 +4,9 @@
 //!
 //! Nothing here runs for a peer reached through the lighthouse over TCP, with
 //! `repair = "off"` or with `pad_data = "mtu"`: those get `Ip` and nothing
-//! else, as before. A resting node sends none of it, and neither a `Report`
+//! else, as before. With `repair = "auto"` nothing new is said either until the
+//! peer has said something new (it has it `"on"`), so that two such nodes
+//! exchange what 0.7 would. A resting node sends none of it, and neither a `Report`
 //! nor a `Repair` is traffic to `stealth` or to the liveness of a peer.
 
 use super::*;
@@ -95,7 +97,7 @@ impl Link {
 }
 
 pub(super) struct Coding {
-    enabled: bool,
+    mode: RepairMode,
     links: HashMap<Ipv4Addr, Box<Link>>,
     /// The earliest deadline there may be.
     next: Option<Instant>,
@@ -104,9 +106,13 @@ pub(super) struct Coding {
 }
 
 impl Coding {
+    pub(super) fn mode(&self) -> RepairMode {
+        self.mode
+    }
+
     pub(super) fn new(mode: RepairMode) -> Coding {
         Coding {
-            enabled: mode == RepairMode::Auto,
+            mode,
             links: HashMap::new(),
             next: None,
             sleeping: None,
@@ -114,9 +120,14 @@ impl Coding {
     }
 
     fn link(&mut self, ip: Ipv4Addr, now: Instant) -> &mut Link {
-        self.links
-            .entry(ip)
-            .or_insert_with(|| Box::new(Link::new(now)))
+        let waits = self.mode != RepairMode::On;
+        self.links.entry(ip).or_insert_with(|| {
+            let mut link = Box::new(Link::new(now));
+            if waits {
+                link.rx.wait_to_be_asked();
+            }
+            link
+        })
     }
 
     fn due(&mut self, at: Option<Instant>) {
@@ -155,14 +166,23 @@ impl Coding {
     }
 
     pub(super) fn describe(&self, ip: Ipv4Addr, now: Instant) -> Option<String> {
-        self.links.get(&ip)?.describe(now)
+        let link = self.links.get(&ip)?;
+        let by = if self.mode == RepairMode::On {
+            "this computer"
+        } else if link.rx.asked() {
+            "the peer"
+        } else {
+            return None;
+        };
+        let figures = link.describe(now)?;
+        Some(format!("{figures} (asked for by {by})"))
     }
 }
 
 impl Engine {
     /// Is what goes to or comes from a peer along `path` coded?
     fn codes(&self, path: NetPath) -> bool {
-        self.coding.enabled
+        self.coding.mode != RepairMode::Off
             && self.pad.effective().0 != PadData::Mtu
             && match path {
                 NetPath::Direct(_) => true,

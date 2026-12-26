@@ -388,12 +388,23 @@ Advanced settings in `config.toml`, meant for tests; leave them out:
 
 ### Repair of lost packets
 
-`repair = "auto"` (the default) or `"off"` in `config.toml`, then restart meshd.
-Both computers need 0.8 or later, and it needs UDP: nothing is repaired for a
-peer reached through the lighthouse over TCP. With `pad_data = "mtu"` it is off,
-as a repair is a little larger than the constant size. Before going back to an
-older release, remove the line if you added it: older meshd does not start with
-it.
+    sudo meshd-setup --repair on     # this computer's line loses packets
+    sudo meshd-setup --repair auto   # the default
+    sudo meshd-setup --repair off    # never, whoever asks
+
+`on` is for the computer on the bad line, a laptop on a phone or satellite
+link for example: it then repairs with every peer that can, and asks them to do
+the same for what they send to it. `auto` does that only with a peer that has
+it `on`, so an exit node needs no setting, and two computers left at `auto` do
+not differ from 0.7. Both ends need 0.8 or later, and it needs UDP: nothing is
+repaired for a peer reached through the lighthouse over TCP. With
+`pad_data = "mtu"` it is off, as a repair is a little larger than the constant
+size.
+
+The setting is the line `repair = "on"` or `repair = "off"` in `config.toml`
+(`auto` is no line); `meshd repair on|off|auto` writes it, then restart meshd.
+Before going back to an older release run `meshd-setup --repair auto`: an older
+meshd does not start with the line.
 
 ### Containers and TUN
 

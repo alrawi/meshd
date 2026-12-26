@@ -277,13 +277,13 @@ recognise the traffic and ask to join (approval with `--code` is still the
 gate). The daemon never reads `ca.key`; only `approve` and `revoke` do.
 Clocks must agree to within two minutes (the handshake carries a timestamp).
 
-On a link that loses packets (a phone, a satellite link), two computers on 0.8
-or later repair what is lost between them, so that downloads keep their speed:
-several times faster on a link with 2 % loss in our tests, at the price of about
-a tenth more data while it loses. On a link that does not lose nothing extra is
-sent. It works over UDP only. `repair = "off"` in `config.toml` turns it off
-(the default is `"auto"`), and with `pad_data = "mtu"` it is off too. `meshd
-status` says what it does for each peer. See DESIGN.md, "Adaptive repair".
+A computer whose line loses packets (a phone, a satellite link) can be told so
+(`meshd-setup --repair on`): what is lost between it and the others is then
+repaired, so that downloads keep their speed, at the price of about a tenth
+more data while the line loses. The other computer (0.8 or later) follows by
+itself; on a line that does not lose nothing extra is sent. It works over UDP
+only, and not with `pad_data = "mtu"`. `meshd status` says what it does for
+each peer. See DESIGN.md, "Adaptive repair".
 
 A computer that should stay quiet while idle can be set to stealth mode
 (`meshd-setup --stealth on`): a few hundred packets a day instead of about

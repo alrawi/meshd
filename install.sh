@@ -42,6 +42,7 @@ ENDPOINT="${MESHD_ENDPOINT:-}"
 PORT="${MESHD_PORT:-}"
 TCP_OPT="${MESHD_TCP_PORT:-}"
 STEALTH_OPT="${MESHD_STEALTH:-}"
+REPAIR_OPT="${MESHD_REPAIR:-}"
 TCP_WANT=off
 TCP_LISTEN=""
 TCP_ADV=""
@@ -211,6 +212,10 @@ Scripting (no questions are asked when every answer is given):
   --stealth on|off                node: while idle, send nothing but a rare
                                   check-in over one TCP connection (off unless
                                   set). The lighthouse needs this version too
+  --repair on|off|auto            node: send extra data so that lost packets
+                                  are repaired. on if this computer's line
+                                  loses packets; auto (the default) only with a
+                                  peer that has it on
   --join-string-file PATH         node: file that holds the join string
   --join-string -                 node: read the join string from stdin
                                   (not with `curl | sh`: use the file)
@@ -244,10 +249,10 @@ USAGE
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--web|--path|--network|--name|--join-string-file|--join-string|--service|--open-firewall|--stealth)
+      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--web|--path|--network|--name|--join-string-file|--join-string|--service|--open-firewall|--stealth|--repair)
         [ $# -ge 2 ] || die "$1 needs a value"
         pa_opt="$1"; pa_val="$2"; shift 2 ;;
-      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--web=*|--path=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*|--stealth=*)
+      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--web=*|--path=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*|--stealth=*|--repair=*)
         pa_opt="${1%%=*}"; pa_val="${1#*=}"; shift ;;
       --keep) KEEP=1; shift; continue ;;
       --upgrade) UPGRADE=1; shift; continue ;;
@@ -266,6 +271,7 @@ parse_args() {
       --port) PORT="$pa_val" ;;
       --tcp-port) TCP_OPT="$pa_val" ;;
       --stealth) STEALTH_OPT="$pa_val"; [ -n "$pa_val" ] || die "--stealth takes on or off" ;;
+      --repair) REPAIR_OPT="$pa_val"; [ -n "$pa_val" ] || die "--repair takes on, off or auto" ;;
       --web) WEB_OPT="$pa_val"; [ -n "$pa_val" ] || die "--web needs a domain, or off" ;;
       --path) WEB_PATH_OPT="$pa_val"; web_path_ok "$pa_val" || die "--path takes the path of the reverse_proxy line that you added" ;;
       --network) NETWORK="$pa_val" ;;
@@ -1388,6 +1394,27 @@ node_stealth_stale() { # on|off
   if printf '%s\n' "$nr_st" | grep -q '^stealth: '; then [ "$1" = off ]; else [ "$1" = on ]; fi
 }
 ND_STEALTH_CHANGED=0
+
+# a computer: repair on, off or auto; like stealth
+node_repair_set() { # on|off|auto
+  "$MESHD" repair --help >/dev/null 2>&1 || die "this meshd has no repair setting" "run the installer again to upgrade, then run:  $SETUP_CMD --repair $1"
+  np_out=$(priv "$MESHD" repair "$1" --dir "$NODE_DIR" 2>&1) || die "could not set repair: $np_out"
+  ok "repair: $1"
+  case "$np_out" in
+    *"restart meshd"*) did "set repair to $1 in $NODE_DIR/config.toml" ;;
+    *) node_repair_stale "$1" || return 0 ;;
+  esac
+  ND_REPAIR_CHANGED=1
+}
+# does a running meshd still work with another setting? (its status has a
+# "repair:" line, not indented, unless the setting in it is auto)
+node_repair_stale() { # on|off|auto
+  np_st=$(node_status_line) || return 1
+  case "$np_st" in "node: "*) ;; *) return 1 ;; esac
+  np_is=$(printf '%s\n' "$np_st" | sed -n 's/^repair: //p')
+  [ "${np_is:-auto}" != "$1" ]
+}
+ND_REPAIR_CHANGED=0
 
 # --- HTTPS fallback through the website ---------------------------------------------------
 # meshd-setup --web DOMAIN|off: one reverse_proxy line in the site's block of
@@ -3456,8 +3483,9 @@ do_node() {
     [ -z "$TCP_OPT" ] || node_tcp_set "$TCP_OPT"
   fi
   [ -z "$STEALTH_OPT" ] || node_stealth_set "$STEALTH_OPT"
+  [ -z "$REPAIR_OPT" ] || node_repair_set "$REPAIR_OPT"
   node_service_step
-  [ "$ND_TCP_CHANGED$ND_STEALTH_CHANGED" = 00 ] || [ "$ND_RESTARTED" = 1 ] || node_tcp_restart
+  [ "$ND_TCP_CHANGED$ND_STEALTH_CHANGED$ND_REPAIR_CHANGED" = 000 ] || [ "$ND_RESTARTED" = 1 ] || node_tcp_restart
   node_finish
 }
 
@@ -3900,9 +3928,15 @@ main() {
       [ -z "$WEB_OPT" ] || die "--stealth is for a computer, --web for the lighthouse: give one at a time" ;;
     *) die "--stealth must be on or off" ;;
   esac
+  case "$REPAIR_OPT" in
+    '') ;;
+    on|off|auto) case "$ROLE" in ''|node) ;; *) die "--repair is for a computer (a node)" ;; esac
+      [ -z "$WEB_OPT" ] || die "--repair is for a computer, --web for the lighthouse: give one at a time" ;;
+    *) die "--repair must be on, off or auto" ;;
+  esac
   [ "$TCP_OPT" != off ] || [ "$ROLE" != node ] || die "--tcp-port off is for the lighthouse" "on a computer, leave it out (or set --transport udp by hand)"
   [ -z "$NETWORK" ] || valid_cidr "$NETWORK" || die "not a valid network: $NETWORK (like 10.77.0.0/24)"
-  if [ "$YES" = 1 ] && [ -z "$UNINSTALL$UPGRADE$WEB_OPT$STEALTH_OPT" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
+  if [ "$YES" = 1 ] && [ -z "$UNINSTALL$UPGRADE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
     die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"
   fi
 
@@ -3938,7 +3972,7 @@ main() {
   if services_exist && can_be_root; then ensure_root; secure_files; fi
   restart_after_upgrade
 
-  if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT" ]; then
+  if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ]; then
     [ -n "$END_STATE" ] || say "meshd $("$MESHD" --version | awk 'NR==1{print $2}') is installed, and services that were running run it."
     print_summary
     mn_rc=0
@@ -3958,12 +3992,14 @@ main() {
   fi
 
   # on a computer that is in the mesh already, the setting alone
-  if [ -n "$STEALTH_OPT" ] && [ -z "$ROLE" ] && ! join_given; then
+  if [ -n "$STEALTH_OPT$REPAIR_OPT" ] && [ -z "$ROLE" ] && ! join_given; then
     ensure_root
-    node_exists || die "--stealth is for a computer that is in the mesh; this one is not" "add it with:  $SETUP_CMD --role node --stealth $STEALTH_OPT"
+    if [ -n "$STEALTH_OPT" ]; then so_opt="--stealth $STEALTH_OPT"; else so_opt="--repair $REPAIR_OPT"; fi
+    node_exists || die "${so_opt% *} is for a computer that is in the mesh; this one is not" "add it with:  $SETUP_CMD --role node $so_opt"
     [ -z "$TCP_OPT" ] || node_tcp_set "$TCP_OPT"
-    node_stealth_set "$STEALTH_OPT"
-    if [ "$ND_STEALTH_CHANGED" = 1 ] || [ -n "$TCP_OPT" ]; then node_tcp_restart; fi
+    [ -z "$STEALTH_OPT" ] || node_stealth_set "$STEALTH_OPT"
+    [ -z "$REPAIR_OPT" ] || node_repair_set "$REPAIR_OPT"
+    if [ "$ND_STEALTH_CHANGED$ND_REPAIR_CHANGED" != 00 ] || [ -n "$TCP_OPT" ]; then node_tcp_restart; fi
     node_finish
     print_summary
     mn_rc=0

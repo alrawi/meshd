@@ -2430,8 +2430,15 @@ engine's side).
    `Repair` go only to a peer that has sent a report on the session. Reports
    are sent for data received; a peer that never shows that it knows them gets
    only a few per session (at least 3, over at least 3 s).
-4. `repair = "auto"` (default) or `"off"`; with `pad_data = "mtu"` it is off.
-   Off, a node sends nothing that 0.7 would not.
+4. `repair = "on"`, `"auto"` (default) or `"off"`. `on` says that this
+   computer's line may lose packets: it reports, and so repairs both ways, with
+   every peer that can. A node at `auto` sends no report before a report, a
+   `FlowIp` or a `Repair` of the peer has come on the session, so only a peer
+   that has it `on` starts anything, and two `auto` nodes exchange what 0.7
+   would. With `off`, or `pad_data = "mtu"`, a node sends nothing that 0.7
+   would not. (Data that only goes out from the `on` side, with nothing at all
+   coming back, gets no report and so no repair; TCP always has
+   acknowledgements.)
 5. Nothing is sent and no timer runs without traffic. A report or a repair is
    no traffic for stealth, wakes no resting node and keeps no session alive; a
    resting node sends neither.

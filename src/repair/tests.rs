@@ -731,6 +731,33 @@ fn an_old_peer_stops_getting_reports() {
     assert!(count(true) >= 75);
 }
 
+/// `repair = "auto"`: a receiver that waits to be asked says nothing until the
+/// peer has used a new message on the session, and again on the next one.
+#[test]
+fn waiting_to_be_asked_nothing_is_reported() {
+    let mut rx = Rx::new();
+    rx.wait_to_be_asked();
+    let (rtt, mut now) = (ms(100), Instant::now());
+    let mut out = Vec::new();
+    let ip = || Message::Ip(vec![0x45]);
+    for (session, from) in [(S, 0), (S + 1, 1000)] {
+        for c in from..from + 100 {
+            now += ms(1);
+            rx.receive(now, session, c, ip(), &mut out);
+        }
+        assert!(!rx.asked());
+        assert_eq!(rx.deadline(rtt), None);
+        assert!(rx.poll(now + ms(500), rtt, &mut out).is_none());
+        let ask = Message::Report(Report::default());
+        rx.receive(now, session, from + 100, ask, &mut out);
+        assert!(rx.asked());
+        // what came before is counted
+        let (s, r) = rx.poll(now + ms(1), rtt, &mut out).unwrap();
+        assert_eq!((s, r.highest), (session, from + 100));
+        now += ms(1000);
+    }
+}
+
 /// Whatever a member sends: no panic, and what is kept stays small.
 #[test]
 fn hostile_input() {

@@ -1110,6 +1110,10 @@ pub struct Rx {
     reported_at: Option<Instant>,
     /// The peer has used the new messages at some time.
     speaks: bool,
+    /// Nothing is reported until the peer has used them on the session, and
+    /// the session it last did.
+    waits: bool,
+    asked_on: Option<u32>,
     reports: u32,
     first_report: Option<Instant>,
     stats: RxStats,
@@ -1144,6 +1148,8 @@ impl Rx {
             fast: false,
             reported_at: None,
             speaks: false,
+            waits: false,
+            asked_on: None,
             reports: 0,
             first_report: None,
             stats: RxStats::default(),
@@ -1154,6 +1160,17 @@ impl Rx {
         self.stats
     }
 
+    /// Say nothing unasked: report on a session only once a `Report`, `FlowIp`
+    /// or `Repair` of the peer has come on it. (`repair = "auto"`.)
+    pub fn wait_to_be_asked(&mut self) {
+        self.waits = true;
+    }
+
+    /// The peer has used the new messages on the session being received.
+    pub fn asked(&self) -> bool {
+        self.session.is_some() && self.asked_on == self.session
+    }
+
     fn new_session(&mut self, session: u32, out: &mut Vec<Vec<u8>>) {
         if let Some(b) = &mut self.buffers {
             b.flush(0, out);
@@ -1162,6 +1179,8 @@ impl Rx {
             session: Some(session),
             previous: self.session,
             speaks: self.speaks,
+            waits: self.waits,
+            asked_on: self.asked_on,
             stats: self.stats,
             ..Rx::new()
         };
@@ -1180,6 +1199,14 @@ impl Rx {
     ) -> Option<Message> {
         if matches!(msg, Message::Report(_)) {
             self.speaks = true;
+        }
+        if matches!(
+            msg,
+            Message::Report(_) | Message::FlowIp { .. } | Message::Repair { .. }
+        ) && !self.asked()
+        // (a straggler of the session before does not take it back)
+        {
+            self.asked_on = Some(session);
         }
         let data = matches!(
             msg,
@@ -1372,6 +1399,9 @@ impl Rx {
 
     fn report_due(&self, rtt: Duration) -> Option<Instant> {
         let since = self.unreported_since?;
+        if self.waits && !self.asked() {
+            return None;
+        }
         // The first data of a session is reported at once: the peer then
         // knows that we can repair, and the round trip, before a download
         // starts.

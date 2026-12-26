@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use meshd::cert::Kind;
+use meshd::config::RepairMode;
 use meshd::device::MemOs;
 use meshd::wire::{Message, Report, Set};
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -136,10 +137,11 @@ fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
         Link::start(mesh.lh_addr, delay, 1),
         Link::start(mesh.lh_addr, delay, 2),
     ];
-    let node = |name: &str, link: &Link| {
+    let node = |name: &str, link: &Link, repair| {
         mesh.node(
             name,
             NodeCfg {
+                repair,
                 relay_only: true,
                 lighthouse_host: Some(link.addr.to_string()),
                 timing: Some(meshd::node::Timing {
@@ -150,7 +152,9 @@ fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
             },
         )
     };
-    let (a, b) = (node("a", &links[0]), node("b", &links[1]));
+    // one end asks for it, the other follows
+    let a = node("a", &links[0], RepairMode::On);
+    let b = node("b", &links[1], RepairMode::Auto);
     mesh.wait_peers(&[&a, &b]);
     deliver_eventually(&a.os, &b.os, &packet(a.ip(), b.ip(), 1), WAIT);
     deliver_eventually(&b.os, &a.os, &packet(b.ip(), a.ip(), 2), WAIT);
@@ -184,11 +188,12 @@ fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
         take(&a.os, b.ip(), a.ip(), &mut at_a);
         take(&b.os, a.ip(), b.ip(), &mut at_b);
     }
-    for n in [&a, &b] {
+    for (n, by) in [(&a, "this computer"), (&b, "the peer")] {
         let status = n.status().render();
-        let line = status.lines().find(|l| l.contains("repair: "));
+        // (the line of the peer is indented, the one of the setting is not)
+        let line = status.lines().find(|l| l.starts_with(' ') && l.contains("repair: "));
         assert!(
-            line.is_some_and(|l| l.contains("lost on the way")),
+            line.is_some_and(|l| l.contains("lost on the way") && l.contains(by)),
             "{status}"
         );
         println!("{}", line.unwrap_or_default());
@@ -279,10 +284,17 @@ fn is_new(m: &Message) -> bool {
     )
 }
 
+fn switched_on() -> NodeCfg {
+    NodeCfg {
+        repair: RepairMode::On,
+        ..NodeCfg::default()
+    }
+}
+
 #[test]
 fn a_peer_that_never_answers_gets_a_few_reports_and_nothing_else_new() {
     let mesh = Mesh::new();
-    let a = mesh.node("a", NodeCfg::default());
+    let a = mesh.node("a", switched_on());
     let (mut raw, ip) = old_peer(&mesh, &a);
     let heard = talk(&mut raw, ip, &a, 8);
     let reports = heard.iter().filter(|m| matches!(m, Message::Report(_)));
@@ -295,13 +307,35 @@ fn a_peer_that_never_answers_gets_a_few_reports_and_nothing_else_new() {
     assert!(!later.iter().any(is_new), "{later:?}");
 }
 
+/// Nothing new from a node left at `auto` until the peer says something new:
+/// so two of them never do.
+#[test]
+fn left_alone_nothing_new_is_said_until_the_peer_does() {
+    let mesh = Mesh::new();
+    let a = mesh.node("a", NodeCfg::default());
+    let (mut raw, ip) = old_peer(&mesh, &a);
+    let heard = talk(&mut raw, ip, &a, 3);
+    assert!(!heard.iter().any(is_new), "{heard:?}");
+    assert!(heard.iter().any(|m| matches!(m, Message::Ip(_))));
+    assert!(!a.status().render().contains("repair:"));
+    // a peer that has it on sends its first report
+    raw.send(&Message::Report(Report::default()));
+    let heard = talk(&mut raw, ip, &a, 2);
+    assert!(
+        heard.iter().any(|m| matches!(m, Message::Report(_))),
+        "{heard:?}"
+    );
+    let status = a.status().render();
+    assert!(status.contains("asked for by the peer"), "{status}");
+}
+
 #[test]
 fn switched_off_nothing_new_is_on_the_wire() {
     let mesh = Mesh::new();
     let a = mesh.node(
         "a",
         NodeCfg {
-            repair_off: true,
+            repair: RepairMode::Off,
             ..NodeCfg::default()
         },
     );
@@ -320,7 +354,9 @@ fn switched_off_nothing_new_is_on_the_wire() {
         packet: pkt.clone(),
     });
     expect_next(&a.os, &pkt);
-    assert!(!a.status().render().contains("repair:"));
+    let status = a.status().render();
+    assert!(status.contains("\nrepair: off\n"), "{status}");
+    assert_eq!(status.matches("repair:").count(), 1, "{status}");
 }
 
 /// A report or a repair that comes late, to a node that has gone to rest, is
@@ -331,6 +367,7 @@ fn a_resting_node_is_not_woken_by_repair_traffic() {
     let a = mesh.node(
         "a",
         NodeCfg {
+            repair: RepairMode::On,
             stealth: Some(vec![3]),
             timing: Some(meshd::node::Timing {
                 peer_dead_after: 30 * SEC,

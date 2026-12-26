@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 
 use meshd::ca::{self, ApproveOpts, WebChange, DEFAULT_DAYS, DEFAULT_DIR};
 use meshd::cert::{format_cidr, format_date, now_unix, parse_cidr, verification_code, Cert};
-use meshd::config::{self, Config, DeviceMode, DEFAULT_NODE_DIR};
+use meshd::config::{self, Config, DeviceMode, DEFAULT_NODE_DIR, RepairMode};
 use meshd::enroll::{self, JoinEvent, JoinOpts};
 use meshd::error::EXIT_NO_DEVICE;
 use meshd::lighthouse::LighthouseOpts;
@@ -218,6 +218,15 @@ enum Command {
     /// idle ("stealth", off unless set); restart meshd to apply
     Stealth {
         #[arg(value_name = "on|off", value_parser = ["on", "off"])]
+        set: Option<String>,
+        #[command(flatten)]
+        dir: NodeDir,
+    },
+    /// Show or set whether packets lost on the way are repaired ("repair":
+    /// "on" when this machine's line may lose some, "auto" unless set: only
+    /// with a peer that has it on); restart meshd to apply
+    Repair {
+        #[arg(value_name = "on|off|auto", value_parser = ["on", "off", "auto"])]
         set: Option<String>,
         #[command(flatten)]
         dir: NodeDir,
@@ -899,6 +908,21 @@ fn run(cli: Cli) -> Result<()> {
             }
             let cfg = Config::load(&config::config_path(&dir.dir))?;
             outln!("stealth: {}", if cfg.stealth { "on" } else { "off" });
+            Ok(())
+        }
+        Command::Repair { set, dir } => {
+            if let Some(v) = set {
+                let mode = match v.as_str() {
+                    "on" => RepairMode::On,
+                    "off" => RepairMode::Off,
+                    _ => RepairMode::Auto,
+                };
+                if config::set_repair(&dir.dir, mode)? {
+                    errln!("meshd: restart meshd to apply this");
+                }
+            }
+            let cfg = Config::load(&config::config_path(&dir.dir))?;
+            outln!("repair: {}", cfg.repair.as_str());
             Ok(())
         }
         Command::Status(d) => {

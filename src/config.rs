@@ -224,9 +224,12 @@ pub struct Config {
     /// Seconds without user traffic before the node rests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stealth_quiet_after: Option<u64>,
-    /// `"auto"` (the default): with a peer of 0.8 or later, repair what the
-    /// link loses, at the price of some extra data while it does. `"off"`:
-    /// never, and nothing on the wire differs from 0.7.
+    /// Repairing packets lost on the way, at the price of some extra data.
+    /// `"on"`: this computer's line may lose packets; repair with every peer
+    /// that can. `"auto"` (the default): only with a peer that has it `"on"`.
+    /// `"off"`: never. Unless one of the two ends has it `"on"`, nothing on
+    /// the wire differs from 0.7. A meshd older than 0.8 does not start with
+    /// this line: remove it before a downgrade.
     #[serde(default, skip_serializing_if = "is_default_repair")]
     pub repair: RepairMode,
 }
@@ -235,15 +238,28 @@ fn is_default_repair(r: &RepairMode) -> bool {
     *r == RepairMode::Auto
 }
 
-/// Whether packets lost on the way to a peer are repaired: see DESIGN.md,
+/// Who starts repairing packets lost on the way to a peer: see DESIGN.md,
 /// "Adaptive repair".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepairMode {
-    /// Repaired when the link loses some.
+    /// With every peer that can.
+    On,
+    /// With a peer that asks for it.
     #[default]
     Auto,
+    /// Never.
     Off,
+}
+
+impl RepairMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RepairMode::On => "on",
+            RepairMode::Auto => "auto",
+            RepairMode::Off => "off",
+        }
+    }
 }
 
 fn is_default_transport(t: &TransportMode) -> bool {
@@ -449,21 +465,41 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
 
 /// Turn `stealth` on or off in `config.toml`; whether that changed it.
 pub fn set_stealth(dir: &Path, on: bool) -> Result<bool> {
+    let value = on.then(|| toml_edit::value(true));
+    set_setting(dir, "stealth", |c| c.stealth == on, value)
+}
+
+/// Set `repair` in `config.toml` (the default is no line); whether that
+/// changed it.
+pub fn set_repair(dir: &Path, mode: RepairMode) -> Result<bool> {
+    let value = (mode != RepairMode::Auto).then(|| toml_edit::value(mode.as_str()));
+    set_setting(dir, "repair", |c| c.repair == mode, value)
+}
+
+/// Write one line of `config.toml`, or take it out, unless the setting is as
+/// wanted already.
+fn set_setting(
+    dir: &Path,
+    key: &str,
+    is_set: impl FnOnce(&Config) -> bool,
+    value: Option<toml_edit::Item>,
+) -> Result<bool> {
     let path = config_path(dir);
     // before the lock: that would create node.lock in any directory named here
     fs::metadata(&path).map_err(|e| io_ctx(&path, e))?;
     let _lock = lock_node(dir)?;
-    if Config::load(&path)?.stealth == on {
+    if is_set(&Config::load(&path)?) {
         return Ok(false);
     }
     let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
-    if on {
-        doc["stealth"] = toml_edit::value(true);
-    } else {
-        doc.remove("stealth");
+    match value {
+        Some(v) => doc[key] = v,
+        None => {
+            doc.remove(key);
+        }
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from

@@ -535,6 +535,8 @@ pub struct Status {
     pub lighthouse_heard_secs: Option<u64>,
     /// What `stealth` is doing; `None` with it off.
     pub stealth: Option<String>,
+    /// `repair` of the config.
+    pub repair: RepairMode,
     pub peers: Vec<PeerStatus>,
     pub routes: Vec<RouteEntry>,
     pub exit: Option<ExitInfo>,
@@ -592,6 +594,10 @@ impl Status {
         let _ = writeln!(s, "lighthouse: {addr} {lh}{heard}");
         if let Some(st) = &self.stealth {
             let _ = writeln!(s, "stealth: {st}");
+        }
+        // the default goes without saying
+        if self.repair != RepairMode::Auto {
+            let _ = writeln!(s, "repair: {}", self.repair.as_str());
         }
         let down = self.lighthouse != LighthouseState::Up;
         match &self.web {
@@ -3945,6 +3951,7 @@ impl Engine {
         });
         Status {
             stealth,
+            repair: self.coding.mode(),
             web: self
                 .web
                 .as_ref()
@@ -4974,7 +4981,7 @@ impl Node {
         threads.push(spawn("meshd-device", Box::new(move || device_loop(s)))?);
         let s = shared.clone();
         threads.push(spawn("meshd-timer", Box::new(move || timer_loop(s)))?);
-        if config.repair == RepairMode::Auto && mode == NodeMode::Normal {
+        if config.repair != RepairMode::Off && mode == NodeMode::Normal {
             let s = shared.clone();
             threads.push(spawn("meshd-repair", Box::new(move || repair_loop(s)))?);
         }
@@ -5229,6 +5236,7 @@ mod tests {
             lighthouse: LighthouseState::Up,
             lighthouse_heard_secs: None,
             stealth: None,
+            repair: RepairMode::Auto,
             peers: Vec::new(),
             routes: Vec::new(),
             exit: None,
