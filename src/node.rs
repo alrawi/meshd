@@ -2530,9 +2530,13 @@ impl Engine {
 
     fn send_register(&mut self, now: Instant, out: &mut Out) {
         // (a resting node says nothing, and nothing over UDP)
-        if self.quiet() {
-            return;
+        if !self.quiet() {
+            self.register(false, now, out);
         }
+    }
+
+    /// REGISTER, or with `resting` the one that goes just before a rest.
+    fn register(&mut self, resting: bool, now: Instant, out: &mut Out) {
         let mut endpoints = self.local_endpoints.clone();
         endpoints.truncate(MAX_ENDPOINTS);
         // `meshd rekey` says "I have nothing" (epoch 0, which gets a SECRET
@@ -2544,11 +2548,12 @@ impl Engine {
         } else {
             self.secrets.epoch()
         };
-        if self.send_lighthouse(
-            &Message::Register { epoch, endpoints },
-            PacketKind::Control,
-            out,
-        ) {
+        let msg = if resting {
+            Message::RestRegister { epoch, endpoints }
+        } else {
+            Message::Register { epoch, endpoints }
+        };
+        if self.send_lighthouse(&msg, PacketKind::Control, out) {
             self.lh.next_register = Some(now + self.jit(self.timing.register_interval));
         }
     }
@@ -3328,6 +3333,11 @@ impl Engine {
                 answers,
                 ring_in,
             }) => {
+                if answers == 0 {
+                    // the lighthouse may be a new process, or have pushed into
+                    // a connection that was dead: ask for it all again
+                    self.register(true, now, out);
+                }
                 let msg = Message::Rest {
                     nonce,
                     answers,

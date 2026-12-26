@@ -17,6 +17,7 @@ use meshd::pad::PadData;
 use meshd::probe::{Closed, Dialer, LhStream};
 use meshd::tcp::TcpLimits;
 use meshd::tcp_client::ClientTiming;
+use meshd::transport::TransportMode;
 use meshd::wire::{Message, PKT_DATA};
 
 const SEC: Duration = Duration::from_secs(1);
@@ -643,4 +644,126 @@ fn a_node_that_wakes_onto_a_dead_doorbell_without_udp_gets_through() {
         assert!(took < Duration::from_millis(3500), "{took:?}");
         tap.set_blocked(false);
     }
+}
+
+fn epoch_of(n: &TestNode) -> u32 {
+    meshd::config::load_secrets(&n.dir).unwrap().epoch()
+}
+
+fn rests(n: &TestNode) {
+    wait_until("the node to rest", 2 * WAIT, || {
+        state(n).starts_with("resting")
+    });
+}
+
+/// The secret is rotated while the lighthouse is down: nothing pushes it to
+/// a node that goes back to rest when the lighthouse returns.
+fn rotation_while_the_lighthouse_was_down(transport: TransportMode) {
+    let mut mesh = Mesh::with_tcp();
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            transport: Some(transport),
+            ..sleeper(4 * SEC)
+        },
+    );
+    mesh.wait_peers(&[&a, &b]);
+    rests(&a);
+    mesh.stop_lighthouse();
+    ca::rotate_secret(&mesh.ca_dir, 90, false).unwrap();
+    std::thread::sleep(SEC);
+    mesh.start_lighthouse_again();
+    wait_until("a to have the new secret", 2 * WAIT, || epoch_of(&a) == 2);
+    rests(&a);
+    answered_after(&b, &a, 1);
+}
+
+#[test]
+fn a_resting_node_gets_a_secret_rotated_while_the_lighthouse_was_down() {
+    rotation_while_the_lighthouse_was_down(TransportMode::Auto);
+}
+
+#[test]
+fn a_resting_node_on_tcp_only_gets_a_secret_rotated_while_the_lighthouse_was_down() {
+    rotation_while_the_lighthouse_was_down(TransportMode::Tcp);
+}
+
+/// The secret is rotated while the router has dropped the doorbell, so the
+/// lighthouse pushes it into nothing.
+fn rotation_into_a_dead_doorbell(transport: TransportMode) {
+    let mesh = Mesh::with_tcp();
+    let router = Router::start(mesh.tcp_addr(), 600 * SEC);
+    let tap = Tap::start(mesh.lh().local_addr());
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            transport: Some(transport),
+            relay_only: true,
+            lighthouse_host: Some(tap.addr.to_string()),
+            lighthouse_tcp: Some(format!("127.0.0.1:{}", router.port)),
+            ..sleeper(4 * SEC)
+        },
+    );
+    mesh.wait_peers(&[&a, &b]);
+    rests(&a);
+    std::thread::sleep(SEC);
+    tap.set_blocked(true);
+    router.cut();
+    ca::rotate_secret(&mesh.ca_dir, 90, false).unwrap();
+    wait_until("a to have the new secret", 2 * WAIT, || epoch_of(&a) == 2);
+    rests(&a);
+    answered_after(&b, &a, 1);
+}
+
+#[test]
+fn a_secret_pushed_into_a_dead_doorbell_is_got_on_the_next_one() {
+    rotation_into_a_dead_doorbell(TransportMode::Auto);
+    rotation_into_a_dead_doorbell(TransportMode::Tcp);
+}
+
+#[test]
+fn a_resting_node_gets_a_revocation_made_while_the_lighthouse_was_down() {
+    let mut mesh = Mesh::with_tcp();
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node("a", sleeper(4 * SEC));
+    let _c = Ident::new(&mesh, "c");
+    mesh.wait_peers(&[&a, &b]);
+    rests(&a);
+    mesh.stop_lighthouse();
+    ca::revoke(&mesh.ca_dir, "c").unwrap();
+    std::thread::sleep(SEC);
+    mesh.start_lighthouse_again();
+    wait_until("a to have the list", 2 * WAIT, || {
+        std::fs::read(meshd::config::crl_path(&a.dir)).is_ok_and(|c| !c.is_empty())
+    });
+}
+
+/// The REGISTER that goes before each rest is sent over TCP, where the node
+/// has no UDP address: the others are not to hear of that.
+#[test]
+fn going_to_rest_and_waking_pushes_nothing_to_the_others() {
+    let mesh = Mesh::with_tcp();
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node("a", sleeper(4 * SEC));
+    mesh.wait_peers(&[&a, &b]);
+    answered_after(&a, &b, 1);
+    rests(&a);
+    // (what joining caused has been pushed by now)
+    std::thread::sleep(3 * SEC);
+    let before = mesh.lh().stats();
+    for round in 0..5 {
+        answered_after(&a, &b, 10 + round);
+        rests(&a);
+    }
+    std::thread::sleep(3 * SEC);
+    let after = mesh.lh().stats();
+    let (registers, pushes) = (
+        after.registers - before.registers,
+        after.peer_pushes - before.peer_pushes,
+    );
+    println!("5 rests: {registers} REGISTERs, {pushes} pushes");
+    assert!(registers >= 10, "{registers}");
+    assert_eq!(pushes, 0);
 }

@@ -464,7 +464,8 @@ fn print_rotation(r: &ca::Rotation, grace_secs: u64, running: ca::Running) {
                     "The lighthouse daemon is running: it sends the new secret to every node \
                      that is online right now (three copies over a few seconds). Every node \
                      that is offline, or misses it, is cut off until `meshd rekey` is run on \
-                     it with the join string below."
+                     it with the join string below. That includes a resting (stealth) node \
+                     whose idle connection its router has dropped."
                 ),
                 ca::Running::No => outln!(
                     "NO lighthouse daemon seems to be running on this directory, so NO node \

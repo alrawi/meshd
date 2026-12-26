@@ -1844,7 +1844,11 @@ impl Core {
                     && (src != rest.path
                         || matches!(
                             msg,
-                            Some(Message::Register { .. } | Message::Relay { .. })
+                            Some(
+                                Message::Register { .. }
+                                    | Message::RestRegister { .. }
+                                    | Message::Relay { .. }
+                            )
                         )))
                     // (epoch 0: `meshd rekey` beside the daemon)
                     || (newer
@@ -2450,7 +2454,10 @@ impl Core {
                 self.send_on(idx, src, &Message::Pong(nonce));
             }
             Message::Register { epoch, endpoints } => {
-                self.on_register(now, ip, idx, src, epoch, endpoints, datagram_len);
+                self.on_register(now, ip, idx, src, epoch, endpoints, Some(datagram_len));
+            }
+            Message::RestRegister { epoch, endpoints } => {
+                self.on_register(now, ip, idx, src, epoch, endpoints, None);
             }
             Message::Relay {
                 ip: dst,
@@ -2561,7 +2568,9 @@ impl Core {
         src: PathId,
         node_epoch: u32,
         endpoints: Vec<SocketAddrV4>,
-        datagram_len: usize,
+        // the size of the REGISTER, which limits the pushes it may cause;
+        // none before a rest
+        push: Option<usize>,
     ) {
         let limit = self.timing.register_per_session;
         let allowed = self
@@ -2596,13 +2605,16 @@ impl Core {
         }
         // Other nodes hear about a change by a push (below, or from
         // housekeeping), at most once per `peer_push_gap` per node.
-        let changed = self.nodes.get(&ip).is_some_and(|rec| {
-            rec.rest.is_none() && Some(self.endpoints_of(rec)) != rec.advertised
-        });
+        // (Nor before a rest: it registers over TCP, which only makes its UDP
+        // address look gone, at every rest.)
+        let changed = push.is_some()
+            && self.nodes.get(&ip).is_some_and(|rec| {
+                rec.rest.is_none() && Some(self.endpoints_of(rec)) != rec.advertised
+            });
         if let Some(rec) = self.nodes.get_mut(&ip) {
             rec.push_pending = changed;
-            if changed {
-                rec.push_trigger = datagram_len;
+            if let (true, Some(len)) = (changed, push) {
+                rec.push_trigger = len;
             }
         }
         // Reply: one PEER per other node seen recently, the CRL if there is

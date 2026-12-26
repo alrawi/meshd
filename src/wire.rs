@@ -35,6 +35,7 @@ pub const MSG_REST_ACK: u8 = 19;
 pub const MSG_RING: u8 = 20;
 pub const MSG_REST_PROBE: u8 = 21;
 pub const MSG_PROBE_RING: u8 = 22;
+pub const MSG_REST_REGISTER: u8 = 23;
 
 /// The longest silence `ring_in` (of [`Message::Rest`] and
 /// [`Message::RestProbe`]) may ask for, in seconds; the shortest is 1. The
@@ -288,6 +289,14 @@ pub enum Message {
     RestProbe { nonce: u64, ring_in: u32 },
     /// Lighthouse to node: the answer to a `RestProbe`, with its nonce.
     ProbeRing(u64),
+    /// Node to lighthouse: a [`Message::Register`] just before resting, so
+    /// that what it has missed (a secret, a revocation, new peers) reaches it
+    /// however long it then rests. Answered the same way; other nodes are not
+    /// pushed anything because of it.
+    RestRegister {
+        epoch: u32,
+        endpoints: Vec<SocketAddrV4>,
+    },
 }
 
 /// 32 bytes of mesh secret that never show up in `Debug` output (a message
@@ -358,6 +367,11 @@ impl Message {
             }
             Message::Register { epoch, endpoints } => {
                 b.push(MSG_REGISTER);
+                b.extend_from_slice(&epoch.to_be_bytes());
+                put_endpoints(&mut b, endpoints)?;
+            }
+            Message::RestRegister { epoch, endpoints } => {
+                b.push(MSG_REST_REGISTER);
                 b.extend_from_slice(&epoch.to_be_bytes());
                 put_endpoints(&mut b, endpoints)?;
             }
@@ -453,11 +467,14 @@ impl Message {
                 Ok(Message::Pong(nonce))
             }
             MSG_IP => Ok(Message::Ip(nonempty(r.rest())?)),
-            MSG_REGISTER => {
+            t @ (MSG_REGISTER | MSG_REST_REGISTER) => {
                 let epoch = r.u32()?;
                 let endpoints = get_endpoints(&mut r)?;
                 r.finish()?;
-                Ok(Message::Register { epoch, endpoints })
+                Ok(match t {
+                    MSG_REGISTER => Message::Register { epoch, endpoints },
+                    _ => Message::RestRegister { epoch, endpoints },
+                })
             }
             MSG_PEER => {
                 let endpoints = get_endpoints(&mut r)?;
@@ -780,6 +797,13 @@ mod tests {
                 previous_not_after: 1_800_000_000,
             },
             SECRET_MSG_LEN,
+        );
+        check_msg(
+            Message::RestRegister {
+                epoch: 2,
+                endpoints: eps(2),
+            },
+            1 + 4 + 1 + 2 * 6,
         );
         check_msg(Message::PadData(PadData::Off), 3);
         check_msg(Message::PadData(PadData::Bucket(256)), 3);

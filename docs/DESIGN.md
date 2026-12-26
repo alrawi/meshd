@@ -2223,7 +2223,11 @@ from outside tests the direction that matters.
   network (`stealth.toml`, a hash of the local subnets) for 7 days.
 - **Resting:** entered after 60 s without user traffic, never while the node
   uses an exit node. The TCP connection is brought up beside UDP first (make
-  before break), then UDP stops and the node asks to rest.
+  before break), then UDP stops and the node asks to rest. It registers on
+  that connection first, each time (`RestRegister`): a lighthouse that was
+  restarted, or pushed a secret or a revocation list into a connection that
+  was already dead, would otherwise not be asked for it before the node's next
+  wake. With `--grace 0` a secret lost that way still takes `meshd rekey`.
 
 User traffic means IP packets. PINGs and handshakes alone do not count, but an
 SSH session with keepalives does: its keepalives are IP packets.
@@ -2276,6 +2280,7 @@ know, so there is no wire version change.
 
 | Message | Direction | Meaning |
 | --- | --- | --- |
+| `RestRegister{epoch, endpoints}` | node, on the doorbell | a `Register` just before resting: answered the same, pushes nothing to other nodes |
 | `Rest{nonce, answers, ring_in}` | node, on the doorbell | ring me here in `ring_in` seconds; `answers` is the ring being answered, 0 to begin |
 | `RestAck(nonce)` | lighthouse | only for `answers = 0`: the lighthouse can do this |
 | `Ring(nonce)` | lighthouse | the check-in |
