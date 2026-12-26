@@ -504,7 +504,8 @@ fn a_node_behind_a_forgetful_router_learns_its_limit_rests_and_stays_reachable()
 
     // a peer reaches it while it rests
     deliver_eventually(&b.os, &a.os, &pkt(&b, &a, 3), WAIT);
-    assert!(tap.up().len() > udp, "awake and on UDP again");
+    // (what passes the tap is noted by a thread of its own)
+    wait_until("a on UDP again", WAIT, || tap.up().len() > udp);
 
     // the router gets stingier: rings are lost, the range shrinks, and the
     // node is reachable again
