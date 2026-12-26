@@ -59,6 +59,9 @@ pub struct Scenario {
     /// The share of its window the sender keeps after a loss: half as Reno
     /// does, 0.7 as CUBIC.
     pub keep: f64,
+    /// Each datagram waits up to this much longer, drawn anew every 30 ms;
+    /// none overtakes another.
+    pub jitter: Duration,
 }
 
 struct Link {
@@ -66,11 +69,18 @@ struct Link {
     bad: bool,
     free_at: Duration,
     queue: VecDeque<(Duration, u64, Vec<u8>)>,
+    /// The longest jitter, the current one and when it was drawn.
+    jitter: Duration,
+    extra: Duration,
+    drawn: Option<u128>,
 }
 
 impl Link {
-    fn new(of: Direction) -> Link {
+    fn new(of: Direction, jitter: Duration) -> Link {
         Link {
+            jitter,
+            extra: Duration::ZERO,
+            drawn: None,
             of,
             bad: false,
             free_at: Duration::ZERO,
@@ -108,7 +118,14 @@ impl Link {
                 return;
             }
         }
-        let arrival = self.free_at + self.of.delay;
+        if !self.jitter.is_zero() {
+            let turn = now.as_millis() / 30;
+            if self.drawn.replace(turn) != Some(turn) {
+                self.extra = self.jitter.mul_f64(rng.gen());
+            }
+        }
+        let arrival = self.free_at + self.of.delay + self.extra;
+        let arrival = arrival.max(self.queue.back().map_or(arrival, |b| b.0));
         self.queue.push_back((arrival, counter, message));
     }
 
@@ -470,8 +487,8 @@ pub fn run(
     let mut rng = StdRng::seed_from_u64(seed);
     // the sender of the data is `a`
     let (mut a, mut b) = (Node::new(repair), Node::new(repair));
-    let mut down = Link::new(scenario.down);
-    let mut up = Link::new(scenario.up);
+    let mut down = Link::new(scenario.down, scenario.jitter);
+    let mut up = Link::new(scenario.up, scenario.jitter);
     let mut flows: Vec<Flow> = (0..flows)
         .map(|i| Flow::new(5000 + i, scenario.keep))
         .collect();
@@ -586,6 +603,7 @@ fn both(up: f64, down: f64, delay: u64, queue: u64, loss: f64, burst: f64) -> Sc
         dropouts: None,
         step: None,
         keep: 0.5,
+        jitter: Duration::ZERO,
     }
 }
 
@@ -806,6 +824,24 @@ fn a_queue_of_our_own_is_never_taken_for_the_path() {
             assert!(o.rtt_late * 1e3 < most_ms, "{}", o.rtt_late);
         }
     }
+}
+
+/// A radio link delays one packet more than the next. That is no queue.
+#[test]
+fn jitter_is_not_taken_for_a_queue() {
+    let s = Scenario {
+        jitter: Duration::from_millis(10),
+        ..weak()
+    };
+    let (steady, shaken) = (
+        run(weak(), true, 1, LONG, 1, None),
+        run(s, true, 1, LONG, 1, None),
+    );
+    println!(
+        "steady {:.2}, with 10 ms of jitter {:.2} Mbit/s",
+        steady.mbit, shaken.mbit
+    );
+    assert!(shaken.mbit > 0.75 * steady.mbit);
 }
 
 #[test]

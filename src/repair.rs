@@ -74,6 +74,8 @@ const IDLE: Duration = Duration::from_secs(30);
 const FIRST_RTT: f64 = 0.1;
 /// The minimum round trip is that of the last one to two of these.
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+/// The queue is judged over one to two round trips, and no shorter than this.
+const MIN_TURN: Duration = Duration::from_millis(50);
 /// Less loss than this is no loss: nothing extra is sent.
 const MIN_LOSS: f64 = 0.0005;
 /// Most repairs of one group of lost packets.
@@ -230,6 +232,10 @@ struct Path {
     /// and the one before.
     rtt: f64,
     fast_rtt: f64,
+    /// The shortest of this round trip and of the one before: a queue that
+    /// stands raises even that, jitter and our own short bursts do not.
+    standing: [f64; 2],
+    standing_since: Option<Instant>,
     min_rtt: [f64; 2],
     min_since: Option<Instant>,
     /// The queue is longer than it should be (with some hysteresis).
@@ -249,6 +255,8 @@ impl Path {
         Path {
             rtt: FIRST_RTT,
             fast_rtt: 0.0,
+            standing: [f64::INFINITY; 2],
+            standing_since: None,
             min_rtt: [f64::INFINITY; 2],
             min_since: None,
             congested: false,
@@ -268,6 +276,15 @@ impl Path {
             None => rtt,
             Some(_) => self.fast_rtt + (rtt - self.fast_rtt) * 0.3,
         };
+        let turn = Duration::from_secs_f64(self.rtt).max(MIN_TURN);
+        if self
+            .standing_since
+            .is_none_or(|t| now.saturating_duration_since(t) > turn)
+        {
+            self.standing = [rtt, self.standing[0]];
+            self.standing_since = Some(now);
+        }
+        self.standing[0] = self.standing[0].min(rtt);
         if self
             .min_since
             .is_none_or(|t| now.saturating_duration_since(t) > MIN_RTT_WINDOW)
@@ -288,13 +305,13 @@ impl Path {
         }
     }
 
-    /// Is the queue above its threshold `T`? Also keeps `congested`.
+    /// Does a queue above its threshold `T` stand? Also keeps `congested`.
     fn queue(&mut self) -> bool {
         if self.min_since.is_none() {
             return false;
         }
         let min = self.min_rtt[0].min(self.min_rtt[1]);
-        let delay = self.fast_rtt - min;
+        let delay = self.standing[0].min(self.standing[1]) - min;
         let threshold = (min / 2.0).clamp(0.015, 0.15);
         if delay > threshold {
             self.congested = true;
