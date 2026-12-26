@@ -97,6 +97,12 @@ const BLOCK_FOR: (Duration, Duration) = (Duration::from_secs(30), Duration::from
 /// peer's replay window.
 pub const REPAIR_BURST: usize = 16;
 const BURST_GAP: Duration = Duration::from_millis(1);
+/// What is missing is not asked for again before this (nor before 1.1 round
+/// trips), and this many repairs may be asked for every [`SPARE_EVERY`] even if
+/// less was sent.
+const ASK_AGAIN: Duration = Duration::from_millis(10);
+const SPARE: usize = 16;
+const SPARE_EVERY: Duration = Duration::from_millis(8);
 /// A UDP flow this fast, mostly of packets this long, is bulk (a download),
 /// and is delivered in order.
 const BULK_PACKETS_PER_S: u32 = 100;
@@ -398,6 +404,10 @@ pub struct Tx {
     tail_credit: f64,
     tail_filled: Option<Instant>,
     since_report: usize,
+    /// What is left of the repairs that may be asked for beyond that, and
+    /// since when.
+    spare: usize,
+    spare_since: Option<Instant>,
     /// Repairs owed to the wire, each as the counters it combines. They are
     /// made when taken, so that no call costs more than one of them.
     pending: VecDeque<Vec<u64>>,
@@ -435,6 +445,8 @@ impl Tx {
             tail_credit: 6.0,
             tail_filled: None,
             since_report: 0,
+            spare: 0,
+            spare_since: None,
             pending: VecDeque::new(),
             resume_at: None,
             seed: 0,
@@ -894,7 +906,8 @@ impl Tx {
     /// answered with a flood.
     fn ask(&mut self, now: Instant, r: &Report) {
         let rtt = self.rtt();
-        let again = rtt.mul_f64(1.1);
+        // (on a short path the repair may not have arrived by then)
+        let again = rtt.mul_f64(1.1).max(ASK_AGAIN);
         let lost: Vec<u64> = (r.missing..=r.highest.min(r.missing.saturating_add(REPORTED)))
             .filter(|&c| !has(r, c))
             .filter(|&c| {
@@ -916,7 +929,15 @@ impl Tx {
                 need
             }
         };
-        let mut budget = self.since_report.max(16);
+        // a few however little was sent, but not with every report
+        if self
+            .spare_since
+            .is_none_or(|t| now.saturating_duration_since(t) >= SPARE_EVERY)
+        {
+            self.spare = SPARE;
+            self.spare_since = Some(now);
+        }
+        let mut budget = self.since_report.max(self.spare);
         let mut rest = &lost[..];
         while !rest.is_empty() {
             let mut n = rest
@@ -943,6 +964,7 @@ impl Tx {
                 }
             }
             budget -= needed(n);
+            self.spare = self.spare.saturating_sub(needed(n));
             rest = others;
         }
     }

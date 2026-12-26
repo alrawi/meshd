@@ -610,13 +610,32 @@ fn repairs_asked_for_are_bounded_by_what_was_sent() {
     p.now += ms(500);
     let lost: Vec<u64> = (100..900).collect();
     let report = missing(999, &lost);
-    for (sent, want) in [(0, 16), (5, 16), (50, 50)] {
+    // 16 spare ones every 8 ms, however often a report comes
+    for (after, sent, want) in [(0, 0, 16), (1, 0, 0), (1, 5, 5), (6, 5, 16), (8, 50, 50)] {
+        p.now += ms(after);
         p.tx.since_report = sent;
         p.tx.ask(p.now, &report);
         assert_eq!(p.repairs().len(), want);
     }
     assert!(p.tx.sent_at(100).unwrap().asked.is_some());
-    assert!(p.tx.sent_at(100 + 82).unwrap().asked.is_none());
+    assert!(p.tx.sent_at(100 + 87).unwrap().asked.is_none());
+}
+
+/// On a path of 2 ms, what is missing is not asked for again for 10 ms.
+#[test]
+fn what_was_asked_for_is_not_asked_again_at_once() {
+    let mut p = Pair::new(0.0);
+    for i in 0..100 {
+        p.send(tcp_packet(1, 500, i, 0));
+    }
+    p.tx.path.rtt = 0.002;
+    p.now += ms(100);
+    for (after, want) in [(0, 1), (9, 0), (1, 1)] {
+        p.now += ms(after);
+        p.tx.since_report = 100;
+        p.tx.ask(p.now, &missing(99, &[10]));
+        assert_eq!(p.repairs().len(), want, "after {after} ms");
+    }
 }
 
 #[test]

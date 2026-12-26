@@ -2477,15 +2477,13 @@ repairing on that path for 30 s, then 1 min, up to 10 min.
 - Loss is taken from the reports, dropouts excluded. Before need, a repair goes
   every few packets at a little over the loss rate, and one or two after the
   last packet of a burst. What a report shows missing is repaired in groups of
-  at most 32, and no more than was sent since the last report.
+  at most 32, and no more than was sent since the last report (16 every 8 ms
+  if less). A packet is not asked for again within 1.1 round trips, or 10 ms.
 
 ### The guard
 
 It decides open (`FlowIp`, repairs) or closed (`Ip`, none), so that a loss a
 full queue caused still reaches TCP.
-A calibration counts only if the sender was slower than the link while it ran
-(at most 0.85 of the most that arrived in a round trip in the last 5 to 10 s);
-otherwise it may only lower `base`, and more than 3 % lost closes the guard.
 
 - It starts open, assuming the link loses `base` = 2 % by itself.
 - It closes when the round trip has grown by half its minimum (15 to 150 ms),
@@ -2496,6 +2494,9 @@ otherwise it may only lower `base`, and more than 3 % lost closes the guard.
   opens too.
 - `base` is measured over what was sent from 2 to 7 round trips after a loss
   TCP saw, when TCP has slowed down; one such measurement counts at most 10 %.
+  It counts only if the sender was slower than the link while it ran (at most
+  0.85 of the most that arrived in a round trip in the last 5 to 10 s):
+  otherwise it may only lower `base`, and more than 3 % lost closes the guard.
   Below 0.3 % the guard stays closed until more is measured.
 - A path can grow longer under the same address (a cell or satellite
   handover), which looks like a queue until the minimum is forgotten, 10 to
