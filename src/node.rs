@@ -1088,6 +1088,8 @@ struct Engine {
     /// something else sends some (a web server's keepalives).
     segments: Option<u32>,
     keepalives: Option<Duration>,
+    /// And has just stopped doing so.
+    keepalives_stopped: bool,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -1265,6 +1267,7 @@ impl Engine {
             doubt: None,
             segments: None,
             keepalives: None,
+            keepalives_stopped: false,
             timing,
         })
     }
@@ -3521,6 +3524,9 @@ impl Engine {
         };
         let probe = st.profile_tick(now, now_unix(), lighthouse, rand::random());
         let done = st.owes_done();
+        let stopped = std::mem::take(&mut self.keepalives_stopped)
+            .then(|| st.keepalives_stopped())
+            .flatten();
         let draw = Draw {
             nonce: rand::random(),
             unit: rand::random(),
@@ -3529,6 +3535,7 @@ impl Engine {
         let opening = st.quiet() && !st.resting();
         stealth_said(said);
         self.order_probes(probe.into_iter().collect(), out);
+        self.stealth_act(stopped, now, out);
         self.stealth_act(action, now, out);
         if done && self.send_lighthouse(&Message::ProbeDone, PacketKind::Control, out) {
             if let Some(st) = self.stealth.as_mut() {
@@ -3588,9 +3595,19 @@ impl Engine {
         let (Some(before), Some(silence)) = (before, silence) else {
             return;
         };
-        let Some(every) = stealth::keepalive_period(count.saturating_sub(before), silence) else {
-            return;
-        };
+        match stealth::keepalive_period(count.saturating_sub(before), silence) {
+            Some(every) => self.on_keepalives(every),
+            // a silence that would have shown several of them shows none
+            None if self.keepalives.is_some_and(|every| silence >= every * 8) => {
+                self.keepalives = None;
+                crate::errln!("meshd: stealth: the TCP keepalives on the way have stopped");
+                self.keepalives_stopped = true;
+            }
+            None => {}
+        }
+    }
+
+    fn on_keepalives(&mut self, every: Duration) {
         if self.keepalives.replace(every).is_none() {
             crate::errln!("meshd: stealth: {}", keepalive_note(every));
         }
@@ -3637,6 +3654,12 @@ impl Engine {
     }
 
     fn on_probe(&mut self, now: Instant, id: u32, result: &ProbeResult, out: &mut Out) {
+        if self.stealth.is_none() {
+            return;
+        }
+        if let ProbeResult::KeptAlive(every) = result {
+            self.on_keepalives(*every);
+        }
         let Some(st) = self.stealth.as_mut() else {
             return;
         };
@@ -7011,6 +7034,20 @@ mod stealth_tests {
         let out = from_bell(&mut n, &mut bell, now, &relay);
         assert!(n.f.e.quiet());
         assert!(out.udp.is_empty() && out.tcp.is_empty());
+    }
+
+    #[test]
+    fn keepalives_that_stop_are_forgotten() {
+        let mut n = resting_net();
+        let secs = Duration::from_secs;
+        n.f.e.on_segments(100, None);
+        n.f.e.on_segments(143, Some(secs(600)));
+        assert_eq!(n.f.e.keepalives, Some(secs(15)));
+        // too short a silence to say
+        n.f.e.on_segments(145, Some(secs(60)));
+        assert!(n.f.e.keepalives.is_some() && !n.f.e.keepalives_stopped);
+        n.f.e.on_segments(147, Some(secs(600)));
+        assert!(n.f.e.keepalives.is_none() && n.f.e.keepalives_stopped);
     }
 
     #[test]

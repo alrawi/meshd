@@ -2342,6 +2342,11 @@ and a `reload` is enough). A node on Linux counts incoming TCP segments between
 rings and says so in its log and status when there are far more than a
 check-in brings.
 
+Keepalives during a profile would make every step ring, whatever the router
+does. A probe counts its segments too: a ladder that any step was kept alive in
+is used but not saved, and when the doorbell shows that the keepalives have
+stopped, the node forgets it and measures again.
+
 ### Costs, and what this does not hide
 
 - The first connection after a quiet spell takes one more round trip (a new

@@ -206,6 +206,9 @@ impl Policy {
 pub enum ProbeResult {
     /// The ring came.
     Rang,
+    /// It came, but something on the way sent TCP keepalives about this
+    /// often: what kept the connection may not have been the router.
+    KeptAlive(Duration),
     /// It was due and did not come: the connection was forgotten.
     Silent,
     /// The connection ended before the ring was due.
@@ -252,6 +255,8 @@ struct Profiler {
     next_start: Instant,
     /// Waiting for a turn, which is expected then.
     waiting: Option<Instant>,
+    /// Some step was kept alive by others: the result is not the router's.
+    kept: bool,
 }
 
 /// Where a profile run stands.
@@ -271,6 +276,7 @@ impl Profiler {
             not_before: vec![now; ladder.len() + 1],
             next_start: now,
             waiting: None,
+            kept: false,
         }
     }
 
@@ -348,7 +354,8 @@ impl Profiler {
         }
         stop.push(ProbeCmd::Stop { id });
         self.steps[i] = match r {
-            ProbeResult::Rang => {
+            ProbeResult::Rang | ProbeResult::KeptAlive(_) => {
+                self.kept |= *r != ProbeResult::Rang;
                 self.waiting = None;
                 Step::Ok
             }
@@ -691,6 +698,9 @@ pub struct Stealth {
     early_losses: u32,
     /// A profile run ended: the lighthouse is to be told.
     done: bool,
+    /// What is in use was measured through keepalives: not saved, and
+    /// measured again when they stop.
+    borrowed: bool,
 }
 
 impl Stealth {
@@ -720,6 +730,7 @@ impl Stealth {
             acked: false,
             early_losses: 0,
             done: false,
+            borrowed: false,
         };
         s.use_saved(unix);
         s
@@ -745,6 +756,7 @@ impl Stealth {
     }
 
     fn use_saved(&mut self, unix: u64) {
+        self.borrowed = false;
         self.policy = self
             .profiles
             .get(&self.network, unix, self.timing.profile_ttl)
@@ -1008,7 +1020,7 @@ impl Stealth {
             let fresh = self
                 .profiles
                 .get(&self.network, unix, self.timing.profile_ttl);
-            if !lighthouse || fresh.is_some() || self.blocked(now) {
+            if !lighthouse || fresh.is_some() || self.borrowed || self.blocked(now) {
                 return None;
             }
             self.run = self.run.wrapping_add(1) & 0x00ff_ffff;
@@ -1036,6 +1048,7 @@ impl Stealth {
         }
         // what is fine so far may be used at once
         let so_far = p.limit();
+        let kept = p.kept;
         match p.verdict(result) {
             Verdict::Running => {
                 if let Some(l) =
@@ -1047,9 +1060,12 @@ impl Stealth {
             }
             Verdict::Done(limit) => {
                 cmds.extend(self.stop_profile());
-                self.profiles.put(&self.network, limit, unix);
+                self.borrowed = kept;
+                if !kept {
+                    self.profiles.put(&self.network, limit, unix);
+                }
                 self.policy = Some(Policy::new(limit, self.settings.min_gap));
-                (cmds, true, None, None)
+                (cmds, !kept, None, None)
             }
             Verdict::Unavailable(why) => {
                 cmds.extend(self.stop_profile());
@@ -1064,6 +1080,16 @@ impl Stealth {
                 (cmds, true, said, self.wake(false))
             }
         }
+    }
+
+    /// The keepalives that a profile was made through have stopped: what it
+    /// found does not stand, measure again.
+    pub fn keepalives_stopped(&mut self) -> Option<Action> {
+        if !std::mem::take(&mut self.borrowed) {
+            return None;
+        }
+        self.policy = None;
+        self.wake(false)
     }
 
     /// Is the lighthouse to be told that the last profile run is over?
@@ -1529,6 +1555,31 @@ mod tests {
             assert!(!changed && said.is_none(), "{said:?}");
         }
         assert_eq!(s.profiles().get("net", UNIX, secs(10)), None);
+    }
+
+    #[test]
+    fn a_ladder_kept_alive_by_others_is_used_but_not_saved() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        let mut now = t0;
+        while !s.owes_done() {
+            now += secs(3);
+            if let Some(ProbeCmd::Start { id, ring_in, .. }) = s.profile_tick(now, UNIX, true, 0.0)
+            {
+                let result = match ring_in.as_secs() {
+                    1 => ProbeResult::Rang,
+                    _ => ProbeResult::KeptAlive(secs(15)),
+                };
+                assert!(!s.probe_result(now, UNIX, id, &result).1, "nothing to save");
+            }
+        }
+        assert_eq!(s.profiles().get("net", UNIX, secs(10)), None);
+        assert_eq!(s.range().unwrap().1, secs(3540).mul_f64(0.8));
+        // no new measurement while they last
+        assert_eq!(s.profile_tick(now + secs(3600), UNIX, true, 0.0), None);
+        s.keepalives_stopped();
+        assert_eq!(s.range(), None);
+        assert!(s.profile_tick(now + secs(3601), UNIX, true, 0.0).is_some());
     }
 
     #[test]

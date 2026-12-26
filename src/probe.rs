@@ -13,7 +13,7 @@ use crate::error::Error;
 use crate::obfs::{kind_of_message, Obfs, PacketKind};
 use crate::pad::{Link, PadData};
 use crate::session::{Initiator, Session, TrustAnchor};
-use crate::stealth::ProbeResult;
+use crate::stealth::{keepalive_period, ProbeResult};
 use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient, WebRoute};
 use crate::wire::{Message, Packet};
 
@@ -170,6 +170,11 @@ impl LhStream {
         }
     }
 
+    /// See [`TcpClient::segments_in`].
+    fn segments_in(&self) -> Option<u32> {
+        self.client.segments_in()
+    }
+
     /// The next message of the session within `wait`.
     pub fn recv(&mut self, wait: Duration) -> Result<Option<Message>, Closed> {
         let deadline = Instant::now() + wait;
@@ -227,13 +232,20 @@ pub fn run(d: &Dialer, ring_in: Duration, margin: Duration, stop: &AtomicBool) -
         return ProbeResult::Lost;
     }
     let deadline = asked + ring_in + margin;
+    // (nothing but the ring is to come from here on)
+    let before = stream.segments_in();
     while !stop.load(Ordering::Relaxed) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return ProbeResult::Silent;
         }
         match stream.recv(left.min(POLL)) {
-            Ok(Some(Message::ProbeRing(n))) if n == nonce => return ProbeResult::Rang,
+            Ok(Some(Message::ProbeRing(n))) if n == nonce => {
+                let came = before.zip(stream.segments_in());
+                return came
+                    .and_then(|(a, b)| keepalive_period(b.saturating_sub(a), ring_in))
+                    .map_or(ProbeResult::Rang, ProbeResult::KeptAlive);
+            }
             Ok(Some(Message::ProbeWait {
                 nonce: n,
                 ask_in,

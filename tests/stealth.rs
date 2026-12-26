@@ -338,6 +338,9 @@ struct Router {
     passed: Arc<AtomicU64>,
     /// The connections made so far.
     conns: Arc<Mutex<Vec<Conn>>>,
+    /// Send TCP keepalives every second to what connects from now on, as a
+    /// web server in the way does.
+    keepalives: Arc<AtomicBool>,
 }
 
 /// When something last passed on a connection, and whether it was forgotten.
@@ -352,8 +355,10 @@ impl Router {
             forgotten: Arc::default(),
             passed: Arc::default(),
             conns: Arc::default(),
+            keepalives: Arc::default(),
         };
         let conns = router.conns.clone();
+        let keepalives = router.keepalives.clone();
         let (keeps, forgotten, passed) = (
             router.keeps_ms.clone(),
             router.forgotten.clone(),
@@ -364,6 +369,14 @@ impl Router {
                 let Ok(server) = TcpStream::connect(to) else {
                     continue;
                 };
+                if keepalives.load(Ordering::SeqCst) {
+                    let every = socket2::TcpKeepalive::new()
+                        .with_time(SEC)
+                        .with_interval(SEC);
+                    socket2::SockRef::from(&client)
+                        .set_tcp_keepalive(&every)
+                        .unwrap();
+                }
                 let state: Conn = Arc::new(Mutex::new((Instant::now(), false)));
                 conns.lock().unwrap().push(state.clone());
                 for (mut from, mut into) in [
@@ -1027,4 +1040,32 @@ fn what_a_new_session_relays_ends_the_rest() {
     relay(&mut peer, &a);
     assert!(again.recv_all(SEC).iter().any(is_relay));
     assert!(resting(&mesh).is_empty());
+}
+
+/// Linux counts the segments that come in, which is how this is seen.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_others_keep_alive_is_not_saved_as_the_routers_limit() {
+    let mesh = Mesh::with_tcp();
+    let router = Router::start(mesh.tcp_addr(), 600 * SEC);
+    router.keepalives.store(true, Ordering::SeqCst);
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            stealth: Some(vec![9]),
+            lighthouse_tcp: Some(format!("127.0.0.1:{}", router.port)),
+            timing: Some(meshd::node::Timing {
+                stealth: quick_stealth(),
+                ..fast_timing()
+            }),
+            ..NodeCfg::default()
+        },
+    );
+    mesh.wait_peers(&[&a, &b]);
+    wait_until("a to rest and say why", 2 * WAIT, || {
+        state(&a).starts_with("resting") && state(&a).contains("keepalives")
+    });
+    assert!(!a.dir.join("stealth.toml").exists());
+    answered_after(&b, &a, 1);
 }
