@@ -1107,71 +1107,66 @@ fn kept(rx: &Rx) -> usize {
 #[ignore = "a measurement; wants a release build"]
 fn cost() {
     use super::solver::{Solver, MAX_ROW_OPS};
-    for scalar in [false, true] {
-        crate::gf256::FORCE_SCALAR.set(scalar);
-        let how = if scalar { "scalar" } else { "SIMD" };
-        let mut p = Pair::new(0.0);
-        for i in 0..4096 {
-            p.send(tcp_packet(1, 1300, i, 0));
-        }
-        let last: Vec<u64> = (p.counter - 240..p.counter).collect();
-        let time = |rounds: u32, f: &mut dyn FnMut()| {
-            let start = Instant::now();
-            (0..rounds).for_each(|_| f());
-            start.elapsed() / rounds
-        };
-        let encode = time(2000, &mut || {
-            std::hint::black_box(p.tx.encode(&last));
-        });
-        println!("{how}: a repair over 240 packets is made in {encode:?}");
-
-        // the receiver: a repair over 240 of which one is lost
-        let mut p = Pair::new(0.0);
-        let sent: Vec<Datagram> = (0..240)
-            .flat_map(|i| p.send(tcp_packet(1, 1300, i, 0)))
-            .collect();
-        p.tx.pending.push_back((0..240).collect());
-        let repair = p.repairs().remove(0);
-        let mut spent = Duration::ZERO;
-        for _ in 0..500 {
-            let mut rx = Rx::new();
-            let mut out = Vec::new();
-            for d in sent.iter().filter(|d| d.0 != 100) {
-                rx.receive(p.now, S, d.0, d.1.clone(), &mut out);
-            }
-            let msg = repair.1.clone();
-            let start = Instant::now();
-            rx.receive(p.now, S, repair.0, msg, &mut out);
-            spent += start.elapsed();
-            assert_eq!(rx.stats().restored, 1);
-        }
-        println!("{how}: restoring one of 240 takes {:?}", spent / 500);
-
-        // the solver at its limit: all rows but one there, each to be
-        // updated, and as many known symbols as the budget then allows. A
-        // chain of pairs leaves every row naming the newest unknown.
-        let symbol = vec![0x5au8; MAX_SYMBOL];
-        let rows = 255;
-        let known = vec![(&symbol[..], 3u8); MAX_ROW_OPS - rows];
-        let mut spent = Duration::ZERO;
-        for _ in 0..100 {
-            let mut s = Solver::default();
-            for i in 0..rows as u64 {
-                s.equation(&[(i, 1), (i + 1, 2)], &[], symbol.clone());
-            }
-            assert_eq!(s.size(), (rows + 1, rows));
-            let data = symbol.clone();
-            let start = Instant::now();
-            let solved = s.equation(&[(rows as u64, 1)], &known, data);
-            spent += start.elapsed();
-            assert_eq!(solved.len(), rows + 1);
-        }
-        println!(
-            "{how}: a repair at the limit of {MAX_ROW_OPS} row operations takes {:?}",
-            spent / 100
-        );
+    let mut p = Pair::new(0.0);
+    for i in 0..4096 {
+        p.send(tcp_packet(1, 1300, i, 0));
     }
-    crate::gf256::FORCE_SCALAR.set(false);
+    let last: Vec<u64> = (p.counter - 240..p.counter).collect();
+    let time = |rounds: u32, f: &mut dyn FnMut()| {
+        let start = Instant::now();
+        (0..rounds).for_each(|_| f());
+        start.elapsed() / rounds
+    };
+    let encode = time(2000, &mut || {
+        std::hint::black_box(p.tx.encode(&last));
+    });
+    println!("a repair over 240 packets is made in {encode:?}");
+
+    // the receiver: a repair over 240 of which one is lost
+    let mut p = Pair::new(0.0);
+    let sent: Vec<Datagram> = (0..240)
+        .flat_map(|i| p.send(tcp_packet(1, 1300, i, 0)))
+        .collect();
+    p.tx.pending.push_back((0..240).collect());
+    let repair = p.repairs().remove(0);
+    let mut spent = Duration::ZERO;
+    for _ in 0..500 {
+        let mut rx = Rx::new();
+        let mut out = Vec::new();
+        for d in sent.iter().filter(|d| d.0 != 100) {
+            rx.receive(p.now, S, d.0, d.1.clone(), &mut out);
+        }
+        let msg = repair.1.clone();
+        let start = Instant::now();
+        rx.receive(p.now, S, repair.0, msg, &mut out);
+        spent += start.elapsed();
+        assert_eq!(rx.stats().restored, 1);
+    }
+    println!("restoring one of 240 takes {:?}", spent / 500);
+
+    // the solver at its limit: all rows but one there, each to be
+    // updated, and as many known symbols as the budget then allows. A
+    // chain of pairs leaves every row naming the newest unknown.
+    let symbol = vec![0x5au8; MAX_SYMBOL];
+    let rows = 255;
+    let known = vec![(&symbol[..], 0xffu8); MAX_ROW_OPS - rows];
+    let mut spent = Duration::ZERO;
+    for _ in 0..100 {
+        let mut s = Solver::default();
+        for i in 0..rows as u64 {
+            s.equation(&[(i, 1), (i + 1, 2)], &[], symbol.clone());
+        }
+        assert_eq!(s.size(), (rows + 1, rows));
+        let data = symbol.clone();
+        let start = Instant::now();
+        let solved = s.equation(&[(rows as u64, 1)], &known, data);
+        spent += start.elapsed();
+        assert_eq!(solved.len(), rows + 1);
+    }
+    println!(
+        "a repair at the limit of {MAX_ROW_OPS} row operations takes {:?}",
+        spent / 100
+    );
 
     // memory, full buffers
     let mut p = Pair::new(0.0);

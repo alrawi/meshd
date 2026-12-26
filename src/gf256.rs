@@ -2,11 +2,12 @@
 //! ([`crate::repair`]) is made of. This is coding, not cryptography: nothing
 //! here protects anything.
 //!
-//! The one operation that costs is [`mul_add`], `dst += c * src`. It has a
-//! scalar form and, where the processor has a byte shuffle, a SIMD one
-//! (SSSE3, detected at run time; NEON, always there on aarch64). All of them
-//! split a byte into its two nibbles and look each up in a 16-entry table.
+//! What costs is adding multiples of symbols: [`Sum`] where many are added up,
+//! [`mul_add`] for one. Both are plain XORs and shifts over whole blocks, which
+//! the compiler turns into SIMD on its own. No `unsafe` and no intrinsics: what
+//! they add up comes from the network, and meshd runs as root.
 
+use crate::wire::MAX_SYMBOL;
 const POLY: u16 = 0x11d;
 
 /// Shift-and-add multiplication, for building the tables at compile time.
@@ -59,141 +60,102 @@ pub fn inv(a: u8) -> u8 {
     r
 }
 
-/// `dst[i] += c * src[i]` for as many bytes as both have.
+/// Bytes [`mul_add`] works on at a time.
+const BLOCK: usize = 32;
+
+/// `x *= 2`, each byte.
+fn double(x: &mut [u8]) {
+    for b in x {
+        // the arithmetic shift makes a mask of the top bit
+        *b = (*b << 1) ^ (((*b as i8) >> 7) as u8 & POLY as u8);
+    }
+}
+
+/// `dst[i] ^= src[i]`, for as many bytes as both have.
+fn xor(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d ^= s;
+    }
+}
+
+/// `dst[i] += c * src[i]` for as many bytes as both have: by doubling `src`
+/// once per bit of `c`, a block at a time.
 pub fn mul_add(dst: &mut [u8], src: &[u8], c: u8) {
     if c == 0 {
         return;
     }
     let n = dst.len().min(src.len());
-    let (dst, src) = (&mut dst[..n], &src[..n]);
-    #[cfg(test)]
-    if FORCE_SCALAR.get() {
-        return mul_add_scalar(dst, src, c);
+    let (blocks, rest) = dst[..n].as_chunks_mut::<BLOCK>();
+    let (from, from_rest) = src[..n].as_chunks::<BLOCK>();
+    for (d, s) in blocks.iter_mut().zip(from) {
+        let (mut power, mut bits) = (*s, c);
+        loop {
+            // masked, not branched: the loop stays one vector operation
+            let mask = 0u8.wrapping_sub(bits & 1);
+            for (d, p) in d.iter_mut().zip(&power) {
+                *d ^= p & mask;
+            }
+            bits >>= 1;
+            if bits == 0 {
+                break;
+            }
+            double(&mut power);
+        }
     }
-    let done = simd::mul_add(dst, src, c);
-    mul_add_scalar(&mut dst[done..], &src[done..], c);
+    for (d, s) in rest.iter_mut().zip(from_rest) {
+        *d ^= mul(c, *s);
+    }
+}
+
+/// A sum of `c * symbol` over many symbols: one plain XOR sum per bit of the
+/// coefficients, multiplied out once at the end. On the stack, about 11 kB.
+pub struct Sum {
+    bits: [[u8; MAX_SYMBOL]; 8],
+    /// The length of the longest symbol added.
+    len: usize,
+}
+
+impl Default for Sum {
+    fn default() -> Sum {
+        Sum {
+            bits: [[0; MAX_SYMBOL]; 8],
+            len: 0,
+        }
+    }
+}
+
+impl Sum {
+    /// Add `c * src`; a shorter symbol counts as padded with zeros. No symbol
+    /// is longer than [`MAX_SYMBOL`].
+    pub fn add(&mut self, src: &[u8], c: u8) {
+        self.len = self.len.max(src.len().min(MAX_SYMBOL));
+        for (k, sum) in self.bits.iter_mut().enumerate() {
+            if c >> k & 1 != 0 {
+                xor(sum, src);
+            }
+        }
+    }
+
+    /// `dst += ` the sum, `dst` growing to the longest symbol's length.
+    pub fn add_to(mut self, dst: &mut Vec<u8>) {
+        if dst.len() < self.len {
+            dst.resize(self.len, 0);
+        }
+        // Horner: from the highest bit down, doubling between
+        let [lower @ .., total] = &mut self.bits;
+        let total = &mut total[..self.len];
+        for sum in lower.iter().rev() {
+            double(total);
+            xor(total, sum);
+        }
+        xor(dst, total);
+    }
 }
 
 /// `v[i] *= c`.
 pub fn scale(v: &mut [u8], c: u8) {
     for x in v {
         *x = mul(c, *x);
-    }
-}
-
-/// The nibble tables of `c`, expanded once into all 256 products: one lookup
-/// a byte instead of two, which is what keeps a repair over 240 packets
-/// within its time without SIMD.
-fn mul_add_scalar(dst: &mut [u8], src: &[u8], c: u8) {
-    // not worth 256 products for a few bytes
-    if dst.len() < 64 {
-        for (d, s) in dst.iter_mut().zip(src) {
-            *d ^= mul(c, *s);
-        }
-        return;
-    }
-    let (low, high) = (&LOW[usize::from(c)], &HIGH[usize::from(c)]);
-    let mut full = [0u8; 256];
-    for (row, h) in full.as_chunks_mut::<16>().0.iter_mut().zip(high) {
-        for (p, l) in row.iter_mut().zip(low) {
-            *p = h ^ l;
-        }
-    }
-    let (words, rest) = dst.as_chunks_mut::<8>();
-    let (from, from_rest) = src.as_chunks::<8>();
-    for (d, s) in words.iter_mut().zip(from) {
-        let product = u64::from_ne_bytes(s.map(|b| full[usize::from(b)]));
-        *d = (u64::from_ne_bytes(*d) ^ product).to_ne_bytes();
-    }
-    for (d, s) in rest.iter_mut().zip(from_rest) {
-        *d ^= full[usize::from(*s)];
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Lets a test measure what a processor without SIMD would.
-    pub(crate) static FORCE_SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-mod simd {
-    #![allow(unsafe_code)]
-
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    /// Does the leading whole blocks; returns how many bytes that was.
-    pub fn mul_add(dst: &mut [u8], src: &[u8], c: u8) -> usize {
-        if !std::arch::is_x86_feature_detected!("ssse3") {
-            return 0;
-        }
-        // SAFETY: the processor has SSSE3.
-        unsafe { ssse3(dst, src, c) }
-    }
-
-    #[target_feature(enable = "ssse3")]
-    fn ssse3(dst: &mut [u8], src: &[u8], c: u8) -> usize {
-        let (dst, _) = dst.as_chunks_mut::<16>();
-        let (src, _) = src.as_chunks::<16>();
-        // SAFETY: each pointer is to 16 readable bytes, and the load is one
-        // that needs no alignment.
-        let load = |p: &[u8; 16]| unsafe { _mm_loadu_si128(p.as_ptr().cast()) };
-        let low = load(&super::LOW[usize::from(c)]);
-        let high = load(&super::HIGH[usize::from(c)]);
-        let nibble = _mm_set1_epi8(15);
-        let blocks = dst.len().min(src.len());
-        for (d, s) in dst.iter_mut().zip(src) {
-            let v = load(s);
-            let product = _mm_xor_si128(
-                _mm_shuffle_epi8(low, _mm_and_si128(v, nibble)),
-                _mm_shuffle_epi8(high, _mm_and_si128(_mm_srli_epi64(v, 4), nibble)),
-            );
-            let sum = _mm_xor_si128(product, load(d));
-            // SAFETY: `d` is 16 writable bytes; the store needs no alignment.
-            unsafe { _mm_storeu_si128(d.as_mut_ptr().cast(), sum) };
-        }
-        blocks * 16
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-mod simd {
-    #![allow(unsafe_code)]
-
-    use std::arch::aarch64::*;
-
-    /// Does the leading whole blocks; returns how many bytes that was. NEON
-    /// is part of every aarch64.
-    pub fn mul_add(dst: &mut [u8], src: &[u8], c: u8) -> usize {
-        let (dst, _) = dst.as_chunks_mut::<16>();
-        let (src, _) = src.as_chunks::<16>();
-        // SAFETY: each pointer is to 16 readable bytes.
-        let load = |p: &[u8; 16]| unsafe { vld1q_u8(p.as_ptr()) };
-        let blocks = dst.len().min(src.len());
-        // SAFETY: NEON is there, and `d` is 16 writable bytes.
-        unsafe {
-            let low = load(&super::LOW[usize::from(c)]);
-            let high = load(&super::HIGH[usize::from(c)]);
-            for (d, s) in dst.iter_mut().zip(src) {
-                let v = load(s);
-                let product = veorq_u8(
-                    vqtbl1q_u8(low, vandq_u8(v, vdupq_n_u8(15))),
-                    vqtbl1q_u8(high, vshrq_n_u8(v, 4)),
-                );
-                vst1q_u8(d.as_mut_ptr(), veorq_u8(product, load(d)));
-            }
-        }
-        blocks * 16
-    }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-mod simd {
-    pub fn mul_add(_dst: &mut [u8], _src: &[u8], _c: u8) -> usize {
-        0
     }
 }
 
@@ -221,11 +183,10 @@ mod tests {
         }
     }
 
-    /// The SIMD form where there is one, the scalar form and the plain
-    /// definition agree, for every length and alignment, and nothing outside
-    /// the slice is touched.
+    /// [`mul_add`] and the plain definition agree, for every length and
+    /// alignment, and nothing outside the slice is touched.
     #[test]
-    fn all_variants_agree() {
+    fn mul_add_agrees_with_the_definition() {
         let mut rng = StdRng::seed_from_u64(2);
         let src: Vec<u8> = (0..1500).map(|_| rng.gen()).collect();
         let before: Vec<u8> = (0..1500).map(|_| rng.gen()).collect();
@@ -234,12 +195,9 @@ mod tests {
             for i in 0..len {
                 want[to + i] ^= mul_slow(c, src[from + i]);
             }
-            let mut simd = before.clone();
-            mul_add(&mut simd[to..to + len], &src[from..from + len], c);
-            assert_eq!(simd, want, "len {len} from {from} to {to} c {c}");
-            let mut scalar = before.clone();
-            mul_add_scalar(&mut scalar[to..to + len], &src[from..from + len], c);
-            assert_eq!(scalar, want, "scalar, len {len} from {from} to {to} c {c}");
+            let mut got = before.clone();
+            mul_add(&mut got[to..to + len], &src[from..from + len], c);
+            assert_eq!(got, want, "len {len} from {from} to {to} c {c}");
         };
         for len in 0..=200 {
             for from in 0..16 {
@@ -249,7 +207,7 @@ mod tests {
             }
         }
         for len in 201..=1400 {
-            check(len % 16, (len / 16) % 16, len, rng.gen());
+            check(len % 32, (len / 32) % 32, len, rng.gen());
         }
         for c in 0..=255 {
             check(1, 3, 333, c);
@@ -259,5 +217,41 @@ mod tests {
         mul_add(&mut d, &[2; 33], 1);
         assert_eq!(d[..33], [3; 33]);
         assert_eq!(d[33..], [1; 7]);
+    }
+
+    /// [`Sum`] agrees with the plain definition too: symbols of every length
+    /// and alignment, one or many, added to something shorter or longer.
+    #[test]
+    fn a_sum_agrees_with_the_definition() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let src: Vec<u8> = (0..MAX_SYMBOL + 16).map(|_| rng.gen()).collect();
+        let mut check = |symbols: &[(usize, usize, u8)], start: usize| {
+            let before: Vec<u8> = (0..start).map(|_| rng.gen()).collect();
+            let longest = symbols.iter().map(|s| s.1).max().unwrap_or(0);
+            let mut want = before.clone();
+            want.resize(start.max(longest), 0);
+            let mut sum = Sum::default();
+            for &(from, len, c) in symbols {
+                for i in 0..len {
+                    want[i] ^= mul_slow(c, src[from + i]);
+                }
+                sum.add(&src[from..from + len], c);
+            }
+            let mut got = before;
+            sum.add_to(&mut got);
+            assert_eq!(got, want, "{symbols:?} onto {start} bytes");
+        };
+        for len in 0..=MAX_SYMBOL {
+            check(&[(len % 16, len, (len * 7) as u8)], (len * 3) % 90);
+        }
+        for c in 0..=255 {
+            check(&[(1, 333, c)], 0);
+        }
+        for n in 0..100 {
+            let symbols: Vec<_> = (0..n)
+                .map(|i| (i % 16, (i * 131 + n * 17) % MAX_SYMBOL, (i * 29 + n) as u8))
+                .collect();
+            check(&symbols, n * 13);
+        }
     }
 }

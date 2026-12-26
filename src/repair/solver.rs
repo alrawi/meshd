@@ -14,9 +14,9 @@ use crate::gf256;
 pub(super) const MAX_UNKNOWN: usize = 256;
 /// Most row operations on symbols one repair may cost; one that would need
 /// more is dropped. It has to cover a repair over a whole span with a group of
-/// its packets lost. An operation on a full symbol takes about 0.6 us without
-/// SIMD: about 200 us for one lost packet of 240, under 400 us at the limit
-/// (`repair::tests::cost` prints both).
+/// its packets lost. An operation on a full row takes about 0.5 us, a known
+/// symbol less: about 40 us for one lost packet of 240, under 200 us at the
+/// limit (`repair::tests::cost` prints both).
 pub(super) const MAX_ROW_OPS: usize = 288;
 
 type Coefficients = [u8; MAX_UNKNOWN];
@@ -95,9 +95,11 @@ impl Solver {
             self.unknown.truncate(columns);
             return Vec::new();
         }
+        let mut sum = gf256::Sum::default();
         for &(symbol, c) in known {
-            add(&mut data, symbol, c);
+            sum.add(symbol, c);
         }
+        sum.add_to(&mut data);
         for (i, c) in used {
             add(&mut data, &self.rows[i].data, c);
         }

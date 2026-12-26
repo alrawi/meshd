@@ -737,17 +737,16 @@ impl Tx {
         let (&first, &last) = (members.first()?, members.last()?);
         let mut set = Set::new((last - first) as usize + 1)?;
         self.seed = self.seed.wrapping_add(1);
-        let mut symbol = Vec::with_capacity(MAX_SYMBOL);
+        let mut sum = gf256::Sum::default();
         for &c in members {
             let Some(s) = self.sent_at(c) else {
                 continue;
             };
             set.insert((c - first) as usize);
-            if symbol.len() < s.symbol.len() {
-                symbol.resize(s.symbol.len(), 0);
-            }
-            gf256::mul_add(&mut symbol, &s.symbol, coefficient(self.seed, c));
+            sum.add(&s.symbol, coefficient(self.seed, c));
         }
+        let mut symbol = Vec::new();
+        sum.add_to(&mut symbol);
         if symbol.is_empty() {
             return None;
         }
