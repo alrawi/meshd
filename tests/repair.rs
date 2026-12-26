@@ -404,16 +404,14 @@ fn a_peer_that_falls_silent_is_soon_left_in_peace() {
             missing: top + 1,
             ..Report::default()
         }));
-        let mut fseq = 0;
         // data both ways, the peer's with a hole in it
         for i in 0..30 {
             a.os.inject(&segment(a.ip(), ip, i));
             let m = Message::FlowIp {
                 flow: 1,
-                fseq,
+                fseq: i as u16,
                 packet: segment(ip, a.ip(), i),
             };
-            fseq += 1;
             if i == 10 {
                 raw.sess.seal(b"never sent").unwrap();
             } else {
