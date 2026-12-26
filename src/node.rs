@@ -3563,9 +3563,10 @@ impl Engine {
             unit: rand::random(),
         };
         let (action, said) = st.tick(now, inputs, draw);
+        let stops = st.take_stops();
         let opening = st.quiet() && !st.resting();
         stealth_said(said);
-        self.order_probes(probe.into_iter().collect(), out);
+        self.order_probes(probe.into_iter().chain(stops).collect(), out);
         self.stealth_act(stopped, now, out);
         self.stealth_act(action, now, out);
         if done && self.send_lighthouse(&Message::ProbeDone, PacketKind::Control, out) {

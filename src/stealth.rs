@@ -701,6 +701,8 @@ pub struct Stealth {
     /// What is in use was measured through keepalives: not saved, and
     /// measured again when they stop.
     borrowed: bool,
+    /// Probes to stop, left by what has no way to return them.
+    stops: Vec<ProbeCmd>,
 }
 
 impl Stealth {
@@ -731,6 +733,7 @@ impl Stealth {
             early_losses: 0,
             done: false,
             borrowed: false,
+            stops: Vec::new(),
         };
         s.use_saved(unix);
         s
@@ -885,7 +888,8 @@ impl Stealth {
             return None;
         }
         self.policy = None;
-        self.profiler = None;
+        self.borrowed = false;
+        self.stops = self.stop_profile();
         self.profiles.forget(&self.network);
         let why = "the doorbell connection kept failing".to_owned();
         let news = self.give_up(now, self.timing.retry_gave_up, why);
@@ -1095,6 +1099,11 @@ impl Stealth {
         }
         self.policy = None;
         self.wake(false)
+    }
+
+    /// Probes that giving up left running.
+    pub fn take_stops(&mut self) -> Vec<ProbeCmd> {
+        std::mem::take(&mut self.stops)
     }
 
     /// Is the lighthouse to be told that the last profile run is over?
@@ -1560,6 +1569,31 @@ mod tests {
             assert!(!changed && said.is_none(), "{said:?}");
         }
         assert_eq!(s.profiles().get("net", UNIX, secs(10)), None);
+    }
+
+    #[test]
+    fn giving_up_stops_the_probes_still_running() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        let mut now = t0;
+        let mut long = Vec::new();
+        for _ in 0..40 {
+            now += secs(3);
+            if let Some(ProbeCmd::Start { id, ring_in, .. }) = s.profile_tick(now, UNIX, true, 0.0)
+            {
+                if ring_in.as_secs() <= 390 {
+                    s.probe_result(now, UNIX, id, &ProbeResult::Rang);
+                } else {
+                    long.push(ProbeCmd::Stop { id });
+                }
+            }
+        }
+        // resting on what is known, while the longer steps run
+        while s.range().is_some() {
+            s.gap_failed(now);
+        }
+        assert_eq!(s.take_stops(), long);
+        assert!(s.owes_done());
     }
 
     #[test]
