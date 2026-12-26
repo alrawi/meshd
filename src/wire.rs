@@ -536,9 +536,9 @@ impl Message {
                 if !rest.len().is_multiple_of(4) || rest.len() > 4 * MAX_PEER_LIST {
                     return Err(Error::invalid("bad peer list"));
                 }
-                let ips = rest.chunks_exact(4);
+                let (ips, _) = rest.as_chunks::<4>();
                 Ok(Message::PeerList(
-                    ips.map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3])).collect(),
+                    ips.iter().map(|c| Ipv4Addr::from(*c)).collect(),
                 ))
             }
             MSG_PEER => {
