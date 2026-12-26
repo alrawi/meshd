@@ -2230,8 +2230,12 @@ from outside tests the direction that matters.
   network (`stealth.toml`, a hash of the default route's subnet and next hop,
   so that a container bridge or a VPN changes nothing) for 7 days. A step
   whose connection was lost early, or never came up, is made again 3 minutes
-  later, as often as it takes: only silence says something about the router,
-  so only that ends a ladder short.
+  later, as often as it takes: silence says something about the router, a
+  lost connection by itself does not. The exception: a step lost three times
+  after about the same silence (within 20 %) has failed, since something on
+  the way, a proxy or a firewall, closes idle connections. A limit found that
+  way is kept 1 day, not 7. If it is the first step, stealth is unavailable,
+  and `meshd status` says after how long the connections are closed.
 - **Turns:** at most two nodes profile at a time, so that a network full of new
   nodes behind one router does not open a hundred connections. A node that
   asks while both places are taken is told when to ask again (within 5
@@ -2241,8 +2245,8 @@ from outside tests the direction that matters.
   node should have asked. A turn ends when the node says it has measured, and
   after 65 minutes at the latest. The queue is empty after a lighthouse
   restart; the nodes ask again.
-- **Resting:** entered after 60 s without user traffic, never while the node
-  uses an exit node. The TCP connection is brought up beside UDP first (make
+- **Resting:** entered after 60 s without user traffic, never on a node
+  with an exit node configured. The TCP connection is brought up beside UDP first (make
   before break), then UDP stops and the node asks to rest.
 
 User traffic means IP packets. PINGs and handshakes alone do not count, but an

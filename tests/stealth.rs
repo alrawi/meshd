@@ -855,6 +855,85 @@ fn a_waking_node_heard_over_tcp_first_is_not_announced_without_an_address() {
     assert_eq!(after.peer_pushes, before.peer_pushes);
 }
 
+/// Something on the way that closes a connection once it has been silent for
+/// `idle` (a proxy's read timeout, a firewall that resets). Returns its
+/// address.
+fn closer(to: SocketAddr, idle: Duration) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let server = TcpStream::connect(to).unwrap();
+            let last = Arc::new(Mutex::new(Instant::now()));
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ] {
+                let last = last.clone();
+                from.set_read_timeout(Some(SEC / 10)).unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match from.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                *last.lock().unwrap() = Instant::now();
+                                if to.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                if last.lock().unwrap().elapsed() > idle {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = to.shutdown(Shutdown::Both);
+                    let _ = from.shutdown(Shutdown::Both);
+                });
+            }
+        }
+    });
+    addr
+}
+
+/// Where idle connections are closed, the profile still ends, and says why.
+#[test]
+fn a_proxy_that_closes_idle_connections_ends_the_profile() {
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| {
+        t.rest_grace = 2 * SEC;
+        t.probe_linger = SEC;
+    });
+    let proxy = closer(mesh.tcp_addr(), 5 * SEC / 2);
+    let mut timing = fast_timing();
+    timing.stealth = meshd::stealth::Timing {
+        probe_retry: 2 * SEC,
+        ..quick_stealth()
+    };
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            stealth: Some(vec![4, 6]),
+            lighthouse_tcp: Some(proxy.to_string()),
+            timing: Some(timing),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("the profile to end", 4 * WAIT, || {
+        state(&a).starts_with("unavailable")
+    });
+    assert!(
+        state(&a).contains("closes idle connections after about"),
+        "{}",
+        state(&a)
+    );
+    wait_until("the turn to be given back", WAIT, || {
+        mesh.lh().stats().measuring == (Vec::new(), 0)
+    });
+}
+
 /// Probes are by turns, two nodes at a time, and take nothing from the caps
 /// that ordinary connections are counted against.
 #[test]

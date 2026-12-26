@@ -31,6 +31,9 @@ const GIVE_UP: u32 = 3;
 /// Connections lost before the ring was due, in a row, that count as a failed
 /// gap after all.
 const EARLY_LOSSES: u32 = 3;
+/// A step lost this often after about the same silence has failed: something
+/// on the way closes idle connections.
+const CUT_LOSSES: u32 = 3;
 /// Nodes that measure at a time: each holds up to a dozen connections to
 /// the lighthouse for up to an hour.
 pub const PROFILE_SLOTS: usize = 2;
@@ -94,6 +97,9 @@ pub struct Timing {
     pub retry_open: Duration,
     /// A saved profile is used this long.
     pub profile_ttl: Duration,
+    /// And this long if it ends where connections were closed, which may be
+    /// a passing trouble.
+    pub cut_ttl: Duration,
 }
 
 impl Default for Timing {
@@ -113,6 +119,7 @@ impl Default for Timing {
             retry_gave_up: Duration::from_secs(3600),
             retry_open: Duration::from_secs(300),
             profile_ttl: Duration::from_secs(7 * 24 * 3600),
+            cut_ttl: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -258,6 +265,10 @@ struct Profiler {
     steps: Vec<Step>,
     /// A step that has to be made again is not before this.
     not_before: Vec<Instant>,
+    /// When each step's latest probe was made.
+    started: Vec<Instant>,
+    /// Losses of each step after about the same silence, and that silence.
+    lost: Vec<(u32, Duration)>,
     next_start: Instant,
     /// Waiting for a turn, which is expected then.
     waiting: Option<Instant>,
@@ -281,6 +292,8 @@ impl Profiler {
             tested: ladder.to_vec(),
             steps: vec![Step::Pending; ladder.len() + 1],
             not_before: vec![now; ladder.len() + 1],
+            started: vec![now; ladder.len() + 1],
+            lost: vec![(0, Duration::ZERO); ladder.len() + 1],
             next_start: now,
             waiting: None,
             kept: false,
@@ -317,6 +330,30 @@ impl Profiler {
         &self.ladder[..ok]
     }
 
+    /// The silence after which connections were closed, if that is how the
+    /// step that ends the ladder failed.
+    fn cut(&self) -> Option<Duration> {
+        let (n, after) = *self.lost.get(self.first_failed())?;
+        (n >= CUT_LOSSES).then_some(after)
+    }
+
+    /// Step `i` was lost. `true`: as often after the same silence as it
+    /// takes to call it failed.
+    fn lose(&mut self, i: usize, now: Instant) -> bool {
+        let silence = now.saturating_duration_since(self.started[i]);
+        // (a connection that ends at once was not idle)
+        if silence < Duration::from_secs(1) {
+            return false;
+        }
+        let (n, first) = &mut self.lost[i];
+        if *n > 0 && silence.abs_diff(*first) <= first.mul_f64(0.2) {
+            *n += 1;
+        } else {
+            (*n, *first) = (1, silence);
+        }
+        *n >= CUT_LOSSES
+    }
+
     fn start(&mut self, i: usize, unit: f64, timing: &Timing) -> ProbeCmd {
         self.steps[i] = Step::Running;
         let (ring_in, margin) = match i {
@@ -348,6 +385,7 @@ impl Profiler {
         let i = (1..self.first_failed()).find(|i| due(self, *i))?;
         let (lo, hi) = timing.stagger;
         self.next_start = now + lo + hi.saturating_sub(lo).mul_f64(unit.clamp(0.0, 1.0));
+        self.started[i] = now;
         Some(self.start(i, unit, timing))
     }
 
@@ -380,7 +418,8 @@ impl Profiler {
                 Step::Pending
             }
             _ if i == 0 => Step::Failed,
-            // says nothing about the router: not a result, however often
+            ProbeResult::Lost if self.lose(i, now) => Step::Failed,
+            // says nothing about the router: not a result
             ProbeResult::Lost | ProbeResult::NoWay(_) => {
                 self.not_before[i] = now + timing.probe_retry;
                 Step::Pending
@@ -412,10 +451,16 @@ impl Profiler {
         }
         match self.limit() {
             Some(l) => Verdict::Done(l),
-            None => Verdict::Unavailable(format!(
-                "an idle connection does not last {} here",
-                span(self.ladder[0])
-            )),
+            None => Verdict::Unavailable(match self.cut() {
+                Some(after) => format!(
+                    "something on the way closes idle connections after about {} s",
+                    after.as_secs_f64().round()
+                ),
+                None => format!(
+                    "an idle connection does not last {} here",
+                    span(self.ladder[0])
+                ),
+            }),
         }
     }
 }
@@ -536,6 +581,9 @@ pub struct Saved {
     pub limit_secs: u64,
     /// Unix time of the measurement.
     pub measured: u64,
+    /// Kept this long only, if less than the usual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_secs: Option<u64>,
 }
 
 /// The file `stealth.toml` of a node directory.
@@ -559,7 +607,10 @@ impl Profiles {
     pub fn get(&self, network: &str, unix: u64, ttl: Duration) -> Option<Duration> {
         self.list
             .iter()
-            .find(|s| s.network == network && unix.saturating_sub(s.measured) < ttl.as_secs())
+            .find(|s| {
+                let ttl = ttl.as_secs().min(s.keep_secs.unwrap_or(u64::MAX));
+                s.network == network && unix.saturating_sub(s.measured) < ttl
+            })
             .filter(|s| (1..=u64::from(MAX_RING_IN)).contains(&s.limit_secs))
             .map(|s| Duration::from_secs(s.limit_secs))
     }
@@ -570,9 +621,17 @@ impl Profiles {
             network: network.to_owned(),
             limit_secs: limit.as_secs(),
             measured: unix,
+            keep_secs: None,
         });
         if self.list.len() > MAX_PROFILES {
             self.list.remove(0);
+        }
+    }
+
+    /// The entry of `network` is good for `keep` only.
+    pub fn keep_only(&mut self, network: &str, keep: Duration) {
+        for s in self.list.iter_mut().filter(|s| s.network == network) {
+            s.keep_secs = Some(keep.as_secs());
         }
     }
 
@@ -1071,6 +1130,7 @@ impl Stealth {
         // what is fine so far may be used at once
         let so_far = p.limit();
         let kept = p.kept;
+        let cut = p.cut().is_some();
         match p.verdict(result) {
             Verdict::Running => {
                 if let Some(l) =
@@ -1085,6 +1145,9 @@ impl Stealth {
                 self.borrowed = kept;
                 if !kept {
                     self.profiles.put(&self.network, limit, unix);
+                    if cut {
+                        self.profiles.keep_only(&self.network, self.timing.cut_ttl);
+                    }
                 }
                 self.policy = Some(Policy::new(limit, self.settings.min_gap));
                 (cmds, !kept, None, None)
@@ -1094,7 +1157,7 @@ impl Stealth {
                 self.profiles.forget(&self.network);
                 self.policy = None;
                 let retry = match result {
-                    ProbeResult::Lost | ProbeResult::NoWay(_) => self.timing.probe_retry,
+                    ProbeResult::Lost | ProbeResult::NoWay(_) if !cut => self.timing.probe_retry,
                     _ => self.timing.retry,
                 };
                 let news = self.give_up(now, retry, why);
@@ -1608,6 +1671,84 @@ mod tests {
             assert_eq!(p.limit(), Some(ring_in));
         }
         assert!(seen.len() > 5);
+    }
+
+    /// Run a profile where something on the way closes a connection after
+    /// `after(n)` seconds of silence, `n` counting the losses. Returns when
+    /// the profile ended.
+    fn profile_cut(s: &mut Stealth, t0: Instant, after: impl Fn(u64) -> u64) -> Option<Instant> {
+        let mut running: Vec<(u32, Instant, ProbeResult)> = Vec::new();
+        let mut losses = 0;
+        for tick in 0..20_000u64 {
+            let now = t0 + secs(tick);
+            let mut cmds = Vec::new();
+            cmds.extend(s.profile_tick(now, UNIX, true, 0.5));
+            let due: Vec<_> = running.iter().filter(|r| r.1 <= now).cloned().collect();
+            running.retain(|r| r.1 > now);
+            for (id, _, result) in due {
+                cmds.extend(s.probe_result(now, UNIX, id, &result).0);
+            }
+            for c in cmds {
+                match c {
+                    ProbeCmd::Start { id, ring_in, .. } => {
+                        let cut = secs(after(losses));
+                        running.push(if ring_in < cut {
+                            (id, now + ring_in, ProbeResult::Rang)
+                        } else {
+                            losses += 1;
+                            (id, now + cut, ProbeResult::Lost)
+                        });
+                    }
+                    ProbeCmd::Stop { id } => running.retain(|r| r.0 != id),
+                }
+            }
+            if s.profiler.is_none() && tick > 0 {
+                return Some(now);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn what_closes_idle_connections_ends_the_ladder_for_a_day() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        let end = profile_cut(&mut s, t0, |_| 600).expect("the profile does not end");
+        assert!(end - t0 < mins(45), "{:?}", end - t0);
+        let day = 24 * 3600;
+        let week = secs(7 * 24 * 3600);
+        assert_eq!(
+            s.profiles().get("net", UNIX + day - 1, week),
+            Some(secs(570))
+        );
+        assert_eq!(s.profiles().get("net", UNIX + day, week), None);
+        // (and so it stays in the file)
+        let again = Profiles::parse(&s.profiles().encode());
+        assert_eq!(&again, s.profiles());
+    }
+
+    #[test]
+    fn what_closes_idle_connections_at_once_makes_stealth_unavailable() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        let end = profile_cut(&mut s, t0, |_| 100).expect("the profile does not end");
+        assert_eq!(
+            s.describe(end, false),
+            "unavailable: something on the way closes idle connections after about 100 s"
+        );
+        // not asked again in minutes
+        assert_eq!(s.profile_tick(end + mins(60), UNIX, true, 0.0), None);
+    }
+
+    #[test]
+    fn losses_after_unlike_silences_are_no_result() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        // each time half as long again, or back to the start
+        assert_eq!(
+            profile_cut(&mut s, t0, |n| [40, 70, 110, 180][n as usize % 4]),
+            None
+        );
     }
 
     #[test]
