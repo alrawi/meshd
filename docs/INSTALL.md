@@ -326,7 +326,9 @@ never taken for meshd's.
 A computer that is doing nothing still sends about 130,000 packets a day, to
 keep its paths open. With stealth on it sends a few hundred: it holds one TCP
 connection to the lighthouse and says nothing on it until the lighthouse checks
-in, at a random time. It can be reached all along.
+in, at a random time. Other computers can still reach it. The exception: if
+your router drops that connection sooner than it did when measured, the
+computer is out of reach until the next check-in finds out, under 50 minutes.
 
 ```sh
 sudo meshd-setup --stealth on      # off: --stealth off
@@ -334,6 +336,12 @@ sudo meshd-setup --stealth on      # off: --stealth off
 
 or `stealth = true` in `config.toml` and a restart, or `meshd up --stealth` for
 one run.
+When the computer wakes it works as without stealth again; with UDP working, it
+closes the TCP connection once the lighthouse has answered over UDP.
+
+**Before going back to an older release** (older than 0.8.0), turn stealth off:
+`sudo meshd-setup --stealth off`. Older meshd does not start with the line
+`stealth = true` in `config.toml`. Nothing writes the line back.
 
 - The lighthouse needs this version too, with the
   [TCP fallback](#the-tcp-fallback) or the

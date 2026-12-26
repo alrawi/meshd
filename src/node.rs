@@ -3832,6 +3832,9 @@ impl Engine {
             .lh
             .last_rx
             .map(|t| now.saturating_duration_since(t).as_secs());
+        // resting, the lighthouse is reached over the doorbell alone, whatever
+        // carried the last packets before it
+        let doorbell = self.stealth.as_ref().is_some_and(|s| s.resting()) && self.ctl.tcp_is_up();
         let stealth = self.stealth.as_ref().map(|s| {
             let mut line = s.describe(now, self.stealth_busy());
             if let Some(every) = self.keepalives {
@@ -3854,12 +3857,17 @@ impl Engine {
             ip: self.policy.ip,
             prefix: self.policy.prefix,
             relay_only: self.relay_only,
-            lighthouse_addr: if self.ctl.active() == Some(Transport::Tcp) {
+            lighthouse_addr: if doorbell || self.ctl.active() == Some(Transport::Tcp) {
                 self.lh.tcp_addr.or(self.lh.addr)
             } else {
                 self.lh.addr
             },
-            lighthouse_transport: self.ctl.active().filter(|_| self.lh_usable()),
+            lighthouse_transport: if doorbell {
+                Some(Transport::Tcp)
+            } else {
+                self.ctl.active()
+            }
+            .filter(|_| self.lh_usable()),
             lighthouse: if self.lh_usable() {
                 LighthouseState::Up
             } else {
@@ -7084,9 +7092,15 @@ mod stealth_tests {
         // its peer sessions have lapsed: it is idle, not dead
         let status = n.f.e.status(at(&n, 200));
         assert_eq!(status.peer("x").unwrap().path, PathState::Idle);
-        let line = status.stealth.unwrap();
+        let line = status.stealth.as_deref().unwrap();
         assert!(line.starts_with("resting; next check-in within"), "{line}");
         assert!(line.ends_with("at least 40 min"), "{line}");
+        let text = status.render();
+        let lh = text
+            .lines()
+            .find(|l| l.starts_with("lighthouse: "))
+            .unwrap();
+        assert!(lh.contains(" up (tcp), heard "), "{lh}");
     }
 
     #[test]

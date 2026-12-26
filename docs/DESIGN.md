@@ -2182,8 +2182,10 @@ certificate from a node.
 
 An idle node is noisy: a REGISTER every 10 s and a PING to every peer every
 5 s, about 130,000 packets a day. With `stealth = true` an idle node sends a
-few hundred, and can still be reached at any time. Off by default; off, nothing
-on the wire or in behaviour changes.
+few hundred, and can still be reached (but see Costs for a router that drops the
+doorbell early). Off by default; off, nothing on the wire or in behaviour
+changes. An older meshd does not start with `stealth` in `config.toml`: turn it
+off before a downgrade.
 
 It rests on one silent TCP connection to the lighthouse, the doorbell. No UDP,
 no PING or PONG to peers, no REGISTER. The lighthouse checks in at a time the
@@ -2213,7 +2215,9 @@ from outside tests the direction that matters.
 ### States
 
 - **Active:** as without stealth. Whenever the doorbell cannot be used, the
-  node is active: stealth never leaves it unreachable by design.
+  node is active. A doorbell that died without a word is known only when its
+  ring is overdue. After waking, a node on UDP sends on both until UDP answers,
+  then closes the TCP connection.
 - **Profiling**, beside Active (and later Resting): one TCP connection per
   step of a ladder of silences, all at once, started a few seconds apart. Each
   asks to be rung after its step. The limit is the longest step that was rung
