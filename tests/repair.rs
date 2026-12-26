@@ -339,6 +339,119 @@ fn pull(raw: &mut Raw, wait: Duration) -> Option<(u64, Option<Message>)> {
     }
 }
 
+/// All the node sends for `d`: counters and messages.
+fn listen(raw: &mut Raw, d: Duration) -> Vec<(u64, Option<Message>)> {
+    let end = Instant::now() + d;
+    let mut heard = Vec::new();
+    while Instant::now() < end {
+        heard.extend(pull(raw, SEC / 50));
+    }
+    heard
+}
+
+/// What the node sends until nothing but PINGs (it never stops those) has
+/// come for 200 ms.
+fn drain(raw: &mut Raw) -> Vec<(u64, Option<Message>)> {
+    let start = Instant::now();
+    let mut last = start;
+    let mut heard: Vec<(u64, Option<Message>)> = Vec::new();
+    while last.elapsed() < SEC / 5 {
+        if let Some(got) = pull(raw, SEC / 50) {
+            if !matches!(got.1, Some(Message::Ping(_))) {
+                last = Instant::now();
+            }
+            heard.push(got);
+        }
+        assert!(
+            start.elapsed() < 20 * SEC,
+            "never quiet, {} heard, the last: {:?}",
+            heard.len(),
+            heard.iter().rev().take(5).collect::<Vec<_>>()
+        );
+    }
+    heard
+}
+
+/// A peer that stops reporting, then stops answering at all, with packets
+/// missing on both sides: what repairing sends ends soon, and it is little.
+#[test]
+fn a_peer_that_falls_silent_is_soon_left_in_peace() {
+    let new = |heard: &[(u64, Option<Message>)]| {
+        heard
+            .iter()
+            .filter(|h| h.1.as_ref().is_some_and(is_new))
+            .count()
+    };
+    // (reports name the last data: a PING is sent at any time, and the round
+    // trip taken from one would be anything)
+    let data = |heard: &[(u64, Option<Message>)]| -> Vec<u64> {
+        heard
+            .iter()
+            .filter(|h| matches!(h.1, Some(Message::Ip(_) | Message::FlowIp { .. })))
+            .map(|h| h.0)
+            .collect()
+    };
+    for answers in [true, false] {
+        let mesh = Mesh::new();
+        let a = mesh.node("a", switched_on());
+        let (mut raw, ip) = old_peer(&mesh, &a);
+        // a first report, so that the node repairs from here on
+        a.os.inject(&segment(a.ip(), ip, 0));
+        let top = *data(&drain(&mut raw)).last().unwrap();
+        raw.send(&Message::Report(Report {
+            highest: top,
+            received: top + 1,
+            missing: top + 1,
+            ..Report::default()
+        }));
+        let mut fseq = 0;
+        // data both ways, the peer's with a hole in it
+        for i in 0..30 {
+            a.os.inject(&segment(a.ip(), ip, i));
+            let m = Message::FlowIp {
+                flow: 1,
+                fseq,
+                packet: segment(ip, a.ip(), i),
+            };
+            fseq += 1;
+            if i == 10 {
+                raw.sess.seal(b"never sent").unwrap();
+            } else {
+                raw.send(&m);
+            }
+        }
+        // and a report that asks for the last few packets the node sent
+        let heard = drain(&mut raw);
+        let sent = data(&heard);
+        let (top, missing) = (sent[sent.len() - 1], sent[sent.len() - 5]);
+        raw.send(&Message::Report(Report {
+            highest: top,
+            received: missing,
+            missing,
+            ..Report::default()
+        }));
+        let early = if answers {
+            listen(&mut raw, 2 * SEC)
+        } else {
+            raw.recv_all(SEC / 2)
+                .into_iter()
+                .map(|m| (0, Some(m)))
+                .collect()
+        };
+        assert!(new(&early) > 0, "answers {answers}: nothing to end");
+        assert!(new(&early) <= 60, "{} messages: {early:?}", new(&early));
+        let end = Instant::now() + 2 * SEC;
+        let mut late = Vec::new();
+        while Instant::now() < end {
+            match answers {
+                true => late.extend(listen(&mut raw, SEC / 10)),
+                false => late.extend(raw.recv(SEC / 10).map(|m| (0, Some(m)))),
+            }
+        }
+        assert_eq!(new(&late), 0, "answers {answers}: {late:?}");
+    }
+}
+
 /// A report that asks for hundreds of packets again, while data goes on: the
 /// repairs come spread out, and none so far behind the data that the peer's
 /// replay window refuses it.
@@ -351,10 +464,7 @@ fn repairs_by_the_hundred_are_not_refused_as_replays() {
     let pkt = |seq| segment(a.ip(), ip, seq);
     // a first report, so that the node repairs from here on
     a.os.inject(&pkt(0));
-    let mut top = 0;
-    while let Some((c, _)) = pull(&mut raw, SEC / 5) {
-        top = top.max(c);
-    }
+    let top = drain(&mut raw).iter().map(|h| h.0).max().unwrap_or(0);
     raw.send(&Message::Report(Report {
         highest: top,
         received: top + 1,
@@ -371,7 +481,7 @@ fn repairs_by_the_hundred_are_not_refused_as_replays() {
             }
         }
     }
-    while let Some((c, m)) = pull(&mut raw, SEC / 5) {
+    for (c, m) in drain(&mut raw) {
         if matches!(m, Some(Message::FlowIp { .. })) {
             sent.push(c);
         }
@@ -501,7 +611,7 @@ fn a_resting_node_is_not_woken_by_repair_traffic() {
     let heard = talk(&mut raw, ip, &a, 1);
     assert!(heard.iter().any(|m| matches!(m, Message::Report(_))));
     wait_until("a to rest", WAIT, resting);
-    let _ = raw.recv_all(SEC / 2);
+    let _ = listen(&mut raw, SEC / 2);
     let report = Report {
         highest: 3,
         received: 1,
@@ -522,7 +632,10 @@ fn a_resting_node_is_not_woken_by_repair_traffic() {
         });
         std::thread::sleep(SEC / 10);
     }
-    let heard = raw.recv_all(SEC);
+    let heard = listen(&mut raw, SEC);
     assert!(resting(), "{:?}", a.status().stealth);
-    assert!(!heard.iter().any(is_new), "{heard:?}");
+    assert!(
+        !heard.iter().any(|h| h.1.as_ref().is_some_and(is_new)),
+        "{heard:?}"
+    );
 }
