@@ -2229,8 +2229,33 @@ User traffic means IP packets. PINGs and handshakes alone do not count, but an
 SSH session with keepalives does: its keepalives are IP packets.
 
 A resting node wakes for a packet of its own for a peer, for a handshake or a
-packet from a peer that is relayed to it (a PING does not count), and when its
-addresses change.
+packet from a peer that is relayed to it (a PING in a session it has does not
+count), and when its addresses change.
+
+### Peer sessions around a rest
+
+A node going quiet sends no more PINGs or PONGs, and its peers give up on it
+after 60 s (`peer_dead_after`). It stops sending on those sessions after 50 s,
+so as not to send into one the peer has dropped, but receives on them until
+75 s: the peer may use one until its own 60 s are up. Data that comes in that
+window wakes the node, is delivered, and starts a new handshake at once; the
+answer goes on the new session.
+
+With stealth on, data relayed by the lighthouse for a session the node does
+not have (it restarted, or the session is gone) starts a handshake with the
+sender, at most once in 3 s per peer. Without this the sender would go on into
+the old session until it gave up on it. A PING counts here, as it cannot be
+told from data.
+
+### Waking onto a dead doorbell
+
+A packet that has just come down the doorbell proves it alive. A wake for any
+other reason does not: the router may have dropped the connection silently.
+Until the lighthouse is heard, packets that would be relayed are held. With
+nothing heard after 1 s it is pinged over TCP alone; after 2 s a second
+connection is made beside the first, without backoff, and taken over as soon as
+it is up. With UDP working the answer comes over UDP within a round trip and
+nothing is replaced.
 
 ### The gap
 

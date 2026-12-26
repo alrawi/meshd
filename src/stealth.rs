@@ -73,6 +73,11 @@ pub struct Timing {
     pub probe_margin: Duration,
     /// The first probe (does the lighthouse know probes?) waits this long.
     pub check_margin: Duration,
+    /// After a wake that no packet on the doorbell caused: with nothing
+    /// heard from the lighthouse this long, it is pinged over the doorbell,
+    pub wake_ping: Duration,
+    /// and this long, another connection is made beside it.
+    pub wake_replace: Duration,
     /// Time between the starts of two probes, drawn from this range.
     pub stagger: (Duration, Duration),
     /// Unavailable (old lighthouse, no TCP, a router that forgets too fast):
@@ -94,6 +99,8 @@ impl Default for Timing {
             open_timeout: Duration::from_secs(20),
             probe_margin: Duration::from_secs(45),
             check_margin: Duration::from_secs(14),
+            wake_ping: Duration::from_secs(1),
+            wake_replace: Duration::from_secs(2),
             stagger: (Duration::from_secs(3), Duration::from_secs(12)),
             retry: Duration::from_secs(6 * 3600),
             retry_gave_up: Duration::from_secs(3600),
@@ -378,7 +385,7 @@ fn span(d: Duration) -> String {
 
 fn minutes(d: Duration) -> Option<f64> {
     let s = d.as_secs();
-    (s >= 60 && s.is_multiple_of(30)).then(|| s as f64 / 60.0)
+    (s >= 60 && s.is_multiple_of(30)).then_some(s as f64 / 60.0)
 }
 
 /// `4.5, 6.5, 9.5 min`.
@@ -580,6 +587,10 @@ pub struct Stealth {
 }
 
 impl Stealth {
+    pub fn timing(&self) -> Timing {
+        self.timing
+    }
+
     pub fn new(
         settings: Settings,
         timing: Timing,

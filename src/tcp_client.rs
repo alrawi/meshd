@@ -138,7 +138,7 @@ struct State {
     web_failed: bool,
     /// An HTTPS connection made while the plain one was in use, waiting to
     /// take over, and the authority it was made for.
-    ready: Option<(Dialled, String)>,
+    ready: Option<(Dialled, Option<String>)>,
     /// When to try HTTPS next, and whether a try is under way.
     next_trial: Option<Instant>,
     trying: bool,
@@ -445,6 +445,71 @@ impl TcpClient {
         self.inner.cv.notify_all();
     }
 
+    /// Make another connection beside the current one, which may be dead
+    /// without showing it, and move to it as soon as it is made: no backoff,
+    /// and nothing is closed before the new one is there (or has failed).
+    pub fn replace(&self) {
+        let inner = &self.inner;
+        let (made, fwmark, bound_if, generation) = {
+            let mut st = inner.lock();
+            let (Some(target), true) = (st.target, st.wanted) else {
+                return;
+            };
+            if st.trying {
+                // (a try of HTTPS is under way: replace the plain way)
+                st.generation += 1;
+                st.no_backoff = true;
+                st.changed += 1;
+                drop(st);
+                inner.cv.notify_all();
+                return;
+            }
+            if !st.up {
+                // it is being made already: do not wait out the backoff
+                st.changed += 1;
+                drop(st);
+                inner.cv.notify_all();
+                return;
+            }
+            let plain = st.web.as_ref().and_then(WebRoute::fallback);
+            let made = match plain.filter(|_| st.web_failed) {
+                Some(addr) => Made { addr, web: None },
+                None => Made {
+                    addr: target,
+                    web: st.web.as_ref().map(|w| w.addr.clone()),
+                },
+            };
+            st.trying = true;
+            (made, st.fwmark, st.bound_if, st.generation)
+        };
+        let inner2 = inner.clone();
+        let spawned = thread::Builder::new()
+            .name("meshd-tcp-new".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let res = dial(&inner2, &made, fwmark, bound_if);
+                let mut st = inner2.lock();
+                st.trying = false;
+                // the settings or the connection may have moved on meanwhile
+                if !made.fits(&st) || st.generation != generation {
+                    return;
+                }
+                if let Ok(dialled) = res {
+                    st.ready = Some((dialled, made.web.as_ref().map(WebAddr::authority)));
+                }
+                // (if it failed, the old one is given up all the same)
+                st.generation += 1;
+                st.changed += 1;
+                st.no_backoff = true;
+                drop(st);
+                inner2.cv.notify_all();
+            });
+        if spawned.is_err() {
+            inner.lock().trying = false;
+            self.reconnect();
+        }
+    }
+
     /// Is a connection established?
     pub fn is_up(&self) -> bool {
         self.inner.lock().up
@@ -564,7 +629,8 @@ fn manager(inner: &Arc<Inner>) {
             let ready = st.ready.take();
             let made = st.target.filter(|_| st.wanted).map(|target| {
                 let plain = st.web.as_ref().and_then(WebRoute::fallback);
-                match plain.filter(|_| st.web_failed && ready.is_none()) {
+                let plain_next = ready.as_ref().is_none_or(|(_, a)| a.is_none());
+                match plain.filter(|_| st.web_failed && plain_next) {
                     Some(addr) => Made { addr, web: None },
                     None => Made {
                         addr: target,
@@ -588,7 +654,7 @@ fn manager(inner: &Arc<Inner>) {
         let started = Instant::now();
         let networks = inner.lock().networks;
         let authority = made.web.as_ref().map(WebAddr::authority);
-        let ready = ready.filter(|(_, a)| authority.as_ref() == Some(a));
+        let ready = ready.filter(|(_, a)| *a == authority);
         let res = match ready {
             Some((dialled, _)) => Ok(dialled),
             None => dial(inner, &made, fwmark, bound_if),
@@ -741,7 +807,7 @@ fn maybe_try_web(inner: &Arc<Inner>) {
             match (res, &made.web) {
                 (Ok(dialled), Some(w)) => {
                     st.web_failed = false;
-                    st.ready = Some((dialled, w.authority()));
+                    st.ready = Some((dialled, Some(w.authority())));
                 }
                 (Err(e), _) => {
                     st.web_error = Some(e.to_string());

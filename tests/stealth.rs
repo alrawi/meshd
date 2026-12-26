@@ -350,7 +350,12 @@ struct Router {
     forgotten: Arc<AtomicU64>,
     /// Chunks passed on, either way.
     passed: Arc<AtomicU64>,
+    /// The connections made so far.
+    conns: Arc<Mutex<Vec<Conn>>>,
 }
+
+/// When something last passed on a connection, and whether it was forgotten.
+type Conn = Arc<Mutex<(Instant, bool)>>;
 
 impl Router {
     fn start(to: SocketAddr, keeps: Duration) -> Router {
@@ -360,7 +365,9 @@ impl Router {
             keeps_ms: Arc::new(AtomicU64::new(keeps.as_millis() as u64)),
             forgotten: Arc::default(),
             passed: Arc::default(),
+            conns: Arc::default(),
         };
+        let conns = router.conns.clone();
         let (keeps, forgotten, passed) = (
             router.keeps_ms.clone(),
             router.forgotten.clone(),
@@ -371,8 +378,8 @@ impl Router {
                 let Ok(server) = TcpStream::connect(to) else {
                     continue;
                 };
-                // when something last passed, and whether it was forgotten
-                let state = Arc::new(Mutex::new((Instant::now(), false)));
+                let state: Conn = Arc::new(Mutex::new((Instant::now(), false)));
+                conns.lock().unwrap().push(state.clone());
                 for (mut from, mut into) in [
                     (client.try_clone().unwrap(), server.try_clone().unwrap()),
                     (server, client),
@@ -414,6 +421,13 @@ impl Router {
             }
         });
         router
+    }
+
+    /// Forget every connection there is now; new ones work.
+    fn cut(&self) {
+        for c in self.conns.lock().unwrap().iter() {
+            c.lock().unwrap().1 = true;
+        }
     }
 }
 
@@ -510,4 +524,123 @@ fn a_node_behind_a_forgetful_router_learns_its_limit_rests_and_stays_reachable()
     });
     deliver_eventually(&b.os, &a.os, &pkt(&b, &a, 4), WAIT);
     deliver_eventually(&a.os, &b.os, &pkt(&a, &b, 5), WAIT);
+}
+
+/// Inject at `from` until `to` has it; how long that took.
+fn answered_after(from: &TestNode, to: &TestNode, tag: u32) -> Duration {
+    let pkt = packet(from.ip(), to.ip(), tag);
+    let start = Instant::now();
+    loop {
+        from.os.inject(&pkt);
+        while let Some(got) = to.os.recv_timeout(SEC / 20) {
+            if got == pkt {
+                return start.elapsed();
+            }
+        }
+        assert!(start.elapsed() < WAIT, "packet {tag} was never delivered");
+    }
+}
+
+/// A node with stealth on, whose peers give up after `dead`.
+fn sleeper(dead: Duration) -> NodeCfg {
+    NodeCfg {
+        stealth: Some(vec![3]),
+        timing: Some(meshd::node::Timing {
+            peer_dead_after: dead,
+            stealth: quick_stealth(),
+            ..fast_timing()
+        }),
+        ..NodeCfg::default()
+    }
+}
+
+fn awake_peer(dead: Duration) -> NodeCfg {
+    NodeCfg {
+        timing: Some(meshd::node::Timing {
+            peer_dead_after: dead,
+            ..fast_timing()
+        }),
+        ..NodeCfg::default()
+    }
+}
+
+#[test]
+fn a_call_at_any_moment_around_the_lapse_is_answered_at_once() {
+    let mesh = Mesh::with_tcp();
+    // peers give up after 12 s: the node stops sending on a session 10 s
+    // after going quiet, which it does 1 s after the last packet
+    let dead = 12 * SEC;
+    let b = mesh.node("b", awake_peer(dead));
+    let a = mesh.node("a", sleeper(dead));
+    mesh.wait_peers(&[&a, &b]);
+    wait_until("a to rest", WAIT, || state(&a).starts_with("resting"));
+    let mut tag = 0;
+    for after_ms in [8_000, 11_200, 11_800, 12_400, 13_000, 14_500] {
+        answered_after(&a, &b, tag + 1);
+        answered_after(&b, &a, tag + 2);
+        std::thread::sleep(Duration::from_millis(after_ms));
+        let there = answered_after(&b, &a, tag + 3);
+        let back = answered_after(&a, &b, tag + 4);
+        println!("{after_ms} ms after traffic: there {there:?}, back {back:?}");
+        assert!(
+            there < SEC && back < SEC,
+            "{after_ms} ms: {there:?}, {back:?}"
+        );
+        tag += 4;
+    }
+}
+
+#[test]
+fn a_restarted_node_is_reached_before_the_peer_gives_up_on_the_old_session() {
+    let mesh = Mesh::with_tcp();
+    let dead = 12 * SEC;
+    let b = mesh.node("b", awake_peer(dead));
+    let (cert, key) = issue(&mesh.ca_dir, "a", &[], false);
+    let start = || mesh.node_with("a", cert.clone(), key, &mesh.ca_pub, sleeper(dead));
+    let a = start();
+    mesh.wait_peers(&[&a, &b]);
+    answered_after(&a, &b, 1);
+    answered_after(&b, &a, 2);
+    drop(a);
+    let a = start();
+    let took = answered_after(&b, &a, 3);
+    println!("reached {took:?} after the restart");
+    assert!(took < 4 * SEC, "{took:?}");
+}
+
+#[test]
+fn a_node_that_wakes_onto_a_dead_doorbell_without_udp_gets_through() {
+    let mesh = Mesh::with_tcp();
+    let router = Router::start(mesh.tcp_addr(), 600 * SEC);
+    let tap = Tap::start(mesh.lh().local_addr());
+    let b = mesh.node("b", NodeCfg::default());
+    let mut cfg = sleeper(4 * SEC);
+    // (neither the overdue ring nor the lighthouse's silence, for which a
+    // real node waits 35 s, is what is to find the dead connection here)
+    if let Some(t) = &mut cfg.timing {
+        t.lighthouse_dead_after = 35 * SEC;
+        t.stealth.ring_margin = 600 * SEC;
+    }
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            // no direct path that would go around the blocked UDP
+            relay_only: true,
+            lighthouse_host: Some(tap.addr.to_string()),
+            lighthouse_tcp: Some(format!("127.0.0.1:{}", router.port)),
+            ..cfg
+        },
+    );
+    mesh.wait_peers(&[&a, &b]);
+    answered_after(&a, &b, 1);
+    for round in 0..3 {
+        wait_until("a to rest", WAIT, || state(&a).starts_with("resting"));
+        std::thread::sleep(5 * SEC);
+        tap.set_blocked(true);
+        router.cut();
+        let took = answered_after(&a, &b, 10 + round);
+        println!("through {took:?} after waking");
+        assert!(took < Duration::from_millis(3500), "{took:?}");
+        tap.set_blocked(false);
+    }
 }

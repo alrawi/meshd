@@ -719,6 +719,8 @@ struct Out {
     tcp_reply_epoch: Option<u32>,
     /// Drop the TCP connection and make a new one.
     tcp_reset: bool,
+    /// Make another TCP connection beside the current one and move to it.
+    tcp_replace: bool,
     /// The machine moved to another network.
     net_changed: bool,
     /// The acknowledgement of a web address, to be sent once the address has
@@ -731,6 +733,20 @@ struct Out {
     /// Read the TCP segment counter of the doorbell and report it, with the
     /// silence that ended (`None`: a rest begins).
     segments: Option<Option<Duration>>,
+}
+
+/// Relayed data for a session we do not have starts a handshake with its
+/// sender at most this often.
+const UNKNOWN_SESSION_EVERY: Duration = Duration::from_secs(3);
+/// How long relayed packets are held for a doorbell that does not answer.
+const DOUBT_MAX: Duration = Duration::from_secs(10);
+
+/// The node woke and does not know whether its doorbell connection still
+/// works.
+struct Doubt {
+    since: Instant,
+    pinged: bool,
+    replaced: bool,
 }
 
 /// A resting node renews its lighthouse session after this long.
@@ -805,13 +821,16 @@ struct Sess {
     /// Responder only: the path the HS1 arrived on. A repeated HS3 is
     /// answered there and nowhere else.
     hs_path: Option<NetPath>,
+    /// `stealth`: nothing more is sent on it, and it is still received on
+    /// until this time (the peer may use it a little longer than we do).
+    lapsed: Option<Instant>,
 }
 
 impl Sess {
     /// An initiator session is usable once the responder proved it holds it;
     /// a responder session is usable at once.
     fn usable(&self) -> bool {
-        !self.initiator || self.heard
+        self.lapsed.is_none() && (!self.initiator || self.heard)
     }
 }
 
@@ -868,6 +887,9 @@ struct Peer {
     hs_cooldown: Option<Instant>,
     /// When the next direct PING round is due.
     next_ping: Option<Instant>,
+    /// When relayed data for an unknown session last had us start a
+    /// handshake.
+    unknown_at: Option<Instant>,
     /// When a packet from a new source address last had us PING it at once
     /// (at most once per `ping_interval`).
     last_triggered_ping: Option<Instant>,
@@ -905,6 +927,7 @@ impl Peer {
             hs: None,
             hs_cooldown: None,
             next_ping: None,
+            unknown_at: None,
             last_triggered_ping: None,
             pings: VecDeque::new(),
             sessions: Vec::new(),
@@ -985,6 +1008,8 @@ struct LhState {
     tcp_hello: bool,
     /// The session whose HS2 came over TCP: what a doorbell needs.
     tcp_sess: Option<u32>,
+    /// When the lighthouse was last really heard, over either way.
+    heard_at: Option<Instant>,
 }
 
 struct Engine {
@@ -1054,6 +1079,7 @@ struct Engine {
     quiet_since: Option<Instant>,
     /// When peers that still send to a resting node have given up.
     peers_gone: Option<Instant>,
+    doubt: Option<Doubt>,
     /// TCP segments received on the doorbell when last looked, and how often
     /// something else sends some (a web server's keepalives).
     segments: Option<u32>,
@@ -1172,6 +1198,7 @@ impl Engine {
                 tcp_plain: None,
                 tcp_hello: false,
                 tcp_sess: None,
+                heard_at: None,
             },
             ctl: TransportCtl::new(
                 config.transport,
@@ -1231,6 +1258,7 @@ impl Engine {
             stealth,
             quiet_since: None,
             peers_gone: None,
+            doubt: None,
             segments: None,
             keepalives: None,
             timing,
@@ -1881,6 +1909,7 @@ impl Engine {
                 hs3: None,
                 last_dup_ping: Some(now),
                 hs_path: Some(hs1_path),
+                lapsed: None,
             },
         );
         if let Some(p) = self.peers.get_mut(&ip) {
@@ -2146,6 +2175,7 @@ impl Engine {
         };
         if target == Target::Lighthouse {
             self.heard_lighthouse(path, now);
+            self.lh.heard_at = Some(now);
             if path == NetPath::LhTcp {
                 self.lh.tcp_sess = Some(init_idx);
             }
@@ -2169,6 +2199,7 @@ impl Engine {
                 }),
                 last_dup_ping: None,
                 hs_path: None,
+                lapsed: None,
             },
         );
         let mut extra = None;
@@ -2191,6 +2222,9 @@ impl Engine {
             }
         }
         self.send_hs(target, &hs3, extra, out);
+        if target == Target::Lighthouse {
+            self.doorbell_answered(now, out);
+        }
     }
 
     // ----- transport -----
@@ -2206,6 +2240,9 @@ impl Engine {
     ) {
         let relay_only = self.relay_only;
         let Some(s) = self.sessions.get_mut(&idx) else {
+            if let NetPath::Relay(ip) = path {
+                self.on_unknown_session(ip, now, out);
+            }
             return;
         };
         // Which paths may carry this session?
@@ -2242,6 +2279,26 @@ impl Engine {
             Target::Lighthouse => self.lh_rx(now, idx, created, confirms, path, msg, out),
             Target::Peer(ip) => self.peer_rx(now, ip, confirms, idx, path, msg, out),
         }
+    }
+
+    /// The lighthouse relayed data of `ip` for a session we do not have (we
+    /// restarted, or gave it up while at rest): `ip` goes on sending into it
+    /// until it gives up, so make a new one. Only with `stealth`.
+    fn on_unknown_session(&mut self, ip: Ipv4Addr, now: Instant, out: &mut Out) {
+        if self.stealth.is_none() {
+            return;
+        }
+        let Some(p) = self.peers.get_mut(&ip) else {
+            return;
+        };
+        if p.unknown_at
+            .is_some_and(|t| now.saturating_duration_since(t) < UNKNOWN_SESSION_EVERY)
+        {
+            return;
+        }
+        p.unknown_at = Some(now);
+        self.stealth_traffic(now, out);
+        self.ensure_handshake(ip, now, out);
     }
 
     /// An authenticated packet of the lighthouse arrived on `path`.
@@ -2283,7 +2340,9 @@ impl Engine {
         out: &mut Out,
     ) {
         self.lh.last_rx = Some(now);
+        self.lh.heard_at = Some(now);
         self.heard_lighthouse(path, now);
+        self.doorbell_answered(now, out);
         self.note_https_works(path, out);
         let newest = self
             .lh
@@ -2510,6 +2569,7 @@ impl Engine {
         let relay_only = self.relay_only;
         let src_ok = matches!(path, NetPath::Direct(a) if self.endpoint_ok(&a));
         let quiet = self.quiet();
+        let lapsed = self.sessions.get(&idx).is_some_and(|s| s.lapsed.is_some());
         let Some(p) = self.peers.get_mut(&ip) else {
             return;
         };
@@ -2518,6 +2578,16 @@ impl Engine {
             if push_unique(&mut p.learned, a, MAX_LEARNED) {
                 self.dirty = true;
             }
+        }
+        if lapsed {
+            // Deliver, and answer on a new session: the peer may give this
+            // one up before an answer on it arrives.
+            if let Message::Ip(pkt) = msg {
+                self.stealth_traffic(now, out);
+                self.deliver(ip, &pkt, out);
+                self.ensure_handshake(ip, now, out);
+            }
+            return;
         }
         match msg {
             // (a PING does not wake: its sender gives up on us instead)
@@ -2677,7 +2747,18 @@ impl Engine {
     }
 
     fn send_data(&mut self, ip: Ipv4Addr, idx: u32, pkt: Vec<u8>, now: Instant, out: &mut Out) {
-        let path = match self.direct_endpoint(ip, now) {
+        let direct = self.direct_endpoint(ip, now);
+        if direct.is_none() && self.doubt.is_some() {
+            if let Some(p) = self.peers.get_mut(&ip) {
+                if p.queue.len() >= QUEUE_LIMIT {
+                    self.ctr.drop_queue_full += 1;
+                } else {
+                    p.queue.push_back(pkt);
+                }
+            }
+            return;
+        }
+        let path = match direct {
             Some(a) => NetPath::Direct(a),
             None if self.lh_usable() => NetPath::Relay(ip),
             None => {
@@ -3091,8 +3172,20 @@ impl Engine {
                 ),
                 None => continue,
             };
-            if has_sessions && silent {
+            let lapsed: Vec<(u32, Instant)> = self
+                .peers
+                .get(&ip)
+                .into_iter()
+                .flat_map(|p| &p.sessions)
+                .filter_map(|i| Some((*i, self.sessions.get(i)?.lapsed?)))
+                .collect();
+            if has_sessions && silent && lapsed.is_empty() {
                 self.drop_peer_sessions(ip);
+            }
+            for (i, until) in lapsed {
+                if now >= until {
+                    self.remove_session(i);
+                }
             }
             if let Some(p) = self.peers.get_mut(&ip) {
                 if p.direct.is_some_and(|(_, until)| until <= now) {
@@ -3111,7 +3204,9 @@ impl Engine {
                 .filter(|i| {
                     Some(*i) != best
                         && self.sessions.get(i).is_some_and(|s| {
-                            s.heard && now.saturating_duration_since(s.last_rx) >= dead_after
+                            s.heard
+                                && s.lapsed.is_none()
+                                && now.saturating_duration_since(s.last_rx) >= dead_after
                         })
                 })
                 .collect();
@@ -3224,6 +3319,7 @@ impl Engine {
             None => {}
             Some(Action::Open) => {
                 self.quiet_since = Some(now);
+                self.doubt = None;
                 self.peers_gone = Some(now + self.timing.peer_dead_after);
                 self.ctl.rest();
             }
@@ -3256,6 +3352,14 @@ impl Engine {
         if reconnect {
             self.drop_tcp();
             out.tcp_reset = true;
+        } else if self.ctl.tcp_is_up() && self.lh.heard_at != Some(now) {
+            // nothing has just come down the doorbell: the router may have
+            // dropped it without either end being told
+            self.doubt = Some(Doubt {
+                since: now,
+                pinged: false,
+                replaced: false,
+            });
         }
         self.lh.last_rx = self.lh.last_rx.map(|_| now);
         self.send_register(now, out);
@@ -3274,9 +3378,52 @@ impl Engine {
         }
     }
 
+    /// The lighthouse was heard: what was held for a doubtful doorbell goes
+    /// now.
+    fn doorbell_answered(&mut self, now: Instant, out: &mut Out) {
+        if self.doubt.take().is_none() {
+            return;
+        }
+        for p in self.inits.values_mut() {
+            if matches!(p.target, Target::Peer(_)) {
+                p.tries = 1;
+                p.next = now;
+            }
+        }
+        let ips: Vec<Ipv4Addr> = self.peers.keys().copied().collect();
+        for ip in ips {
+            self.flush_queue(ip, now, out);
+        }
+    }
+
+    fn tick_doubt(&mut self, now: Instant, out: &mut Out) {
+        let Some(t) = self.stealth.as_ref().map(|s| s.timing()) else {
+            return;
+        };
+        let Some(d) = self.doubt.as_mut() else {
+            return;
+        };
+        let waited = now.saturating_duration_since(d.since);
+        if waited >= DOUBT_MAX {
+            self.doorbell_answered(now, out);
+        } else if waited >= t.wake_replace && !d.replaced {
+            d.replaced = true;
+            out.tcp_replace = true;
+        } else if waited >= t.wake_ping && !d.pinged {
+            d.pinged = true;
+            // (UDP has had its chance: this asks the doorbell alone)
+            if let Some(idx) = self.lh.sess {
+                if let Some(w) = self.seal_wire(idx, &Message::Ping(rand::random())) {
+                    out.tcp.push((w, PacketKind::Control));
+                }
+            }
+        }
+    }
+
     /// Peers give up on a node that has been silent for `peer_dead_after`:
-    /// drop the sessions a little before, so that nothing is sent into one
-    /// the other side may have dropped.
+    /// send nothing more on the sessions from a little before, so that
+    /// nothing is sent into one the other side may have dropped, and keep
+    /// receiving on them until well after: the other side may still send.
     fn lapse_peer_sessions(&mut self, now: Instant) {
         let limit = self.timing.peer_dead_after * 5 / 6;
         if self
@@ -3285,14 +3432,31 @@ impl Engine {
         {
             return;
         }
-        self.quiet_since = None;
-        let ips: Vec<Ipv4Addr> = self.peers.keys().copied().collect();
-        for ip in ips {
-            self.drop_peer_sessions(ip);
-            if let Some(hs) = self.peers.get_mut(&ip).and_then(|p| p.hs.take()) {
+        let dead = self.timing.peer_dead_after;
+        let Some(until) = self.quiet_since.take().map(|t| t + dead + dead / 4) else {
+            return;
+        };
+        let mut unheard = Vec::new();
+        for (i, s) in &mut self.sessions {
+            if matches!(s.target, Target::Peer(_)) && s.lapsed.is_none() {
+                if s.initiator && !s.heard {
+                    unheard.push(*i);
+                } else {
+                    s.lapsed = Some(until);
+                    s.hs3 = None;
+                }
+            }
+        }
+        for i in unheard {
+            self.remove_session(i);
+        }
+        for p in self.peers.values_mut() {
+            p.direct = None;
+            if let Some(hs) = p.hs.take() {
                 self.inits.remove(&hs);
             }
         }
+        self.dirty = true;
     }
 
     fn tick_stealth(&mut self, now: Instant, out: &mut Out) {
@@ -3335,6 +3499,7 @@ impl Engine {
         if self.quiet() {
             self.lapse_peer_sessions(now);
         }
+        self.tick_doubt(now, out);
     }
 
     fn on_ring(&mut self, now: Instant, idx: u32, nonce: u64, out: &mut Out) {
@@ -3699,6 +3864,8 @@ impl Shared {
             }
             if out.tcp_reset {
                 c.reconnect();
+            } else if out.tcp_replace {
+                c.replace();
             }
         }
         // New mesh secrets first: everything sealed below, the REGISTER
@@ -6775,9 +6942,7 @@ mod stealth_tests {
     #[test]
     fn a_ping_from_a_peer_does_not_wake_and_gets_no_answer() {
         let mut n = resting_net();
-        let start = at(&n, 0);
-        let (_x, mut sess) = with_peer(&mut n, start);
-        let (mut bell, ..) = go_to_rest(&mut n, 60);
+        let (mut sess, mut bell) = rest_beside_a_peer(&mut n);
         let now = at(&n, 65);
         let ping = sess.seal(&Message::Ping(3));
         let relay = Message::Relay {
@@ -6798,10 +6963,11 @@ mod stealth_tests {
         // what the node sends from now on is in the doorbell's session
         let (bell, ..) = go_to_rest(&mut n, 60);
         n.lh = bell;
-        // long after: the session has lapsed on both sides
-        run(&mut n, 62, 200);
+        // the session has lapsed (and no ring is overdue yet, however short
+        // the gap drawn)
+        run(&mut n, 62, 125);
         let pkt = ip_packet(n.f.e.policy.ip, n.x.ip());
-        let now = at(&n, 200);
+        let now = at(&n, 125);
         let mut out = Out::default();
         n.f.e.on_device_packet(now, &pkt, &mut out);
         assert!(!n.f.e.quiet());
@@ -6934,6 +7100,168 @@ mod stealth_tests {
             .read(&out)
             .iter()
             .any(|m| matches!(m, Message::Register { .. })));
+    }
+
+    /// A session with the peer "x" that it last used at 50 s; at rest at
+    /// 60 s.
+    fn rest_beside_a_peer(n: &mut Net) -> (RemoteSess, FakeLh) {
+        let start = at(n, 0);
+        let (_x, mut sess) = with_peer(n, start);
+        let w = n.lh.relay_to_engine(n.x.ip(), sess.seal(&Message::Ping(1)));
+        let now = at(n, 50);
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
+        let (bell, ..) = go_to_rest(n, 60);
+        (sess, bell)
+    }
+
+    fn relayed(n: &Net, inner: Vec<u8>) -> Message {
+        Message::Relay {
+            ip: n.x.ip(),
+            inner,
+            pad: 0,
+        }
+    }
+
+    /// The handshakes and data for the peer that `out` sends over the
+    /// doorbell.
+    fn to_peer(bell: &mut FakeLh, out: &Out) -> Vec<Packet> {
+        tcp_msgs(bell, out)
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::Relay { inner, .. } => Packet::decode(&inner).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn starts_a_handshake(p: &[Packet]) -> bool {
+        p.iter().any(|p| matches!(p, Packet::Hs1 { .. }))
+    }
+
+    #[test]
+    fn a_lapsed_session_still_receives_and_what_comes_wakes() {
+        let mut n = resting_net();
+        let (mut sess, mut bell) = rest_beside_a_peer(&mut n);
+        // 5/6 of 60 s after going quiet: nothing is sent on it any more
+        run(&mut n, 62, 116);
+        assert_eq!(
+            n.f.e.status(at(&n, 116)).peer("x").unwrap().path,
+            PathState::Idle
+        );
+        // the peer, which may use it for 60 s, still does
+        let pkt = ip_packet(n.x.ip(), n.f.e.policy.ip);
+        let w = sess.seal(&Message::Ip(pkt.clone()));
+        let now = at(&n, 118);
+        let msg = relayed(&n, w);
+        let out = from_bell(&mut n, &mut bell, now, &msg);
+        assert!(!n.f.e.quiet());
+        assert_eq!(out.dev, vec![pkt]);
+        let sent = to_peer(&mut bell, &out);
+        assert!(starts_a_handshake(&sent), "{}", sent.len());
+        assert!(
+            !sent.iter().any(|p| matches!(p, Packet::Data { .. })),
+            "sent on the lapsed session"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_session_goes_well_after_the_peer_gave_it_up() {
+        let mut n = resting_net();
+        rest_beside_a_peer(&mut n);
+        run(&mut n, 62, 130);
+        assert!(!n.f.e.peers[&n.x.ip()].sessions.is_empty());
+        run(&mut n, 131, 137);
+        assert!(n.f.e.peers[&n.x.ip()].sessions.is_empty());
+    }
+
+    #[test]
+    fn data_for_an_unknown_session_starts_a_handshake_now_and_then() {
+        let mut n = resting_net();
+        let cert = n.x.cert.encode().unwrap();
+        let now = at(&n, 1);
+        n.f.e.on_peer_msg(now, vec![], &cert);
+        let (mut bell, ..) = go_to_rest(&mut n, 60);
+        let stray = Packet::Data {
+            receiver_idx: 0xdead_beef,
+            counter: 1,
+            ciphertext: vec![0; 32],
+        }
+        .encode()
+        .unwrap();
+        let msg = relayed(&n, stray);
+        let now = at(&n, 100);
+        let out = from_bell(&mut n, &mut bell, now, &msg);
+        assert!(!n.f.e.quiet());
+        assert!(starts_a_handshake(&to_peer(&mut bell, &out)));
+        // one at a time, and not at once again after a failure
+        let hs = n.f.e.peers.get_mut(&n.x.ip()).unwrap().hs.take().unwrap();
+        n.f.e.inits.remove(&hs);
+        let now = at(&n, 101);
+        let out = from_bell(&mut n, &mut bell, now, &msg);
+        assert!(!starts_a_handshake(&to_peer(&mut bell, &out)));
+        let now = at(&n, 104);
+        let out = from_bell(&mut n, &mut bell, now, &msg);
+        assert!(starts_a_handshake(&to_peer(&mut bell, &out)));
+    }
+
+    #[test]
+    fn with_stealth_off_data_for_an_unknown_session_is_ignored() {
+        let mut n = net_with(|_| {}, patient);
+        let cert = n.x.cert.encode().unwrap();
+        let now = at(&n, 1);
+        n.f.e.on_peer_msg(now, vec![], &cert);
+        let stray = Packet::Data {
+            receiver_idx: 0xdead_beef,
+            counter: 1,
+            ciphertext: vec![0; 32],
+        }
+        .encode()
+        .unwrap();
+        let w = n.lh.relay_to_engine(n.x.ip(), stray);
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
+        assert!(out.udp.is_empty() && out.tcp.is_empty());
+        assert!(n.f.e.peers[&n.x.ip()].hs.is_none());
+    }
+
+    #[test]
+    fn a_doorbell_that_stays_silent_after_a_wake_is_replaced() {
+        let mut n = resting_net();
+        let cert = n.x.cert.encode().unwrap();
+        let now = at(&n, 1);
+        n.f.e.on_peer_msg(now, vec![], &cert);
+        let (mut bell, ..) = go_to_rest(&mut n, 60);
+        let pkt = ip_packet(n.f.e.policy.ip, n.x.ip());
+        let woke = at(&n, 100);
+        let mut out = Out::default();
+        n.f.e.on_device_packet(woke, &pkt, &mut out);
+        assert!(!out.tcp_reset && !out.tcp_replace);
+        // asked over the doorbell alone after 1 s, replaced after 2
+        let out = tick(&mut n.f.e, woke + Duration::from_secs(101 - 100));
+        assert!(tcp_msgs(&mut bell, &out)
+            .iter()
+            .any(|m| matches!(m, Message::Ping(_))));
+        assert!(!out.tcp_replace);
+        assert!(tick(&mut n.f.e, woke + Duration::from_secs(102 - 100)).tcp_replace);
+        assert!(!tick(&mut n.f.e, woke + Duration::from_secs(103 - 100)).tcp_replace);
+        // what was to go through the lighthouse is still here
+        assert!(!n.f.e.peers[&n.x.ip()].queue.is_empty());
+    }
+
+    #[test]
+    fn a_doorbell_that_answers_after_a_wake_is_kept() {
+        let mut n = resting_net();
+        let cert = n.x.cert.encode().unwrap();
+        let now = at(&n, 1);
+        n.f.e.on_peer_msg(now, vec![], &cert);
+        let (mut bell, ..) = go_to_rest(&mut n, 60);
+        let pkt = ip_packet(n.f.e.policy.ip, n.x.ip());
+        let woke = at(&n, 100);
+        let mut out = Out::default();
+        n.f.e.on_device_packet(woke, &pkt, &mut out);
+        let now = woke + Duration::from_millis(50);
+        from_bell(&mut n, &mut bell, now, &Message::Pong(1));
+        assert!(n.f.e.doubt.is_none());
+        assert!(!tick(&mut n.f.e, woke + Duration::from_secs(102 - 100)).tcp_replace);
     }
 
     #[test]
