@@ -2407,3 +2407,128 @@ integration (`tests/stealth.rs`: a real lighthouse and nodes, with a proxy that
 forgets idle TCP silently) and `tests/e2e/stealth.sh` (the binary behind a NAT
 namespace whose connection tracking forgets idle TCP, packets counted on the
 wire).
+
+## Adaptive repair (0.8)
+
+Goal: TCP and other bulk traffic through the mesh, above all through an exit
+node over a phone or satellite link, keeps its speed on a link that loses
+packets, and nothing changes on a link that does not. TCP takes every loss for
+a full queue and slows down; a radio loses packets without one.
+
+Code: `src/repair.rs` and `src/repair/` (the rules, as two state machines
+without I/O), `src/gf256.rs` (the arithmetic), `src/node/coding.rs` (the
+engine's side).
+
+### Rules
+
+1. Between two nodes, end to end inside their session, so it works directly and
+   through the lighthouse, which forwards it like any data and is no party to
+   it.
+2. UDP only: nothing is coded, and no report is sent, for a peer reached
+   through the lighthouse over TCP.
+3. Both ends need 0.8. An older node ignores the messages. `FlowIp` and
+   `Repair` go only to a peer that has sent a report on the session. Reports
+   are sent for data received; a peer that never shows that it knows them gets
+   only a few per session (at least 3, over at least 3 s).
+4. `repair = "auto"` (default) or `"off"`; with `pad_data = "mtu"` it is off.
+   Off, a node sends nothing that 0.7 would not.
+5. Nothing is sent and no timer runs without traffic. A report or a repair is
+   no traffic for stealth, wakes no resting node and keeps no session alive; a
+   resting node sends neither.
+6. What is learned about a path (loss, round trip, the guard) is per peer,
+   survives a new session, and starts afresh when the path changes (direct or
+   relayed, another direct address, another network). Buffers come with the
+   first data and are freed after 30 s without.
+
+### Messages
+
+All inside the session, new types, no version bump. The session's packet
+counter is the sequence number, so none is sent: every sealed message uses one
+up, and the sender knows which carried a protected packet.
+
+| message | |
+| --- | --- |
+| `FlowIp(flow, fseq, packet)` | an IP packet while the guard is open. Flow 0: deliver at once. Flows 1 to 255 (a hash of addresses, protocol and ports): deliver in `fseq` order, holding what follows a gap |
+| `Ip(packet)` | while the guard is closed. Says: nothing more will be repaired, hand over all that is held |
+| `Repair(base, span, set, seed, hold_ms, symbol)` | a combination over GF(2^8) (polynomial 0x11d) of the protected packets of a set out of the `span` counters from `base` (1 to 240). Symbol: length, flow, `fseq`, packet, padded with zeros to the longest |
+| `Report(highest, received, silent, age_ms, missing, bitmap)` | counts of the session: highest counter, datagrams received, lost inside silences of more than 80 ms (dropouts), age of `highest`, lowest missing counter and a bitmap of the 1024 after it |
+
+The longest repair fits the 1472 bytes of the relayed path; a packet too long
+for that (only with a raised MTU) is sent but not repaired.
+
+### Sender
+
+- Protected: every IP packet except pure TCP acknowledgements. Held in order at
+  the receiver: TCP, and bulk UDP (100 packets a second, mostly over 1000
+  bytes). Other traffic is never delayed.
+- Loss is taken from the reports, dropouts excluded. Before need, a repair goes
+  every few packets at a little over the loss rate, and one or two after the
+  last packet of a burst. What a report shows missing is repaired in groups of
+  at most 32, and no more than was sent since the last report.
+
+### The guard
+
+It decides open (`FlowIp`, repairs) or closed (`Ip`, none), so that a loss a
+full queue caused still reaches TCP.
+
+- It starts open, assuming the link loses `base` = 2 % by itself.
+- It closes when the round trip has grown by half its minimum (15 to 150 ms),
+  or when over at least 300 packets and one round trip clearly more is lost
+  than `base` explains, but not within 3 round trips of a loss TCP saw.
+- While closed, the first loss is one TCP sees; half a round trip later it is
+  open again. Without a loss for 3 round trips and with the queue empty it
+  opens too.
+- `base` is measured over what was sent from 2 to 7 round trips after a loss
+  TCP saw, when TCP has slowed down; one such measurement counts at most 10 %.
+  Below 0.3 % the guard stays closed until more is measured.
+
+### Receiver
+
+It keeps the protected packets of the last 4096 counters and solves for lost
+ones as repairs arrive (at most 256 rows; a repair that would cost more than
+288 row operations is dropped). Restored packets pass the same checks as
+received ones. A flow is held for the time the repair says (2.5 round trips and
+40 ms, at most 2.5 s; its own round trip before the first repair, at least
+300 ms), not counting time in which nothing arrives, and never more than 3 s
+beyond that; then the gap is skipped. At most 1024 packets a flow and 4 MB a
+peer are held. Reports: every eighth of a round trip (8 to 25 ms) while coded
+data arrives and 4 ms after a gap; every 250 ms for plain data; the first data
+of a session at once, so that the sender can repair from the start of a
+download.
+
+### Engine
+
+One `Tx` and `Rx` per peer, made at the first data. A thread of its own,
+`meshd-repair`, sleeps on a condition variable until the next deadline (tail
+repair, report, end of a hold) and without one until woken. Repairs are made
+under the engine lock, one per message.
+
+`meshd status` has a line under a peer while data goes to or from it and for a
+minute after: what was lost on the way, restored (where this end receives most)
+and sent extra over the last one to two minutes, or `not needed`.
+
+### What it costs
+
+While a link loses, roughly 5 to 15 % extra data. CPU: about 40 us for a repair
+with SSSE3 or NEON and under 200 us without, at either end (under 400 us for
+the worst repair to absorb). Memory, only while data flows: up to about 6 MB
+per peer and direction, plus at most 4 MB of held packets.
+
+### What it does not do
+
+- Nothing over the TCP or HTTPS fallback: TCP repairs its own losses, and what
+  is inside waits for it.
+- No rate control: it neither paces nor limits what the tunnel carries.
+- It is measured on emulated links with up to 600 ms round trip; a
+  geostationary or other satellite link beyond that was not.
+- It cannot restore what is lost at the very end of a transfer together with
+  its tail repairs, or in a dropout longer than a hold: TCP does.
+
+### Tests
+
+Unit tests of the arithmetic, the messages, both state machines and every guard
+rule; a simulated link with TCP-like senders (`src/repair/sim.rs`);
+`tests/repair.rs` (real nodes over lossy loopback; an old peer; the setting
+off; a resting node); `tests/e2e/repair.sh` (the program in namespaces with
+the kernel's TCP and netem). `cargo test --release --lib repair::tests::cost --
+--ignored --nocapture` prints the costs.

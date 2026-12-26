@@ -386,6 +386,15 @@ Advanced settings in `config.toml`, meant for tests; leave them out:
 | `stealth_min_gap` | the shortest time between check-ins, in seconds (60) |
 | `stealth_quiet_after` | seconds without traffic before resting (60) |
 
+### Repair of lost packets
+
+`repair = "auto"` (the default) or `"off"` in `config.toml`, then restart meshd.
+Both computers need 0.8 or later, and it needs UDP: nothing is repaired for a
+peer reached through the lighthouse over TCP. With `pad_data = "mtu"` it is off,
+as a repair is a little larger than the constant size. Before going back to an
+older release, remove the line if you added it: older meshd does not start with
+it.
+
 ### Containers and TUN
 
 A node creates a network interface through `/dev/net/tun` (a lighthouse does
