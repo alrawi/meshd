@@ -20,7 +20,8 @@
 # certificate also carries the route 203.0.113.0/28, which covers the
 # lighthouse: nodes must refuse to install it.
 #
-# Phases: 1 mesh, routing in meshd's own table, subnet-route precedence;
+# Phases: 1 mesh, routing in meshd's own table, subnet-route precedence, a
+# node killed (-9) and started again that a peer in use reaches within 5 s;
 # 2 exit node (policy rules, direct paths while the exit is in use, firewall:
 # nothing initiated outside the mesh gets in, uplink flap, rules removed
 # behind meshd's back, a route covering the lighthouse, IPv6 warning);
@@ -548,6 +549,25 @@ ok "A still reaches the lighthouse and the web target the way it did" bash -c "[
 eventually "A's session with the lighthouse is still up" 20 lh_up a
 ok "A and B are still direct" direct_to a b
 
+info "a node that is killed and started again is reached at once"
+# B goes on pinging A all the while, as a peer in use does: B holds a session
+# that the new process does not have, and a direct path to the old port
+ip netns exec "$P-b" ping -i 0.2 "$A_IP" >"$LOG/b-pings-a.log" 2>&1 &
+PINGER=$!
+EXTRA_PIDS+=("$PINGER")
+eventually "B shows A direct before the kill" 40 direct_to b a
+kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+started=$(date +%s%N)
+start_node a
+took=
+while (( ($(date +%s%N) - started) < 90000000000 )); do
+  if nsx b ping -c1 -W1 "$A_IP" >/dev/null 2>&1; then took=$((($(date +%s%N) - started) / 1000000)); break; fi
+done
+echo "  B reached A ${took:-never} ms after its start"
+ok "B reaches A again within 5 s of its start" test "${took:-99999}" -le 5000
+kill -TERM "$PINGER" 2>/dev/null; wait "$PINGER" 2>/dev/null
+eventually "A and B are direct again" 40 direct_to b a
+
 if [ "${HOLD_AFTER_PHASE1:-0}" = 1 ]; then echo "holding after phase 1 (kill the script to continue)"; sleep 3600 & wait $!; fi
 
 # ---------------------------------------------------------------------------
@@ -622,9 +642,13 @@ eventually "B2: A reaches the web target through the exit again after the flap" 
 eventually "B2: A and C are direct again" 40 direct_to a c
 eventually "B2: the lighthouse session is up" 20 lh_up a
 info "meshd's rules are removed behind its back"
-nsx a ip -4 rule del priority 31901
-nsx a ip -4 rule del priority 31900
-nsx a ip -4 rule del priority 31899
+# (a refresh may run between the deletions and put them back: then again)
+for attempt in 1 2 3; do
+  nsx a ip -4 rule del priority 31901 2>/dev/null
+  nsx a ip -4 rule del priority 31900 2>/dev/null
+  nsx a ip -4 rule del priority 31899 2>/dev/null
+  sees a 198.51.100.2 && break
+done
 ok "with the rules gone, traffic leaves directly (as it must)" sees a 198.51.100.2
 eventually "within a few refresh intervals meshd put its rules back: the exit works again" 25 sees a 198.51.100.10
 eventually "... all three of them (a refresh may have run between the deletions: the next one completes it)" 15 three_rules a
