@@ -2337,9 +2337,10 @@ impl Engine {
 
     /// The lighthouse relayed data of `ip` for a session we do not have (we
     /// restarted, or gave it up while at rest): `ip` goes on sending into it
-    /// until it gives up, so make a new one. Only with `stealth`.
+    /// until it gives up, so make a new one. With a session that is usable,
+    /// what came is late, of one that this replaced: nothing to do.
     fn on_unknown_session(&mut self, ip: Ipv4Addr, now: Instant, out: &mut Out) {
-        if self.stealth.is_none() {
+        if self.best_session(ip).is_some() {
             return;
         }
         let Some(p) = self.peers.get_mut(&ip) else {
@@ -2963,6 +2964,17 @@ impl Engine {
         if let Some(p) = self.peers.get_mut(&ip) {
             p.listed_at = now;
             if p.endpoints != eps {
+                // The direct address was one the lighthouse listed and is no
+                // longer: the peer has moved (or restarted). Relay until it
+                // is proven direct again, rather than send into the old
+                // address until the window ends. (A list with nothing says
+                // nothing, and an address it never had is not its to drop.)
+                if p.direct.is_some_and(|(a, _)| {
+                    !eps.is_empty() && p.endpoints.contains(&a) && !eps.contains(&a)
+                }) {
+                    p.direct = None;
+                    p.next_ping = Some(now);
+                }
                 p.endpoints = eps;
                 self.dirty = true;
             }
@@ -6228,6 +6240,70 @@ mod tests {
         );
     }
 
+    /// Data for a session that is not ours.
+    pub(super) fn stray_data() -> Vec<u8> {
+        Packet::Data {
+            receiver_idx: 0xdead_beef,
+            counter: 1,
+            ciphertext: vec![0; 32],
+        }
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn late_data_of_a_replaced_session_starts_no_handshake() {
+        let (mut n, _xs, t0) = direct_session();
+        let w = n.lh.relay_to_engine(n.x.ip(), stray_data());
+        let out = feed(&mut n.f.e, t0, direct("203.0.113.1:51820"), &w);
+        assert!(
+            out.udp.is_empty() && out.tcp.is_empty(),
+            "{}",
+            out.udp.len()
+        );
+        assert!(n.f.e.peers[&n.x.ip()].hs.is_none());
+    }
+
+    /// A source address is anyone's to write: nothing comes of data for an
+    /// unknown session that did not come through the lighthouse.
+    #[test]
+    fn data_for_an_unknown_session_from_an_address_is_ignored() {
+        let mut n = net();
+        let now = n.w.at(10);
+        let cert = n.x.cert.encode().unwrap();
+        n.f.e.on_peer_msg(now, vec![sa(X_ADDR)], &cert);
+        let out = feed(&mut n.f.e, now, direct(X_ADDR), &stray_data());
+        assert!(out.udp.is_empty() && out.tcp.is_empty());
+        assert!(n.f.e.peers[&n.x.ip()].hs.is_none());
+    }
+
+    #[test]
+    fn a_direct_address_the_lighthouse_no_longer_lists_is_dropped_at_once() {
+        let (mut n, _xs, t0) = direct_session();
+        let x_ip = n.x.ip();
+        let cert = n.x.cert.encode().unwrap();
+        let moved = sa("198.51.100.77:4000");
+        // a list with nothing in it, and one that still has it: it stays
+        for list in [vec![], vec![sa(X_ADDR)], vec![sa(X_ADDR), moved]] {
+            n.f.e.on_peer_msg(t0, list, &cert);
+            assert_eq!(n.f.e.direct_endpoint(x_ip, t0), Some(sa(X_ADDR)));
+        }
+        n.f.e.on_peer_msg(t0, vec![moved], &cert);
+        assert_eq!(n.f.e.direct_endpoint(x_ip, t0), None);
+    }
+
+    #[test]
+    fn a_direct_address_the_lighthouse_never_listed_is_not_dropped() {
+        let (mut n, _xs, t0) = direct_session();
+        let x_ip = n.x.ip();
+        let cert = n.x.cert.encode().unwrap();
+        let other = sa("198.51.100.77:4000");
+        // (as with a direct address that only its packets have shown)
+        n.f.e.peers.get_mut(&x_ip).unwrap().endpoints = vec![other];
+        n.f.e.on_peer_msg(t0, vec![sa("198.51.100.78:4000")], &cert);
+        assert_eq!(n.f.e.direct_endpoint(x_ip, t0), Some(sa(X_ADDR)));
+    }
+
     #[test]
     fn probes_of_new_sources_are_limited_to_one_per_peer_and_interval() {
         let (mut n, mut xs, t0) = direct_session();
@@ -7627,23 +7703,35 @@ mod stealth_tests {
         assert!(starts_a_handshake(&to_peer(&mut bell, &out)));
     }
 
+    /// The stray data, relayed as from `x`; does a handshake start?
+    fn stray_from_x(n: &mut Net, secs: u64) -> bool {
+        let now = at(n, secs);
+        let w = n.lh.relay_to_engine(n.x.ip(), super::tests::stray_data());
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
+        sent(&out, Some(&mut n.lh)).iter().any(|s| {
+            matches!(
+                s,
+                Sent::Direct(_, Packet::Hs1 { .. }) | Sent::Relayed(_, Packet::Hs1 { .. })
+            )
+        })
+    }
+
     #[test]
-    fn with_stealth_off_data_for_an_unknown_session_is_ignored() {
+    fn without_stealth_too_relayed_data_for_an_unknown_session_starts_a_handshake() {
         let mut n = net_with(|_| {}, patient);
         let cert = n.x.cert.encode().unwrap();
-        let now = at(&n, 1);
-        n.f.e.on_peer_msg(now, vec![], &cert);
-        let stray = Packet::Data {
-            receiver_idx: 0xdead_beef,
-            counter: 1,
-            ciphertext: vec![0; 32],
-        }
-        .encode()
-        .unwrap();
-        let w = n.lh.relay_to_engine(n.x.ip(), stray);
-        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
-        assert!(out.udp.is_empty() && out.tcp.is_empty());
-        assert!(n.f.e.peers[&n.x.ip()].hs.is_none());
+        // not a peer we know of
+        assert!(!stray_from_x(&mut n, 1));
+        n.f.e.on_peer_msg(at(&n, 2), vec![], &cert);
+        assert!(stray_from_x(&mut n, 2));
+        // as when both ends restarted: one handshake, however many strays,
+        // and none while it is under way
+        assert!(!stray_from_x(&mut n, 3));
+        assert!(!stray_from_x(&mut n, 6));
+        // given up: again, but not at once
+        let hs = n.f.e.peers.get_mut(&n.x.ip()).unwrap().hs.take().unwrap();
+        n.f.e.inits.remove(&hs);
+        assert!(stray_from_x(&mut n, 10));
     }
 
     #[test]

@@ -548,6 +548,25 @@ ok "A still reaches the lighthouse and the web target the way it did" bash -c "[
 eventually "A's session with the lighthouse is still up" 20 lh_up a
 ok "A and B are still direct" direct_to a b
 
+info "a node that is killed and started again is reached at once"
+# B goes on pinging A all the while, as a peer in use does: B holds a session
+# that the new process does not have, and a direct path to the old port
+ip netns exec "$P-b" ping -i 0.2 "$A_IP" >"$LOG/b-pings-a.log" 2>&1 &
+PINGER=$!
+EXTRA_PIDS+=("$PINGER")
+eventually "B shows A direct before the kill" 40 direct_to b a
+kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+started=$(date +%s%N)
+start_node a
+took=
+while (( ($(date +%s%N) - started) < 90000000000 )); do
+  if nsx b ping -c1 -W1 "$A_IP" >/dev/null 2>&1; then took=$((($(date +%s%N) - started) / 1000000)); break; fi
+done
+echo "  B reached A ${took:-never} ms after its start"
+ok "B reaches A again within 5 s of its start" test "${took:-99999}" -le 5000
+kill -TERM "$PINGER" 2>/dev/null; wait "$PINGER" 2>/dev/null
+eventually "A and B are direct again" 40 direct_to b a
+
 if [ "${HOLD_AFTER_PHASE1:-0}" = 1 ]; then echo "holding after phase 1 (kill the script to continue)"; sleep 3600 & wait $!; fi
 
 # ---------------------------------------------------------------------------

@@ -1108,6 +1108,22 @@ power it lacked.
   forged, a node sends at most one such PING per peer per ping interval.
 - When a node's own addresses change, its next PING round to every peer is
   due at once.
+- A peer stops being direct at once when the address in use was one its PEER
+  message listed and a newer message, with other addresses, no longer does:
+  it has moved or restarted, and traffic goes through the relay until a new
+  address is proven. An address the lighthouse never listed (seen only as the
+  source of packets) is left to the 15 s.
+- Data relayed by the lighthouse for a session the node does not have (it
+  restarted, or the session is gone) starts a handshake with the sender, at
+  most once in 3 s per peer, and none while one is under way or while there is
+  a usable session: then what came is late, of a session since replaced.
+  Without this the sender goes on into the old session until it gives up on
+  it, 60 s later. A PING counts here, as it cannot be told from data. Data
+  that arrives directly for an unknown session does nothing: its source
+  address can be forged, and a restarted node has proven no address anyway.
+  With the rule above, a peer in use reaches a restarted node within seconds.
+  A node with a fixed `listen_port` comes back on the same address, so its
+  peer stays direct, and finds it only when the 15 s are over.
 - `relay_only = true` in the config disables direct paths: nothing is sent
   to a peer's endpoints, and HS1/HS2/HS3 or DATA arriving directly from a peer
   are ignored.
@@ -2269,11 +2285,8 @@ so as not to send into one the peer has dropped, but receives on them until
 window wakes the node, is delivered, and starts a new handshake at once; the
 answer goes on the new session.
 
-With stealth on, data relayed by the lighthouse for a session the node does
-not have (it restarted, or the session is gone) starts a handshake with the
-sender, at most once in 3 s per peer. Without this the sender would go on into
-the old session until it gave up on it. A PING counts here, as it cannot be
-told from data.
+With stealth on, relayed data for a session the node has given up (see
+"Paths") also wakes it.
 
 ### Waking onto a dead doorbell
 
