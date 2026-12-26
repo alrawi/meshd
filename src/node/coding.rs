@@ -241,8 +241,9 @@ impl Engine {
         self.coding.touched(ip);
     }
 
+    /// The repairs due, a burst at most; a deadline follows for the rest.
     fn send_repairs(&mut self, ip: Ipv4Addr, idx: u32, path: NetPath, now: Instant, out: &mut Out) {
-        loop {
+        for _ in 0..REPAIR_BURST {
             let Some(counter) = self.sessions.get(&idx).map(|s| s.s.next_counter()) else {
                 return;
             };
@@ -254,6 +255,9 @@ impl Engine {
                 return;
             };
             self.send_msg(idx, path, &msg, out);
+        }
+        if let Some(link) = self.coding.links.get_mut(&ip) {
+            link.tx.pace(now);
         }
     }
 

@@ -90,6 +90,12 @@ const JUDGED_ALL_LOST: u32 = 8;
 /// A path that loses them is left alone this long, then twice as long, up to
 /// the second.
 const BLOCK_FOR: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(600));
+/// The most repairs sent at once, and when the rest follow. In one go, a
+/// long report answered holds up everything else, its burst overflows short
+/// queues, and data sealed meanwhile overtakes the last ones by more than the
+/// peer's replay window.
+pub const REPAIR_BURST: usize = 16;
+const BURST_GAP: Duration = Duration::from_millis(1);
 /// A UDP flow this fast, mostly of packets this long, is bulk (a download),
 /// and is delivered in order.
 const BULK_PACKETS_PER_S: u32 = 100;
@@ -388,6 +394,8 @@ pub struct Tx {
     /// Repairs owed to the wire, each as the counters it combines. They are
     /// made when taken, so that no call costs more than one of them.
     pending: VecDeque<Vec<u64>>,
+    /// When to go on with them.
+    resume_at: Option<Instant>,
     seed: u16,
     stats: TxStats,
 }
@@ -421,6 +429,7 @@ impl Tx {
             tail_filled: None,
             since_report: 0,
             pending: VecDeque::new(),
+            resume_at: None,
             seed: 0,
             stats: TxStats::default(),
         }
@@ -468,6 +477,7 @@ impl Tx {
     /// Nothing more to send of what is waiting, or unasked.
     pub fn stop(&mut self) {
         self.pending.clear();
+        self.resume_at = None;
         self.tail_at = None;
         self.credit = 0.0;
         self.uncovered = 0;
@@ -622,10 +632,18 @@ impl Tx {
 
     /// When [`Tx::poll`] wants to run.
     pub fn deadline(&self) -> Option<Instant> {
-        self.tail_at
+        self.tail_at.into_iter().chain(self.resume_at).min()
+    }
+
+    /// A burst has been sent: what is left waits a moment.
+    pub fn pace(&mut self, now: Instant) {
+        self.resume_at = (!self.pending.is_empty()).then(|| now + BURST_GAP);
     }
 
     pub fn poll(&mut self, now: Instant) {
+        if self.resume_at.is_some_and(|t| t <= now) {
+            self.resume_at = None;
+        }
         if self.tail_at.is_none_or(|t| t > now) {
             return;
         }

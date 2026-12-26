@@ -2526,6 +2526,10 @@ One `Tx` and `Rx` per peer, made at the first data. A thread of its own,
 `meshd-repair`, sleeps on a condition variable until the next deadline (tail
 repair, report, end of a hold) and without one until woken. Repairs are made
 under the engine lock, one per message.
+At most 16 repairs go at once and the rest 1 ms later each: a report that asks
+for hundreds would otherwise hold the engine's lock, overflow short queues and
+send repairs that the data sealed meanwhile overtakes beyond the replay
+window.
 
 `meshd status` has a line under a peer while data goes to or from it and for a
 minute after: what was lost on the way, restored (where this end receives most)

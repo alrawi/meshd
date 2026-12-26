@@ -14,7 +14,7 @@ use common::*;
 use meshd::cert::Kind;
 use meshd::config::RepairMode;
 use meshd::device::MemOs;
-use meshd::wire::{Message, Report, Set};
+use meshd::wire::{Message, Packet, Report, Set};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 const SEC: Duration = Duration::from_secs(1);
@@ -307,6 +307,110 @@ fn a_peer_that_never_answers_gets_a_few_reports_and_nothing_else_new() {
     // and no more after a while
     let later = talk(&mut raw, ip, &a, 2);
     assert!(!later.iter().any(is_new), "{later:?}");
+}
+
+/// The next datagram for the hand-driven peer: its counter, and its message
+/// unless the replay window refuses it.
+fn pull(raw: &mut Raw, wait: Duration) -> Option<(u64, Option<Message>)> {
+    let mut buf = [0u8; 4096];
+    raw.sock.set_read_timeout(Some(wait)).unwrap();
+    loop {
+        let n = raw.sock.recv(&mut buf).ok()?;
+        let Some(o) = raw.obfs.open(&buf[..n]) else {
+            continue;
+        };
+        let Ok(Packet::Data {
+            counter,
+            receiver_idx,
+            ciphertext,
+        }) = Packet::decode(&o.packet)
+        else {
+            continue;
+        };
+        if receiver_idx != raw.local_idx {
+            continue;
+        }
+        let m = raw.sess.open(counter, &ciphertext).ok();
+        let m = m.and_then(|p| Message::decode(&p).ok());
+        if let Some(Message::Ping(n)) = &m {
+            raw.send(&Message::Pong(*n));
+        }
+        return Some((counter, m));
+    }
+}
+
+/// A report that asks for hundreds of packets again, while data goes on: the
+/// repairs come spread out, and none so far behind the data that the peer's
+/// replay window refuses it.
+#[test]
+fn repairs_by_the_hundred_are_not_refused_as_replays() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mesh = Mesh::new();
+    let a = mesh.node("a", switched_on());
+    let (mut raw, ip) = old_peer(&mesh, &a);
+    let pkt = |seq| segment(a.ip(), ip, seq);
+    // a first report, so that the node repairs from here on
+    a.os.inject(&pkt(0));
+    let mut top = 0;
+    while let Some((c, _)) = pull(&mut raw, SEC / 5) {
+        top = top.max(c);
+    }
+    raw.send(&Message::Report(Report {
+        highest: top,
+        received: top + 1,
+        missing: top + 1,
+        ..Report::default()
+    }));
+    std::thread::sleep(SEC / 5);
+    let mut sent = Vec::new();
+    for i in 0..900 {
+        a.os.inject(&pkt(i));
+        while let Some((c, m)) = pull(&mut raw, Duration::from_micros(300)) {
+            if matches!(m, Some(Message::FlowIp { .. })) {
+                sent.push(c);
+            }
+        }
+    }
+    while let Some((c, m)) = pull(&mut raw, SEC / 5) {
+        if matches!(m, Some(Message::FlowIp { .. })) {
+            sent.push(c);
+        }
+    }
+    let (first, last) = (sent[0], sent[sent.len() - 1]);
+    assert!(sent.len() > 800, "{}", sent.len());
+    let stop = AtomicBool::new(false);
+    let (mut repairs, mut refused) = (0, 0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut i = 10_000;
+            while !stop.load(Ordering::Relaxed) {
+                a.os.inject(&pkt(i));
+                i += 1;
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        });
+        std::thread::sleep(SEC / 50);
+        // all of those went in a dropout
+        raw.send(&Message::Report(Report {
+            highest: last,
+            received: first,
+            silent: last - first + 1,
+            missing: first,
+            ..Report::default()
+        }));
+        let end = Instant::now() + SEC;
+        while Instant::now() < end {
+            match pull(&mut raw, SEC / 50) {
+                Some((_, Some(Message::Repair { .. }))) => repairs += 1,
+                Some((_, None)) => refused += 1,
+                _ => {}
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    println!("{repairs} repairs, {refused} refused");
+    assert!(repairs > 600, "{repairs} repairs");
+    assert_eq!(refused, 0);
 }
 
 /// Nothing new from a node left at `auto` until the peer says something new:

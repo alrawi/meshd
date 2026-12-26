@@ -45,7 +45,7 @@ use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::platform::sys;
 use crate::probe::{self, Dialer};
-use crate::repair::{Rx, RxStats, Tx, TxStats};
+use crate::repair::{Rx, RxStats, Tx, TxStats, REPAIR_BURST};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::secrets::{self, SecretSet};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
