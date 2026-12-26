@@ -39,6 +39,9 @@ pub const MSG_PROBE_RING: u8 = 22;
 pub const MSG_PEER_LIST: u8 = 23;
 pub const MSG_PROBE_WAIT: u8 = 24;
 pub const MSG_PROBE_DONE: u8 = 25;
+pub const MSG_FLOW_IP: u8 = 26;
+pub const MSG_REPAIR: u8 = 27;
+pub const MSG_REPORT: u8 = 28;
 
 /// The longest silence `ring_in` (of [`Message::Rest`] and
 /// [`Message::RestProbe`]) may ask for, in seconds; the shortest is 1. The
@@ -54,6 +57,30 @@ pub const RELAY_HEADER_LEN: usize = 1 + 4 + 2;
 
 /// Poly1305 tag length; a DATA ciphertext can never be shorter.
 pub const AEAD_TAG_LEN: usize = 16;
+/// The longest message that still fits the relayed path: what a RELAY may
+/// carry is a DATA packet, so this is that less its header and tag.
+pub const MAX_RELAYED_MESSAGE: usize =
+    crate::lighthouse::MAX_RELAY_INNER - DATA_HEADER_LEN - AEAD_TAG_LEN;
+/// Bytes of a [`Message::FlowIp`] before the packet: type, flow, sequence.
+pub const FLOW_IP_HEADER_LEN: usize = 1 + 1 + 2;
+/// The most counters a [`Message::Repair`] spans.
+pub const MAX_SPAN: usize = 240;
+/// Bytes of the bitmap of a [`Set`].
+const SET_LEN: usize = MAX_SPAN / 8;
+/// Bytes of a REPAIR before its bitmap: type, base, span, kind of set, seed,
+/// hold.
+const REPAIR_FIXED_LEN: usize = 1 + 4 + 1 + 1 + 2 + 2;
+/// What a repair symbol holds before the packet: its length, flow and
+/// sequence in the flow.
+pub const SYMBOL_HEADER_LEN: usize = 2 + 1 + 2;
+/// The longest symbol: the repair that carries it, with the longest bitmap,
+/// still fits the relayed path.
+pub const MAX_SYMBOL: usize = MAX_RELAYED_MESSAGE - REPAIR_FIXED_LEN - SET_LEN;
+/// The longest IP packet a repair can restore (the tunnel MTU is 1300).
+pub const MAX_REPAIRED_PACKET: usize = MAX_SYMBOL - SYMBOL_HEADER_LEN;
+/// Most bytes of the bitmap in a [`Message::Report`]: 1024 counters.
+pub const MAX_REPORT_BITMAP: usize = 128;
+
 /// Most endpoints carried in one REGISTER or PEER message. Longer lists are
 /// rejected both when encoding and when decoding.
 pub const MAX_ENDPOINTS: usize = 32;
@@ -302,6 +329,82 @@ pub enum Message {
     ProbeWait { nonce: u64, ask_in: u32, about: u32 },
     /// Node to lighthouse: I have measured; the next node's turn.
     ProbeDone,
+    /// An IP packet that a [`Message::Repair`] may restore (see
+    /// [`crate::repair`]). Flow 0 is delivered at once; any other flow in the
+    /// order of `fseq`.
+    FlowIp {
+        flow: u8,
+        fseq: u16,
+        packet: Vec<u8>,
+    },
+    /// A combination of the packets whose counters are in `set`, counted from
+    /// `base` (the low 32 bits of the session's counter).
+    Repair {
+        base: u32,
+        set: Set,
+        seed: u16,
+        hold_ms: u16,
+        symbol: Vec<u8>,
+    },
+    /// What arrived of the session this is sent on.
+    Report(Report),
+}
+
+/// Which counters of a span are in a repair: bit `i` stands for `base + i`.
+/// The span is from `base` to the last counter in the set or beyond it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Set {
+    span: u8,
+    bits: [u8; SET_LEN],
+}
+
+impl Set {
+    /// An empty set over `span` counters; `None` unless it is 1 to
+    /// [`MAX_SPAN`].
+    pub fn new(span: usize) -> Option<Set> {
+        let span = u8::try_from(span).ok()?;
+        (span >= 1 && usize::from(span) <= MAX_SPAN).then_some(Set {
+            span,
+            bits: [0; SET_LEN],
+        })
+    }
+
+    pub fn span(&self) -> usize {
+        usize::from(self.span)
+    }
+
+    /// Put `base + i` in; outside the span it is ignored.
+    pub fn insert(&mut self, i: usize) {
+        if i < self.span() {
+            self.bits[i / 8] |= 1 << (i % 8);
+        }
+    }
+
+    /// The offsets in the set, ascending.
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.span()).filter(|i| self.bits[i / 8] & (1 << (i % 8)) != 0)
+    }
+
+    fn bitmap_len(&self) -> usize {
+        self.span().div_ceil(8)
+    }
+}
+
+/// The receiver's account of one session, in counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The highest counter seen.
+    pub highest: u64,
+    /// Datagrams of the session that arrived.
+    pub received: u64,
+    /// Counters lost inside silences: a dropout, not a lossy link.
+    pub silent: u64,
+    /// Milliseconds since `highest` arrived.
+    pub age_ms: u16,
+    /// The lowest counter still missing; `highest + 1` when none is.
+    pub missing: u64,
+    /// Bit `i`: `missing + 1 + i` has arrived.
+    pub bitmap: Vec<u8>,
 }
 
 /// What a resting node has of what the lighthouse gives out, so that a
@@ -420,6 +523,52 @@ impl Message {
                 b.extend_from_slice(&about.to_be_bytes());
             }
             Message::ProbeDone => b.push(MSG_PROBE_DONE),
+            Message::FlowIp { flow, fseq, packet } => {
+                b.reserve(FLOW_IP_HEADER_LEN + packet.len());
+                b.push(MSG_FLOW_IP);
+                b.push(*flow);
+                b.extend_from_slice(&fseq.to_be_bytes());
+                b.extend_from_slice(packet);
+            }
+            Message::Repair {
+                base,
+                set,
+                seed,
+                hold_ms,
+                symbol,
+            } => {
+                if symbol.len() > MAX_SYMBOL {
+                    return Err(Error::invalid("repair symbol too long"));
+                }
+                let members = set.iter().count();
+                if members == 0 {
+                    return Err(Error::invalid("empty repair set"));
+                }
+                // the bitmap only when it says something
+                let all = members == set.span();
+                b.push(MSG_REPAIR);
+                b.extend_from_slice(&base.to_be_bytes());
+                b.push(set.span);
+                b.push(u8::from(!all));
+                b.extend_from_slice(&seed.to_be_bytes());
+                b.extend_from_slice(&hold_ms.to_be_bytes());
+                if !all {
+                    b.extend_from_slice(&set.bits[..set.bitmap_len()]);
+                }
+                b.extend_from_slice(symbol);
+            }
+            Message::Report(r) => {
+                if r.bitmap.len() > MAX_REPORT_BITMAP {
+                    return Err(Error::invalid("report bitmap too long"));
+                }
+                b.push(MSG_REPORT);
+                b.extend_from_slice(&r.highest.to_be_bytes());
+                b.extend_from_slice(&r.received.to_be_bytes());
+                b.extend_from_slice(&r.silent.to_be_bytes());
+                b.extend_from_slice(&r.age_ms.to_be_bytes());
+                b.extend_from_slice(&r.missing.to_be_bytes());
+                b.extend_from_slice(&r.bitmap);
+            }
             Message::PeerList(ips) => {
                 if ips.len() > MAX_PEER_LIST {
                     return Err(Error::invalid("peer list too long"));
@@ -653,9 +802,84 @@ impl Message {
                     _ => Message::ProbeRing(nonce),
                 })
             }
+            MSG_FLOW_IP => {
+                let flow = r.u8()?;
+                let fseq = r.u16()?;
+                Ok(Message::FlowIp {
+                    flow,
+                    fseq,
+                    packet: nonempty(r.rest())?,
+                })
+            }
+            MSG_REPAIR => decode_repair(&mut r),
+            MSG_REPORT => decode_report(&mut r),
             t => Err(Error::invalid(format!("unknown message type {t}"))),
         }
     }
+}
+
+fn decode_repair(r: &mut Reader<'_>) -> Result<Message> {
+    let base = r.u32()?;
+    let span = usize::from(r.u8()?);
+    let mut set = Set::new(span).ok_or_else(|| Error::invalid("repair span"))?;
+    let bitmap = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::invalid("unknown kind of repair set")),
+    };
+    let seed = r.u16()?;
+    let hold_ms = r.u16()?;
+    if bitmap {
+        let n = set.bitmap_len();
+        set.bits[..n].copy_from_slice(r.take(n)?);
+        if !span.is_multiple_of(8) && set.bits[n - 1] >> (span % 8) != 0 {
+            return Err(Error::invalid("repair set beyond its span"));
+        }
+        let members = set.iter().count();
+        if members == 0 || members == span {
+            return Err(Error::invalid("repair bitmap empty or not needed"));
+        }
+    } else {
+        (0..span).for_each(|i| set.insert(i));
+    }
+    let symbol = r.rest();
+    if symbol.len() <= SYMBOL_HEADER_LEN || symbol.len() > MAX_SYMBOL {
+        return Err(Error::invalid("repair symbol length"));
+    }
+    Ok(Message::Repair {
+        base,
+        set,
+        seed,
+        hold_ms,
+        symbol: symbol.to_vec(),
+    })
+}
+
+fn decode_report(r: &mut Reader<'_>) -> Result<Message> {
+    let highest = r.u64()?;
+    let received = r.u64()?;
+    let silent = r.u64()?;
+    let age_ms = r.u16()?;
+    let missing = r.u64()?;
+    let bitmap = r.rest();
+    // u64::MAX is never a counter, so `highest + 1` is one
+    if highest == u64::MAX
+        || received > highest + 1
+        || silent > highest + 1
+        || missing > highest + 1
+        || bitmap.len() > MAX_REPORT_BITMAP
+        || bitmap.len() as u64 > highest.saturating_sub(missing).div_ceil(8)
+    {
+        return Err(Error::invalid("impossible report"));
+    }
+    Ok(Message::Report(Report {
+        highest,
+        received,
+        silent,
+        age_ms,
+        missing,
+        bitmap: bitmap.to_vec(),
+    }))
 }
 
 #[cfg(test)]
@@ -1153,5 +1377,167 @@ mod tests {
             buf.insert(0, MSG_RELAY);
             let _ = Message::decode(&buf);
         }
+    }
+
+    fn set(span: usize, members: &[usize]) -> Set {
+        let mut s = Set::new(span).unwrap();
+        members.iter().for_each(|i| s.insert(*i));
+        s
+    }
+
+    fn repair(set: Set, len: usize) -> Message {
+        Message::Repair {
+            base: 0xFFFF_FFF0,
+            set,
+            seed: 0x0102,
+            hold_ms: 300,
+            symbol: vec![9; len],
+        }
+    }
+
+    fn report() -> Report {
+        Report {
+            highest: 2000,
+            received: 1900,
+            silent: 3,
+            age_ms: 7,
+            missing: 900,
+            bitmap: vec![0x5a; MAX_REPORT_BITMAP],
+        }
+    }
+
+    #[test]
+    fn repair_messages_roundtrip() {
+        for n in [1, 60, MAX_REPAIRED_PACKET] {
+            check_msg(
+                Message::FlowIp {
+                    flow: 7,
+                    fseq: u16::MAX,
+                    packet: vec![0x45; n],
+                },
+                FLOW_IP_HEADER_LEN + 1,
+            );
+        }
+        let all: Vec<usize> = (0..MAX_SPAN).collect();
+        for span in 1..=MAX_SPAN {
+            check_msg(repair(set(span, &all), 30), 11 + SYMBOL_HEADER_LEN + 1);
+            if span > 1 {
+                let m = repair(set(span, &all[span - 1..span]), 30);
+                check_msg(m, 11 + span.div_ceil(8) + SYMBOL_HEADER_LEN + 1);
+            }
+        }
+        check_msg(Message::Report(report()), 35);
+        check_msg(
+            Message::Report(Report {
+                highest: 10,
+                received: 11,
+                missing: 11,
+                ..Report::default()
+            }),
+            35,
+        );
+        // the layouts
+        assert_eq!(
+            repair(set(3, &[0, 1, 2]), 6).encode().unwrap(),
+            [27, 255, 255, 255, 240, 3, 0, 1, 2, 1, 44, 9, 9, 9, 9, 9, 9]
+        );
+        assert_eq!(
+            repair(set(10, &[0, 9]), 6).encode().unwrap()[..13],
+            [27, 255, 255, 255, 240, 10, 1, 1, 2, 1, 44, 1, 2]
+        );
+    }
+
+    #[test]
+    fn repair_messages_are_decoded_strictly() {
+        let decode = |b: &[u8]| Message::decode(b).is_ok();
+        // header of a REPAIR: base, span, kind, seed, hold
+        let head = |span: u8, kind: u8| vec![MSG_REPAIR, 0, 0, 0, 1, span, kind, 0, 2, 0, 3];
+        let with = |mut h: Vec<u8>, bitmap: &[u8], symbol: usize| {
+            h.extend_from_slice(bitmap);
+            h.resize(h.len() + symbol, 7);
+            h
+        };
+        assert!(decode(&with(head(240, 0), &[], 6)));
+        assert!(decode(&with(head(10, 1), &[1, 2], 6)));
+        for bad in [
+            with(head(0, 0), &[], 6),
+            with(head(241, 0), &[], 6),
+            with(head(255, 0), &[], 6),
+            with(head(10, 2), &[1, 2], 6),
+            // nothing in it, all of it, a bit beyond the span
+            with(head(10, 1), &[0, 0], 6),
+            with(head(10, 1), &[255, 3], 6),
+            with(head(10, 1), &[1, 4], 6),
+            // no packet in the symbol, a symbol too long
+            with(head(240, 0), &[], SYMBOL_HEADER_LEN),
+            with(head(240, 0), &[], MAX_SYMBOL + 1),
+        ] {
+            assert!(!decode(&bad), "{:?}", &bad[..bad.len().min(16)]);
+        }
+        assert!(repair(set(3, &[]), 6).encode().is_err());
+        assert!(repair(set(3, &[0]), MAX_SYMBOL + 1).encode().is_err());
+        assert!(Set::new(0).is_none() && Set::new(MAX_SPAN + 1).is_none());
+
+        let bad = |f: &dyn Fn(&mut Report)| {
+            let mut r = report();
+            f(&mut r);
+            Message::Report(r)
+                .encode()
+                .is_ok_and(|b| Message::decode(&b).is_ok())
+        };
+        assert!(bad(&|_| ()));
+        assert!(!bad(&|r| r.highest = u64::MAX));
+        assert!(!bad(&|r| r.received = 2002));
+        assert!(!bad(&|r| r.silent = 2002));
+        assert!(!bad(&|r| r.missing = 2002));
+        assert!(!bad(&|r| r.bitmap.push(0)));
+        // more bitmap than there are counters after `missing`
+        assert!(!bad(&|r| r.missing = 1990));
+        assert!(!bad(&|r| r.missing = 2001));
+
+        // any bytes: an error or a message, never a panic
+        let mut rng = StdRng::seed_from_u64(3);
+        for t in [MSG_FLOW_IP, MSG_REPAIR, MSG_REPORT] {
+            for _ in 0..20_000 {
+                let n = rng.gen_range(0..64);
+                let mut b = vec![t];
+                b.extend((0..n).map(|_| rng.gen::<u8>()));
+                if let Ok(m) = Message::decode(&b) {
+                    assert_eq!(Message::decode(&m.encode().unwrap()).unwrap(), m);
+                }
+            }
+        }
+    }
+
+    /// The largest repair, through the real encoders, on both legs of the
+    /// relayed path.
+    #[test]
+    fn the_largest_repair_fits_the_relayed_path() {
+        let all_but_one: Vec<usize> = (1..MAX_SPAN).collect();
+        let m = repair(set(MAX_SPAN, &all_but_one), MAX_SYMBOL)
+            .encode()
+            .unwrap();
+        assert_eq!(m.len(), MAX_RELAYED_MESSAGE);
+        let data = |plain: usize| {
+            Packet::Data {
+                receiver_idx: 1,
+                counter: 1,
+                ciphertext: vec![0; plain + AEAD_TAG_LEN],
+            }
+            .encode()
+            .unwrap()
+        };
+        let relay = Message::Relay {
+            ip: Ipv4Addr::new(10, 77, 0, 2),
+            inner: data(m.len()),
+            pad: 0,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            crate::obfs::OVERHEAD + data(relay.len()).len(),
+            crate::obfs::MAX_DATAGRAM
+        );
+        const { assert!(MAX_REPAIRED_PACKET >= crate::platform::tun::MTU as usize) };
     }
 }

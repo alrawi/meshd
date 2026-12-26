@@ -135,7 +135,7 @@ pub fn kind_of_relayed(inner: &[u8]) -> PacketKind {
 pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
     use crate::wire::Message;
     match msg {
-        Message::Ip(_) => PacketKind::Data,
+        Message::Ip(_) | Message::FlowIp { .. } | Message::Repair { .. } => PacketKind::Data,
         Message::Relay { inner, .. } => kind_of_relayed(inner),
         Message::Ping(_)
         | Message::Pong(_)
@@ -153,7 +153,8 @@ pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
         | Message::RestAck(_)
         | Message::Ring(_)
         | Message::RestProbe { .. }
-        | Message::ProbeRing(_) => PacketKind::Control,
+        | Message::ProbeRing(_)
+        | Message::Report(_) => PacketKind::Control,
     }
 }
 
