@@ -2242,7 +2242,10 @@ from outside tests the direction that matters.
   minutes) and roughly how long the wait is; it stays an ordinary active node
   meanwhile, and `meshd status` says so. First come, first served; nothing is
   held open for a place in the queue, and a place is lost 3 minutes after the
-  node should have asked. A turn ends when the node says it has measured, and
+  node should have asked: a waiting node whose ask fails once asks again a
+  minute later, not giving the place up. A turn ends when the node says it has
+  measured, after 5 minutes without a probe connection of it (the word may be
+  lost; between two probes it is 3 minutes and a few seconds at most), and
   after 65 minutes at the latest. The queue is empty after a lighthouse
   restart; the nodes ask again.
 - **Resting:** entered after 60 s without user traffic, never on a node

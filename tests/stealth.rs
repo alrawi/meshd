@@ -934,6 +934,37 @@ fn a_proxy_that_closes_idle_connections_ends_the_profile() {
     });
 }
 
+/// A node whose word that it has measured never arrives does not keep its
+/// turn.
+#[test]
+fn a_turn_without_probe_connections_is_given_up() {
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| {
+        t.probe_linger = SEC;
+        t.probe_idle = 3 * SEC;
+    });
+    let n = Ident::new(&mesh, "n");
+    let mut bell = n.tcp(&mesh);
+    bell.send(&Message::Register {
+        epoch: 1,
+        endpoints: Vec::new(),
+    })
+    .unwrap();
+    wait_until("the node", WAIT, || mesh.lh().stats().nodes_online == 1);
+    let mut probe = n.tcp(&mesh);
+    probe
+        .send(&Message::RestProbe {
+            nonce: 1,
+            ring_in: 1,
+        })
+        .unwrap();
+    wait_until("the turn", WAIT, || {
+        mesh.lh().stats().measuring.0.len() == 1
+    });
+    wait_until("the turn to end", WAIT, || {
+        mesh.lh().stats().measuring.0.is_empty()
+    });
+}
+
 /// Probes are by turns, two nodes at a time, and take nothing from the caps
 /// that ordinary connections are counted against.
 #[test]

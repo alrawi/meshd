@@ -272,6 +272,8 @@ struct Profiler {
     next_start: Instant,
     /// Waiting for a turn, which is expected then.
     waiting: Option<Instant>,
+    /// While waiting, the latest ask failed.
+    ask_failed: bool,
     /// Some step was kept alive by others: the result is not the router's.
     kept: bool,
 }
@@ -296,6 +298,7 @@ impl Profiler {
             lost: vec![(0, Duration::ZERO); ladder.len() + 1],
             next_start: now,
             waiting: None,
+            ask_failed: false,
             kept: false,
         }
     }
@@ -408,10 +411,22 @@ impl Profiler {
             ProbeResult::Rang | ProbeResult::KeptAlive(_) => {
                 self.kept |= *r != ProbeResult::Rang;
                 self.waiting = None;
+                self.ask_failed = false;
                 Step::Ok
+            }
+            // one ask that fails does not give up the place in the queue: asked
+            // again, soon enough for the lighthouse still to hold it
+            ProbeResult::Silent | ProbeResult::Lost | ProbeResult::NoWay(_)
+                if i == 0
+                    && self.waiting.is_some()
+                    && !std::mem::replace(&mut self.ask_failed, true) =>
+            {
+                self.not_before[i] = now + timing.probe_retry / 3;
+                Step::Pending
             }
             ProbeResult::Silent => Step::Failed,
             ProbeResult::Wait { ask_in, about } => {
+                self.ask_failed = false;
                 self.not_before[i] = now + *ask_in;
                 self.next_start = self.next_start.max(now + *ask_in);
                 self.waiting = Some(now + *about);
@@ -502,6 +517,9 @@ pub struct TurnTiming {
     pub ask: Duration,
     /// And loses its place this long after it should have.
     pub grace: Duration,
+    /// A turn ends after this long without a probe connection: the node's
+    /// word that it is done was lost.
+    pub idle: Duration,
 }
 
 /// At most [`PROFILE_SLOTS`] nodes measure at a time, the others first come,
@@ -509,8 +527,8 @@ pub struct TurnTiming {
 /// the lighthouse process.
 #[derive(Debug, Default)]
 pub struct Turns {
-    /// Who measures, and until when at most.
-    held: Vec<(Ipv4Addr, Instant)>,
+    /// Who measures, until when at most, and when it was last seen to.
+    held: Vec<(Ipv4Addr, Instant, Instant)>,
     /// Who waits, in order, and when each was told to ask again.
     queue: Vec<(Ipv4Addr, Instant)>,
 }
@@ -524,9 +542,11 @@ impl Turns {
         now: Instant,
         t: &TurnTiming,
     ) -> Option<(Duration, Duration)> {
-        self.held.retain(|(_, until)| now < *until);
+        self.held
+            .retain(|(_, until, seen)| now < *until && now < *seen + t.idle);
         self.queue.retain(|(_, due)| now < *due + t.grace);
-        if self.held.iter().any(|(n, _)| *n == ip) {
+        if self.held.iter().any(|(n, ..)| *n == ip) {
+            self.seen(ip, now);
             return None;
         }
         let at = match self.queue.iter().position(|(n, _)| *n == ip) {
@@ -539,11 +559,11 @@ impl Turns {
         let free = PROFILE_SLOTS.saturating_sub(self.held.len());
         if at < free {
             self.queue.remove(at);
-            self.held.push((ip, now + t.slot));
+            self.held.push((ip, now + t.slot, now));
             return None;
         }
         // when each turn is over at the latest, with those ahead taking theirs
-        let mut turns: Vec<Instant> = self.held.iter().map(|(_, until)| *until).collect();
+        let mut turns: Vec<Instant> = self.held.iter().map(|(_, until, _)| *until).collect();
         turns.resize(PROFILE_SLOTS, now);
         for _ in 0..at {
             if let Some(first) = turns.iter_mut().min() {
@@ -556,16 +576,27 @@ impl Turns {
         Some((ask_in, about))
     }
 
+    /// Node `ip` has a probe connection now.
+    pub fn seen(&mut self, ip: Ipv4Addr, now: Instant) {
+        for (_, _, seen) in self.held.iter_mut().filter(|(n, ..)| *n == ip) {
+            *seen = now;
+        }
+    }
+
     /// Node `ip` is done, or gone.
     pub fn done(&mut self, ip: Ipv4Addr) {
-        self.held.retain(|(n, _)| *n != ip);
+        self.held.retain(|(n, ..)| *n != ip);
         self.queue.retain(|(n, _)| *n != ip);
     }
 
     /// Who measures now, and how many wait.
-    pub fn report(&self, now: Instant) -> (Vec<Ipv4Addr>, usize) {
-        let held = self.held.iter().filter(|(_, until)| now < *until);
-        (held.map(|(n, _)| *n).collect(), self.queue.len())
+    pub fn report(&self, now: Instant, t: &TurnTiming) -> (Vec<Ipv4Addr>, usize) {
+        let held = self
+            .held
+            .iter()
+            .filter(|(_, until, seen)| now < *until && now < *seen + t.idle);
+        let waiting = self.queue.iter().filter(|(_, due)| now < *due + t.grace);
+        (held.map(|(n, ..)| *n).collect(), waiting.count())
     }
 }
 
@@ -1836,11 +1867,68 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_without_a_probe_connection_ends_and_the_gone_do_not_wait() {
+        let t = TurnTiming {
+            slot: mins(65),
+            ask: mins(5),
+            grace: mins(3),
+            idle: mins(5),
+        };
+        let ip = |n| Ipv4Addr::new(10, 0, 0, n);
+        let t0 = Instant::now();
+        let at = |m| t0 + mins(m);
+        let mut turns = Turns::default();
+        assert_eq!(turns.ask(ip(1), at(0), &t), None);
+        assert_eq!(turns.ask(ip(2), at(0), &t), None);
+        assert!(turns.ask(ip(3), at(0), &t).is_some());
+        turns.seen(ip(1), at(4));
+        assert_eq!(turns.report(at(4), &t), (vec![ip(1), ip(2)], 1));
+        // nothing from 2: its word that it was done must have been lost
+        assert_eq!(turns.report(at(5), &t), (vec![ip(1)], 1));
+        assert_eq!(turns.ask(ip(3), at(5), &t), None);
+        // who has not asked when it should have is not counted as waiting
+        assert!(turns.ask(ip(4), at(5), &t).is_some());
+        assert_eq!(turns.report(at(12), &t).1, 1);
+        assert_eq!(turns.report(at(13), &t).1, 0);
+    }
+
+    #[test]
+    fn one_failed_ask_keeps_the_place_in_the_queue() {
+        let t0 = Instant::now();
+        let mut s = unknown(t0);
+        let start = |s: &mut Stealth, t| s.profile_tick(t, UNIX, true, 0.0);
+        let Some(ProbeCmd::Start { id, .. }) = start(&mut s, t0) else {
+            panic!("no check");
+        };
+        let wait = ProbeResult::Wait {
+            ask_in: secs(300),
+            about: mins(40),
+        };
+        s.probe_result(t0, UNIX, id, &wait);
+        let t = t0 + secs(300);
+        let Some(ProbeCmd::Start { id, .. }) = start(&mut s, t) else {
+            panic!("did not ask again");
+        };
+        let (_, _, said, _) = s.probe_result(t, UNIX, id, &ProbeResult::Lost);
+        assert!(said.is_none() && !s.owes_done(), "{said:?}");
+        assert!(s.describe(t, false).starts_with("waiting for its turn"));
+        let t = t + secs(60);
+        let Some(ProbeCmd::Start { id, .. }) = start(&mut s, t) else {
+            panic!("did not ask a second time");
+        };
+        // twice in a row is what it is for any node
+        let (_, _, said, _) = s.probe_result(t, UNIX, id, &ProbeResult::Lost);
+        assert!(said.is_some() && s.owes_done(), "{said:?}");
+    }
+
+    #[test]
     fn two_nodes_measure_and_the_others_take_their_turns_in_order() {
         let t = TurnTiming {
             slot: mins(65),
             ask: mins(5),
             grace: mins(3),
+            // (this one is about the turns themselves)
+            idle: mins(600),
         };
         let ip = |n| Ipv4Addr::new(10, 0, 0, n);
         let t0 = Instant::now();
@@ -1855,7 +1943,7 @@ mod tests {
         assert_eq!(turns.ask(ip(5), at(25), &t), wait(105));
         // who measures asks as often as it likes, without getting longer
         assert_eq!(turns.ask(ip(1), at(26), &t), None);
-        assert_eq!(turns.report(at(26)), (vec![ip(1), ip(2)], 3));
+        assert_eq!(turns.report(at(26), &t), (vec![ip(1), ip(2)], 3));
         // one is done: the first in line is next, not who asks first
         turns.done(ip(2));
         assert!(turns.ask(ip(4), at(27), &t).is_some());
@@ -1865,7 +1953,7 @@ mod tests {
         assert_eq!(turns.ask(ip(4), at(65), &t), None);
         assert!(turns.ask(ip(1), at(66), &t).is_some());
         // who does not come back loses the place (node 5 is long gone)
-        assert_eq!(turns.report(at(66)).1, 1);
+        assert_eq!(turns.report(at(66), &t).1, 1);
     }
 
     #[test]

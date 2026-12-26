@@ -166,6 +166,9 @@ pub struct Timing {
     pub probe_slot: Duration,
     pub probe_ask: Duration,
     pub probe_queue_grace: Duration,
+    /// A turn without a probe connection this long is over. Longer than a
+    /// node leaves between probes: a lost one is made again after 3 min.
+    pub probe_idle: Duration,
     /// Padding the lighthouse adds of its own to relayed packets (beyond
     /// the padding their sender asked for), in bytes, per sending node:
     /// the burst, and the refill per second. When a node's budget cannot
@@ -219,6 +222,7 @@ impl Default for Timing {
             probe_slot: Duration::from_secs(65 * 60),
             probe_ask: Duration::from_secs(5 * 60),
             probe_queue_grace: Duration::from_secs(3 * 60),
+            probe_idle: Duration::from_secs(5 * 60),
             relay_pad_budget: Limit {
                 burst: 256.0 * 1024.0,
                 per_sec: 64.0 * 1024.0,
@@ -2064,6 +2068,15 @@ impl Core {
         }
     }
 
+    fn turn_timing(&self) -> TurnTiming {
+        TurnTiming {
+            slot: self.timing.probe_slot,
+            ask: self.timing.probe_ask,
+            grace: self.timing.probe_queue_grace,
+            idle: self.timing.probe_idle,
+        }
+    }
+
     fn on_rest_probe(
         &mut self,
         now: Instant,
@@ -2084,11 +2097,7 @@ impl Core {
         if !h.bind(src.conn, Bind::Probe) {
             return;
         }
-        let turns = TurnTiming {
-            slot: self.timing.probe_slot,
-            ask: self.timing.probe_ask,
-            grace: self.timing.probe_queue_grace,
-        };
+        let turns = self.turn_timing();
         // (a node that has to wait is told so, and the connection goes like
         // one that has rung)
         let wait = self.turns.ask(ip, now, &turns);
@@ -2190,6 +2199,9 @@ impl Core {
             rest.rung = true;
             let nonce = rest.nonce;
             self.send_on(idx, path, &Message::Ring(nonce));
+        }
+        for p in self.probes.values() {
+            self.turns.seen(p.ip, now);
         }
         let due: Vec<u64> = self
             .probes
@@ -3364,7 +3376,7 @@ impl Core {
         }
         names.sort();
         resting.sort();
-        let (held, waiting) = self.turns.report(now);
+        let (held, waiting) = self.turns.report(now, &self.turn_timing());
         let mut measuring: Vec<String> = held
             .iter()
             .filter_map(|ip| self.nodes.get(ip))
