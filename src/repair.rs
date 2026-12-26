@@ -47,6 +47,8 @@
 //! [`next_counter`]: crate::session::Session::next_counter
 
 mod guard;
+#[cfg(test)]
+mod sim;
 mod solver;
 
 use std::collections::{BTreeMap, VecDeque};
