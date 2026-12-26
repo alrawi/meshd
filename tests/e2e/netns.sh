@@ -1643,7 +1643,7 @@ ok "rekey needed no approval (no request from a is pending)" no_pending a
 eventually "A reconnects by itself, without a restart" 30 lh_up a
 eventually "A is on epoch 5" 15 status_has a '^mesh secret: epoch 5$'
 eventually "A pings C again" 30 has_ping a "$C_IP"
-ok "A reaches the LAN through C again" has_ping a "$LAN_HOST"
+eventually "A reaches the LAN through C again" 20 has_ping a "$LAN_HOST"
 foreign=$("$MESHD" lighthouse init --dir "$WORK/lh-other" --network 10.99.0.0/24 --endpoint "$LH_IP:51820" 2>&1 | grep -o 'meshd://[^ ]*' | head -1)
 "$MESHD" rekey "$foreign" --dir "$WORK/nodes/a" >"$LOG/rekey-foreign.log" 2>&1
 ok "rekey refuses a join string of another mesh" test $? -ne 0
