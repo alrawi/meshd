@@ -4,8 +4,8 @@
 //! wire codecs and Noise sessions; then the protocol engine over UDP
 //! (lighthouse daemon, node engine, enrollment) with the TUN hidden behind
 //! the [`device::Device`] trait. The [`platform`] layer supplies the real TUN
-//! device, OS routes, forwarding/NAT and signal handling; it is the only place
-//! `unsafe` is allowed.
+//! device, OS routes, forwarding/NAT and signal handling; apart from the SIMD
+//! loop in [`gf256`], it is the only place `unsafe` is allowed.
 #![deny(unsafe_code)]
 
 pub mod ca;
@@ -17,6 +17,7 @@ pub mod endpoint;
 pub mod enroll;
 pub mod error;
 pub mod fsutil;
+pub mod gf256;
 pub mod hs;
 pub mod jitter;
 pub mod lighthouse;
