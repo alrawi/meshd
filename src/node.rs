@@ -61,6 +61,13 @@ pub use crate::routing::{ExitInfo, RouteEntry};
 pub const QUEUE_LIMIT: usize = 16;
 /// Peers remembered (all of them hold CA-signed certificates).
 const MAX_PEERS: usize = 1024;
+/// How often one address that leads nowhere wakes a resting node, and how many
+/// such addresses are remembered.
+const STRAY_WAKE: Limit = Limit {
+    burst: 1.0,
+    per_sec: 1.0 / 300.0,
+};
+const MAX_STRAYS: usize = 64;
 /// Direct addresses learned from authenticated packets, per peer.
 const MAX_LEARNED: usize = 4;
 /// Sessions kept per peer; a peer re-handshaking in a loop cannot make us
@@ -1113,6 +1120,8 @@ struct Engine {
     /// a longer list never matches, and is not sent for ever (see the
     /// lighthouse's `SentList`).
     listed: HashMap<Ipv4Addr, (Vec<u8>, Vec<SocketAddrV4>)>,
+    /// `stealth`: see [`Engine::stray_traffic`].
+    strays: IpLimiter,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -1295,6 +1304,7 @@ impl Engine {
             keepalives_stopped: false,
             network,
             listed: HashMap::new(),
+            strays: IpLimiter::new(STRAY_WAKE, MAX_STRAYS),
             timing,
         })
     }
@@ -2787,18 +2797,35 @@ impl Engine {
                 self.send_ip(ip, pkt[..info.len].to_vec(), now, out);
             }
             Outbound::Drop(DropReason::UnknownPeer) => {
-                // A resting node may not have heard of a new peer: what the
-                // others changed waits for its next ring. (The mesh's own
-                // broadcast address is nobody.)
+                // (the mesh's own broadcast address is nobody)
                 let host = u32::MAX
                     .checked_shr(u32::from(self.policy.prefix))
                     .unwrap_or(0);
                 if u32::from(info.dst) & host != host {
-                    self.stealth_traffic(now, out);
+                    self.stray_traffic(info.dst, now, out);
                 }
                 self.ctr.drop_unknown_peer += 1;
             }
-            Outbound::Drop(_) => self.ctr.drop_no_route += 1,
+            Outbound::Drop(reason) => {
+                if reason == DropReason::NoRoute {
+                    self.stray_traffic(info.dst, now, out);
+                }
+                self.ctr.drop_no_route += 1;
+            }
+        }
+    }
+
+    /// A packet for somebody not known here. A resting node may not have
+    /// heard of a new peer or route yet, so it wakes; but only so often for
+    /// one address, lest a program that goes on calling into the void keeps it
+    /// awake for good. (What the system sends out of every interface on its
+    /// own is not somebody calling.)
+    fn stray_traffic(&mut self, dst: Ipv4Addr, now: Instant, out: &mut Out) {
+        if dst.is_multicast() || dst.is_broadcast() || dst.is_link_local() {
+            return;
+        }
+        if self.stealth.is_some() && self.strays.allow(dst, now) {
+            self.stealth_traffic(now, out);
         }
     }
 
@@ -3406,7 +3433,9 @@ impl Engine {
 
     /// Is something going on that forbids a rest?
     fn stealth_busy(&self) -> bool {
-        self.table.exit.is_some() || self.peers.values().any(|p| !p.queue.is_empty())
+        // With an exit node configured, present or not: while it is away its
+        // route is gone too, and no packet would tell us to look for it.
+        self.policy.exit_node.is_some() || self.peers.values().any(|p| !p.queue.is_empty())
     }
 
     /// User traffic: an IP packet either way, or a peer asking for a session.
@@ -7656,6 +7685,37 @@ mod stealth_tests {
             (older.0, older.1, vec![]),
         ];
         assert_eq!(n.f.e.have().nodes, list_digest(sent));
+    }
+
+    /// Packets that lead nowhere, injected at a resting node.
+    #[test]
+    fn a_packet_without_an_owner_wakes_but_not_again_and_again() {
+        let mut n = resting_net();
+        go_to_rest(&mut n, 60);
+        let me = n.f.e.policy.ip;
+        let now = at(&n, 100);
+        let send = |n: &mut Net, dst: [u8; 4]| {
+            let pkt = ip_packet(me, Ipv4Addr::from(dst));
+            n.f.e.on_device_packet(now, &pkt, &mut Out::default());
+        };
+        // what a system sends out of every interface on its own
+        for dst in [[224, 0, 0, 251], [255, 255, 255, 255], [169, 254, 1, 1]] {
+            send(&mut n, dst);
+            assert!(n.f.e.quiet(), "woken by {dst:?}");
+        }
+        send(&mut n, [198, 51, 100, 7]);
+        assert!(!n.f.e.quiet(), "no route: not woken");
+        // going to rest again, and the same address again
+        let now = at(&n, 200);
+        tick(&mut n.f.e, now);
+        assert!(n.f.e.quiet(), "not going to rest");
+        let now = at(&n, 201);
+        let pkt = ip_packet(me, Ipv4Addr::from([198, 51, 100, 7]));
+        n.f.e.on_device_packet(now, &pkt, &mut Out::default());
+        assert!(n.f.e.quiet(), "woken again within 5 minutes");
+        let now = at(&n, 401);
+        n.f.e.on_device_packet(now, &pkt, &mut Out::default());
+        assert!(!n.f.e.quiet());
     }
 
     #[test]

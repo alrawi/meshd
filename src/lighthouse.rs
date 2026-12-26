@@ -1023,6 +1023,8 @@ struct SentList {
 }
 
 const LIST_AGAIN: Duration = Duration::from_secs(3600);
+/// How often at most a resting node is sent news of a node with routes.
+const ROUTE_NEWS_GAP: Duration = Duration::from_secs(60);
 
 /// A probe connection: one silence to try.
 struct Probe {
@@ -1061,6 +1063,11 @@ struct NodeRec {
     secret_sent: Option<(u32, u32, Instant)>,
     rest: Option<Rest>,
     sent_list: Option<SentList>,
+    /// It has registered since it was last found gone. A node with routes
+    /// that comes (back) is told to resting nodes at once.
+    up: bool,
+    /// When this resting node was last told of one.
+    route_news_at: Option<Instant>,
 }
 
 /// Where a node is sent to: the path its latest authenticated packet came
@@ -2438,6 +2445,8 @@ impl Core {
                         cert: ident.cert,
                         cert_bytes: ident.cert_bytes,
                         sent_list: None,
+                        up: false,
+                        route_news_at: None,
                         route: Route {
                             observed: src,
                             current: idx,
@@ -2781,11 +2790,19 @@ impl Core {
         let changed = self.nodes.get(&ip).is_some_and(|rec| {
             rec.rest.is_none() && Some(self.endpoints_of(rec)) != rec.advertised
         });
+        let mut came = false;
         if let Some(rec) = self.nodes.get_mut(&ip) {
             rec.push_pending = changed;
             if changed {
                 rec.push_trigger = datagram_len;
             }
+            if rec.rest.is_none() && !rec.up {
+                rec.up = true;
+                came = !rec.cert.routes.is_empty();
+            }
+        }
+        if came {
+            self.tell_resting(now, ip);
         }
         // Reply: one PEER per other node seen recently, the CRL if there is
         // one, and a PONG so a node with no peers and no CRL still hears us.
@@ -3033,7 +3050,7 @@ impl Core {
         }
     }
 
-    fn publish_secret_gauges(&self, now: Instant) {
+    fn publish_secret_gauges(&mut self, now: Instant) {
         self.ctr
             .secret_epoch
             .store(self.secrets.epoch(), Ordering::Relaxed);
@@ -3207,6 +3224,33 @@ impl Core {
         }
     }
 
+    /// Other changes wait for a resting node's next check-in. Not a subnet
+    /// router that is back: its route is gone from the resting node's system
+    /// meanwhile, so no packet would wake it.
+    fn tell_resting(&mut self, now: Instant, ip: Ipv4Addr) {
+        let Some(msg) = self.nodes.get(&ip).map(|r| self.peer_message(r)) else {
+            return;
+        };
+        let mut told = Vec::new();
+        for (other, rec) in &mut self.nodes {
+            let due = rec
+                .route_news_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ROUTE_NEWS_GAP);
+            if *other != ip && rec.rest.as_ref().is_some_and(|r| now < r.deadline) && due {
+                rec.route_news_at = Some(now);
+                told.push(*other);
+            }
+        }
+        // down a TCP connection: no datagram sets a size to hold to
+        let outer = std::mem::replace(&mut self.bound, Bound::Free);
+        for other in told {
+            if self.send_msg(other, &msg) {
+                bump(&self.ctr.peer_pushes);
+            }
+        }
+        self.bound = outer;
+    }
+
     // ---------- RELAY ----------
 
     /// `from` is the authenticated session's mesh IP; it is the only source
@@ -3269,7 +3313,18 @@ impl Core {
     // ---------- housekeeping ----------
 
     /// Nodes with a live session that were heard from recently.
-    fn update_online(&self, now: Instant) {
+    fn update_online(&mut self, now: Instant) {
+        let gone: Vec<Ipv4Addr> = self
+            .nodes
+            .iter()
+            .filter(|(_, r)| r.up && !self.is_fresh(r, now))
+            .map(|(ip, _)| *ip)
+            .collect();
+        for ip in gone {
+            if let Some(rec) = self.nodes.get_mut(&ip) {
+                rec.up = false;
+            }
+        }
         let n = self
             .nodes
             .values()

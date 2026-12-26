@@ -4,7 +4,7 @@
 #     cargo build && sudo -E env "PATH=$PATH" tests/e2e/stealth.sh
 #
 # Needs: iproute2, nftables (with connection tracking), iputils-ping, awk,
-# tcpdump. Takes about five minutes.
+# tcpdump. Takes about seven minutes.
 #
 #   A ---------- NAT ---------- lighthouse ---------- B
 #
@@ -14,7 +14,8 @@
 #
 # Checked: A measures the router and rests; while it rests its router sees no
 # UDP and only a few TCP packets; B reaches it; the router is made stingier
-# and A learns that and stays reachable.
+# and A learns that and stays reachable; A, with B as its exit node, does not
+# rest while B is away and uses it at once when it is back.
 #
 # Prints PASS/FAIL per assertion; exits non-zero if any failed. KEEP=1 keeps
 # the working directory (state and logs).
@@ -134,7 +135,9 @@ for n in a b; do
   ip netns exec "$P-$n" "$MESHD" join "$JOIN" --name "$n" --dir "$WORK/$n" --poll-ms 500 >"$WORK/join-$n.log" 2>&1 &
   joinpid=$!; PIDS+=("$joinpid")
   eventually "request from $n is pending" 30 has_pending "$n" || exit 1
-  "$MESHD" approve "$n" --code "$(pending_code "$n")" --dir "$WORK/lh" >/dev/null 2>&1
+  extra=()
+  [ "$n" = b ] && extra=(--exit) # the last part of the test uses it
+  "$MESHD" approve "$n" --code "$(pending_code "$n")" "${extra[@]}" --dir "$WORK/lh" >/dev/null 2>&1
   if wait "$joinpid"; then pass "join of $n"; else fail "join of $n"; exit 1; fi
   mkdir -p "$WORK/run-$n"
   sed -i "s|^runtime_dir = .*|runtime_dir = \"$WORK/run-$n\"|" "$WORK/$n/config.toml"
@@ -145,6 +148,8 @@ printf 'stealth_ladder = [%s]\nstealth_min_gap = 2\nstealth_quiet_after = 3\n' "
 for n in b a; do
   ip netns exec "$P-$n" "$MESHD" up --dir "$WORK/$n" >"$WORK/$n.log" 2>&1 &
   PIDS+=($!)
+  [ "$n" = a ] && A_PID=$!
+  [ "$n" = b ] && B_PID=$!
 done
 mesh_ip() { grep -o 'is [0-9.]* on the mesh' "$WORK/join-$1.log" | awk '{print $2}'; }
 A_IP=$(mesh_ip a); B_IP=$(mesh_ip b)
@@ -193,6 +198,41 @@ eventually "A learns that the router keeps less than 10 s" 240 rests_below 10
 echo "stealth: $(stealth_line)"
 eventually "B still reaches A" 90 ping_to b "$A_IP"
 eventually "A still reaches B" 30 ping_to a "$B_IP"
+
+info "an exit node that comes back"
+# only through B does A reach the lighthouse's other address: the NAT has no
+# route to it
+OUTSIDE=198.51.100.5
+kill -TERM "$A_PID" "$B_PID" 2>/dev/null
+wait "$A_PID" "$B_PID" 2>/dev/null
+# until then the lighthouse would still name B
+sleep 70
+ip netns exec "$P-a" "$MESHD" up --dir "$WORK/a" --exit-node b >"$WORK/a-exit.log" 2>&1 &
+PIDS+=($!)
+# (without an exit node it would rest after 3 s: what it measured is kept)
+sleep 20
+case "$(stealth_line)" in
+  "" | resting*) fail "A with an exit node configured and away: '$(stealth_line)'" ;;
+  *) pass "A does not rest while its exit node is away" ;;
+esac
+ip netns exec "$P-b" "$MESHD" up --dir "$WORK/b" >"$WORK/b-again.log" 2>&1 &
+PIDS+=($!)
+started=$(date +%s%N)
+first=""
+while (($(date +%s%N) - started < 30000000000)); do
+  if ping_to a "$OUTSIDE" >/dev/null 2>&1; then
+    first=$((($(date +%s%N) - started) / 1000000))
+    break
+  fi
+done
+# A is an active node: it hears that B is back with the answer to its next
+# REGISTER, one every 10 s, as with stealth off. (Counted from the start of B's
+# process, which has to connect first.)
+if [ -n "$first" ] && [ "$first" -le 15000 ]; then
+  pass "first reply through the exit node ${first} ms after it was started"
+else
+  fail "no reply through the exit node within 15 s (${first:-none} ms)"
+fi
 if kill -0 "$LH_PID" 2>/dev/null; then pass "the lighthouse is still running"; else fail "the lighthouse died"; fi
 
 echo "$PASSES passed, $FAILS failed"

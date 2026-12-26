@@ -2338,8 +2338,22 @@ match at the next check-in (more nodes than the node holds, or more than a
 an hour has passed. All of this is within a limit like the REGISTER one, which
 comes before the list is worked out. None of it wakes the node or ends the
 rest. A new secret or revocation list is still pushed at once; news of other
-nodes is not pushed to a resting one at all. Traffic for a mesh address the node
-does not know still wakes it at once.
+nodes is not pushed to a resting one, with one exception below. Traffic for a
+mesh address the node does not know still wakes it at once.
+
+**What is away and comes back.** A resting node's system has no route to a
+subnet router or exit node that is not in its list, so no packet would ever wake
+it for one.
+
+- With `exit_node` configured a node does not rest, whether that node is there
+  or not. It hears of it like any active node, with the answer to its next
+  REGISTER.
+- When a node with routes comes (back), the lighthouse sends its PEER to the
+  resting nodes at once, at most one such a minute to each; anything more waits
+  for the check-in.
+- A packet the system does hand to the mesh interface for a destination with no
+  owner (an unknown mesh address, or no route) wakes the node, once in 5 minutes
+  for each destination. Multicast, broadcast and link-local never do.
 
 A node that rests does not reconnect for a new secret (that would wake it):
 the connection keeps its stream key until the node wakes or the old secret

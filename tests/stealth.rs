@@ -1467,3 +1467,98 @@ fn the_end_of_a_grace_makes_no_node_forget_another() {
         std::thread::sleep(SEC / 50);
     }
 }
+
+fn router_of(subnet: &str) -> NodeCfg {
+    NodeCfg {
+        routes: vec![(subnet.parse().unwrap(), 24)],
+        forward: Some(true),
+        ..NodeCfg::default()
+    }
+}
+
+/// A subnet router that comes, or comes back, while a node rests: its route is
+/// gone from that node's system meanwhile, so the lighthouse says so at once.
+#[test]
+fn a_subnet_router_that_appears_is_known_to_a_resting_node_at_once() {
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| t.peer_fresh = 3 * SEC);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            stealth: Some(vec![25]),
+            ..sleeper(4 * SEC)
+        },
+    );
+    wait_until("a to rest", 4 * WAIT, || state(&a).starts_with("resting"));
+    let start = Instant::now();
+    let r = mesh.node("r", router_of("192.168.60.0"));
+    wait_until("a to know r", WAIT, || a.status().peer("r").is_some());
+    assert!(start.elapsed() < 3 * SEC, "{:?}", start.elapsed());
+    assert!(state(&a).starts_with("resting"), "{}", state(&a));
+    let pkt = packet(a.ip(), "192.168.60.5".parse().unwrap(), 7);
+    a.os.inject(&pkt);
+    assert_eq!(r.os.recv_timeout(2 * SEC), Some(pkt));
+}
+
+/// Such news at most once a minute for each resting node, and only of a node
+/// with routes.
+#[test]
+fn news_of_routes_is_rationed() {
+    let mesh = Mesh::with_tcp();
+    let a = Ident::new(&mesh, "a");
+    let mut bell = a.tcp(&mesh);
+    rest(&mut bell, 1, 600);
+    let news = |bell: &mut LhStream| {
+        let mut n = 0;
+        while let Some(m) = bell.recv(2 * SEC).unwrap() {
+            n += u32::from(matches!(m, Message::Peer { .. }));
+        }
+        n
+    };
+    assert_eq!(news(&mut bell), 0);
+    let _plain = mesh.node("b", NodeCfg::default());
+    assert_eq!(news(&mut bell), 0, "no routes");
+    let _r = mesh.node("r", router_of("192.168.60.0"));
+    assert_eq!(news(&mut bell), 1);
+    let _s = mesh.node("s", router_of("192.168.61.0"));
+    assert_eq!(news(&mut bell), 0, "the rest waits for the check-in");
+}
+
+/// With an exit node configured a node does not rest, whether or not the exit
+/// node is there: it is used as soon as it is back.
+#[test]
+fn a_node_with_an_exit_node_configured_does_not_rest() {
+    let mesh = Mesh::with_tcp();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            exit_node: Some("x".into()),
+            ..sleeper(4 * SEC)
+        },
+    );
+    wait_until("the profile", 4 * WAIT, || {
+        a.dir.join("stealth.toml").exists()
+    });
+    let end = Instant::now() + 5 * SEC;
+    while Instant::now() < end {
+        assert!(!state(&a).starts_with("resting"), "{}", state(&a));
+        std::thread::sleep(SEC / 10);
+    }
+    let x = mesh.node(
+        "x",
+        NodeCfg {
+            exit: true,
+            forward: Some(true),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("x online", WAIT, || mesh.lh().stats().nodes_online == 2);
+    let start = Instant::now();
+    let pkt = packet(a.ip(), "198.51.100.7".parse().unwrap(), 7);
+    loop {
+        a.os.inject(&pkt);
+        if x.os.recv_timeout(SEC / 10).is_some_and(|p| p == pkt) {
+            break;
+        }
+        assert!(start.elapsed() < 3 * SEC, "not through");
+    }
+}

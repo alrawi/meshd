@@ -367,8 +367,8 @@ closes the TCP connection once the lighthouse has answered over UDP.
   with many new ones, the others wait their turn and work as usual meanwhile.
 - `sudo meshd status` has a `stealth:` line: `learning`, `waiting for its turn`,
   `resting`, `active`, or `unavailable` with the reason.
-- It rests after a minute without traffic, and never while it uses an exit
-  node. Anything that sends packets counts as traffic, an open SSH session with
+- It rests after a minute without traffic, and never with an exit node
+  configured, whether that node is there or not. Anything that sends packets counts as traffic, an open SSH session with
   keepalives included.
 - The first connection to or from a resting computer takes a moment longer. If
   your router drops the quiet connection sooner than it was measured to, the
