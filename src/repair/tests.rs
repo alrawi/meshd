@@ -306,11 +306,12 @@ fn a_held_flow_is_let_go_when_its_time_is_up() {
     let mut p = Pair::new(0.0);
     let (sent, mut out) = ten(&mut p, &[3]);
     out.clear();
-    // silence does not count, however long
-    p.now += Duration::from_secs(5);
-    let mut report = p.rx.poll(p.now, ms(100), &mut out);
-    assert!(out.is_empty() && report.is_some());
-    assert!(p.rx.deadline(ms(100)).is_none(), "nothing to wait for");
+    // silence does not count, for a while
+    let came = p.now;
+    p.now += ms(2000);
+    assert!(p.rx.poll(p.now, ms(100), &mut out).is_some());
+    assert!(out.is_empty());
+    assert_eq!(p.rx.deadline(ms(100)), Some(came + FIRST_HOLD + HOLD_GRACE));
     // with packets arriving, it does: 300 ms before any repair
     let mut waited = 0;
     while out.iter().all(|o| seq_of(o) != 4) {
@@ -321,12 +322,11 @@ fn a_held_flow_is_let_go_when_its_time_is_up() {
             p.rx.receive(p.now, S, c, Message::Ping(1), &mut out),
             Some(Message::Ping(1))
         );
-        report = p.rx.poll(p.now, ms(100), &mut out);
+        p.rx.poll(p.now, ms(100), &mut out);
         assert!(waited <= 400);
     }
-    // 60 of the 5 s count
+    // 60 of the 2 s count
     assert!((230..=260).contains(&waited), "{waited}");
-    let _ = report;
     // and what comes late is still delivered
     out.clear();
     p.arrive(&sent[3], &mut out);
@@ -352,6 +352,63 @@ fn the_deadline_of_a_hold_is_when_it_ends() {
     p.rx.poll(at, rtt, &mut out);
     assert_eq!(out.len(), 6);
     assert_eq!(p.rx.deadline(rtt), None);
+}
+
+#[test]
+fn a_trickle_does_not_stretch_a_hold_without_end() {
+    let mut p = Pair::new(0.0);
+    let (_, mut out) = ten(&mut p, &[3]);
+    let came = p.now;
+    out.clear();
+    // a packet now and then counts 60 ms each towards the 300
+    while p.now - came < FIRST_HOLD + HOLD_GRACE - ms(600) {
+        p.now += ms(600);
+        let c = p.seal();
+        p.rx.receive(p.now, S, c, Message::Pong(1), &mut out);
+    }
+    assert!(out.is_empty());
+    let at = p.rx.deadline(ms(100)).unwrap();
+    assert!(at <= came + FIRST_HOLD + HOLD_GRACE);
+    p.rx.poll(came + FIRST_HOLD + HOLD_GRACE, ms(100), &mut out);
+    assert_eq!(out.len(), 6);
+}
+
+#[test]
+fn the_first_data_of_a_session_is_reported_at_once() {
+    let mut p = Pair::new(0.0);
+    let mut out = Vec::new();
+    for session in [S, S + 1] {
+        p.rx.receive(p.now, session, 0, Message::Ip(vec![0x45]), &mut out);
+        assert_eq!(p.rx.deadline(ms(100)), Some(p.now), "{session}");
+        let (s, r) = p.rx.poll(p.now, ms(100), &mut out).unwrap();
+        assert_eq!((s, r.highest, r.received), (session, 0, 1));
+        // and only the first
+        p.now += ms(1);
+        p.rx.receive(p.now, session, 1, Message::Ip(vec![0x45]), &mut out);
+        assert_eq!(p.rx.deadline(ms(100)), None);
+    }
+}
+
+/// Before a repair has said how long to wait, a long path must not lose its
+/// first losses to TCP: the receiver waits for its own round trip.
+#[test]
+fn before_the_first_repair_a_hold_suits_the_round_trip() {
+    let mut p = Pair::new(0.0);
+    let (_, mut out) = ten(&mut p, &[3]);
+    let came = p.now;
+    let rtt = ms(600);
+    out.clear();
+    while p.now - came < ms(1500) {
+        p.now += ms(20);
+        p.rx.poll(p.now, rtt, &mut out);
+        let c = p.seal();
+        p.rx.receive(p.now, S, c, Message::Pong(1), &mut out);
+        assert!(out.is_empty(), "given up after {:?}", p.now - came);
+    }
+    p.now += ms(60);
+    let c = p.seal();
+    p.rx.receive(p.now, S, c, Message::Pong(1), &mut out);
+    assert_eq!(out.len(), 6, "2.5 RTT + 40 ms are over");
 }
 
 #[test]
@@ -629,19 +686,22 @@ fn how_often_reports_go() {
     // plain data: every 250 ms with 32 new, 25 ms after a gap
     let mut rx = Rx::new();
     let mut now = start;
-    for c in 0..31 {
+    rx.receive(now, S, 0, Message::Ip(vec![0x45]), &mut out);
+    assert!(rx.poll(now, rtt, &mut out).is_some());
+    now += ms(300);
+    for c in 1..32 {
         rx.receive(now, S, c, Message::Ip(vec![0x45]), &mut out);
     }
     assert_eq!(rx.deadline(rtt), None);
-    rx.receive(now, S, 31, Message::Ip(vec![0x45]), &mut out);
+    rx.receive(now, S, 32, Message::Ip(vec![0x45]), &mut out);
     assert_eq!(rx.deadline(rtt), Some(now));
     assert!(rx.poll(now, rtt, &mut out).is_some());
-    for c in 32..64 {
+    for c in 33..65 {
         rx.receive(now, S, c, Message::Ip(vec![0x45]), &mut out);
     }
     assert_eq!(rx.deadline(rtt), Some(now + ms(250)));
     now += ms(10);
-    rx.receive(now, S, 65, Message::Ip(vec![0x45]), &mut out);
+    rx.receive(now, S, 66, Message::Ip(vec![0x45]), &mut out);
     assert_eq!(rx.deadline(rtt), Some(now + ms(25)));
     // a PING is no data: nothing to report
     assert!(rx.poll(now + ms(25), rtt, &mut out).is_some());

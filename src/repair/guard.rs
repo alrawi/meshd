@@ -22,6 +22,9 @@ const MIN_BASE: f64 = 0.003;
 const WINDOW: u64 = 300;
 /// Fewest packets a calibration is worth.
 const MIN_CALIBRATION: u64 = 20;
+/// The most loss one calibration counts. The guard may reopen before TCP has
+/// slowed down, and what a queue still drops then is not the radio's.
+const MAX_CALIBRATION: f64 = 0.1;
 
 /// What one report says, for the guard.
 pub(super) struct Sample {
@@ -215,7 +218,8 @@ impl Guard {
                 let n = s.highest.saturating_sub(highest);
                 if n >= MIN_CALIBRATION {
                     let arrived = s.accounted.saturating_sub(accounted) as f64;
-                    self.measured((1.0 - arrived / n as f64).max(0.0), n);
+                    let lost = 1.0 - arrived / n as f64;
+                    self.measured(lost.clamp(0.0, MAX_CALIBRATION), n);
                 }
                 self.calibration = Idle;
             }
@@ -395,6 +399,16 @@ mod tests {
         f.run(1000, 2, false);
         assert!(f.guard.base > 0.05, "{}", f.guard.base);
         assert!(f.guard.weight <= MAX_WEIGHT);
+    }
+
+    #[test]
+    fn a_calibration_counts_at_most_a_tenth_as_lost() {
+        let mut f = Feed::new();
+        f.report(0, true);
+        f.report(1, false);
+        // half is lost: a queue that TCP has not yet heard of
+        f.run(1000, 10, false);
+        assert!(f.guard.base > PRIOR && f.guard.base <= MAX_CALIBRATION);
     }
 
     /// Losses that stop when TCP slows down were the queue's: after a few such

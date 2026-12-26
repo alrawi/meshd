@@ -86,9 +86,14 @@ const BULK_PACKETS_PER_S: u32 = 100;
 const BULK_LEN: usize = 1000;
 const BULK_WINDOW: Duration = Duration::from_millis(250);
 
-/// The hold before the first repair says how long.
+/// How long a hold lasts: what a repair asked for needs to arrive, at most
+/// [`MAX_HOLD`]. Until a repair says so the receiver goes by its own round
+/// trip, and by no less than [`FIRST_HOLD`].
 const FIRST_HOLD: Duration = Duration::from_millis(300);
 const MAX_HOLD: Duration = Duration::from_millis(2500);
+/// A hold ends this long after its time by the wall clock, however little
+/// arrives: a trickle would otherwise stretch it without end.
+const HOLD_GRACE: Duration = Duration::from_secs(3);
 /// The most a silence counts towards a hold.
 const HOLD_GAP: Duration = Duration::from_millis(60);
 /// A longer silence than this is a dropout, if it swallowed more than a few.
@@ -113,6 +118,11 @@ fn coefficient(seed: u16, counter: u64) -> u8 {
     x = x.wrapping_mul(2_654_435_761);
     x ^= x >> 13;
     (x % 255) as u8 + 1
+}
+
+/// How long to hold for packets that are a round trip of `rtt` away.
+fn hold_for(rtt: Duration) -> Duration {
+    (rtt.mul_f64(2.5) + Duration::from_millis(40)).min(MAX_HOLD)
 }
 
 /// What a repair combines: length, flow, sequence in the flow, packet.
@@ -600,7 +610,7 @@ impl Tx {
         if symbol.is_empty() {
             return None;
         }
-        let hold = (self.rtt().mul_f64(2.5) + Duration::from_millis(40)).min(MAX_HOLD);
+        let hold = hold_for(self.rtt());
         Some(Message::Repair {
             base: first as u32,
             set,
@@ -820,8 +830,9 @@ struct Order {
     /// seen.
     next: Option<u64>,
     held: BTreeMap<u64, Vec<u8>>,
-    /// Sequence numbers of the held in the order they came, with the time.
-    since: VecDeque<(u64, Duration)>,
+    /// Sequence numbers of the held in the order they came, with the time
+    /// on the hold's clock and on the wall's.
+    since: VecDeque<(u64, Duration, Instant)>,
 }
 
 impl Order {
@@ -847,15 +858,23 @@ impl Order {
     }
 
     /// When the longest held packet came.
-    fn oldest(&mut self) -> Option<Duration> {
-        while let Some(&(seq, at)) = self.since.front() {
+    fn oldest(&mut self) -> Option<(Duration, Instant)> {
+        while let Some(&(seq, clock, at)) = self.since.front() {
             if self.held.contains_key(&seq) {
-                return Some(at);
+                return Some((clock, at));
             }
             self.since.pop_front();
         }
         None
     }
+}
+
+/// A moment on both of the receiver's clocks: the hold's, which stands still
+/// while nothing arrives, and the wall's.
+#[derive(Clone, Copy)]
+struct Moment {
+    clock: Duration,
+    wall: Instant,
 }
 
 /// What the receiver keeps while data arrives.
@@ -894,14 +913,7 @@ impl Buffers {
     }
 
     /// Hand `packet` over, or hold it until those before it are here.
-    fn give(
-        &mut self,
-        flow: u8,
-        fseq: u16,
-        packet: Vec<u8>,
-        now: Duration,
-        out: &mut Vec<Vec<u8>>,
-    ) {
+    fn give(&mut self, flow: u8, fseq: u16, packet: Vec<u8>, now: Moment, out: &mut Vec<Vec<u8>>) {
         if flow == 0 {
             out.push(packet);
             return;
@@ -935,11 +947,11 @@ impl Buffers {
         }
         self.held_bytes += cost;
         o.held.insert(seq, packet);
-        o.since.push_back((seq, now));
+        o.since.push_back((seq, now.clock, now.wall));
     }
 
     /// Take the restored symbols: returns how many were good.
-    fn restored(&mut self, solved: Vec<Solved>, now: Duration, out: &mut Vec<Vec<u8>>) -> u64 {
+    fn restored(&mut self, solved: Vec<Solved>, now: Moment, out: &mut Vec<Vec<u8>>) -> u64 {
         let mut n = 0;
         for (counter, mut symbol) in solved {
             let s = self.slot(counter);
@@ -962,16 +974,23 @@ impl Buffers {
     }
 
     /// Skip the gaps that have been waited on for `hold`.
-    fn expire(&mut self, now: Duration, hold: Duration, highest: u64, out: &mut Vec<Vec<u8>>) {
+    fn expire(&mut self, now: Moment, hold: Duration, highest: u64, out: &mut Vec<Vec<u8>>) {
         for o in self.flows.values_mut() {
-            while o.oldest().is_some_and(|t| now.saturating_sub(t) > hold) {
+            while o.oldest().is_some_and(|(clock, wall)| {
+                now.clock.saturating_sub(clock) > hold
+                    || now.wall.saturating_duration_since(wall) >= hold + HOLD_GRACE
+            }) {
                 o.skip(&mut self.held_bytes, out);
             }
         }
         let mut floor = self.floor.max(highest.saturating_sub(RING as u64 / 2 - 1));
         while floor <= highest {
             let s = self.slot(floor);
-            if s.used && s.counter == floor && !s.arrived && now.saturating_sub(s.since) <= hold {
+            if s.used
+                && s.counter == floor
+                && !s.arrived
+                && now.clock.saturating_sub(s.since) <= hold
+            {
                 break;
             }
             floor += 1;
@@ -1027,6 +1046,8 @@ pub struct Rx {
     /// The hold's clock: it stands still while nothing arrives.
     clock: Duration,
     hold: Duration,
+    /// A repair has said how long `hold` is.
+    told: bool,
     /// The newest counter of a `FlowIp` or `Repair`, and of the `Ip` that
     /// ended repairing.
     coded: Option<u64>,
@@ -1065,6 +1086,7 @@ impl Rx {
             last_arrival: None,
             clock: Duration::ZERO,
             hold: FIRST_HOLD,
+            told: false,
             coded: None,
             flushed: None,
             buffers: None,
@@ -1141,9 +1163,13 @@ impl Rx {
             self.unreported = self.unreported.saturating_add(1);
             self.unreported_since.get_or_insert(now);
         }
-        let other = self.take(counter, restored_before, msg, out);
+        let other = self.take(now, counter, restored_before, msg, out);
         if let (Some(b), Some(highest)) = (&mut self.buffers, self.highest) {
-            b.expire(self.clock, self.hold, highest, out);
+            let moment = Moment {
+                clock: self.clock,
+                wall: now,
+            };
+            b.expire(moment, self.hold, highest, out);
         }
         other
     }
@@ -1202,11 +1228,16 @@ impl Rx {
 
     fn take(
         &mut self,
+        wall: Instant,
         counter: u64,
         restored_before: bool,
         msg: Message,
         out: &mut Vec<Vec<u8>>,
     ) -> Option<Message> {
+        let moment = Moment {
+            clock: self.clock,
+            wall,
+        };
         let Some(b) = &mut self.buffers else {
             return Some(msg);
         };
@@ -1241,8 +1272,8 @@ impl Rx {
                         solved = b.solver.known(counter, &s.symbol);
                     }
                 }
-                b.give(flow, fseq, packet, self.clock, out);
-                self.stats.restored += b.restored(solved, self.clock, out);
+                b.give(flow, fseq, packet, moment, out);
+                self.stats.restored += b.restored(solved, moment, out);
             }
             Message::Repair {
                 base,
@@ -1255,6 +1286,7 @@ impl Rx {
                 self.coded = self.coded.max(Some(counter));
                 self.fast = true;
                 self.stats.repair_bytes += symbol.len() as u64;
+                self.told = true;
                 self.hold = Duration::from_millis(u64::from(hold_ms)).min(MAX_HOLD);
                 // the counter nearest below the repair's own with those bits
                 let back = (counter as u32).wrapping_sub(base);
@@ -1284,7 +1316,7 @@ impl Rx {
                     return None;
                 }
                 let solved = b.solver.equation(&lost, &known, symbol);
-                self.stats.restored += b.restored(solved, self.clock, out);
+                self.stats.restored += b.restored(solved, moment, out);
             }
             other => return Some(other),
         }
@@ -1293,6 +1325,12 @@ impl Rx {
 
     fn report_due(&self, rtt: Duration) -> Option<Instant> {
         let since = self.unreported_since?;
+        // The first data of a session is reported at once: the peer then
+        // knows that we can repair, and the round trip, before a download
+        // starts.
+        if self.reports == 0 {
+            return Some(since);
+        }
         let after = |d: Duration| self.reported_at.map_or(since, |t| (t + d).max(since));
         let gap = |d: Duration| self.gap_at.map(|t| t + d);
         let due = if self.fast {
@@ -1316,15 +1354,25 @@ impl Rx {
     /// When [`Rx::poll`] wants to run. None without traffic.
     pub fn deadline(&self, rtt: Duration) -> Option<Instant> {
         let hold = self.buffers.as_ref().filter(|b| b.holding()).and_then(|b| {
-            let oldest = b
-                .flows
-                .values()
-                .filter_map(|o| o.since.iter().find(|(s, _)| o.held.contains_key(s)))
-                .map(|(_, at)| *at)
-                .min()?;
-            let wait = (oldest + self.hold + Duration::from_micros(1)).saturating_sub(self.clock);
-            // silence does not count, so a longer wait waits for an arrival
-            (wait <= HOLD_GAP).then(|| self.last_arrival.map(|t| t + wait))?
+            let oldest = b.flows.values().filter_map(|o| {
+                o.since
+                    .iter()
+                    .find(|(seq, ..)| o.held.contains_key(seq))
+                    .map(|&(_, clock, wall)| (clock, wall))
+            });
+            oldest
+                .map(|(clock, wall)| {
+                    let by_wall = wall + self.hold + HOLD_GRACE;
+                    let wait =
+                        (clock + self.hold + Duration::from_micros(1)).saturating_sub(self.clock);
+                    // silence does not count, so a longer wait waits for an
+                    // arrival
+                    match self.last_arrival {
+                        Some(t) if wait <= HOLD_GAP => by_wall.min(t + wait),
+                        _ => by_wall,
+                    }
+                })
+                .min()
         });
         hold.into_iter().chain(self.report_due(rtt)).min()
     }
@@ -1341,8 +1389,15 @@ impl Rx {
             .last_arrival
             .map(|t| now.saturating_duration_since(t))
             .unwrap_or_default();
+        if !self.told {
+            self.hold = hold_for(rtt).max(FIRST_HOLD);
+        }
+        let moment = Moment {
+            clock: self.clock + silence.min(HOLD_GAP),
+            wall: now,
+        };
         let (session, highest, b) = (self.session?, self.highest?, self.buffers.as_mut()?);
-        b.expire(self.clock + silence.min(HOLD_GAP), self.hold, highest, out);
+        b.expire(moment, self.hold, highest, out);
         if self.report_due(rtt)? > now {
             return None;
         }
