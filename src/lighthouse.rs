@@ -1736,13 +1736,19 @@ impl Core {
         };
         let now = Instant::now();
         let fresh = self.timing.alt_fresh;
-        if self
+        let resting = self
             .nodes
             .get(&ip)
             .and_then(|r| r.rest.as_ref())
-            .is_some_and(|r| r.path.conn == conn)
-        {
+            .filter(|r| r.path.conn == conn)
+            .map(|r| now < r.deadline);
+        if let Some(in_time) = resting {
             self.end_rest(now, ip);
+            // silent on purpose until now, so not gone yet: it has the usual
+            // time to make another connection
+            if let Some(rec) = self.nodes.get_mut(&ip).filter(|_| in_time) {
+                rec.last_seen = now;
+            }
         }
         let (conns, sessions) = (&self.conn_nodes, &self.sessions);
         if let Some(rec) = self.nodes.get_mut(&ip) {

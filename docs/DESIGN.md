@@ -2308,8 +2308,10 @@ know, so there is no wire version change.
 
 A check-in is three packets: Ring, Rest, TCP ACK.
 
-The lighthouse counts a resting node as online until 30 s after the ring was
-due, exempts the session and the connection from its idle limits, and switches
+A resting node whose connection closes before its ring is due (a new stream key,
+a router that resets) counts as heard then, and has the usual time to make
+another. The lighthouse counts a resting node as online until 30 s after the
+ring was due, exempts the session and the connection from its idle limits, and switches
 TCP keepalives off on it. Relayed traffic goes down the doorbell at once. Peer
 address updates are not pushed to it (see below); revocations and secret rotations are
 sent at once. A datagram sent before the Rest that arrives after it does not

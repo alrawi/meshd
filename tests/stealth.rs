@@ -1396,3 +1396,74 @@ fn a_list_that_is_never_taken_is_not_sent_at_every_check_in() {
     std::thread::sleep(SEC);
     assert_eq!(check_in(&mut bell, 7, 0), 0);
 }
+
+/// A resting peer whose doorbell is closed and made again (a new stream key,
+/// a router that resets) is not gone; one that does not come back is.
+#[test]
+fn a_peer_that_reconnects_its_doorbell_is_not_forgotten() {
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| t.peer_fresh = 5 * SEC);
+    let s = Ident::new(&mesh, "s");
+    let mut bell = s.tcp(&mesh);
+    rest(&mut bell, 1, 600);
+    let a = mesh.node("a", sleeper(4 * SEC));
+    wait_until("a knows s", WAIT, || a.status().peer("s").is_some());
+    rests(&a);
+    std::thread::sleep(6 * SEC);
+    assert!(a.status().peer("s").is_some());
+    // away for less than peer_fresh
+    drop(bell);
+    let end = Instant::now() + 3 * SEC;
+    while Instant::now() < end {
+        assert!(a.status().peer("s").is_some(), "forgotten at once");
+        std::thread::sleep(SEC / 20);
+    }
+    // and for longer
+    wait_until("s to be forgotten", 2 * WAIT, || {
+        a.status().peer("s").is_none()
+    });
+}
+
+/// All doorbells opened under the old secret are closed at once when its
+/// grace ends.
+#[test]
+fn the_end_of_a_grace_makes_no_node_forget_another() {
+    // (longer than a node takes to connect again, or to go quiet, which a
+    // real lighthouse allows a minute for; shorter than a gap between rings)
+    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| {
+        t.peer_fresh = 3 * SEC;
+        t.probe_ask = SEC;
+    });
+    let nodes: Vec<TestNode> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| {
+            let cfg = NodeCfg {
+                transport: Some(TransportMode::Tcp),
+                stealth: Some(vec![12]),
+                ..sleeper(4 * SEC)
+            };
+            mesh.node(name, cfg)
+        })
+        .collect();
+    let refs: Vec<&TestNode> = nodes.iter().collect();
+    mesh.wait_peers(&refs);
+    for n in &nodes {
+        rests(n);
+    }
+    std::thread::sleep(4 * SEC);
+    ca::rotate_secret(&mesh.ca_dir, 6, false).unwrap();
+    let start = Instant::now();
+    while start.elapsed() < 14 * SEC {
+        for n in &nodes {
+            for m in nodes.iter().filter(|m| m.name != n.name) {
+                assert!(
+                    n.status().peer(&m.name).is_some(),
+                    "{} forgot {} after {:?}",
+                    n.name,
+                    m.name,
+                    start.elapsed()
+                );
+            }
+        }
+        std::thread::sleep(SEC / 50);
+    }
+}
