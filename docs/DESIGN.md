@@ -2549,7 +2549,10 @@ and sent extra over the last one to two minutes, or `not needed`.
 While a link loses, roughly 5 to 15 % extra data. CPU: about 40 us for a repair
 with SSSE3 or NEON and under 200 us without, at either end (under 400 us for
 the worst repair to absorb). Memory, only while data flows: up to about 6 MB
-per peer and direction, plus at most 4 MB of held packets.
+per peer and direction, plus at most 4 MB of held packets. All peers together:
+with 64 MB in use (counted once a tick), peers without buffers get and send
+plain `Ip` until some are freed. What the packets took is given back when
+nothing has been repaired for 30 s.
 
 ### What it does not do
 

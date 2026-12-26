@@ -162,6 +162,11 @@ impl Guard {
         self.open
     }
 
+    /// Since when it has been closed.
+    pub fn closed_since(&self) -> Option<Instant> {
+        self.closed_at.filter(|_| !self.open)
+    }
+
     /// A new session: its counters start again. What was learned stays.
     pub fn new_counters(&mut self) {
         self.closed_from = 0;

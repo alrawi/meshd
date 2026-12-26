@@ -16,6 +16,10 @@ use super::*;
 const FIGURES: Duration = Duration::from_secs(60);
 /// The timer never runs more often, so that a deadline already past cannot
 /// spin it.
+/// All peers together keep about this much for repairing; with that much in
+/// use, others get plain `Ip` until some is freed. (A busy peer takes up to
+/// some 16 MB.)
+const MEMORY: usize = 64 << 20;
 const TIMER_STEP: Duration = Duration::from_millis(1);
 
 /// Repairing with one peer.
@@ -101,6 +105,8 @@ impl Link {
 
 pub(super) struct Coding {
     mode: RepairMode,
+    /// [`MEMORY`] is in use.
+    full: bool,
     links: HashMap<Ipv4Addr, Box<Link>>,
     /// The earliest deadline there may be.
     next: Option<Instant>,
@@ -116,6 +122,7 @@ impl Coding {
     pub(super) fn new(mode: RepairMode) -> Coding {
         Coding {
             mode,
+            full: false,
             links: HashMap::new(),
             next: None,
             sleeping: None,
@@ -124,8 +131,10 @@ impl Coding {
 
     fn link(&mut self, ip: Ipv4Addr, now: Instant) -> &mut Link {
         let waits = self.mode != RepairMode::On;
+        let full = self.full;
         self.links.entry(ip).or_insert_with(|| {
             let mut link = Box::new(Link::new(now));
+            link.rx.full = full;
             if waits {
                 link.rx.wait_to_be_asked();
             }
@@ -232,7 +241,13 @@ impl Engine {
             self.send_msg(idx, path, &Message::Ip(pkt), out);
             return;
         };
+        let full = self.coding.full;
         let link = self.coding.link(ip, now);
+        if full && !link.tx.has_buffers() {
+            link.tx.stop();
+            self.send_msg(idx, path, &Message::Ip(pkt), out);
+            return;
+        }
         link.take_path(path);
         link.used = now;
         let msg = link.tx.wrap(now, idx, counter, pkt);
@@ -378,13 +393,19 @@ impl Engine {
 
     /// Free what idle peers no longer need, and move the figures on.
     pub(super) fn coding_tick(&mut self, now: Instant) {
+        let mut memory = 0;
         for link in self.coding.links.values_mut() {
             link.tx.expire(now);
             link.rx.expire(now);
+            memory += link.tx.memory() + link.rx.memory();
             if now.saturating_duration_since(link.marked) >= FIGURES {
                 link.marked = now;
                 link.marks = [link.marks[1], (link.tx.stats(), link.rx.stats())];
             }
+        }
+        self.coding.full = memory >= MEMORY;
+        for link in self.coding.links.values_mut() {
+            link.rx.full = self.coding.full;
         }
     }
 

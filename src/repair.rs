@@ -984,8 +984,28 @@ impl Tx {
         }
     }
 
-    /// Free the buffers if no packet went for a while.
+    /// Is what was sent being kept?
+    pub fn has_buffers(&self) -> bool {
+        self.ring.is_some()
+    }
+
+    /// Bytes of the buffers.
+    pub fn memory(&self) -> usize {
+        self.ring.as_ref().map_or(0, |r| {
+            let symbols = r.iter().flatten().map(|s| s.symbol.capacity());
+            r.len() * std::mem::size_of::<Option<Sent>>() + symbols.sum::<usize>()
+        })
+    }
+
+    /// Free the buffers if no packet went for a while, and what the packets
+    /// took if nothing has been repaired for one.
     pub fn expire(&mut self, now: Instant) {
+        let closed = self.path.guard.closed_since();
+        if closed.is_some_and(|t| now.saturating_duration_since(t) >= IDLE) {
+            for s in self.ring.iter_mut().flatten().flatten() {
+                s.symbol = Vec::new();
+            }
+        }
         if self
             .used
             .is_some_and(|t| now.saturating_duration_since(t) >= IDLE)
@@ -1014,6 +1034,18 @@ fn has(r: &Report, counter: u64) -> bool {
 }
 
 // ----- receiver -----
+
+/// A message that is not taken up: its packet, if it has one, is handed over.
+fn as_it_comes(msg: Message, out: &mut Vec<Vec<u8>>) -> Option<Message> {
+    match msg {
+        Message::Ip(p) | Message::FlowIp { packet: p, .. } => {
+            out.push(p);
+            None
+        }
+        Message::Repair { .. } => None,
+        other => Some(other),
+    }
+}
 
 /// A counter of the session.
 #[derive(Clone, Default)]
@@ -1238,7 +1270,11 @@ pub struct RxStats {
 
 /// What comes from one peer.
 pub struct Rx {
+    /// No room for buffers: what has none is handed over as it comes.
+    pub full: bool,
     session: Option<u32>,
+    /// The last coded data.
+    coded_at: Option<Instant>,
     /// The session before: its stragglers are only handed over.
     previous: Option<u32>,
     /// Counts of the session, for the reports; kept when the buffers go.
@@ -1287,6 +1323,8 @@ impl Default for Rx {
 impl Rx {
     pub fn new() -> Rx {
         Rx {
+            full: false,
+            coded_at: None,
             session: None,
             previous: None,
             highest: None,
@@ -1340,6 +1378,7 @@ impl Rx {
             previous: self.session,
             speaks: self.speaks,
             waits: self.waits,
+            full: self.full,
             asked_on: self.asked_on,
             stats: self.stats,
             ..Rx::new()
@@ -1377,18 +1416,14 @@ impl Rx {
         if self.session != Some(session) {
             // only data moves us to another session
             if !data || self.previous == Some(session) {
-                return match msg {
-                    Message::Ip(p) | Message::FlowIp { packet: p, .. } => {
-                        out.push(p);
-                        None
-                    }
-                    Message::Repair { .. } => None,
-                    other => Some(other),
-                };
+                return as_it_comes(msg, out);
             }
             self.new_session(session, out);
         }
         if data && self.buffers.is_none() {
+            if self.full {
+                return as_it_comes(msg, out);
+            }
             self.buffers = Some(Box::new(Buffers::new(counter)));
         }
         let restored_before = self.account(now, counter);
@@ -1407,6 +1442,14 @@ impl Rx {
             b.expire(moment, self.hold, highest, out);
         }
         other
+    }
+
+    /// Bytes of the buffers.
+    pub fn memory(&self) -> usize {
+        self.buffers.as_ref().map_or(0, |b| {
+            let symbols = b.ring.iter().map(|s| s.symbol.capacity());
+            b.ring.len() * std::mem::size_of::<Slot>() + symbols.sum::<usize>() + b.held_bytes
+        })
     }
 
     /// Count the datagram; true if its packet was restored already.
@@ -1489,6 +1532,7 @@ impl Rx {
             Message::FlowIp { flow, fseq, packet } => {
                 self.speaks = true;
                 self.coded = self.coded.max(Some(counter));
+                self.coded_at = Some(wall);
                 self.fast = true;
                 self.stats.packet_bytes += packet.len() as u64;
                 if restored_before {
@@ -1704,6 +1748,18 @@ impl Rx {
             self.data_at = None;
             self.buffers = None;
             (self.unreported, self.unreported_since, self.gap_at) = (0, None, None);
+        }
+        // the sender has stopped repairing: nothing is being waited for
+        if let Some(b) = self.buffers.as_mut().filter(|b| !b.holding()) {
+            if self
+                .coded_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= IDLE)
+            {
+                self.coded_at = None;
+                for s in &mut b.ring {
+                    s.symbol = Vec::new();
+                }
+            }
         }
     }
 }

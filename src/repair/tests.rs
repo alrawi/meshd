@@ -828,6 +828,56 @@ fn a_loss_with_little_after_it_is_restored_soon() {
     }
 }
 
+/// What the buffers take is counted, given back when nothing has been
+/// repaired for a while, and not taken when there is no room.
+#[test]
+fn the_buffers_are_counted_and_given_back() {
+    let mut p = Pair::new(0.0);
+    let mut out = Vec::new();
+    assert_eq!((p.tx.memory(), p.rx.memory()), (0, 0));
+    for i in 0..2000 {
+        let d = p.send(tcp_packet(1, 1000, i, 0));
+        p.arrive(&d[0], &mut out);
+        if i == 100 {
+            let r = p.report(&mut out).unwrap();
+            p.now += ms(200);
+            p.tx.on_report(p.now, S, &r);
+        }
+    }
+    let full = (p.tx.memory(), p.rx.memory());
+    assert!(full.0 > 2_000_000 && full.1 > 2_000_000, "{full:?}");
+    // the sender's guard closes, and stays closed
+    let mut r = p.report(&mut out).unwrap();
+    r.received /= 2;
+    p.now += ms(200);
+    p.tx.on_report(p.now, S, &r);
+    assert!(!p.tx.repairing(), "half is lost");
+    let c = p.seal();
+    p.tx.wrap(p.now, S, c, tcp_packet(1, 1000, 2000, 0));
+    p.now += IDLE;
+    p.tx.used = Some(p.now);
+    p.tx.expire(p.now);
+    p.rx.data_at = Some(p.now);
+    p.rx.expire(p.now);
+    let left = (p.tx.memory(), p.rx.memory());
+    assert!(left.0 < full.0 / 4 && left.1 < full.1 / 4, "{left:?}");
+
+    // no room: packets are handed over, nothing is kept or said
+    let mut rx = Rx::new();
+    rx.full = true;
+    out.clear();
+    let packet = tcp_packet(1, 1000, 0, 0);
+    let m = Message::FlowIp {
+        flow: 3,
+        fseq: 5,
+        packet: packet.clone(),
+    };
+    assert_eq!(rx.receive(p.now, S, 0, m, &mut out), None);
+    assert_eq!(out, [packet]);
+    assert_eq!(rx.memory(), 0);
+    assert!(rx.poll(p.now + IDLE, ms(100), &mut out).is_none());
+}
+
 /// Repairs that stop getting through while packets do are given up, but not
 /// for one spell of it, such as an outage makes.
 #[test]
