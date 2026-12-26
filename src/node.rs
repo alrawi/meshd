@@ -2708,7 +2708,18 @@ impl Engine {
                 self.stealth_traffic(now, out);
                 self.send_ip(ip, pkt[..info.len].to_vec(), now, out);
             }
-            Outbound::Drop(DropReason::UnknownPeer) => self.ctr.drop_unknown_peer += 1,
+            Outbound::Drop(DropReason::UnknownPeer) => {
+                // A resting node may not have heard of a new peer: what the
+                // others changed waits for its next ring. (The mesh's own
+                // broadcast address is nobody.)
+                let host = u32::MAX
+                    .checked_shr(u32::from(self.policy.prefix))
+                    .unwrap_or(0);
+                if u32::from(info.dst) & host != host {
+                    self.stealth_traffic(now, out);
+                }
+                self.ctr.drop_unknown_peer += 1;
+            }
             Outbound::Drop(_) => self.ctr.drop_no_route += 1,
         }
     }
@@ -6963,6 +6974,28 @@ mod stealth_tests {
         let out = from_bell(&mut n, &mut bell, now, &relay);
         assert!(n.f.e.quiet());
         assert!(out.udp.is_empty() && out.tcp.is_empty());
+    }
+
+    #[test]
+    fn a_packet_for_an_address_not_known_yet_wakes() {
+        let mut n = resting_net();
+        let (mut bell, ..) = go_to_rest(&mut n, 60);
+        let me = n.f.e.policy.ip;
+        let [a, b, c, _] = me.octets();
+        let now = at(&n, 62);
+        let mut out = Out::default();
+        // (the broadcast address is no peer anyone could add)
+        let pkt = ip_packet(me, Ipv4Addr::new(a, b, c, 255));
+        n.f.e.on_device_packet(now, &pkt, &mut out);
+        assert!(n.f.e.quiet());
+        let pkt = ip_packet(me, Ipv4Addr::new(a, b, c, 77));
+        n.f.e.on_device_packet(now, &pkt, &mut out);
+        assert!(!n.f.e.quiet());
+        assert_eq!(n.f.e.ctr.drop_unknown_peer, 2);
+        assert!(bell
+            .read(&out)
+            .iter()
+            .any(|m| matches!(m, Message::Register { .. })));
     }
 
     #[test]

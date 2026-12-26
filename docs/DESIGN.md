@@ -2232,8 +2232,9 @@ from outside tests the direction that matters.
 User traffic means IP packets. PINGs and handshakes alone do not count, but an
 SSH session with keepalives does: its keepalives are IP packets.
 
-A resting node wakes for a packet of its own for a peer, for a handshake or a
-packet from a peer that is relayed to it (a PING in a session it has does not
+A resting node wakes for a packet of its own for a peer or for a mesh address
+it does not know (the news of a new peer waits for its next ring), for a
+handshake or a packet from a peer that is relayed to it (a PING in a session it has does not
 count), and when its addresses change.
 
 ### Peer sessions around a rest
