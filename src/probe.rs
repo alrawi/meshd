@@ -215,8 +215,15 @@ fn seal(obfs: &Obfs, pad: PadData, kind: PacketKind, pkt: &Packet) -> Result<Vec
 }
 
 /// One probe: ask to be rung after `ring_in` of silence and see whether the
-/// ring arrives (waiting `margin` longer for it).
-pub fn run(d: &Dialer, ring_in: Duration, margin: Duration, stop: &AtomicBool) -> ProbeResult {
+/// ring arrives (waiting `margin` longer for it). `asked` is called once the
+/// request has gone.
+pub fn run(
+    d: &Dialer,
+    ring_in: Duration,
+    margin: Duration,
+    stop: &AtomicBool,
+    asked_now: impl FnOnce(),
+) -> ProbeResult {
     let open_wait = d.timing.connect_timeout * 4;
     let mut stream = match LhStream::open(d, true, open_wait, stop) {
         Ok(s) => s,
@@ -231,6 +238,7 @@ pub fn run(d: &Dialer, ring_in: Duration, margin: Duration, stop: &AtomicBool) -
     if stream.send(&probe).is_err() {
         return ProbeResult::Lost;
     }
+    asked_now();
     let deadline = asked + ring_in + margin;
     // (nothing but the ring is to come from here on)
     let before = stream.segments_in();

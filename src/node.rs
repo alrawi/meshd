@@ -760,6 +760,14 @@ struct Doubt {
 /// A resting node renews its lighthouse session after this long.
 const SESSION_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
+/// How long after a check probe's request the node speaks up.
+const NUDGE_AFTER: Duration = Duration::from_millis(300);
+
+/// Is probe `id` the check of the lighthouse (step 0 of a ladder)?
+fn is_check(id: u32) -> bool {
+    id & 0xff == 0
+}
+
 /// Why stealth is unavailable, once.
 fn stealth_said(why: Option<String>) {
     if let Some(why) = why {
@@ -3685,9 +3693,18 @@ impl Engine {
         })
     }
 
+    /// One PING on the way packets for this node are to come.
+    fn ping_lighthouse(&mut self, _now: Instant, out: &mut Out) {
+        self.send_lighthouse(&Message::Ping(rand::random()), PacketKind::Control, out);
+    }
+
     fn on_probe(&mut self, now: Instant, id: u32, result: &ProbeResult, out: &mut Out) {
         if self.stealth.is_none() {
             return;
+        }
+        // (again, now that the check's connection is going away)
+        if is_check(id) {
+            self.ping_lighthouse(now, out);
         }
         if let ProbeResult::KeptAlive(every) = result {
             self.on_keepalives(*every);
@@ -4109,6 +4126,20 @@ impl Shared {
                     d.bound_if = Some(self.bound_if.load(Ordering::Relaxed)).filter(|i| *i != 0);
                     d
                 });
+                // A lighthouse older than probes takes the check's connection
+                // for the node's: say something on the right one once the
+                // request has had time to arrive.
+                let nudge = {
+                    let me = me.clone();
+                    move || {
+                        if is_check(id) {
+                            thread::sleep(NUDGE_AFTER);
+                            if let Some(sh) = me.upgrade().filter(|sh| !sh.stopping()) {
+                                sh.with(|e, now, out| e.ping_lighthouse(now, out));
+                            }
+                        }
+                    }
+                };
                 let report = move |result: ProbeResult| {
                     let Some(sh) = me.upgrade().filter(|sh| !sh.stopping()) else {
                         return;
@@ -4128,7 +4159,7 @@ impl Shared {
                     .stack_size(512 * 1024)
                     .spawn(move || {
                         let result = match (dialer, stop) {
-                            (Some(d), Some(stop)) => probe::run(&d, ring_in, margin, &stop),
+                            (Some(d), Some(stop)) => probe::run(&d, ring_in, margin, &stop, nudge),
                             _ => ProbeResult::NoWay("no TCP address".into()),
                         };
                         report(result);
@@ -7109,6 +7140,19 @@ mod stealth_tests {
         // another default route: not measured there
         n.f.e.set_network(now, vec![docker], &mut out);
         assert_eq!(n.f.e.stealth.as_ref().unwrap().range(), None);
+    }
+
+    #[test]
+    fn the_end_of_the_check_probe_is_followed_by_a_ping() {
+        let mut n = resting_net();
+        let mut out = Out::default();
+        // (step 3: nothing)
+        n.f.e
+            .on_probe(at(&n, 1), 0x103, &ProbeResult::Rang, &mut out);
+        assert!(n.lh.read(&out).is_empty());
+        n.f.e
+            .on_probe(at(&n, 1), 0x100, &ProbeResult::Silent, &mut out);
+        assert!(matches!(n.lh.read(&out)[..], [Message::Ping(_)]));
     }
 
     #[test]
