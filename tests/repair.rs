@@ -1,0 +1,383 @@
+//! `repair` between real nodes: every packet through a link that loses some,
+//! and nothing new on the wire where there must be nothing.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use common::*;
+use meshd::cert::Kind;
+use meshd::device::MemOs;
+use meshd::wire::{Message, Report, Set};
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+const SEC: Duration = Duration::from_secs(1);
+
+/// A UDP relay in front of the lighthouse for one node: it delays everything
+/// and, while `lossy` is set, loses 1 % in each direction (2 % of what goes
+/// from one node to the other).
+struct Link {
+    addr: SocketAddr,
+    lossy: Arc<AtomicBool>,
+}
+
+impl Link {
+    fn start(to: SocketAddr, delay: Duration, seed: u64) -> Link {
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let back = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        back.connect(to).unwrap();
+        let addr = front.local_addr().unwrap();
+        let lossy = Arc::new(AtomicBool::new(false));
+        let client = Arc::new(Mutex::new(None));
+        for up in [true, false] {
+            let (tx, rx) = channel::<(Instant, Vec<u8>)>();
+            let (from, lossy, seen) = (
+                if up { &front } else { &back }.clone(),
+                lossy.clone(),
+                client.clone(),
+            );
+            // (the threads end with the test process)
+            std::thread::spawn(move || {
+                let mut rng = StdRng::seed_from_u64(seed * 2 + u64::from(up));
+                let mut buf = [0u8; 2048];
+                while let Ok((n, a)) = from.recv_from(&mut buf) {
+                    if up {
+                        *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(a);
+                    }
+                    if lossy.load(Ordering::Relaxed) && rng.gen_bool(0.01) {
+                        continue;
+                    }
+                    if tx
+                        .send((Instant::now() + delay, buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            let (front, back, client) = (front.clone(), back.clone(), client.clone());
+            std::thread::spawn(move || {
+                let mut waiting: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+                loop {
+                    let wait = waiting
+                        .front()
+                        .map_or(SEC, |(at, _)| at.saturating_duration_since(Instant::now()));
+                    match rx.recv_timeout(wait) {
+                        Ok(d) => waiting.push_back(d),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    while waiting.front().is_some_and(|(at, _)| *at <= Instant::now()) {
+                        let (_, d) = waiting.pop_front().unwrap();
+                        let to = *client.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = match to {
+                            _ if up => back.send(&d),
+                            Some(a) => front.send_to(&d, a),
+                            None => continue,
+                        };
+                    }
+                }
+            });
+        }
+        Link { addr, lossy }
+    }
+}
+
+/// A TCP segment with data: `seq` says which.
+fn segment(src: Ipv4Addr, dst: Ipv4Addr, seq: u32) -> Vec<u8> {
+    let mut p = sized_packet(src, dst, 900, 0);
+    p[9] = 6;
+    p[20..24].copy_from_slice(&[0x9c, 0x40, 0x13, 0x88]);
+    p[24..28].copy_from_slice(&seq.to_be_bytes());
+    p[32] = 5 << 4;
+    p[33] = 0x10;
+    p
+}
+
+fn seq_of(p: &[u8]) -> u32 {
+    u32::from_be_bytes([p[24], p[25], p[26], p[27]])
+}
+
+/// Take what `os` got of the peer's flow, checking it is what was sent.
+fn take(os: &MemOs, src: Ipv4Addr, dst: Ipv4Addr, got: &mut Vec<u32>) {
+    while let Some(p) = os.try_recv() {
+        assert_eq!(p, segment(src, dst, seq_of(&p)));
+        got.push(seq_of(&p));
+    }
+}
+
+/// Packets each way in a download over lossy links.
+const N: u32 = 500;
+/// The downloads run one at a time: they measure what repairing gets back, and
+/// an unoptimized build on a small machine has no time for two at once.
+static ALONE: Mutex<()> = Mutex::new(());
+
+/// Both ends send at once, over the relay, through links that together lose
+/// 2 % of it, on sessions renewed every `rekey_after`. Returns for each end
+/// what it did not get of the first [`N`], and how many packets came after a
+/// later one. None came twice.
+fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
+    // no more than this under way: a busy machine must not turn the sender
+    // into a queue that the guard rightly closes for
+    const AHEAD: u32 = 100;
+    // sent before the losses begin: the receiver takes the first packet it
+    // sees of a flow for its start
+    const WARM: u32 = 20;
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mesh = Mesh::new();
+    let delay = Duration::from_millis(40);
+    let links = [
+        Link::start(mesh.lh_addr, delay, 1),
+        Link::start(mesh.lh_addr, delay, 2),
+    ];
+    let node = |name: &str, link: &Link| {
+        mesh.node(
+            name,
+            NodeCfg {
+                relay_only: true,
+                lighthouse_host: Some(link.addr.to_string()),
+                timing: Some(meshd::node::Timing {
+                    rekey_after,
+                    ..fast_timing()
+                }),
+                ..NodeCfg::default()
+            },
+        )
+    };
+    let (a, b) = (node("a", &links[0]), node("b", &links[1]));
+    mesh.wait_peers(&[&a, &b]);
+    deliver_eventually(&a.os, &b.os, &packet(a.ip(), b.ip(), 1), WAIT);
+    deliver_eventually(&b.os, &a.os, &packet(b.ip(), a.ip(), 2), WAIT);
+    std::thread::sleep(SEC / 2);
+    let _ = (a.os.drain(), b.os.drain());
+
+    let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
+    let start = Instant::now();
+    let mut sent = 0;
+    // past N only so that the last ones have something after them: what is
+    // lost at the very end is TCP's to notice
+    let furthest = |got: &[u32]| got.iter().max().map_or(0, |s| s + 1);
+    while furthest(&at_a).min(furthest(&at_b)) < N + AHEAD {
+        assert!(
+            start.elapsed() < 90 * SEC,
+            "{} and {} of {N} after {sent}",
+            at_a.len(),
+            at_b.len()
+        );
+        if sent == WARM {
+            for l in &links {
+                l.lossy.store(true, Ordering::Relaxed);
+            }
+        }
+        if sent < furthest(&at_a).min(furthest(&at_b)) + AHEAD {
+            a.os.inject(&segment(a.ip(), b.ip(), sent));
+            b.os.inject(&segment(b.ip(), a.ip(), sent));
+            sent += 1;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        take(&a.os, b.ip(), a.ip(), &mut at_a);
+        take(&b.os, a.ip(), b.ip(), &mut at_b);
+    }
+    for n in [&a, &b] {
+        let status = n.status().render();
+        let line = status.lines().find(|l| l.contains("repair: "));
+        assert!(
+            line.is_some_and(|l| l.contains("lost on the way")),
+            "{status}"
+        );
+        println!("{}", line.unwrap_or_default());
+    }
+    [at_a, at_b].map(|mut got| {
+        let late = got.windows(2).filter(|w| w[1] < w[0]).count();
+        got.sort_unstable();
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "twice: {got:?}");
+        let missing = (0..N).filter(|s| got.binary_search(s).is_err());
+        (missing.collect(), late)
+    })
+}
+
+#[test]
+fn every_packet_arrives_in_order_over_lossy_links() {
+    for (missing, late) in download(600 * SEC) {
+        println!("missing: {missing:?}, late: {late}");
+        // (without repairing about 10 of them would be; a repair can be lost
+        // too)
+        assert!(missing.len() <= N as usize / 250, "{missing:?}");
+        assert_eq!(late, 0);
+    }
+}
+
+/// What was under way on the old session when the new one took over cannot be
+/// repaired. A new session also starts unrepaired, and if the first packet the
+/// receiver then sees of a flow is not the first that was sent, that one comes
+/// late.
+#[test]
+fn a_new_session_in_the_middle_of_a_download_costs_only_what_was_under_way() {
+    for (missing, late) in download(2 * SEC) {
+        println!("missing: {missing:?}, late: {late}");
+        assert!(missing.len() <= N as usize / 50, "{missing:?}");
+        assert!(late <= 4, "{late} late");
+    }
+}
+
+/// A peer driven by hand, which answers PINGs and nothing else: what a node
+/// older than 0.8 looks like. It has a direct path to the node.
+fn old_peer(mesh: &Mesh, node: &TestNode) -> (Raw, Ipv4Addr) {
+    let (cert, key) = issue(&mesh.ca_dir, "old", &[], false);
+    let mut raw = Raw::connect(
+        node.addr(),
+        &mesh.secret,
+        &cert,
+        &key,
+        &mesh.ca_pub,
+        Kind::Node,
+    )
+    .expect("no handshake");
+    let end = Instant::now() + WAIT;
+    while node.peer_path("old") != Some(meshd::node::PathState::Direct) {
+        assert!(Instant::now() < end, "never direct");
+        if let Some(Message::Ping(n)) = raw.recv(SEC / 10) {
+            raw.send(&Message::Pong(n));
+        }
+    }
+    (raw, cert.ip)
+}
+
+/// What the node sends the hand-driven peer while that sends it data for
+/// `secs`, and gets data back.
+fn talk(raw: &mut Raw, ip: Ipv4Addr, node: &TestNode, secs: u64) -> Vec<Message> {
+    let mut heard = Vec::new();
+    let end = Instant::now() + Duration::from_secs(secs);
+    let mut seq = 0;
+    while Instant::now() < end {
+        for _ in 0..20 {
+            raw.send(&Message::Ip(segment(ip, node.ip(), seq)));
+            seq += 1;
+        }
+        node.os.inject(&segment(node.ip(), ip, seq));
+        while let Some(m) = raw.recv(Duration::from_millis(20)) {
+            if let Message::Ping(n) = m {
+                raw.send(&Message::Pong(n));
+            }
+            heard.push(m);
+        }
+    }
+    heard
+}
+
+fn is_new(m: &Message) -> bool {
+    matches!(
+        m,
+        Message::FlowIp { .. } | Message::Repair { .. } | Message::Report(_)
+    )
+}
+
+#[test]
+fn a_peer_that_never_answers_gets_a_few_reports_and_nothing_else_new() {
+    let mesh = Mesh::new();
+    let a = mesh.node("a", NodeCfg::default());
+    let (mut raw, ip) = old_peer(&mesh, &a);
+    let heard = talk(&mut raw, ip, &a, 8);
+    let reports = heard.iter().filter(|m| matches!(m, Message::Report(_)));
+    let reports = reports.count();
+    assert!((1..=14).contains(&reports), "{reports} reports");
+    assert_eq!(heard.iter().filter(|m| is_new(m)).count(), reports);
+    assert!(heard.iter().any(|m| matches!(m, Message::Ip(_))));
+    // and no more after a while
+    let later = talk(&mut raw, ip, &a, 2);
+    assert!(!later.iter().any(is_new), "{later:?}");
+}
+
+#[test]
+fn switched_off_nothing_new_is_on_the_wire() {
+    let mesh = Mesh::new();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            repair_off: true,
+            ..NodeCfg::default()
+        },
+    );
+    let (mut raw, ip) = old_peer(&mesh, &a);
+    // even to a peer that speaks of it
+    raw.send(&Message::Report(Report::default()));
+    let heard = talk(&mut raw, ip, &a, 2);
+    assert!(!heard.iter().any(is_new), "{heard:?}");
+    assert!(heard.iter().any(|m| matches!(m, Message::Ip(_))));
+    // and what such a peer may still send is delivered like any packet
+    let _ = a.os.drain();
+    let pkt = segment(ip, a.ip(), 7);
+    raw.send(&Message::FlowIp {
+        flow: 9,
+        fseq: 500,
+        packet: pkt.clone(),
+    });
+    expect_next(&a.os, &pkt);
+    assert!(!a.status().render().contains("repair:"));
+}
+
+/// A report or a repair that comes late, to a node that has gone to rest, is
+/// no traffic: the node goes on resting and says nothing.
+#[test]
+fn a_resting_node_is_not_woken_by_repair_traffic() {
+    let mesh = Mesh::with_tcp();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            stealth: Some(vec![3]),
+            timing: Some(meshd::node::Timing {
+                peer_dead_after: 30 * SEC,
+                stealth: meshd::stealth::Timing {
+                    ring_margin: SEC,
+                    ack_timeout: 2 * SEC,
+                    open_timeout: 5 * SEC,
+                    probe_margin: 2 * SEC,
+                    probe_fuzz: 0.0,
+                    check_margin: 2 * SEC,
+                    stagger: (SEC / 10, SEC / 5),
+                    ..meshd::stealth::Timing::default()
+                },
+                ..fast_timing()
+            }),
+            ..NodeCfg::default()
+        },
+    );
+    let (mut raw, ip) = old_peer(&mesh, &a);
+    let resting = || {
+        let s = a.status().stealth.unwrap_or_default();
+        s.starts_with("resting")
+    };
+    // data both ways, a report of ours among it, so that the node repairs
+    let heard = talk(&mut raw, ip, &a, 1);
+    assert!(heard.iter().any(|m| matches!(m, Message::Report(_))));
+    wait_until("a to rest", WAIT, resting);
+    let _ = raw.recv_all(SEC / 2);
+    let report = Report {
+        highest: 3,
+        received: 1,
+        missing: 1,
+        ..Report::default()
+    };
+    let mut set = Set::new(2).unwrap();
+    set.insert(0);
+    set.insert(1);
+    for _ in 0..5 {
+        raw.send(&Message::Report(report.clone()));
+        raw.send(&Message::Repair {
+            base: 1,
+            set,
+            seed: 1,
+            hold_ms: 100,
+            symbol: vec![1; 100],
+        });
+        std::thread::sleep(SEC / 10);
+    }
+    let heard = raw.recv_all(SEC);
+    assert!(resting(), "{:?}", a.status().stealth);
+    assert!(!heard.iter().any(is_new), "{heard:?}");
+}
