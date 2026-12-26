@@ -1746,12 +1746,9 @@ impl Engine {
             self.ctr.handshakes_limited += 1;
             return;
         }
-        match path {
-            // somebody has a packet for us
-            NetPath::Relay(_) => self.stealth_traffic(now, out),
-            _ if self.quiet() => return,
-            _ => {}
-        }
+        // somebody has a packet for us (relayed, or straight to an address
+        // the router still passes: it knew the mesh secret)
+        self.stealth_traffic(now, out);
         let key = hs1_key(init_idx, msg);
         if let Some(hs2) = self.half_for(path).cached_hs2(&key).map(<[u8]>::to_vec) {
             self.send_path(path, hs2, PacketKind::Handshake, out);
@@ -7014,6 +7011,24 @@ mod stealth_tests {
         let out = from_bell(&mut n, &mut bell, now, &relay);
         assert!(n.f.e.quiet());
         assert!(out.udp.is_empty() && out.tcp.is_empty());
+    }
+
+    #[test]
+    fn a_direct_handshake_wakes_a_resting_node() {
+        let mut n = resting_net();
+        go_to_rest(&mut n, 60);
+        let now = at(&n, 100);
+        n.f.e.on_peer_msg(now, vec![], &n.x.cert.encode().unwrap());
+        let party = Party {
+            cert: n.x.cert.clone(),
+            key: n.x.key,
+        };
+        let mut x = Remote::new(party, 555);
+        let from = SocketAddrV4::new(ip(50), 4000);
+        let hs1 = x.hs1();
+        let out = feed(&mut n.f.e, now, NetPath::Direct(from), &hs1);
+        assert!(!n.f.e.quiet());
+        assert!(!out.udp.is_empty());
     }
 
     #[test]
