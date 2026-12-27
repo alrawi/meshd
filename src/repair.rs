@@ -899,6 +899,14 @@ impl Tx {
 
     /// A report of what arrived of `session`.
     pub fn on_report(&mut self, now: Instant, session: u32, r: &Report) {
+        // The first report to an end that kept nothing for the peer yet (one
+        // that waits to be asked): the peer repairs, on this session, from the
+        // next packet on. Waiting for another report would leave the start of
+        // a download unrepaired for a good while longer.
+        if self.session.is_none() {
+            self.use_session(session);
+            self.next = r.highest.saturating_add(1);
+        }
         // of a session we are not sending on, or of counters we never sent
         if self.session != Some(session) || r.highest >= self.next {
             return;

@@ -1121,6 +1121,23 @@ fn full_buffers_do_not_grow() {
     assert!(p.tx.memory() <= before.0 && p.rx.memory() <= before.1 + 100_000);
 }
 
+/// An end that waited to be asked has kept nothing: the report that asks is
+/// already enough to protect what it sends next.
+#[test]
+fn the_report_that_asks_is_enough_to_protect() {
+    let mut tx = Tx::new();
+    let now = Instant::now();
+    let report = Report {
+        highest: 10,
+        received: 11,
+        missing: 11,
+        ..Report::default()
+    };
+    tx.on_report(now, S, &report);
+    let msg = tx.wrap(now, S, 11, tcp_packet(1, 500, 0, 0));
+    assert!(matches!(msg, Message::FlowIp { .. }), "{msg:?}");
+}
+
 /// Whatever a member sends: no panic, and what is kept stays small.
 #[test]
 fn hostile_input() {
