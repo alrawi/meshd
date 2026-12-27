@@ -56,9 +56,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::gf256;
+use crate::platform::tun::MTU;
 use crate::wire::{
-    Message, Report, Set, MAX_FLOW_PACKET, MAX_REPAIRED_PACKET, MAX_REPORT_BITMAP, MAX_SPAN,
-    SYMBOL_HEADER_LEN,
+    Message, Report, Set, FLOW_IP_HEADER_LEN, MAX_FLOW_PACKET, MAX_REPAIRED_PACKET,
+    MAX_REPORT_BITMAP, MAX_SPAN, SYMBOL_HEADER_LEN,
 };
 use guard::{Guard, Sample};
 use solver::{Solved, Solver};
@@ -88,6 +89,15 @@ const NEWEST: u64 = 3;
 /// arrived.
 const JUDGED: u32 = 20;
 const JUDGED_ALL_LOST: u32 = 8;
+/// Packets as `FlowIp` that are longer on the wire than any the mesh sends
+/// without repair (an `Ip` of a full MTU) are held to a time: when this many
+/// of them were sent and none is known to have arrived for so long, the path
+/// does not take them. By time, as TCP all but stops then. Longer for a path
+/// that has delivered some: there it may be a dropout.
+const LONG_LOST: u32 = 8;
+const LONG_LOST_AFTER: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(10));
+/// What was counted so long ago says nothing any more.
+const LONG_STALE: Duration = Duration::from_secs(60);
 /// A path that loses them is left alone this long, then twice as long, up to
 /// the second.
 const BLOCK_FOR: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(600));
@@ -232,6 +242,8 @@ struct Sent {
     /// Empty when the datagram carried no protected packet.
     symbol: Vec<u8>,
     repair: bool,
+    /// A `FlowIp` longer than any datagram without repair.
+    long: bool,
 }
 
 /// Do repairs get through as packets do? Of the counters judged so far: the
@@ -292,6 +304,10 @@ struct Path {
     fate: Fate,
     /// A repair has got through on this path.
     repairs_arrive: bool,
+    /// A long `FlowIp` has got through on this path, and since when and how
+    /// many were sent without one known to have.
+    long_arrives: bool,
+    long_unknown: Option<(Instant, u32)>,
     /// The last judgement was against them.
     repairs_doubted: bool,
     /// Repairs do not get through: none before this, and how long the next
@@ -320,6 +336,8 @@ impl Path {
             guard: Guard::new(),
             fate: Fate::default(),
             repairs_arrive: false,
+            long_arrives: false,
+            long_unknown: None,
             repairs_doubted: false,
             blocked: None,
             block_for: BLOCK_FOR.0,
@@ -418,6 +436,8 @@ pub struct Tx {
     /// The last report, and the last one the loss was taken from.
     last: Option<Counts>,
     loss_from: Option<Counts>,
+    /// The counter after the newest packet that went as `Ip`.
+    plain_to: u64,
     /// Losses counted that turned out to be packets on their way, to be taken
     /// off what comes next.
     owed: i64,
@@ -465,6 +485,7 @@ impl Tx {
             path: Path::new(),
             last: None,
             loss_from: None,
+            plain_to: 0,
             owed: 0,
             rate: 100.0,
             rate_since: None,
@@ -541,6 +562,7 @@ impl Tx {
         self.reported = false;
         self.ring = None;
         self.next = 0;
+        self.plain_to = 0;
         self.last = None;
         self.loss_from = None;
         self.owed = 0;
@@ -562,6 +584,7 @@ impl Tx {
             asked: None,
             symbol,
             repair: false,
+            long: false,
         }))
     }
 
@@ -587,14 +610,30 @@ impl Tx {
         }
         self.record(now, counter);
         self.stats.all_bytes += packet.len() as u64;
+        let long = FLOW_IP_HEADER_LEN + packet.len() > 1 + MTU as usize;
+        if long && self.repairing() && self.long_vanish(now) {
+            self.block(now);
+        }
         if !self.repairing() {
             self.stats.held_off += 1;
+            self.plain_to = counter + 1;
             return Message::Ip(packet);
         }
         // too long for the relayed path as a FlowIp: only with an MTU that
         // was raised by hand
         if packet.len() > MAX_FLOW_PACKET {
+            self.plain_to = counter + 1;
             return Message::Ip(packet);
+        }
+        if long {
+            let unknown = self.path.long_unknown.get_or_insert((now, 0));
+            if now.saturating_duration_since(unknown.0) >= LONG_STALE {
+                *unknown = (now, 0);
+            }
+            unknown.1 += 1;
+            if let Some(s) = self.slot_mut(counter) {
+                s.long = true;
+            }
         }
         let (mut flow, udp) = match classify(&packet) {
             Class::Protected { flow, udp } if packet.len() <= MAX_REPAIRED_PACKET => (flow, udp),
@@ -616,15 +655,58 @@ impl Tx {
         }
         self.stats.packets += 1;
         self.stats.packet_bytes += packet.len() as u64;
-        if let Some(Some(s)) = self
-            .ring
-            .as_mut()
-            .map(|r| &mut r[(counter % RING as u64) as usize])
-        {
+        if let Some(s) = self.slot_mut(counter) {
             put_symbol(&mut s.symbol, flow, fseq, &packet);
         }
         self.after_protected(now);
         Message::FlowIp { flow, fseq, packet }
+    }
+
+    /// The place of the datagram recorded last with `counter`.
+    fn slot_mut(&mut self, counter: u64) -> Option<&mut Sent> {
+        self.ring.as_mut()?[(counter % RING as u64) as usize].as_mut()
+    }
+
+    /// Have long packets been vanishing for so long that the path does not
+    /// take them?
+    fn long_vanish(&self, now: Instant) -> bool {
+        let Some((since, n)) = self.path.long_unknown else {
+            return false;
+        };
+        let age = now.saturating_duration_since(since);
+        let after = if self.path.long_arrives {
+            LONG_LOST_AFTER.1
+        } else {
+            LONG_LOST_AFTER.0.max(self.rtt() * 4)
+        };
+        n >= LONG_LOST && age >= after && age < LONG_STALE
+    }
+
+    /// Note which long packets the report is the first to tell of.
+    fn long_arrived(&mut self, r: &Report) {
+        let from = self.last.map_or(0, |l| l.highest + 1);
+        let arrived = (from.max(r.highest.saturating_sub(RING as u64 - 1))..=r.highest).any(|c| {
+            // Below `missing`, one that was lost counts as done for a receiver
+            // whose first datagram came after it (which the first report
+            // covers), or that an `Ip` told to give up on it.
+            let passed = self.last.is_some() && c >= self.plain_to;
+            self.sent_at(c).is_some_and(|s| s.long)
+                && (c == r.highest || has(r, c) && (c >= r.missing || passed))
+        });
+        if arrived {
+            self.path.long_arrives = true;
+            self.path.long_unknown = None;
+        }
+    }
+
+    /// Longer datagrams do not get through: none for a while, and longer each
+    /// time.
+    fn block(&mut self, now: Instant) {
+        self.path.blocked = Some(now + self.path.block_for);
+        self.path.block_for = (self.path.block_for * 2).min(BLOCK_FOR.1);
+        self.path.long_unknown = None;
+        self.path.repairs_doubted = false;
+        self.stop();
     }
 
     /// Count a packet of the UDP flow; is the flow bulk?
@@ -809,6 +891,7 @@ impl Tx {
                 self.path.sample_rtt(now, rtt.as_secs_f64());
             }
         }
+        self.long_arrived(r);
         let queue = self.path.queue();
         let counts = Counts {
             highest: r.highest,
@@ -888,9 +971,7 @@ impl Tx {
             // an outage can make one judgement look like that; a path that is
             // too narrow makes every one
             if bad && (none_arrived || self.path.repairs_doubted) {
-                self.path.blocked = Some(now + self.path.block_for);
-                self.path.block_for = (self.path.block_for * 2).min(BLOCK_FOR.1);
-                self.path.repairs_doubted = false;
+                self.block(now);
                 // those losses were not the link's
                 self.path.loss = self.path.loss.min(shares.1);
             } else {

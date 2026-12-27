@@ -1101,6 +1101,51 @@ fn kept(rx: &Rx) -> usize {
     ring + b.ring.capacity() * std::mem::size_of::<Slot>() + b.held_bytes
 }
 
+/// A path that drops datagrams with a message longer than `limit`, and a
+/// share `loss` of all: how many of 2000 packets of `len` bytes, one every 10
+/// ms, arrive after the first five seconds.
+fn over_a_size_limit(limit: usize, loss: f64, len: usize) -> usize {
+    let mut p = Pair::new(loss);
+    let mut rng = StdRng::seed_from_u64(limit as u64);
+    let mut got = Vec::new();
+    for i in 0..2500u32 {
+        p.now += ms(10);
+        let mut sent = p.send(tcp_packet(1, len, i, 0));
+        // and an acknowledgement, which is short
+        sent.extend(p.send(tcp_packet(2, 40, i, 0)));
+        for d in &sent {
+            if d.1.encode().unwrap().len() <= limit && !rng.gen_bool(loss) {
+                p.arrive(d, &mut got);
+            }
+        }
+        if let Some(r) = p.report(&mut got) {
+            p.tx.on_report(p.now, S, &r);
+        }
+        p.tx.poll(p.now);
+    }
+    got.iter()
+        .filter(|g| g.len() == len && seq_of(g) >= 500)
+        .count()
+}
+
+/// A full packet is 1301 bytes of message as `Ip`: the paths that only just
+/// carry that, or a few bytes more, must not lose what is longer for good.
+#[test]
+fn a_path_that_only_just_carries_full_packets_still_carries_them() {
+    for limit in 1301..=1305 {
+        for len in [1255, 1300] {
+            for loss in [0.0, 0.02] {
+                let got = over_a_size_limit(limit, loss, len);
+                // (without repairing 98 % would arrive at 2 % loss)
+                assert!(
+                    got >= 1800,
+                    "limit {limit}, {len} bytes, loss {loss}: {got} of 2000"
+                );
+            }
+        }
+    }
+}
+
 /// What a repair costs at either end, and what a peer's buffers take.
 ///
 /// `cargo test --release --lib repair::tests::cost -- --ignored --nocapture`

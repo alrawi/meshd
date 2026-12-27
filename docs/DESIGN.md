@@ -2477,6 +2477,14 @@ reports: it judges 20 repairs and 20 packets at a time, and when twice in a row
 more than 40 % of the repairs are lost and more than twice the share of the
 packets (or, on a path that has delivered no repair yet, 8 of 8), it stops
 repairing on that path for 30 s, then 1 min, up to 10 min.
+A full packet as `FlowIp` is 3 bytes longer than as `Ip`, and on a path that
+only just carries the latter it is lost with its repairs, which the comparison
+above does not show. So packets that are longer on the wire than an `Ip` of
+1300 bytes are held to a time, as TCP all but stops when they vanish: 8 of them
+sent and none known to have arrived for 500 ms (or 4 round trips) on a path that
+has delivered none yet, for 10 s on one that has, stops repairing in the same
+way. TCP that loses its first window so is slowed for a while; with the lower
+MTU above it never sends such packets.
 
 ### Sender
 
