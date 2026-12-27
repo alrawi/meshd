@@ -646,14 +646,16 @@ eventually "B2: A reaches the web target through the exit again after the flap" 
 eventually "B2: A and C are direct again" 40 direct_to a c
 eventually "B2: the lighthouse session is up" 20 lh_up a
 info "meshd's rules are removed behind its back"
-# (a refresh may run between the deletions and put them back: then again)
-for attempt in 1 2 3; do
+# (a refresh may run between the deletions, or right after them, and put them
+# back: then again; and seen once is enough, a second look could be too late)
+GONE=0
+for attempt in 1 2 3 4 5; do
   nsx a ip -4 rule del priority 31901 2>/dev/null
   nsx a ip -4 rule del priority 31900 2>/dev/null
   nsx a ip -4 rule del priority 31899 2>/dev/null
-  sees a 198.51.100.2 && break
+  sees a 198.51.100.2 && { GONE=1; break; }
 done
-ok "with the rules gone, traffic leaves directly (as it must)" sees a 198.51.100.2
+ok "with the rules gone, traffic leaves directly (as it must)" test "$GONE" = 1
 eventually "within a few refresh intervals meshd put its rules back: the exit works again" 25 sees a 198.51.100.10
 eventually "... all three of them (a refresh may have run between the deletions: the next one completes it)" 15 three_rules a
 nsx a ip -4 route flush table $TABLE
