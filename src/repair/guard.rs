@@ -124,6 +124,9 @@ pub(super) struct Guard {
     /// When it last closed, and the first counter sent closed.
     closed_at: Option<Instant>,
     closed_from: u64,
+    /// Something sent since then was lost (also while a calibration runs,
+    /// which does not count as TCP seeing it).
+    lost_closed: bool,
     calibration: Calibration,
     doubt: Option<Doubt>,
     /// Sent and lost in the window of the "more than the link does" rule.
@@ -147,6 +150,7 @@ impl Guard {
             saw_loss: None,
             closed_at: None,
             closed_from: 0,
+            lost_closed: false,
             calibration: Calibration::Idle,
             doubt: None,
             window_sent: 0,
@@ -234,6 +238,7 @@ impl Guard {
     fn close(&mut self, now: Instant, next: u64) {
         self.open = false;
         self.closed_from = next;
+        self.lost_closed = false;
         self.closed_at = Some(now);
     }
 
@@ -349,6 +354,7 @@ impl Guard {
     fn while_closed(&mut self, now: Instant, s: &Sample) {
         // A loss of a packet sent closed is one that TCP sees.
         let long_ago = self.since_loss(now).is_none_or(|t| t > s.rtt * 2);
+        self.lost_closed |= s.lost > 0 && s.highest >= self.closed_from;
         if s.lost > 0
             && s.highest >= self.closed_from
             && matches!(self.calibration, Calibration::Idle)
@@ -377,9 +383,9 @@ impl Guard {
         match self.saw_loss.filter(|t| *t > closed_at) {
             Some(t) => self.open = now >= t + s.rtt / 2,
             None if now.saturating_duration_since(closed_at) > s.rtt * 3 && !s.queue => {
-                // nothing was lost all that while: measured as such
+                // if nothing was lost all that while: measured as such
                 let n = s.highest.saturating_sub(self.closed_from);
-                if n > 0 {
+                if n > 0 && !self.lost_closed {
                     self.weight = self.weight.max(PRIOR_WEIGHT);
                     self.measured(0.0, n);
                 }
@@ -528,6 +534,22 @@ mod tests {
         f.report(0, false);
         assert!(f.guard.open());
         assert!(f.guard.base < before, "what was sent counts as lossless");
+    }
+
+    /// Closed again while the calibration of the closing before still runs: a
+    /// loss then is no sign to TCP's account, but it was lost all the same.
+    #[test]
+    fn losses_during_a_calibration_are_not_nothing_lost() {
+        let mut f = Feed::new();
+        f.run(100, 0, false);
+        f.report(0, true);
+        f.report(1, true);
+        f.until(true, 0, true, 100);
+        f.until(false, 0, true, 300);
+        f.run(20, 1, true);
+        let before = f.guard.base;
+        f.until(true, 0, false, 320);
+        assert_eq!(f.guard.base, before);
     }
 
     #[test]
