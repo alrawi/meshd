@@ -281,9 +281,10 @@ A computer whose line loses packets (a phone, a satellite link) can be told so
 (`meshd-setup --repair on`): what is lost between it and the others is then
 repaired, so that downloads keep their speed, at the price of about a tenth
 more data while the line loses. The other computer (0.8 or later) follows by
-itself; on a line that does not lose nothing extra is sent. It works over UDP
-only, and not with `pad_data = "mtu"`. `meshd status` says what it does for
-each peer. See DESIGN.md, "Adaptive repair".
+itself. It is not for every line: on a clean line whose router queues less than
+about 10 ms, switching it on can cost up to half the speed; then leave it at
+`auto`. It works over UDP only, and not with `pad_data = "mtu"`. `meshd status`
+says what it does for each peer. See DESIGN.md, "Adaptive repair".
 
 A computer that should stay quiet while idle can be set to stealth mode
 (`meshd-setup --stealth on`): a few hundred packets a day instead of about
