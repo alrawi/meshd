@@ -462,6 +462,8 @@ pub struct PeerStatus {
     pub sessions: usize,
     /// What `repair` does for the packets of this peer, while it carries any.
     pub repair: Option<String>,
+    /// The counts behind `repair`, to and from this peer, from the first.
+    pub repair_counts: Option<(TxStats, RxStats)>,
 }
 
 /// What the engine has done with packets so far.
@@ -3931,6 +3933,7 @@ impl Engine {
                     exit: self.table.exit.as_ref().is_some_and(|e| e.ip == p.cert.ip),
                     sessions: p.sessions.len(),
                     repair: self.coding.describe(p.cert.ip, now),
+                    repair_counts: self.coding.stats(p.cert.ip),
                 }
             })
             .collect();

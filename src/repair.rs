@@ -394,6 +394,12 @@ pub struct TxStats {
     pub repair_bytes: u64,
     /// Bytes of all packets, protected or not, `Ip` too.
     pub all_bytes: u64,
+    /// Packets that went unrepaired because repair was held off then: a
+    /// queue, repairs that do not get through, or no report yet.
+    pub held_off: u64,
+    /// Sessions that packets have gone on. What is under way when one takes
+    /// over from another cannot be repaired.
+    pub sessions: u64,
 }
 
 /// What goes to one peer.
@@ -531,6 +537,7 @@ impl Tx {
             return;
         }
         self.session = Some(session);
+        self.stats.sessions += 1;
         self.reported = false;
         self.ring = None;
         self.next = 0;
@@ -580,9 +587,13 @@ impl Tx {
         }
         self.record(now, counter);
         self.stats.all_bytes += packet.len() as u64;
+        if !self.repairing() {
+            self.stats.held_off += 1;
+            return Message::Ip(packet);
+        }
         // too long for the relayed path as a FlowIp: only with an MTU that
         // was raised by hand
-        if !self.repairing() || packet.len() > MAX_FLOW_PACKET {
+        if packet.len() > MAX_FLOW_PACKET {
             return Message::Ip(packet);
         }
         let (mut flow, udp) = match classify(&packet) {

@@ -177,6 +177,10 @@ impl Coding {
         self.links.remove(&ip);
     }
 
+    pub(super) fn stats(&self, ip: Ipv4Addr) -> Option<(TxStats, RxStats)> {
+        self.links.get(&ip).map(|l| (l.tx.stats(), l.rx.stats()))
+    }
+
     pub(super) fn describe(&self, ip: Ipv4Addr, now: Instant) -> Option<String> {
         let link = self.links.get(&ip)?;
         let by = if self.mode == RepairMode::On {

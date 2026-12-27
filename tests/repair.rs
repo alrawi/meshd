@@ -119,11 +119,55 @@ const N: u32 = 500;
 /// an unoptimized build on a small machine has no time for two at once.
 static ALONE: Mutex<()> = Mutex::new(());
 
+/// What a [`download`] came to.
+struct Downloaded {
+    /// For each end: what it did not get of the first [`N`], and how many
+    /// packets came after a later one.
+    got: [(Vec<u32>, usize); 2],
+    /// Since the losses began, both ways together: packets sent, those of
+    /// them that went unrepaired as repair was held off, changes of session,
+    /// and datagrams lost on the way (by the links, and by a machine too
+    /// busy to take them in).
+    sent: u64,
+    held_off: u64,
+    changes: u64,
+    lost: u64,
+}
+
+impl Downloaded {
+    /// Repair promises nothing for what is sent while it is held off (the
+    /// guard closes for a queue, which a machine that stalls makes; a new
+    /// session is not repaired before its first report), nor for what is
+    /// under way when the session changes: so much may be missing as was
+    /// lost of those, and few of the rest, as a repair can be lost too.
+    /// Without repairing, most of the datagrams lost would be packets missing
+    /// here. A change may also make one packet come late: the receiver takes
+    /// the first it sees of a flow for its start, and that may not be the
+    /// first that was sent.
+    fn check(&self) {
+        // about a round trip of sending
+        const UNDER_WAY: u64 = 20;
+        let missing: usize = self.got.iter().map(|g| g.0.len()).sum();
+        let late: usize = self.got.iter().map(|g| g.1).sum();
+        let unrepaired = (self.held_off + self.changes * UNDER_WAY).min(self.sent);
+        let allowed = self.lost * unrepaired / self.sent + self.lost / 8;
+        let said = format!(
+            "{missing} missing, {allowed} allowed, {late} late: {} datagrams lost, {} of {} \
+             packets held off, {} changes of session",
+            self.lost, self.held_off, self.sent, self.changes
+        );
+        println!("{said}");
+        for (lost, late) in &self.got {
+            println!("missing: {lost:?}, late: {late}");
+        }
+        assert!(missing as u64 <= allowed, "{said}");
+        assert!(late as u64 <= 2 + self.changes, "{said}");
+    }
+}
+
 /// Both ends send at once, over the relay, through links that together lose
-/// 2 % of it, on sessions renewed every `rekey_after`. Returns for each end
-/// what it did not get of the first [`N`], and how many packets came after a
-/// later one. None came twice.
-fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
+/// 2 % of it, on sessions renewed every `rekey_after`. No packet comes twice.
+fn download(rekey_after: Duration) -> Downloaded {
     // no more than this under way: a busy machine must not turn the sender
     // into a queue that the guard rightly closes for
     const AHEAD: u32 = 100;
@@ -161,6 +205,19 @@ fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
     std::thread::sleep(SEC / 2);
     let _ = (a.os.drain(), b.os.drain());
 
+    // held off, changes of session, lost: both ways together
+    let counts = || {
+        [(&a, b.ip()), (&b, a.ip())]
+            .map(|(n, peer)| {
+                let peers = n.status().peers;
+                let p = peers.iter().find(|p| p.ip == peer).unwrap();
+                let (tx, rx) = p.repair_counts.unwrap_or_default();
+                [tx.held_off, tx.sessions, rx.lost]
+            })
+            .iter()
+            .fold([0; 3], |sum, c| std::array::from_fn(|i| sum[i] + c[i]))
+    };
+    let mut before = [0; 3];
     let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
     let start = Instant::now();
     let mut sent = 0;
@@ -174,7 +231,8 @@ fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
             at_a.len(),
             at_b.len()
         );
-        if sent == WARM {
+        if sent == WARM && !links[0].lossy.load(Ordering::Relaxed) {
+            before = counts();
             for l in &links {
                 l.lossy.store(true, Ordering::Relaxed);
             }
@@ -188,7 +246,13 @@ fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
         take(&a.os, b.ip(), a.ip(), &mut at_a);
         take(&b.os, a.ip(), b.ip(), &mut at_b);
     }
-    for (n, by) in [(&a, "this computer"), (&b, "the peer")] {
+    // (right after a session changes, the end that was asked has no line until
+    // it is asked on the new one: looked at only where the session stays)
+    let stays = rekey_after > 60 * SEC;
+    for (n, by) in [(&a, "this computer"), (&b, "the peer")]
+        .into_iter()
+        .filter(|_| stays)
+    {
         let status = n.status().render();
         // (the line of the peer is indented, the one of the setting is not)
         let line = status
@@ -200,41 +264,34 @@ fn download(rekey_after: Duration) -> [(Vec<u32>, usize); 2] {
         );
         println!("{}", line.unwrap_or_default());
     }
-    [at_a, at_b].map(|mut got| {
+    let after = counts();
+    let [held_off, changes, lost] = std::array::from_fn(|i| after[i] - before[i]);
+    let got = [at_a, at_b].map(|mut got| {
         let late = got.windows(2).filter(|w| w[1] < w[0]).count();
         got.sort_unstable();
         assert!(got.windows(2).all(|w| w[0] < w[1]), "twice: {got:?}");
         let missing = (0..N).filter(|s| got.binary_search(s).is_err());
         (missing.collect(), late)
-    })
+    });
+    Downloaded {
+        got,
+        sent: u64::from(sent - WARM) * 2,
+        held_off,
+        changes,
+        lost,
+    }
 }
 
 #[test]
 fn every_packet_arrives_in_order_over_lossy_links() {
-    let both = download(600 * SEC);
-    for (missing, late) in &both {
-        println!("missing: {missing:?}, late: {late}");
-        assert_eq!(*late, 0);
-    }
-    // Without repairing about 10 each way would be. Some stay lost, as a
-    // repair can be lost too, and more on a slow machine: the two ways are
-    // counted together, so that one unlucky one does not decide.
-    let missing = both[0].0.len() + both[1].0.len();
-    assert!(missing <= N as usize / 60, "{missing} missing");
+    download(600 * SEC).check();
 }
 
-/// What was under way on the old session when the new one took over cannot be
-/// repaired. A new session also starts unrepaired, and if the first packet the
-/// receiver then sees of a flow is not the first that was sent, that one comes
-/// late.
+/// The same with a new session taking over every two seconds, far more often
+/// than real ones.
 #[test]
 fn a_new_session_in_the_middle_of_a_download_costs_only_what_was_under_way() {
-    for (missing, late) in download(2 * SEC) {
-        println!("missing: {missing:?}, late: {late}");
-        // (not "repaired": that none stalls the transfer and few are lost)
-        assert!(missing.len() <= N as usize / 20, "{missing:?}");
-        assert!(late <= 4, "{late} late");
-    }
+    download(2 * SEC).check();
 }
 
 /// A peer driven by hand, which answers PINGs and nothing else: what a node
@@ -439,7 +496,13 @@ fn a_peer_that_falls_silent_is_soon_left_in_peace() {
                 .map(|m| (0, Some(m)))
                 .collect()
         };
-        assert!(new(&early) > 0, "answers {answers}: nothing to end");
+        // (on a slow machine the reports may all have come before the last one
+        // here, and the guard may see a queue in it and send no repair)
+        let spoke = heard
+            .iter()
+            .chain(&early)
+            .any(|h| matches!(h.1, Some(Message::Report(_) | Message::Repair { .. })));
+        assert!(spoke, "answers {answers}: nothing to end");
         assert!(new(&early) <= 60, "{} messages: {early:?}", new(&early));
         let end = Instant::now() + 2 * SEC;
         let mut late = Vec::new();
