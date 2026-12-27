@@ -378,6 +378,11 @@ fn a_peer_that_never_answers_gets_a_few_reports_and_nothing_else_new() {
     // and no more after a while
     let later = talk(&mut raw, ip, &a, 2);
     assert!(!later.iter().any(is_new), "{later:?}");
+    let status = a.status().render();
+    assert!(
+        status.contains("repair: the peer does not repair (asked for by this computer)"),
+        "{status}"
+    );
 }
 
 /// The next datagram for the hand-driven peer: its counter, and its message

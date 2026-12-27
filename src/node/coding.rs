@@ -14,6 +14,8 @@ use super::*;
 /// The status line is about the last one to two of these, and stays so long
 /// after the last packet.
 const FIGURES: Duration = Duration::from_secs(60);
+/// Bytes received from which the status says that they all came unrepaired.
+const PLAIN_DOWNLOAD: u64 = 100_000;
 /// The timer never runs more often, so that a deadline already past cannot
 /// spin it.
 /// All peers together keep about this much for repairing; with that much in
@@ -72,8 +74,18 @@ impl Link {
             tx.repair_bytes - tx0.repair_bytes,
             rx.repair_bytes - rx0.repair_bytes,
         );
+        if self.rx.unanswered(now) {
+            return Some("the peer does not repair".to_owned());
+        }
         if self.tx.blocked() {
-            return Some("off for now: longer packets do not get through here".to_owned());
+            return Some("held off: longer packets do not get through here".to_owned());
+        }
+        // a download of which nothing came as the repairable message
+        let coded = rx.packet_bytes - rx0.packet_bytes;
+        if self.rx.speaks() && got >= sent.max(PLAIN_DOWNLOAD) && coded == 0 {
+            return Some(
+                "held off by the peer: a queue, or longer packets do not get through".to_owned(),
+            );
         }
         if repairs == (0, 0) {
             return Some("not needed".to_owned());

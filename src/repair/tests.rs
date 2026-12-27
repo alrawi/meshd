@@ -834,6 +834,16 @@ fn an_old_peer_stops_getting_reports() {
         }
         reports
     };
+    // the status says so from then on, over a change of session too
+    let mut rx = Rx::new();
+    let (mut now, mut out) = (Instant::now(), Vec::new());
+    for c in 0..4000 {
+        now += ms(1);
+        let session = if c < 3900 { S } else { S + 1 };
+        rx.receive(now, session, c, Message::Ip(vec![0x45]), &mut out);
+        let _ = rx.poll(now, ms(100), &mut out);
+        assert_eq!(rx.unanswered(now), c >= 3000, "{c}");
+    }
     // at least 3, over 3 s
     assert!((3..=14).contains(&count(false)), "{}", count(false));
     assert!(count(true) >= 75);

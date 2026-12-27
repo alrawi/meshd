@@ -1444,6 +1444,8 @@ pub struct Rx {
     /// Reports made since the last data, because something was still missing.
     repeats: u8,
     first_report: Option<Instant>,
+    /// Reports over all sessions, and when the first of them went.
+    reports_ever: (u32, Option<Instant>),
     stats: RxStats,
 }
 
@@ -1485,6 +1487,7 @@ impl Rx {
             reports: 0,
             repeats: 0,
             first_report: None,
+            reports_ever: (0, None),
             stats: RxStats::default(),
         }
     }
@@ -1502,6 +1505,20 @@ impl Rx {
     /// What we send goes on `session` now.
     pub fn sends_on(&mut self, session: Option<u32>) {
         self.sends_on = session;
+    }
+
+    /// Reports have gone to the peer for a while and it has never used a new
+    /// message: it is too old to repair, or has it off.
+    pub fn unanswered(&self, now: Instant) -> bool {
+        let (reports, first) = self.reports_ever;
+        !self.speaks
+            && reports >= UNANSWERED
+            && first.is_some_and(|t| now.saturating_duration_since(t) >= UNANSWERED_FOR)
+    }
+
+    /// Does the peer use the new messages at all?
+    pub fn speaks(&self) -> bool {
+        self.speaks
     }
 
     /// Is this end repairing with the peer at all: it is `on`, or the peer has
@@ -1531,6 +1548,7 @@ impl Rx {
             asked_on: self.asked_on,
             sends_on: self.sends_on,
             stats: self.stats,
+            reports_ever: self.reports_ever,
             ..Rx::new()
         };
     }
@@ -1898,6 +1916,8 @@ impl Rx {
         self.reported_at = Some(now);
         self.reports = self.reports.saturating_add(1);
         self.first_report.get_or_insert(now);
+        self.reports_ever.0 = self.reports_ever.0.saturating_add(1);
+        self.reports_ever.1.get_or_insert(now);
         let report = Report {
             highest,
             received: self.received.min(highest + 1),

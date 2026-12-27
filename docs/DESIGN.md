@@ -2562,7 +2562,11 @@ window.
 
 `meshd status` has a line under a peer while data goes to or from it and for a
 minute after: what was lost on the way, restored (where this end receives most)
-and sent extra over the last one to two minutes, or `not needed`.
+and sent extra over the last one to two minutes, or `not needed`. It says when
+nothing is being repaired and why: `the peer does not repair` (an older meshd,
+or `off` there), `held off: longer packets do not get through here` (this
+computer's packets), or `held off by the peer` (all that was downloaded came
+plain: the peer sees a queue, or its longer packets are lost).
 
 ### What it costs
 
