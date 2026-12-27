@@ -2491,7 +2491,8 @@ MTU above it never sends such packets.
 - Protected: every IP packet except pure TCP acknowledgements. Held in order at
   the receiver: TCP, and bulk UDP that looks like QUIC (port 443 on one side,
   bit 0x40 of the first byte set; 100 packets a second, mostly over 1000
-  bytes). Everything else is delivered at once, repaired packets late.
+  bytes). Everything else is delivered at once, repaired packets late. (A TURN
+  relay's channel data on port 443 has that bit too, and is held like QUIC.)
 - Loss is taken from the reports, dropouts excluded. Before need, a repair goes
   every few packets at a little over the loss rate, and one or two after the
   last packet of a burst. What a report shows missing is repaired in groups of

@@ -857,6 +857,34 @@ fn said_it_all(p: &mut Pair, rtt: Duration, out: &mut Vec<Vec<u8>>) {
     }
 }
 
+/// What is lost long after the last data is no packet: nothing is repeated.
+#[test]
+fn an_idle_pair_that_loses_a_ping_stays_quiet() {
+    let mut p = Pair::new(0.0);
+    let mut out = Vec::new();
+    for i in 0..10 {
+        for d in p.send(tcp_packet(1, 500, i, 0)) {
+            p.arrive(&d, &mut out);
+        }
+    }
+    p.rx.receive(
+        p.now,
+        S,
+        p.counter,
+        Message::Report(Report::default()),
+        &mut out,
+    );
+    assert!(p.report(&mut out).is_some());
+    // 20 s later a PING is lost, and the next arrives
+    p.now += Duration::from_secs(20);
+    let c = p.counter + 2;
+    p.rx.receive(p.now, S, c, Message::Ping(1), &mut out);
+    for _ in 0..100 {
+        p.now += ms(100);
+        assert!(p.report(&mut out).is_none());
+    }
+}
+
 /// Two packets back to back, the first lost, on a path of 20 ms: restored
 /// and handed over within 60 ms, also when the first report of it is lost.
 #[test]

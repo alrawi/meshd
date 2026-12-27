@@ -16,12 +16,12 @@ use super::*;
 const FIGURES: Duration = Duration::from_secs(60);
 /// Bytes received from which the status says that they all came unrepaired.
 const PLAIN_DOWNLOAD: u64 = 100_000;
-/// The timer never runs more often, so that a deadline already past cannot
-/// spin it.
 /// All peers together keep about this much for repairing; with that much in
 /// use, others get plain `Ip` until some is freed. (A busy peer takes up to
 /// some 16 MB.)
 const MEMORY: usize = 64 << 20;
+/// The timer never runs more often, so that a deadline already past cannot
+/// spin it.
 const TIMER_STEP: Duration = Duration::from_millis(1);
 
 /// Repairing with one peer.

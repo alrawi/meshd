@@ -119,6 +119,9 @@ const NOT_STRAGGLERS: u8 = 16;
 /// How often, and how soon at the earliest, a report is repeated.
 const REPEATS: u8 = 4;
 const REPEAT_AFTER: Duration = Duration::from_millis(10);
+/// What is lost this long after the last data was no packet (a PING of an
+/// idle pair): nothing to say it again for.
+const NO_PACKET_AFTER: Duration = Duration::from_secs(2);
 /// A QUIC flow this fast, mostly of packets this long, is bulk (a download),
 /// and is delivered in order.
 const BULK_PACKETS_PER_S: u32 = 100;
@@ -1614,7 +1617,14 @@ impl Rx {
             self.unreported_since.get_or_insert(now);
             self.repeats = 0;
         }
+        let idle = self
+            .data_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= NO_PACKET_AFTER);
         let other = self.take(now, counter, restored_before, msg, out);
+        if let Some(b) = self.buffers.as_mut().filter(|b| idle && !b.holding()) {
+            b.floor = b.floor.max(counter.saturating_add(1));
+            b.solver.forget(b.floor);
+        }
         if let (Some(b), Some(highest)) = (&mut self.buffers, self.highest) {
             let moment = Moment {
                 clock: self.clock,
