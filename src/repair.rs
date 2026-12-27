@@ -1413,10 +1413,13 @@ pub struct Rx {
     reported_at: Option<Instant>,
     /// The peer has used the new messages at some time.
     speaks: bool,
-    /// Nothing is reported until the peer has used them on the session, and
-    /// the session it last did.
+    /// Nothing is reported until the peer has used them on a session in use,
+    /// and the two it last did, the newer first.
     waits: bool,
-    asked_on: Option<u32>,
+    asked_on: [Option<u32>; 2],
+    /// The session we send on, which need not be the one we receive on (two
+    /// made at once).
+    sends_on: Option<u32>,
     reports: u32,
     /// Reports made since the last data, because something was still missing.
     repeats: u8,
@@ -1457,7 +1460,8 @@ impl Rx {
             reported_at: None,
             speaks: false,
             waits: false,
-            asked_on: None,
+            asked_on: [None; 2],
+            sends_on: None,
             reports: 0,
             repeats: 0,
             first_report: None,
@@ -1475,9 +1479,17 @@ impl Rx {
         self.waits = true;
     }
 
-    /// The peer has used the new messages on the session being received.
+    /// What we send goes on `session` now.
+    pub fn sends_on(&mut self, session: Option<u32>) {
+        self.sends_on = session;
+    }
+
+    /// The peer has used the new messages on the session being received, or
+    /// on the one we send on: that is where its reports about us arrive.
     pub fn asked(&self) -> bool {
-        self.session.is_some() && self.asked_on == self.session
+        [self.session, self.sends_on]
+            .iter()
+            .any(|s| s.is_some() && self.asked_on.contains(s))
     }
 
     fn new_session(&mut self, session: u32, out: &mut Vec<Vec<u8>>) {
@@ -1491,6 +1503,7 @@ impl Rx {
             waits: self.waits,
             full: self.full,
             asked_on: self.asked_on,
+            sends_on: self.sends_on,
             stats: self.stats,
             ..Rx::new()
         };
@@ -1513,10 +1526,9 @@ impl Rx {
         if matches!(
             msg,
             Message::Report(_) | Message::FlowIp { .. } | Message::Repair { .. }
-        ) && !self.asked()
-        // (a straggler of the session before does not take it back)
+        ) && !self.asked_on.contains(&Some(session))
         {
-            self.asked_on = Some(session);
+            self.asked_on = [Some(session), self.asked_on[0]];
         }
         let data = matches!(
             msg,

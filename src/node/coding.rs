@@ -254,6 +254,7 @@ impl Engine {
         }
         link.take_path(path);
         link.used = now;
+        link.rx.sends_on(Some(idx));
         let msg = link.tx.wrap(now, idx, counter, pkt);
         self.send_msg(idx, path, &msg, out);
         self.send_repairs(ip, idx, path, now, out);
@@ -334,10 +335,12 @@ impl Engine {
         if matches!(msg, Message::Ip(_) | Message::FlowIp { .. }) {
             self.stealth_traffic(now, out);
         }
+        let sends_on = self.best_session(ip);
         let link = self.coding.link(ip, now);
         if data {
             link.used = now;
         }
+        link.rx.sends_on(sends_on);
         let rest = link.rx.receive(now, idx, counter, msg, &mut packets);
         for p in packets {
             self.deliver(ip, &p, out);
@@ -365,9 +368,11 @@ impl Engine {
         let ips: Vec<Ipv4Addr> = self.coding.links.keys().copied().collect();
         for ip in ips {
             let path = self.data_path(ip, now);
+            let sends_on = self.best_session(ip);
             let Some(link) = self.coding.links.get_mut(&ip) else {
                 continue;
             };
+            link.rx.sends_on(sends_on);
             link.tx.poll(now);
             let session = link.tx.session();
             let mut packets = Vec::new();

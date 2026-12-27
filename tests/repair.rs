@@ -166,8 +166,10 @@ impl Downloaded {
 }
 
 /// Both ends send at once, over the relay, through links that together lose
-/// 2 % of it, on sessions renewed every `rekey_after`. No packet comes twice.
-fn download(rekey_after: Duration) -> Downloaded {
+/// 2 % of it, on sessions renewed every `rekey_after`. With `at_once` the two
+/// call each other at the same moment, which makes two sessions, and each may
+/// send on the one the other does not. No packet comes twice.
+fn download(rekey_after: Duration, at_once: bool) -> Downloaded {
     // no more than this under way: a busy machine must not turn the sender
     // into a queue that the guard rightly closes for
     const AHEAD: u32 = 100;
@@ -200,6 +202,10 @@ fn download(rekey_after: Duration) -> Downloaded {
     let a = node("a", &links[0], RepairMode::On);
     let b = node("b", &links[1], RepairMode::Auto);
     mesh.wait_peers(&[&a, &b]);
+    if at_once {
+        a.os.inject(&packet(a.ip(), b.ip(), 0));
+        b.os.inject(&packet(b.ip(), a.ip(), 0));
+    }
     deliver_eventually(&a.os, &b.os, &packet(a.ip(), b.ip(), 1), WAIT);
     deliver_eventually(&b.os, &a.os, &packet(b.ip(), a.ip(), 2), WAIT);
     std::thread::sleep(SEC / 2);
@@ -284,14 +290,19 @@ fn download(rekey_after: Duration) -> Downloaded {
 
 #[test]
 fn every_packet_arrives_in_order_over_lossy_links() {
-    download(600 * SEC).check();
+    download(600 * SEC, false).check();
+}
+
+#[test]
+fn two_nodes_that_call_at_once_are_repaired_both_ways() {
+    download(600 * SEC, true).check();
 }
 
 /// The same with a new session taking over every two seconds, far more often
 /// than real ones.
 #[test]
 fn a_new_session_in_the_middle_of_a_download_costs_only_what_was_under_way() {
-    download(2 * SEC).check();
+    download(2 * SEC, true).check();
 }
 
 /// A peer driven by hand, which answers PINGs and nothing else: what a node

@@ -1008,6 +1008,32 @@ fn waiting_to_be_asked_nothing_is_reported() {
     }
 }
 
+/// Two sessions made at once: the peer's data comes on one, and its reports
+/// about ours on the one we send on. That asks too; the session of a peer
+/// that has since started anew does not.
+#[test]
+fn asked_on_the_session_we_send_on() {
+    let mut rx = Rx::new();
+    rx.wait_to_be_asked();
+    let (mut now, mut out) = (Instant::now(), Vec::new());
+    let ip = || Message::Ip(vec![0x45]);
+    rx.sends_on(Some(S));
+    for c in 0..10 {
+        now += ms(1);
+        rx.receive(now, S + 1, c, ip(), &mut out);
+    }
+    assert!(!rx.asked());
+    let report = Message::Report(Report::default());
+    rx.receive(now, S, 0, report, &mut out);
+    assert!(rx.asked());
+    let (session, r) = rx.poll(now + ms(1), ms(100), &mut out).unwrap();
+    assert_eq!((session, r.highest), (S + 1, 9));
+    // the peer starts anew, and we send on the new session
+    rx.sends_on(Some(S + 2));
+    rx.receive(now, S + 2, 0, ip(), &mut out);
+    assert!(!rx.asked());
+}
+
 /// Whatever a member sends: no panic, and what is kept stays small.
 #[test]
 fn hostile_input() {
