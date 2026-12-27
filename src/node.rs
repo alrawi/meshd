@@ -25,12 +25,12 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cert::{format_cidr, net_contains, now_unix, Cert, Crl, Kind};
-use crate::config::{self, public_from_private, Config};
+use crate::config::{self, public_from_private, Config, RepairMode};
 use crate::device::Device;
 use crate::endpoint::endpoint_allowed;
 use crate::error::{Error, Result};
@@ -45,6 +45,7 @@ use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::platform::sys;
 use crate::probe::{self, Dialer};
+use crate::repair::{Rx, RxStats, Tx, TxStats, REPAIR_BURST};
 use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
 use crate::secrets::{self, SecretSet};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
@@ -54,6 +55,9 @@ use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
 use crate::transport::{AutoTiming, Route, Transport, TransportCtl, TransportMode};
 use crate::web::WebAddr;
 use crate::wire::{list_digest, Have, Message, Packet, MAX_ENDPOINTS};
+
+mod coding;
+use coding::Coding;
 
 pub use crate::routing::{ExitInfo, RouteEntry};
 
@@ -456,6 +460,10 @@ pub struct PeerStatus {
     /// Live sessions with this peer (two while simultaneous handshakes or a
     /// rekey overlap).
     pub sessions: usize,
+    /// What `repair` does for the packets of this peer, while it carries any.
+    pub repair: Option<String>,
+    /// The counts behind `repair`, to and from this peer, from the first.
+    pub repair_counts: Option<(TxStats, RxStats)>,
 }
 
 /// What the engine has done with packets so far.
@@ -529,6 +537,8 @@ pub struct Status {
     pub lighthouse_heard_secs: Option<u64>,
     /// What `stealth` is doing; `None` with it off.
     pub stealth: Option<String>,
+    /// `repair` of the config.
+    pub repair: RepairMode,
     pub peers: Vec<PeerStatus>,
     pub routes: Vec<RouteEntry>,
     pub exit: Option<ExitInfo>,
@@ -587,6 +597,10 @@ impl Status {
         if let Some(st) = &self.stealth {
             let _ = writeln!(s, "stealth: {st}");
         }
+        // the default goes without saying
+        if self.repair != RepairMode::Auto {
+            let _ = writeln!(s, "repair: {}", self.repair.as_str());
+        }
         let down = self.lighthouse != LighthouseState::Up;
         match &self.web {
             _ if !self.tcp_used => {}
@@ -639,6 +653,9 @@ impl Status {
                 "  {:<20} {:<15} {:<8} {:<21} seen {:<10} routes {routes}",
                 p.name, p.ip, p.path, endpoint, seen
             );
+            if let Some(repair) = &p.repair {
+                let _ = writeln!(s, "    repair: {repair}");
+            }
         }
         let pad = match self.pad_data {
             PadData::Off => "off".to_owned(),
@@ -1146,6 +1163,7 @@ struct Engine {
     listed: HashMap<Ipv4Addr, (Vec<u8>, Vec<SocketAddrV4>)>,
     /// `stealth`: see [`Engine::stray_traffic`].
     strays: IpLimiter,
+    coding: Coding,
 }
 
 /// Everything an [`Engine`] is built from.
@@ -1330,6 +1348,7 @@ impl Engine {
             network,
             listed: HashMap::new(),
             strays: IpLimiter::new(STRAY_WAKE, MAX_STRAYS),
+            coding: Coding::new(config.repair),
             timing,
         })
     }
@@ -1437,13 +1456,13 @@ impl Engine {
         let s = self.sessions.get_mut(&idx)?;
         let plain = msg.encode().ok()?;
         let (counter, ct) = s.s.seal(&plain).ok()?;
-        Packet::Data {
+        let packet = Packet::Data {
             receiver_idx: s.remote_idx,
             counter,
             ciphertext: ct,
-        }
-        .encode()
-        .ok()
+        };
+        self.note_sealed(idx, counter, msg);
+        packet.encode().ok()
     }
 
     /// Send a message to the lighthouse; `kind` is how its datagram is
@@ -2377,7 +2396,7 @@ impl Engine {
         let Ok(plain) = s.s.open(counter, ct) else {
             return;
         };
-        s.last_rx = now;
+        let last_rx = std::mem::replace(&mut s.last_rx, now);
         let first = !s.heard;
         s.heard = true;
         let confirms = first && s.initiator;
@@ -2396,9 +2415,13 @@ impl Engine {
         let Ok(msg) = decoded else {
             return;
         };
+        // neither keeps a session alive
+        if matches!(msg, Message::Report(_) | Message::Repair { .. }) {
+            s.last_rx = last_rx;
+        }
         match target {
             Target::Lighthouse => self.lh_rx(now, idx, created, confirms, path, msg, out),
-            Target::Peer(ip) => self.peer_rx(now, ip, confirms, idx, path, msg, out),
+            Target::Peer(ip) => self.peer_rx(now, ip, confirms, idx, counter, path, msg, out),
         }
     }
 
@@ -2595,6 +2618,7 @@ impl Engine {
             // what was learned about UDP on the old network is void
             self.ctl.network_changed(now);
             out.net_changed = true;
+            self.coding_moved();
         }
         self.local_endpoints = eps;
         let other_subnets = self.policy.local_subnets != subnets;
@@ -2634,6 +2658,10 @@ impl Engine {
             return;
         }
         let key = stealth::network_key(&network);
+        // (not the first time it is read)
+        if self.network.is_some() {
+            self.coding_moved();
+        }
         if let Some(st) = self.stealth.as_mut().filter(|st| key != st.network()) {
             let (action, stop) = st.network_changed(now, now_unix(), key);
             self.order_probes(stop, out);
@@ -2740,6 +2768,7 @@ impl Engine {
         ip: Ipv4Addr,
         confirms: bool,
         idx: u32,
+        counter: u64,
         path: NetPath,
         msg: Message,
         out: &mut Out,
@@ -2755,7 +2784,9 @@ impl Engine {
         let Some(p) = self.peers.get_mut(&ip) else {
             return;
         };
-        p.last_rx = Some(now);
+        if !matches!(msg, Message::Report(_) | Message::Repair { .. }) {
+            p.last_rx = Some(now);
+        }
         if let (NetPath::Direct(a), true) = (path, src_ok) {
             if push_unique(&mut p.learned, a, MAX_LEARNED) {
                 self.dirty = true;
@@ -2764,18 +2795,20 @@ impl Engine {
         if lapsed {
             // Deliver, and answer on a new session: the peer may give this
             // one up before an answer on it arrives.
-            if let Message::Ip(pkt) = msg {
+            if let Message::Ip(pkt) | Message::FlowIp { packet: pkt, .. } = msg {
                 self.stealth_traffic(now, out);
                 self.deliver(ip, &pkt, out);
                 self.ensure_handshake(ip, now, out);
             }
             return;
         }
+        let msg = self.coded_rx(now, ip, idx, counter, path, msg, out);
         match msg {
+            None => {}
             // (a PING does not wake: its sender gives up on us instead)
-            Message::Ping(_) if quiet => {}
-            Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
-            Message::Pong(nonce) => {
+            Some(Message::Ping(_)) if quiet => {}
+            Some(Message::Ping(nonce)) => self.send_msg(idx, path, &Message::Pong(nonce), out),
+            Some(Message::Pong(nonce)) => {
                 // The only thing that makes a peer direct: an authenticated
                 // PONG that arrived on the underlay from a usable address
                 // and echoes the nonce of a PING we sent to that very
@@ -2784,8 +2817,11 @@ impl Engine {
                 // must be on the session our data uses: a peer that answers
                 // on an old one may have lost that one, and would ignore
                 // what we then send straight to it.
-                if !current {
-                } else if let (NetPath::Direct(a), true, false) = (path, src_ok, relay_only) {
+                if let (NetPath::Direct(a), true, false, true) = (path, src_ok, relay_only, current)
+                {
+                    let Some(p) = self.peers.get_mut(&ip) else {
+                        return;
+                    };
                     if p.take_ping(nonce, a, now, nonce_ttl) {
                         let changed = p.direct.is_none_or(|(old, until)| old != a || until <= now);
                         p.direct = Some((a, now + direct_window));
@@ -2795,11 +2831,12 @@ impl Engine {
                     }
                 }
             }
-            Message::Ip(pkt) => {
+            // (a `FlowIp` on a path that is not coded is delivered like any)
+            Some(Message::Ip(pkt) | Message::FlowIp { packet: pkt, .. }) => {
                 self.stealth_traffic(now, out);
                 self.deliver(ip, &pkt, out);
             }
-            _ => {}
+            Some(_) => {}
         }
         // after the match: a PONG that just proved `a` needs no second PING
         if let (NetPath::Direct(a), true, false) = (path, src_ok, relay_only) {
@@ -2984,7 +3021,7 @@ impl Engine {
             }
         };
         self.ctr.tx_ip += 1;
-        self.send_msg(idx, path, &Message::Ip(pkt), out);
+        self.send_packet(ip, idx, path, pkt, now, out);
     }
 
     fn flush_queue(&mut self, ip: Ipv4Addr, now: Instant, out: &mut Out) {
@@ -3169,6 +3206,7 @@ impl Engine {
             self.dirty = true;
         }
         self.listed.remove(&ip);
+        self.coding.forget(ip);
     }
 
     // ----- timers -----
@@ -3256,6 +3294,7 @@ impl Engine {
         self.tick_lighthouse(now, out);
         self.tick_stealth(now, out);
         self.tick_peers(now, out);
+        self.coding_tick(now);
     }
 
     fn tick_inits(&mut self, now: Instant, out: &mut Out) {
@@ -4004,6 +4043,8 @@ impl Engine {
                         .collect(),
                     exit: self.table.exit.as_ref().is_some_and(|e| e.ip == p.cert.ip),
                     sessions: p.sessions.len(),
+                    repair: self.coding.describe(p.cert.ip, now),
+                    repair_counts: self.coding.stats(p.cert.ip),
                 }
             })
             .collect();
@@ -4024,6 +4065,7 @@ impl Engine {
         });
         Status {
             stealth,
+            repair: self.coding.mode(),
             web: self
                 .web
                 .as_ref()
@@ -4089,6 +4131,8 @@ impl Engine {
 
 struct Shared {
     state: Mutex<Engine>,
+    /// Wakes the thread of `repair`'s millisecond deadlines.
+    repair_wake: Condvar,
     creds: Arc<Creds>,
     /// Node directory (the CRL is saved there) and the version last saved.
     dir: PathBuf,
@@ -4162,7 +4206,7 @@ impl Shared {
     fn locked<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> (R, Vec<Hs1Job>) {
         let mut out = Out::default();
         let now = Instant::now();
-        let (r, pad, lighthouse, tcp_want, web, silent) = {
+        let (r, pad, lighthouse, tcp_want, web, silent, repair_wake) = {
             let mut e = lock(&self.state);
             let r = f(&mut e, now, &mut out);
             e.finish(now);
@@ -4173,8 +4217,12 @@ impl Shared {
                 (e.ctl.tcp_wanted(), e.lh.tcp_addr),
                 e.web_route(),
                 e.quiet(),
+                e.coding.wake_timer(),
             )
         };
+        if repair_wake {
+            self.repair_wake.notify_one();
+        }
         if let Some(c) = &self.tcp {
             c.set_silent(silent);
             c.set_route(tcp_want.1, web);
@@ -4766,6 +4814,31 @@ fn timer_loop(sh: Arc<Shared>) {
     }
 }
 
+/// Sleeps until `repair` has a deadline, which without traffic it has none.
+fn repair_loop(sh: Arc<Shared>) {
+    loop {
+        let mut e = lock(&sh.state);
+        loop {
+            if sh.stopping() {
+                return;
+            }
+            let Some(how_long) = e.coding.sleep(Instant::now()) else {
+                break;
+            };
+            let wake = &sh.repair_wake;
+            e = match how_long {
+                Some(d) => {
+                    let woken = wake.wait_timeout(e, d);
+                    woken.unwrap_or_else(PoisonError::into_inner).0
+                }
+                None => wake.wait(e).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+        drop(e);
+        sh.with(|e, now, out| e.coding_poll(now, out));
+    }
+}
+
 /// The last address the lighthouse name resolved to, kept in the node
 /// directory (written only when it changes).
 struct Remember {
@@ -4994,6 +5067,7 @@ impl Node {
                 resolve_tx,
                 resolving: AtomicBool::new(false),
                 state: Mutex::new(engine),
+                repair_wake: Condvar::new(),
                 sock,
                 obfs: Obfs::with_secrets(&secrets),
                 drops,
@@ -5021,6 +5095,10 @@ impl Node {
         threads.push(spawn("meshd-device", Box::new(move || device_loop(s)))?);
         let s = shared.clone();
         threads.push(spawn("meshd-timer", Box::new(move || timer_loop(s)))?);
+        if config.repair != RepairMode::Off && mode == NodeMode::Normal {
+            let s = shared.clone();
+            threads.push(spawn("meshd-repair", Box::new(move || repair_loop(s)))?);
+        }
         // not in `threads`: a lookup stuck in the resolver must not hold up
         // shutdown (see `resolver_loop`)
         let weak = Arc::downgrade(&shared);
@@ -5189,6 +5267,9 @@ impl NodeHandle {
 
     fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        // (taking the lock: the thread is asleep or has yet to look)
+        drop(lock(&self.shared.state));
+        self.shared.repair_wake.notify_all();
         self.shared.device.close();
         let probes = std::mem::take(
             &mut *self
@@ -5269,6 +5350,7 @@ mod tests {
             lighthouse: LighthouseState::Up,
             lighthouse_heard_secs: None,
             stealth: None,
+            repair: RepairMode::Auto,
             peers: Vec::new(),
             routes: Vec::new(),
             exit: None,

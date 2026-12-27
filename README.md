@@ -168,8 +168,8 @@ Each release has archives for Ubuntu/Linux (x86_64 and arm64, static) and
 macOS (Apple Silicon and Intel), each with a `.sha256` file. To install only the
 program with the script, add `--role binary`; a specific release is
 `... | sh -s -- --version vX.Y.Z`. Run the same release on every machine unless
-[docs/INSTALL.md](docs/INSTALL.md#upgrading) says two work together (0.5, 0.6 and
-0.7 do).
+[docs/INSTALL.md](docs/INSTALL.md#upgrading) says two work together (0.5 to
+0.8 do).
 
 The repository is public, so plain `curl` works, with no GitHub
 account or tools needed:
@@ -193,7 +193,7 @@ machine, and the macOS note for downloads made in a browser, are in
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
 **Run the same release on the lighthouse and every node** unless the upgrade
-notes say that two work together (0.5, 0.6 and 0.7 do). The wire format changes
+notes say that two work together (0.5 to 0.8 do). The wire format changes
 between some releases (0.2.0 changed it), and machines whose releases differ in
 it refuse each other's datagrams. To upgrade, replace the binary on
 every machine and restart, lighthouse first; keys, certificates and the join
@@ -276,6 +276,15 @@ port scan of the lighthouse, or a replay of recorded traffic, gets no answer
 recognise the traffic and ask to join (approval with `--code` is still the
 gate). The daemon never reads `ca.key`; only `approve` and `revoke` do.
 Clocks must agree to within two minutes (the handshake carries a timestamp).
+
+A computer whose line loses packets (a phone, a satellite link) can be told so
+(`meshd-setup --repair on`): what is lost between it and the others is then
+repaired, so that downloads keep their speed, at the price of about a tenth
+more data while the line loses. The other computer (0.8 or later) follows by
+itself. It is not for every line: on a clean line whose router queues less than
+about 10 ms, switching it on can cost up to half the speed; then leave it at
+`auto`. It works over UDP only, and not with `pad_data = "mtu"`. `meshd status`
+says what it does for each peer. See DESIGN.md, "Adaptive repair".
 
 A computer that should stay quiet while idle can be set to stealth mode
 (`meshd-setup --stealth on`): a few hundred packets a day instead of about

@@ -744,19 +744,19 @@ upgraded_checks 0.5.0
 old_stop
 
 new_test "--upgrade: one command installs the latest release and restarts, without the menu"
-old_install; make_real_release v0.7.0 "$MESHD_NEW"; echo v0.7.0 > "$T/srv/latest"
+old_install; make_real_release v0.8.0 "$MESHD_NEW"; echo v0.8.0 > "$T/srv/latest"
 printf '\n\n' > "$T/ans"   # (Enter, should the service file differ)
 RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
 a_rc 0 "exit 0"
-upgraded_checks 0.7.0
+upgraded_checks 0.8.0
 a_noout "What next?" "no menu"
 a_noout "Upgrade this machine now" "no question about upgrading"
 old_stop
 
 new_test "--web on a machine with an older meshd upgrades it without asking"
-old_install; make_real_release v0.7.0 "$MESHD_NEW"; echo v0.7.0 > "$T/srv/latest"
+old_install; make_real_release v0.8.0 "$MESHD_NEW"; echo v0.8.0 > "$T/srv/latest"
 run_dl --web mesh.example.org --yes
-a_out "upgraded meshd 0.5.0 -> 0.7.0" "upgraded"
+a_out "upgraded meshd 0.5.0 -> 0.8.0" "upgraded"
 a_out "needs a newer one" "and says why"
 # (this machine has no Caddy: it stops there)
 a_rc 1 "exit 1"
@@ -777,11 +777,11 @@ a_log "meshd join - --name one" "and passed to meshd"
 unset FAKE_JOIN
 
 new_test "safe: upgrading a 0.5.0 layout moves it"
-old_install; make_real_release v0.7.0 "$MESHD_NEW"
-run_dl --role lighthouse --version v0.7.0 --yes
+old_install; make_real_release v0.8.0 "$MESHD_NEW"
+run_dl --role lighthouse --version v0.8.0 --yes
 a_rc 0 "exit 0"
-upgraded_checks 0.7.0
-a_out "upgraded meshd 0.5.0 -> 0.7.0" "upgraded"
+upgraded_checks 0.8.0
+a_out "upgraded meshd 0.5.0 -> 0.8.0" "upgraded"
 a_out "is running the new version" "verified"
 old_stop
 
@@ -1952,6 +1952,53 @@ stop_bg "$APPROVER"; stop_bg "$LH_PID"
 
 new_test "stealth: with no computer set up, --stealth changes nothing"
 run_installer --stealth on --yes
+a_rc 1 "exit 1"
+a_out "this one is not" "says so"
+
+new_test "repair: a computer: --repair alone writes the setting and restarts a running service"
+FAKE_RUN=; rm -f "$T/fake/real-tcp"
+start_lighthouse "$T/lh" "$P"; start_approver "$T/lh"
+join_string "$T/lh" > "$T/join.txt"; chmod 600 "$T/join.txt"
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_rc 0 "joined"
+a_nogrep '^repair' "$T/node/config.toml" "no line unless asked for (an older meshd starts)"
+touch "$T/fake/active.meshd"
+printf 'node: nodea 10.77.0.2/24\nlighthouse: 127.0.0.1:%s up (udp), heard 1s ago\npeers:\n' "$P" > "$T/fake/status.txt"
+cp "$T/fake/status.txt" "$T/fake/status.auto"
+echo '3: mesh0 inet 10.77.0.2/24 scope global mesh0' > "$T/fake/ifaddrs"
+: > "$FAKE_LOG"
+run_installer --repair on --yes
+a_rc 0 "on: exit 0"
+a_grep '^repair = "on"$' "$T/node/config.toml" "written"
+a_log "systemctl restart meshd" "restarted"
+printf 'repair: on\n' >> "$T/fake/status.txt"
+: > "$FAKE_LOG"
+run_installer --repair on --yes
+a_rc 0 "again: exit 0"
+a_nolog "systemctl restart" "no needless restart"
+run_installer --repair=off --yes
+a_rc 0 "off: exit 0"
+a_grep '^repair = "off"$' "$T/node/config.toml" "written"
+a_log "systemctl restart meshd" "restarted"
+: > "$FAKE_LOG"
+run_installer --repair auto --yes
+a_rc 0 "auto: exit 0"
+a_nogrep '^repair' "$T/node/config.toml" "the default is no line"
+a_log "systemctl restart meshd" "restarted"
+# already auto, and the running meshd too
+cp "$T/fake/status.auto" "$T/fake/status.txt"
+: > "$FAKE_LOG"
+run_installer --repair auto --yes
+a_nolog "systemctl restart" "auto, and running so: left alone"
+run_installer --repair maybe --yes
+a_rc 1 "only on, off or auto"
+run_installer --role lighthouse --repair on --yes
+a_rc 1 "not for a lighthouse"
+a_out "for a computer" "says so"
+stop_bg "$APPROVER"; stop_bg "$LH_PID"
+
+new_test "repair: with no computer set up, --repair changes nothing"
+run_installer --repair on --yes
 a_rc 1 "exit 1"
 a_out "this one is not" "says so"
 REAL_MESHD="$REAL_BEFORE"

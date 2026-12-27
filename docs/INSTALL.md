@@ -386,6 +386,26 @@ Advanced settings in `config.toml`, meant for tests; leave them out:
 | `stealth_min_gap` | the shortest time between check-ins, in seconds (60) |
 | `stealth_quiet_after` | seconds without traffic before resting (60) |
 
+### Repair of lost packets
+
+    sudo meshd-setup --repair on     # this computer's line loses packets
+    sudo meshd-setup --repair auto   # the default
+    sudo meshd-setup --repair off    # never, whoever asks
+
+`on` is for the computer on the bad line, a laptop on a phone or satellite
+link for example: it then repairs with every peer that can, and asks them to do
+the same for what they send to it. `auto` does that only with a peer that has
+it `on`, so an exit node needs no setting, and two computers left at `auto` do
+not differ from 0.7. Both ends need 0.8 or later, and it needs UDP: nothing is
+repaired for a peer reached through the lighthouse over TCP. With
+`pad_data = "mtu"` it is off, as a repair is a little larger than the constant
+size.
+
+The setting is the line `repair = "on"` or `repair = "off"` in `config.toml`
+(`auto` is no line); `meshd repair on|off|auto` writes it, then restart meshd.
+Before going back to an older release run `meshd-setup --repair auto`: an older
+meshd does not start with the line.
+
 ### Containers and TUN
 
 A node creates a network interface through `/dev/net/tun` (a lighthouse does
@@ -1088,8 +1108,10 @@ certificate is returned to the machine unchanged by `join`.
 installs the latest release on this machine, restarts what runs, and does
 nothing else.
 
-**0.5, 0.6 and 0.7 work together** (the wire format is the same), so upgrade
-the lighthouse and the computers in any order. 0.7.0 fixes exit nodes on macOS:
+**0.5 to 0.8 work together** (the wire format is the same), so upgrade
+the lighthouse and the computers in any order. What 0.8.0 adds (stealth, repair of
+lost packets, a restarted computer reached again within seconds) works between
+machines that both run it. 0.7.0 fixes exit nodes on macOS:
 with an earlier release a Mac that used an exit node lost all connectivity (see
 [An exit node](#an-exit-node)). 0.6 changes where the service's
 program may live (see [Where the program is](#where-the-program-is)) and adds the

@@ -292,6 +292,8 @@ pub struct NodeCfg {
     /// `stealth` on, with this `stealth_ladder` (and the shortest gap and
     /// quiet time a configuration can ask for).
     pub stealth: Option<Vec<u64>>,
+    /// `repair`.
+    pub repair: meshd::config::RepairMode,
 }
 
 impl NodeCfg {
@@ -601,6 +603,9 @@ impl Mesh {
             config.stealth_ladder = Some(ladder.clone());
             config.stealth_min_gap = Some(1);
             config.stealth_quiet_after = Some(1);
+        }
+        if cfg.repair != meshd::config::RepairMode::Auto {
+            config.repair = cfg.repair;
         }
         let (dev, os) = mem_pair(&format!("mem-{name}"));
         let secrets = cfg
