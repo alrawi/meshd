@@ -1108,8 +1108,10 @@ certificate is returned to the machine unchanged by `join`.
 installs the latest release on this machine, restarts what runs, and does
 nothing else.
 
-**0.5, 0.6 and 0.7 work together** (the wire format is the same), so upgrade
-the lighthouse and the computers in any order. 0.7.0 fixes exit nodes on macOS:
+**0.5 to 0.8 work together** (the wire format is the same), so upgrade
+the lighthouse and the computers in any order. What 0.8.0 adds (stealth, repair of
+lost packets, a restarted computer reached again within seconds) works between
+machines that both run it. 0.7.0 fixes exit nodes on macOS:
 with an earlier release a Mac that used an exit node lost all connectivity (see
 [An exit node](#an-exit-node)). 0.6 changes where the service's
 program may live (see [Where the program is](#where-the-program-is)) and adds the
