@@ -1026,12 +1026,61 @@ fn asked_on_the_session_we_send_on() {
     let report = Message::Report(Report::default());
     rx.receive(now, S, 0, report, &mut out);
     assert!(rx.asked());
+    rx.receive(now, S + 1, 10, ip(), &mut out);
     let (session, r) = rx.poll(now + ms(1), ms(100), &mut out).unwrap();
-    assert_eq!((session, r.highest), (S + 1, 9));
+    assert_eq!((session, r.highest), (S + 1, 10));
     // the peer starts anew, and we send on the new session
     rx.sends_on(Some(S + 2));
     rx.receive(now, S + 2, 0, ip(), &mut out);
     assert!(!rx.asked());
+}
+
+/// Peers that never ask cost nothing, however many, and one that asks gets
+/// its buffers, with what came before counted.
+#[test]
+fn peers_that_never_ask_cost_nothing() {
+    let (mut now, mut out) = (Instant::now(), Vec::new());
+    let mut peers: Vec<Rx> = (0..200).map(|_| Rx::new()).collect();
+    for rx in &mut peers {
+        rx.wait_to_be_asked();
+        for c in 0..50 {
+            now += ms(1);
+            rx.receive(now, S, c, Message::Ip(vec![0x45; 1300]), &mut out);
+        }
+        assert!(!rx.takes_part());
+        assert_eq!((rx.memory(), rx.deadline(ms(100))), (0, None));
+    }
+    let rx = &mut peers[0];
+    let report = Message::Report(Report::default());
+    rx.receive(now, S, 50, report, &mut out);
+    assert!(rx.takes_part() && rx.memory() > 0);
+    let (_, r) = rx.poll(now + ms(1), ms(100), &mut out).unwrap();
+    assert_eq!(r.highest, 50);
+}
+
+/// With the buffers of all peers full, those there are do not grow: packets
+/// still go, unrepaired.
+#[test]
+fn full_buffers_do_not_grow() {
+    let mut p = Pair::new(0.02);
+    let mut out = Vec::new();
+    // as much again as the ring of either end, in short packets
+    for i in 0..5000 {
+        for d in p.send(tcp_packet(1, 100, i, 0)) {
+            p.arrive(&d, &mut out);
+        }
+    }
+    let before = (p.tx.memory(), p.rx.memory());
+    (p.tx.full, p.rx.full) = (true, true);
+    out.clear();
+    for i in 5000..10_000 {
+        for d in p.send(tcp_packet(1, 1300, i, 0)) {
+            p.arrive(&d, &mut out);
+        }
+    }
+    assert_eq!(out.len(), 5000);
+    // (a repair over what is there may still be taken up)
+    assert!(p.tx.memory() <= before.0 && p.rx.memory() <= before.1 + 100_000);
 }
 
 /// Whatever a member sends: no panic, and what is kept stays small.

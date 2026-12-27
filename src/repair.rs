@@ -164,6 +164,12 @@ fn hold_for(rtt: Duration) -> Duration {
     (rtt.mul_f64(2.5) + Duration::from_millis(40)).min(MAX_HOLD)
 }
 
+/// May a ring slot take a symbol over `len` bytes of packet? Not one that has
+/// to grow for it while the buffers of all peers are as large as they may be.
+fn may_take(full: bool, symbol: &Vec<u8>, len: usize) -> bool {
+    !full || symbol.capacity() >= SYMBOL_HEADER_LEN + len
+}
+
 /// What a repair combines: length, flow, sequence in the flow, packet.
 fn put_symbol(symbol: &mut Vec<u8>, flow: u8, fseq: u16, packet: &[u8]) {
     symbol.clear();
@@ -422,6 +428,8 @@ pub struct TxStats {
 
 /// What goes to one peer.
 pub struct Tx {
+    /// The buffers of all peers are full: see [`may_take`].
+    pub full: bool,
     session: Option<u32>,
     /// The peer has sent a report on this session: it knows the messages.
     reported: bool,
@@ -475,6 +483,7 @@ impl Default for Tx {
 impl Tx {
     pub fn new() -> Tx {
         Tx {
+            full: false,
             session: None,
             reported: false,
             ring: None,
@@ -647,6 +656,17 @@ impl Tx {
         };
         if udp && flow != 0 && !self.bulk(now, flow, packet.len()) {
             flow = 0;
+        }
+        let full = self.full;
+        if self
+            .slot_mut(counter)
+            .is_some_and(|s| !may_take(full, &s.symbol, packet.len()))
+        {
+            return Message::FlowIp {
+                flow: 0,
+                fseq: 0,
+                packet,
+            };
         }
         let mut fseq = 0;
         if flow != 0 {
@@ -1484,6 +1504,12 @@ impl Rx {
         self.sends_on = session;
     }
 
+    /// Is this end repairing with the peer at all: it is `on`, or the peer has
+    /// asked at some time. Until then nothing is kept for it.
+    pub fn takes_part(&self) -> bool {
+        !self.waits || self.asked_on[0].is_some()
+    }
+
     /// The peer has used the new messages on the session being received, or
     /// on the one we send on: that is where its reports about us arrive.
     pub fn asked(&self) -> bool {
@@ -1551,11 +1577,14 @@ impl Rx {
         } else if data {
             self.stragglers = 0;
         }
-        if data && self.buffers.is_none() {
-            if self.full {
+        // none before the peer asks; the message that asks may carry no data
+        let needs = self.takes_part() && (data || self.data_at.is_some());
+        if needs && self.buffers.is_none() {
+            if !self.full {
+                self.buffers = Some(Box::new(Buffers::new(counter)));
+            } else if data {
                 return as_it_comes(msg, out);
             }
-            self.buffers = Some(Box::new(Buffers::new(counter)));
         }
         let restored_before = self.account(now, counter);
         if let Message::Ip(p) | Message::FlowIp { packet: p, .. } = &msg {
@@ -1680,7 +1709,10 @@ impl Rx {
                 let mut solved = Vec::new();
                 if packet.len() <= MAX_REPAIRED_PACKET {
                     let s = &mut b.ring[(counter % RING as u64) as usize];
-                    if s.used && s.counter == counter {
+                    if s.used
+                        && s.counter == counter
+                        && may_take(self.full, &s.symbol, packet.len())
+                    {
                         put_symbol(&mut s.symbol, flow, fseq, &packet);
                         solved = b.solver.known(counter, &s.symbol);
                     }
@@ -1737,7 +1769,7 @@ impl Rx {
     }
 
     fn report_due(&self, rtt: Duration) -> Option<Instant> {
-        if self.waits && !self.asked() {
+        if self.waits && !self.asked() || self.buffers.is_none() {
             return None;
         }
         let Some(since) = self.unreported_since else {

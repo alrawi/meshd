@@ -134,6 +134,7 @@ impl Coding {
         let full = self.full;
         self.links.entry(ip).or_insert_with(|| {
             let mut link = Box::new(Link::new(now));
+            link.tx.full = full;
             link.rx.full = full;
             if waits {
                 link.rx.wait_to_be_asked();
@@ -247,14 +248,14 @@ impl Engine {
         };
         let full = self.coding.full;
         let link = self.coding.link(ip, now);
-        if full && !link.tx.has_buffers() {
+        link.rx.sends_on(Some(idx));
+        if !link.rx.takes_part() || (full && !link.tx.has_buffers()) {
             link.tx.stop();
             self.send_msg(idx, path, &Message::Ip(pkt), out);
             return;
         }
         link.take_path(path);
         link.used = now;
-        link.rx.sends_on(Some(idx));
         let msg = link.tx.wrap(now, idx, counter, pkt);
         self.send_msg(idx, path, &msg, out);
         self.send_repairs(ip, idx, path, now, out);
@@ -414,6 +415,7 @@ impl Engine {
         }
         self.coding.full = memory >= MEMORY;
         for link in self.coding.links.values_mut() {
+            link.tx.full = self.coding.full;
             link.rx.full = self.coding.full;
         }
     }

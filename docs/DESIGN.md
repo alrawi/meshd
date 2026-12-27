@@ -2573,8 +2573,10 @@ the engine is locked once, so they hold it for under 1 ms. The arithmetic is
 safe code on whole blocks, left to the compiler to vectorize (x86-64 figures).
 Memory, only while data flows: up to about 6 MB per peer and direction, plus at
 most 4 MB of held packets. All peers together: with 64 MB in use (counted once a
-tick), peers without buffers get and send plain `Ip` until some are freed. What
-the packets took is given back when nothing has been repaired for 30 s.
+tick), peers without buffers get and send plain `Ip` until some are freed, and
+those there are stop growing (what finds no room goes unrepaired). Nothing is
+kept for a peer until it has asked (or this computer has repair `on`). What the
+packets took is given back when nothing has been repaired for 30 s.
 
 ### What it does not do
 
