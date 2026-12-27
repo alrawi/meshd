@@ -78,6 +78,9 @@ pub const SYMBOL_HEADER_LEN: usize = 2 + 1 + 2;
 /// The longest symbol: the repair that carries it, with the longest bitmap,
 /// still fits the relayed path.
 pub const MAX_SYMBOL: usize = MAX_RELAYED_MESSAGE - REPAIR_FIXED_LEN - SET_LEN;
+/// Bytes by which the longest repair over a packet is longer than the `Ip`
+/// message that carries the packet (both begin with the type byte).
+pub const REPAIR_OVERHEAD: usize = REPAIR_FIXED_LEN + SET_LEN + SYMBOL_HEADER_LEN - 1;
 /// The longest IP packet a repair can restore (the tunnel MTU is 1300).
 pub const MAX_REPAIRED_PACKET: usize = MAX_SYMBOL - SYMBOL_HEADER_LEN;
 /// Most bytes of the bitmap in a [`Message::Report`]: 1024 counters.

@@ -15,7 +15,7 @@ use crate::lighthouse::{self, LighthouseOpts};
 use crate::node::{bind_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
 use crate::platform::cmd::{Runner, SystemRunner};
 use crate::platform::devsel;
-use crate::platform::iface::configure_interface;
+use crate::platform::iface::{configure_interface, mesh_mtu};
 use crate::platform::ifaddrs::list_interfaces;
 use crate::platform::loopback::SelfLoop;
 use crate::platform::marks;
@@ -409,7 +409,15 @@ fn run_node(
         saved.update(|c| c.interface_ip = Some(ip.clone()))?;
     }
 
-    configure_interface(&*runner, os, &ifname, cert.ip, cert.prefix)?;
+    configure_interface(
+        &*runner,
+        os,
+        &ifname,
+        cert.ip,
+        cert.prefix,
+        mesh_mtu(config.repair),
+        opened.kind() == "veth",
+    )?;
     let mesh_net = (network_of(cert.ip, cert.prefix), cert.prefix);
 
     let mut local = enumerate(&ifname)?;

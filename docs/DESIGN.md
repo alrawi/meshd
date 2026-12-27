@@ -2447,6 +2447,15 @@ engine's side).
    relayed, another direct address, another network). Buffers come with the
    first data and are freed after 30 s without.
 
+**MTU.** With `on`, the mesh interface has an MTU of 1255 instead of 1300: 45
+bytes less, which is what the longest repair adds to a packet. TCP that ends on
+this computer then sends nothing, as `FlowIp` or `Repair`, that is longer on the
+wire than a full packet was before, so a path that only just carries those
+(1396 bytes of IP direct) still carries these. With a veth pair in place of a
+TUN the interface keeps 1300, as the kernel would drop longer packets that
+arrive, and only the route to the mesh network gets the 1255; TCP to subnets
+behind a peer is not lowered there.
+
 ### Messages
 
 All inside the session, new types, no version bump. The session's packet
