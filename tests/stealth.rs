@@ -1746,3 +1746,34 @@ fn a_node_with_an_exit_node_configured_does_not_rest() {
         assert!(start.elapsed() < 3 * SEC, "not through");
     }
 }
+
+#[test]
+fn a_resting_node_takes_up_its_renewed_certificate_without_waking() {
+    let mesh = Mesh::with_tcp();
+    let b = mesh.node("b", NodeCfg::default());
+    // a certificate with 30 of its 730 days left
+    let kp = meshd::session::generate_static_keypair().unwrap();
+    let source = "127.0.0.1:1".parse().unwrap();
+    ca::write_pending(&mesh.ca_dir, "a", &kp.public, source).unwrap();
+    let ago = meshd::cert::now_unix() - 700 * 86_400;
+    let cert = ca::approve_at(&mesh.ca_dir, "a", ca::ApproveOpts::default(), ago).unwrap();
+    let dir = mesh.tmp.join("node-a");
+    std::fs::create_dir_all(&dir).unwrap();
+    meshd::config::write_node_cert(&dir, &cert).unwrap();
+    let mut cfg = sleeper(4 * SEC);
+    if let Some(t) = &mut cfg.timing {
+        t.renew_after_start = SEC / 5;
+        t.renew_every = SEC;
+    }
+    let a = mesh.node_with("a", cert.clone(), kp.private, &mesh.ca_pub, cfg);
+    mesh.wait_peers(&[&a, &b]);
+    rests(&a);
+    ca::renew(&mesh.ca_dir, false).unwrap();
+    let new = ca::lookup_issued(&mesh.ca_dir, "a").unwrap().unwrap();
+    assert!(new.serial > cert.serial);
+    wait_until("a to have the new certificate", 2 * WAIT, || {
+        assert!(state(&a).starts_with("resting"), "{}", state(&a));
+        meshd::config::load_node_cert(&a.dir).unwrap() == new
+    });
+    answered_after(&b, &a, 1);
+}

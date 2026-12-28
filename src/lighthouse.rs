@@ -1142,6 +1142,8 @@ enum Bound {
 use crate::fsutil::{file_key, FileKey};
 
 struct Core {
+    /// `lighthouse.cert` as last looked at.
+    cert_key: Option<FileKey>,
     sock: Arc<UdpSocket>,
     /// The TCP side, if any listens: how to send on, and close, connections.
     tcp: HubCell,
@@ -1464,6 +1466,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         drops: drops.clone(),
         key,
         cert_bytes: cert.encode()?,
+        cert_key: file_key(&dir.join("lighthouse.cert")),
         cert,
         ca_pub,
         crl_key: file_key(&dir.join("crl")),
@@ -2386,6 +2389,16 @@ impl Core {
             }
         };
         let ip = ident.cert.ip;
+        // It has proved its key with this certificate: have it renewed when
+        // that is due (by `meshd lighthouse renew`; this daemon cannot sign).
+        if ident.cert.renewal_due(now_unix()) {
+            if let Err(e) = ca::mark_renewal(&self.dir, &ident.cert.name) {
+                crate::errln!(
+                    "meshd: lighthouse: cannot ask for the certificate of {} to be renewed: {e}",
+                    ident.cert.name
+                );
+            }
+        }
         if let Some(rec) = self.nodes.get(&ip) {
             // An older certificate for the same address, with another key,
             // is a stale identity.
@@ -3084,6 +3097,37 @@ impl Core {
         self.update_online(now);
     }
 
+    /// Take up a renewed `lighthouse.cert` (`meshd lighthouse renew`): the
+    /// same key and address, signed by the CA, ending later.
+    fn check_cert(&mut self) {
+        let key = file_key(&self.dir.join("lighthouse.cert"));
+        if key.is_none() || key == self.cert_key {
+            return;
+        }
+        self.cert_key = key;
+        let new = ca::load_lighthouse_cert(&self.dir).and_then(|c| {
+            c.verify(&self.ca_pub, now_unix(), None)?;
+            let bytes = c.encode()?;
+            Ok((c, bytes))
+        });
+        match new {
+            Ok((c, bytes))
+                if c.kind == Kind::Lighthouse
+                    && c.pubkey == self.cert.pubkey
+                    && (c.ip, c.prefix) == (self.cert.ip, self.cert.prefix)
+                    && c.not_after > self.cert.not_after =>
+            {
+                crate::errln!(
+                    "meshd: lighthouse: its certificate has been renewed: valid until {}",
+                    crate::cert::format_date(c.not_after)
+                );
+                (self.cert, self.cert_bytes) = (c, bytes);
+            }
+            Ok(_) => {}
+            Err(e) => crate::errln!("meshd: lighthouse: cannot take up lighthouse.cert: {e}"),
+        }
+    }
+
     /// Look for a rotation in `mesh.secrets`, retire an expired previous
     /// secret (memory first, then the file).
     fn check_secrets(&mut self, now: Instant) {
@@ -3092,6 +3136,7 @@ impl Core {
         }
         self.next_secrets_check = now + self.timing.secrets_check;
         self.check_web();
+        self.check_cert();
         let path = secrets::path(&self.dir);
         let key = file_key(&path);
         if key != self.secrets_key && key != self.secrets_err_key {

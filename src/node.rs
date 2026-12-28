@@ -88,6 +88,10 @@ const MAX_TRACKED_SOURCES: usize = 4096;
 /// All timers. The defaults are DESIGN.md's values; tests shorten them.
 #[derive(Clone, Debug)]
 pub struct Timing {
+    /// A node whose certificate is due for renewal asks for the new one this
+    /// long after its start, and then this often.
+    pub renew_after_start: Duration,
+    pub renew_every: Duration,
     /// REGISTER interval.
     pub register_interval: Duration,
     /// Re-handshake with the lighthouse after this long without hearing it.
@@ -164,6 +168,8 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Timing {
+            renew_after_start: Duration::from_secs(600),
+            renew_every: Duration::from_secs(86_400),
             register_interval: Duration::from_secs(10),
             lighthouse_dead_after: Duration::from_secs(35),
             handshake_retry: Duration::from_secs(1),
@@ -515,6 +521,8 @@ pub struct Counters {
 
 #[derive(Clone, Debug)]
 pub struct Status {
+    /// Our certificate (renewed without a restart).
+    pub cert: Cert,
     pub name: String,
     pub ip: Ipv4Addr,
     pub prefix: u8,
@@ -594,6 +602,7 @@ impl Status {
             .lighthouse_heard_secs
             .map_or_else(String::new, |h| format!(", heard {h}s ago"));
         let _ = writeln!(s, "lighthouse: {addr} {lh}{heard}");
+        let _ = writeln!(s, "certificate: {}", self.cert.validity(self.updated));
         if let Some(st) = &self.stealth {
             let _ = writeln!(s, "stealth: {st}");
         }
@@ -730,6 +739,8 @@ struct Out {
     /// A newer CRL to save (version, encoded). The engine never does I/O; the
     /// caller writes it once the lock is released.
     persist_crl: Option<(u64, Vec<u8>)>,
+    /// A renewed certificate to write to `node.cert`.
+    persist_cert: Option<Cert>,
     /// A new HTTPS address to write to `config.toml` (`None` inside: remove
     /// it).
     persist_web: Option<Option<WebAddr>>,
@@ -829,6 +840,8 @@ fn opens_connection(pkt: &[u8]) -> bool {
 
 /// An admitted HS1 waiting for its HS2 to be computed.
 struct Hs1Job {
+    /// The key and certificate to answer with.
+    creds: Arc<Creds>,
     path: NetPath,
     init_idx: u32,
     msg: Vec<u8>,
@@ -1083,13 +1096,18 @@ struct Engine {
     /// Unix time this engine was created.
     started: u64,
     creds: Arc<Creds>,
+    /// Our certificate (the one in `creds`).
+    cert: Cert,
+    /// When to ask for a new certificate next, while ours is due.
+    next_renew: Instant,
+    /// When a new certificate was taken up.
+    cert_since: Option<Instant>,
     ca_pub: [u8; 32],
     /// Our listening port, for the endpoints we report.
     port: u16,
     timing: Timing,
     relay_only: bool,
     policy: Policy,
-    own_serial: u64,
     local_endpoints: Vec<SocketAddrV4>,
     crl: Option<Crl>,
     lh: LhState,
@@ -1259,11 +1277,13 @@ impl Engine {
                 key,
                 cert: cert.encode()?,
             }),
+            cert: cert.clone(),
+            next_renew: now + timing.renew_after_start,
+            cert_since: None,
             ca_pub,
             port,
             relay_only: config.relay_only,
             policy: Policy::new(cert, config, local_subnets),
-            own_serial: cert.serial,
             local_endpoints,
             crl,
             lh: LhState {
@@ -1625,6 +1645,7 @@ impl Engine {
                 counter,
                 ciphertext,
             }) => self.on_data(now, NetPath::LhTcp, receiver_idx, counter, &ciphertext, out),
+            Ok(Packet::EnrollIssued { cert }) => self.on_renewed(&cert, now, out),
             _ => {}
         }
     }
@@ -1788,8 +1809,88 @@ impl Engine {
                 counter,
                 ciphertext,
             } => self.on_data(now, path, receiver_idx, counter, &ciphertext, out),
-            // enrollment packets are for the join client and the lighthouse
+            Packet::EnrollIssued { cert } => {
+                let from_lighthouse = match path {
+                    NetPath::Direct(a) => Some(a) == self.lh.addr,
+                    NetPath::LhTcp => true,
+                    NetPath::Relay(_) => false,
+                };
+                if from_lighthouse {
+                    self.on_renewed(&cert, now, out);
+                }
+            }
+            // the other enrollment packets are for the join client and the
+            // lighthouse
             _ => {}
+        }
+    }
+
+    // ----- certificate renewal -----
+
+    /// With our certificate due, ask the lighthouse for the new one: the
+    /// enrollment request again, with our own key and name. Not before there
+    /// is a session, which is what has the lighthouse sign one.
+    fn ask_renewal(&mut self, now: Instant, out: &mut Out) {
+        if self.mode != NodeMode::Normal
+            || now < self.next_renew
+            || !self.lh_usable()
+            || !self.cert.renewal_due(now_unix())
+        {
+            return;
+        }
+        let request = Packet::EnrollRequest {
+            pubkey: self.cert.pubkey,
+            name: self.name.clone(),
+        };
+        let Ok(wire) = request.encode() else { return };
+        self.push_lh(wire, PacketKind::Handshake, false, out);
+        self.next_renew = now + self.jit(self.timing.renew_every);
+    }
+
+    /// The answer to [`Engine::ask_renewal`]: take the certificate if it is
+    /// ours, signed by the CA, and ends later than the one we have. (A
+    /// lighthouse that has not renewed it, or an older one, sends what we
+    /// have: nothing happens.)
+    fn on_renewed(&mut self, bytes: &[u8], now: Instant, out: &mut Out) {
+        // the doorbell carried more than a check-in
+        self.news = true;
+        if self.mode != NodeMode::Normal {
+            return;
+        }
+        let Ok(cert) = Cert::decode(bytes) else {
+            return;
+        };
+        let old = &self.cert;
+        if cert.kind != Kind::Node
+            || cert.pubkey != old.pubkey
+            || cert.name != old.name
+            || (cert.ip, cert.prefix) != (old.ip, old.prefix)
+            || cert.not_after <= old.not_after
+            || cert.serial <= old.serial
+            || cert
+                .verify(&self.ca_pub, now_unix(), self.crl.as_ref())
+                .is_err()
+        {
+            return;
+        }
+        crate::errln!(
+            "meshd: the certificate has been renewed: valid until {}",
+            crate::cert::format_date(cert.not_after)
+        );
+        self.creds = Arc::new(Creds {
+            key: self.creds.key,
+            cert: bytes.to_vec(),
+        });
+        self.cert = cert.clone();
+        self.cert_since = Some(now);
+        out.persist_cert = Some(cert);
+        // the lighthouse first: it tells the others. A resting node does that
+        // at its next check-in.
+        if !self.quiet() {
+            if let Some(old) = self.lh.init.take() {
+                self.inits.remove(&old);
+            }
+            self.start_handshake(Target::Lighthouse, now, out);
         }
     }
 
@@ -1849,6 +1950,7 @@ impl Engine {
             return;
         }
         out.jobs.push(Hs1Job {
+            creds: self.creds.clone(),
             path,
             init_idx,
             msg: msg.to_vec(),
@@ -1901,7 +2003,7 @@ impl Engine {
     #[allow(dead_code)]
     fn run_jobs(&mut self, now: Instant, out: &mut Out) {
         for job in std::mem::take(&mut out.jobs) {
-            let computed = compute_hs2(&self.creds.clone(), &job.msg);
+            let computed = compute_hs2(&job.creds, &job.msg);
             self.complete_hs1(now, job, computed, out);
         }
     }
@@ -3055,7 +3157,7 @@ impl Engine {
         let ok = cert.kind == Kind::Node
             && cert.ip != self.policy.ip
             && net_contains(self.policy.ip, self.policy.prefix, cert.ip)
-            && cert.serial != self.own_serial
+            && cert.serial != self.cert.serial
             && (known
                 || cert
                     .verify(&self.ca_pub, now_unix(), self.crl.as_ref())
@@ -3131,7 +3233,7 @@ impl Engine {
         // up in memory, and the writer refuses to go backwards, so a late
         // write cannot undo a newer one.
         out.persist_crl = Some((crl.version, bytes.to_vec()));
-        if crl.contains(self.own_serial) {
+        if crl.contains(self.cert.serial) {
             crate::errln!("meshd: this node's certificate has been revoked");
         }
         let revoked: Vec<Ipv4Addr> = self
@@ -3428,6 +3530,10 @@ impl Engine {
         }
         if self.lh_usable() && self.lh.next_register.is_none_or(|t| now >= t) {
             self.send_register(now, out);
+        }
+        // (a resting node asks when it is rung)
+        if !self.quiet() {
+            self.ask_renewal(now, out);
         }
         // older lighthouse sessions (after a rekey) idle out
         let dead_after = self.timing.peer_dead_after;
@@ -3823,11 +3929,15 @@ impl Engine {
     }
 
     fn on_ring(&mut self, now: Instant, idx: u32, nonce: u64, out: &mut Out) {
-        // a session a day old is renewed
-        let renew = self
-            .sessions
-            .get(&idx)
-            .is_some_and(|s| now.saturating_duration_since(s.created) >= SESSION_MAX_AGE);
+        // a session a day old is renewed, and one made before the certificate
+        // was
+        let renew = self.sessions.get(&idx).is_some_and(|s| {
+            now.saturating_duration_since(s.created) >= SESSION_MAX_AGE
+                || self.cert_since.is_some_and(|t| s.created < t)
+        });
+        if self.stealth.is_some() {
+            self.ask_renewal(now, out);
+        }
         let Some(st) = self.stealth.as_mut() else {
             return;
         };
@@ -4064,6 +4174,7 @@ impl Engine {
             line
         });
         Status {
+            cert: self.cert.clone(),
             stealth,
             repair: self.coding.mode(),
             web: self
@@ -4133,7 +4244,6 @@ struct Shared {
     state: Mutex<Engine>,
     /// Wakes the thread of `repair`'s millisecond deadlines.
     repair_wake: Condvar,
-    creds: Arc<Creds>,
     /// Node directory (the CRL is saved there) and the version last saved.
     dir: PathBuf,
     crl_saved: Mutex<u64>,
@@ -4195,7 +4305,7 @@ impl Shared {
         // The Diffie-Hellman work for admitted HS1s runs here, with the lock
         // released, so a burst of handshakes never stalls data or timers.
         for job in jobs {
-            let computed = compute_hs2(&self.creds, &job.msg);
+            let computed = compute_hs2(&job.creds, &job.msg);
             self.locked(|e, now, out| e.complete_hs1(now, job, computed, out));
         }
         r
@@ -4326,6 +4436,11 @@ impl Shared {
         if let Some((version, bytes)) = out.persist_crl.take() {
             if !self.ephemeral {
                 self.save_crl(version, &bytes);
+            }
+        }
+        if let Some(cert) = out.persist_cert.take() {
+            if !self.ephemeral {
+                self.save_cert(&cert);
             }
         }
         for (cmd, dialer) in std::mem::take(&mut out.probes) {
@@ -4514,6 +4629,21 @@ impl Shared {
         match atomic_write(&path, bytes, MODE_PUBLIC) {
             Ok(()) => *saved = version,
             Err(e) => crate::errln!("meshd: cannot save {}: {e}", path.display()),
+        }
+    }
+
+    /// Keep a renewed certificate, unless `node.cert` is for another key or
+    /// no older any more (`meshd join` ran meanwhile).
+    fn save_cert(&self, cert: &Cert) {
+        let saved = config::lock_node(&self.dir).and_then(|_lock| {
+            let old = config::load_node_cert(&self.dir)?;
+            if old.pubkey != cert.pubkey || old.not_after >= cert.not_after {
+                return Ok(());
+            }
+            config::write_node_cert(&self.dir, cert)
+        });
+        if let Err(e) = saved {
+            crate::errln!("meshd: cannot save the renewed certificate: {e}");
         }
     }
 
@@ -5059,7 +5189,6 @@ impl Node {
                 bound_if: AtomicU32::new(socket_opts.bound_if.unwrap_or(0)),
                 probes: Mutex::new(HashMap::new()),
                 me: weak.clone(),
-                creds: engine.creds.clone(),
                 dir: engine_dir,
                 crl_saved: Mutex::new(crl_version),
                 secrets_key: Mutex::new(secrets_key),

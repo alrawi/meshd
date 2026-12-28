@@ -754,6 +754,8 @@ pub struct Raw {
     pub sess: Session,
     pub local_idx: u32,
     pub remote_idx: u32,
+    /// The serial of the certificate the other side showed.
+    pub peer_serial: u64,
 }
 
 impl Raw {
@@ -869,7 +871,7 @@ impl Raw {
                 Ok(())
             })
             .map_err(|e| ConnectError::Rejected(e.into_error().to_string()))?;
-        let (m3, sess, _) = acc.write_msg3().unwrap();
+        let (m3, sess, ident) = acc.write_msg3().unwrap();
         let hs3 = Packet::Hs3 { resp_idx, msg: m3 }.encode().unwrap();
         let d3 = seal_as(&obfs, PacketKind::Handshake, &hs3).unwrap();
         sock.send_to(&d3, peer).unwrap();
@@ -882,6 +884,7 @@ impl Raw {
             sess,
             local_idx: idx,
             remote_idx: resp_idx,
+            peer_serial: ident.cert.serial,
         })
     }
 
