@@ -930,6 +930,11 @@ struct Sess {
     target: Target,
     initiator: bool,
     created: Instant,
+    /// When this end starts over, if this is still its newest session: the
+    /// initiator first, the other end later, in case the first does not. After
+    /// two calls at the same moment each end's newest session is the one the
+    /// other started. (A peer that is no longer heard has no session left.)
+    renew: Instant,
     last_rx: Instant,
     /// Has an authenticated packet arrived on this session?
     heard: bool,
@@ -2178,6 +2183,9 @@ impl Engine {
             return;
         }
         self.ctr.handshakes_completed += 1;
+        // later than the initiator, by about a quarter of the interval
+        let after = self.timing.rekey_after;
+        let renew = now + after + self.jit(after / 4);
         self.sessions.insert(
             resp_idx,
             Sess {
@@ -2186,6 +2194,7 @@ impl Engine {
                 target: Target::Peer(ip),
                 initiator: false,
                 created: now,
+                renew,
                 last_rx: now,
                 heard: false,
                 hs3: None,
@@ -2523,6 +2532,7 @@ impl Engine {
                 target,
                 initiator: true,
                 created: now,
+                renew: now + self.timing.rekey_after,
                 last_rx: now,
                 heard: false,
                 hs3: Some(Hs3 {
@@ -3870,13 +3880,9 @@ impl Engine {
             {
                 self.ensure_handshake(ip, now, out);
             }
-            // rekey: the initiator of the newest session starts over
+            // rekey (`Sess::renew`)
             if let Some(idx) = self.best_session(ip).filter(|_| !self.quiet()) {
-                let due = self.sessions.get(&idx).is_some_and(|s| {
-                    s.initiator
-                        && now.saturating_duration_since(s.created) >= self.timing.rekey_after
-                });
-                if due {
+                if self.sessions.get(&idx).is_some_and(|s| now >= s.renew) {
                     self.ensure_handshake(ip, now, out);
                 }
                 let ping_due = self
@@ -6663,6 +6669,59 @@ mod tests {
         Party {
             cert: p.cert.clone(),
             key: p.key,
+        }
+    }
+
+    // ----- rekey -----
+
+    /// The HS1 packets for a peer in `out`.
+    fn starts(out: &Out) -> usize {
+        sent(out, None)
+            .iter()
+            .filter(|x| matches!(x, Sent::Direct(_, Packet::Hs1 { .. })))
+            .count()
+    }
+
+    /// The end that did not start its newest session starts over as well, but
+    /// later than the other would: two nodes that called each other at the
+    /// same moment each send on the session of the other, and neither was due.
+    #[test]
+    fn the_other_end_of_the_newest_session_renews_it_later() {
+        let (w, mut f, _, x) = direct_net(|_| {});
+        let hour = Timing::default().rekey_after;
+        let mut rx = Remote::new(clone_party(&x), 100);
+        let out = feed(&mut f.e, w.at(0), direct(X_ADDR), &rx.hs1());
+        let (hs3, mut xs) = rx.hs3(&w, hs2_of(&sent(&out, None)).unwrap());
+        feed(&mut f.e, w.at(0), direct(X_ADDR), &hs3);
+        // X is like meshd 0.8: it says it is there and never renews
+        let mut step = |f: &mut Fixture, secs: u64| {
+            let ping = xs.seal(&Message::Ping(secs));
+            feed(&mut f.e, w.at(secs * 1000), direct(X_ADDR), &ping);
+            starts(&tick(&mut f.e, w.at(secs * 1000)))
+        };
+        // not when the end that started it would
+        for secs in (10..=hour.as_secs() + 60).step_by(10) {
+            assert_eq!(step(&mut f, secs), 0, "at {secs} s");
+        }
+        // but by half an interval later
+        let mut got = 0;
+        for secs in (hour.as_secs() + 70..=hour.as_secs() * 3 / 2).step_by(10) {
+            got += step(&mut f, secs);
+        }
+        assert!(got > 0, "never renewed");
+    }
+
+    /// A peer that fell silent (it rests) is not called to renew a session.
+    #[test]
+    fn a_silent_peer_is_not_called_to_renew() {
+        let (w, mut f, _, x) = direct_net(|_| {});
+        let hour = Timing::default().rekey_after.as_secs();
+        let mut rx = Remote::new(clone_party(&x), 100);
+        let out = feed(&mut f.e, w.at(0), direct(X_ADDR), &rx.hs1());
+        let (hs3, _) = rx.hs3(&w, hs2_of(&sent(&out, None)).unwrap());
+        feed(&mut f.e, w.at(0), direct(X_ADDR), &hs3);
+        for secs in [hour * 3 / 2, hour * 2, hour * 3] {
+            assert_eq!(starts(&tick(&mut f.e, w.at(secs * 1000))), 0, "at {secs} s");
         }
     }
 

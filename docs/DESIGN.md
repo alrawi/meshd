@@ -249,7 +249,11 @@ is the packet type.
   packet arrives. Each resend is a new datagram (fresh nonce, `ts` and padding).
   Responder caches HS2 per HS1 to answer duplicates and caps
   half-open handshakes at 256 for 10 s.
-- Rekey: the initiator starts a fresh handshake after 1 hour.
+- Rekey: the initiator of a node's newest session with a peer starts a fresh
+  handshake after 1 hour. The other end does so too, about 15 minutes later, if
+  that session is still its newest then: two nodes that call each other at the
+  same moment each hold the other's session as the newest, and neither is its
+  initiator.
 - "5 tries" means five HS1 transmissions in total (the first plus four resends,
   1 s apart); HS3 is resent every second, at most ten times, until the first
   authenticated packet from the responder.

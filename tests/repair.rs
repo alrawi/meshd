@@ -305,6 +305,99 @@ fn a_new_session_in_the_middle_of_a_download_costs_only_what_was_under_way() {
     download(2 * SEC, true).check();
 }
 
+/// Two nodes that call each other at the same moment each send on the session
+/// the other started, so neither is the initiator of its newest one. Their
+/// sessions are renewed all the same, and nothing is lost in doing so.
+#[test]
+fn two_nodes_that_call_at_once_still_renew_their_sessions() {
+    const PACKETS: u32 = 600;
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    // The nodes renew their sessions with the lighthouse every second too,
+    // and it keeps four for each: what was not heard lately goes first, so
+    // that the one a node still sends on until the new one answers stays.
+    // Lately is a minute, far longer than a session here lives.
+    let mesh = Mesh::with_lighthouse_timing(meshd::lighthouse::Timing {
+        peer_fresh: SEC / 2,
+        ..fast_lh_timing()
+    });
+    let delay = Duration::from_millis(40);
+    let links = [
+        Link::start(mesh.lh_addr, delay, 1),
+        Link::start(mesh.lh_addr, delay, 2),
+    ];
+    let node = |name: &str, link: &Link| {
+        mesh.node(
+            name,
+            NodeCfg {
+                // for its count of changes of session
+                repair: RepairMode::On,
+                relay_only: true,
+                lighthouse_host: Some(link.addr.to_string()),
+                timing: Some(meshd::node::Timing {
+                    rekey_after: SEC,
+                    ..fast_timing()
+                }),
+                ..NodeCfg::default()
+            },
+        )
+    };
+    let a = node("a", &links[0]);
+    let b = node("b", &links[1]);
+    mesh.wait_peers(&[&a, &b]);
+    a.os.inject(&packet(a.ip(), b.ip(), 0));
+    b.os.inject(&packet(b.ip(), a.ip(), 0));
+    deliver_eventually(&a.os, &b.os, &packet(a.ip(), b.ip(), 1), WAIT);
+    deliver_eventually(&b.os, &a.os, &packet(b.ip(), a.ip(), 2), WAIT);
+    std::thread::sleep(SEC / 2);
+    let _ = (a.os.drain(), b.os.drain());
+
+    let changes = || {
+        [(&a, b.ip()), (&b, a.ip())].map(|(n, peer)| {
+            let peers = n.status().peers;
+            let p = peers.iter().find(|p| p.ip == peer).unwrap();
+            p.repair_counts.unwrap_or_default().0.sessions
+        })
+    };
+    let before = changes();
+    let start = Instant::now();
+    let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
+    // about 6 s of traffic, or more on a busy machine
+    for i in 0..PACKETS {
+        a.os.inject(&segment(a.ip(), b.ip(), i));
+        b.os.inject(&segment(b.ip(), a.ip(), i));
+        std::thread::sleep(Duration::from_millis(10));
+        take(&a.os, b.ip(), a.ip(), &mut at_a);
+        take(&b.os, a.ip(), b.ip(), &mut at_b);
+    }
+    // one change for every second and a half at the least (the other end
+    // waits a quarter of an interval, a handshake here takes a fifth)
+    let least = (start.elapsed().as_millis() / 2000) as u64;
+    let after = changes();
+    let end = Instant::now() + WAIT;
+    while at_a.len().min(at_b.len()) < PACKETS as usize && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+        take(&a.os, b.ip(), a.ip(), &mut at_a);
+        take(&b.os, a.ip(), b.ip(), &mut at_b);
+    }
+    let said = format!(
+        "{before:?} then {after:?} changes of session, {least} at least; {} and {} arrived",
+        at_a.len(),
+        at_b.len()
+    );
+    println!("{said}");
+    for g in [&at_a, &at_b] {
+        let miss: Vec<u32> = (0..PACKETS).filter(|s| !g.contains(s)).collect();
+        println!("TMP missing {miss:?}");
+    }
+    for n in [&a, &b] {
+        println!("TMP {}", n.status().render());
+    }
+    for (now, then) in after.iter().zip(before) {
+        assert!(now - then >= least, "{said}");
+    }
+    assert_eq!([at_a.len(), at_b.len()], [PACKETS as usize; 2], "{said}");
+}
+
 /// A peer driven by hand, which answers PINGs and nothing else: what a node
 /// older than 0.8 looks like. It has a direct path to the node.
 fn old_peer(mesh: &Mesh, node: &TestNode) -> (Raw, Ipv4Addr) {
