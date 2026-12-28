@@ -168,7 +168,14 @@ end_state() { END_STATE="$1"; END_WHAT="$2"; END_NEXT="$3"; }
 # The last thing printed: one of three states, never anything in between.
 final_box() {
   case "$END_STATE" in
-    running) box "${C_B}${C_G}RUNNING $OKM${C_0}" "$END_WHAT" ;;
+    running)
+      if [ -z "$END_NEXT" ]; then box "${C_B}${C_G}RUNNING $OKM${C_0}" "$END_WHAT"
+      else # (a restored lighthouse: what is left to do is on the computers)
+        box "${C_B}${C_G}RUNNING $OKM${C_0}" "$END_WHAT" "" \
+          "Computers that know it by name come back by themselves." \
+          "On each of the others run:" "  $END_NEXT" \
+          "Then, here:  sudo meshd list   and revoke what should not be there"
+      fi ;;
     stopped) box "${C_B}${C_Y}SET UP BUT NOT RUNNING${C_0}" "$END_WHAT" "" "Start it with:" "  $END_NEXT" ;;
     failed) box "${C_B}${C_R}FAILED $BADM${C_0}" "$END_WHAT" "" "Do this next:" "  $END_NEXT" ;;
   esac
@@ -3144,6 +3151,7 @@ do_lighthouse() {
     for dl_t in $TCP_LISTEN; do firewall_step "$dl_t" tcp; done
     if lh_verify "$PORT"; then
       end_state running "The lighthouse is ready at $EP_SHOW." ""
+      [ -z "$RESTORE_FILE" ] || END_NEXT="sudo meshd-setup --lighthouse $EP_SHOW"
     else
       end_state failed "The lighthouse is set up but does not work: see $BADM above." "$LH_NEXT"
     fi
@@ -3206,6 +3214,8 @@ lh_service_step() { # port
 lh_finish() {
   check_hint "$SETUP_CMD      (choose 'show status': it explains what it sees)"
   check_hint "systemctl status $LH_UNIT"
+  # a restored mesh has its computers: nothing to join or to approve
+  [ -z "$RESTORE_FILE" ] || return 0
   if [ "$INTERACTIVE" = 1 ]; then
     say ""
     note "The join string lets your computers find this lighthouse. It is a secret."
@@ -4013,10 +4023,18 @@ restore_check() {
 do_restore() {
   need_program lighthouse restore
   check_unit_paths "$STATE_DIR"
+  # (not the menu: its first entry would make a new mesh here)
+  END_NEXT="fix that, then run:  $SETUP_CMD --restore $RESTORE_FILE"
   priv "$PROG" lighthouse restore "$RESTORE_FILE" ${PW_FILE:+--password-file "$PW_FILE"} --dir "$STATE_DIR" ||
     die "nothing was restored (see the message above)"
   did "restored $STATE_DIR from $RESTORE_FILE"
+  END_NEXT=""
   restore_address
+  # (a service file left by a lighthouse set up here before has its port, which
+  # would be carried over)
+  rs_unit="$UNIT_DIR/$LH_UNIT.service"
+  [ ! -f "$rs_unit" ] || priv mv "$rs_unit" "$rs_unit.bak-$(date +%Y%m%d-%H%M%S)" ||
+    die "could not move $rs_unit aside"
   do_lighthouse
   head1 "The old lighthouse"
   say "It must stay off: two lighthouses of one mesh would give out the same addresses,"
@@ -4145,7 +4163,10 @@ move_node() { # also the lighthouse (0|1)
   if [ "$mn_ok" = 1 ] && grep -q 'no answer from the lighthouse' "$tmp/move.out" &&
     ! priv grep -Eq '^transport *= *"(udp|tcp)"' "$NODE_DIR/config.toml"; then
     say "  no answer over UDP; trying TCP"
-    if try_address --transport tcp; then mn_ok=0; fi
+    if try_address --transport tcp; then
+      mn_ok=0
+      warn "it answered over TCP only: UDP port ${MOVE_ADDR##*:} is closed on the way or is not the right one"
+    fi
   fi
   if [ "$mn_ok" = 1 ]; then
     cat "$tmp/move.out" >&2

@@ -2143,6 +2143,7 @@ mv "$T/lh" "$T/lh.gone"; rm -f "$T/fake"/active.* "$T/fake"/pid.*; : > "$FAKE_LO
 printf 'wrong horse battery\n' > "$T/bad"
 run_installer --restore "$T/mesh.backup" --password-file "$T/bad" --yes
 a_rc 1 "a wrong password"
+a_out "meshd-setup --restore $T/mesh.backup" "the next step restores, not the menu"
 a_nofile "$T/units/meshd-lighthouse.service" "nothing set up"
 run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
 a_rc 0 "--restore: exit 0"
@@ -2151,6 +2152,9 @@ listens_on "$P" "the service listens where it did"
 a_log "systemctl enable --now meshd-lighthouse" "started"
 a_file "$T/units/meshd-renew.timer" "with the renewal timer"
 a_out "must stay off" "and the old one is to stay off"
+a_noout "choose 'node'" "nothing about joining new computers"
+a_noout "Show the join string" "nor the join string"
+a_out "On each of the others run:" "the next step is in the box"
 a_out "would give out the same addresses" "with the reason"
 run_installer --backup "$T/none" --password-file "$T/pw" --role node
 a_rc 1 "--backup goes with no other work"
@@ -2159,14 +2163,31 @@ new_test "backup: the file is the caller's, whom sudo ran it for; a second resto
 FAKE_RUN=1; export FAKE_RUN; pwfile
 run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
 : > "$FAKE_LOG"
-SUDO_UID=1234 SUDO_GID=1235; export SUDO_UID SUDO_GID
+SUDO_UID=1234 SUDO_GID=1235 FAKE_UID=0; export SUDO_UID SUDO_GID FAKE_UID
 run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
-unset SUDO_UID SUDO_GID
-a_rc 0 "--backup: exit 0"
-a_log "chown -h 1234:1235 $T/mesh.backup" "given to them"
+a_rc 0 "--backup as root through sudo: exit 0"
+a_log "chown -h 1234:1235 $T/mesh.backup" "given to the one sudo ran it for"
+# run by an ordinary user, who is asked for sudo on the way: theirs
+FAKE_UID=1000; : > "$FAKE_LOG"
+run_installer --backup "$T/second.backup" --password-file "$T/pw"
+unset SUDO_UID SUDO_GID FAKE_UID
+a_rc 0 "--backup as an ordinary user: exit 0"
+a_log "chown -h 1000:$(id -g) $T/second.backup" "given to them"
 run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
 a_out "mv $T/lh $T/lh.old" "the command that moves the lighthouse aside"
 stop_fake_lh
+
+new_test "backup: --restore moves aside a service file that has another port"
+FAKE_RUN=; export FAKE_RUN; pwfile
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 0 "--backup"
+# a lighthouse set up on the new server by mistake, on another port, and put aside
+mv "$T/lh" "$T/lh.old"; rm -f "$T/fake"/active.* "$T/fake/bound"
+sed -i.tmp "s/--listen 0.0.0.0:$P\$/--listen 0.0.0.0:$((P + 1))/" "$T/units/meshd-lighthouse.service"; rm -f "$T/units"/*.tmp
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 0 "--restore: exit 0"
+listens_on "$P" "the port of the backup"
 
 new_test "backup: --restore on another server replaces an address that was the old server's"
 FAKE_RUN=; export FAKE_RUN; pwfile
@@ -2237,6 +2258,7 @@ a_rc 0 "joined"
 run_installer --lighthouse "localhost:9" --yes
 a_rc 0 "over TCP: exit 0"
 a_out "trying TCP" "says so"
+a_out "answered over TCP only: UDP port 9 is closed" "and that UDP does not get there"
 a_grep '^lighthouse = "localhost:9"' "$T/node/config.toml" "changed"
 a_log "systemctl restart meshd" "restarted"
 stop_bg "$LH_PID"
