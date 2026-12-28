@@ -1095,7 +1095,8 @@ it has answered. To forget everything, stop meshd and delete the file.
 
 While `meshd up` runs, every computer of the mesh that this one knows has the
 name `NAME.mesh`, this one included: `ssh studio.mesh`. meshd keeps the names in
-a block in `/etc/hosts` between `# meshd mesh0 begin` and `# meshd mesh0 end`;
+a block in `/etc/hosts` between `# meshd mesh0 begin` and `# meshd mesh0 end`
+(`/var/run/meshd` in place of `mesh0` on macOS);
 the rest of the file is left as it is. The names come from the computers'
 certificates, so they cannot be made up by anyone without the CA key. A computer
 that has not been online since this one joined is not known yet; after that its

@@ -1296,9 +1296,11 @@ that a restart wakes no resting node.
   IPv6 is never tunnelled; see the warning in INSTALL.md.
 
 **Names (0.9).** While `meshd up` runs, `/etc/hosts` holds a block between
-`# meshd <interface> begin` and `# meshd <interface> end` with `NAME.mesh` for
-this node and every node it knows: the peers and `peers.cache`, so only from
-certificates that verified and are not revoked; per name the newest serial.
+`# meshd <interface> begin` and `# meshd <interface> end` (on macOS, where the
+system chooses the interface's name, the runtime directory takes its place)
+with `NAME.mesh` for this node and every node it knows: the peers and
+`peers.cache`, so only from certificates that verified and are not revoked; per
+name, and per address, the newest serial.
 The file is written in place (it can be a bind mount), from the first byte that
 differs, without truncating first, under a lock on the file (two instances). A
 block that changes goes to the end of the file, so that the lines before it are

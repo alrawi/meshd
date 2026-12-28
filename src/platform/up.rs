@@ -99,11 +99,8 @@ pub fn remove_leftovers(dir: &Path) -> Result<()> {
         None
     };
     // the .mesh names of a meshd that was killed
-    drop(hosts::Keeper::new(
-        Path::new(hosts::HOSTS),
-        &config.interface,
-        true,
-    ));
+    let tag = hosts_tag(&config, os);
+    drop(hosts::Keeper::new(Path::new(hosts::HOSTS), &tag, true));
     if os != Os::Linux {
         return Ok(());
     }
@@ -115,6 +112,16 @@ pub fn remove_leftovers(dir: &Path) -> Result<()> {
     let owner = String::new();
     devsel::remove_stale(&runner, os, &owner, &old_names(&config, prev.as_ref()));
     Ok(())
+}
+
+/// What tells the block of this meshd in `/etc/hosts` from another's: the
+/// interface name, which each has its own of on Linux; macOS names the
+/// interface as it likes, so there the runtime directory.
+fn hosts_tag(config: &config::Config, os: Os) -> String {
+    match os {
+        Os::MacOs => config.runtime_dir.display().to_string(),
+        _ => config.interface.clone(),
+    }
 }
 
 /// Take the instance lock of this runtime directory, or say who has it. The
@@ -544,8 +551,8 @@ fn run_node(
     let handle = Node::start(opts)?;
     // `NAME.mesh` in /etc/hosts; a block left by a killed meshd is replaced
     let mut names = handle.names();
-    let mut names_file =
-        hosts::Keeper::new(Path::new(hosts::HOSTS), &config.interface, config.hosts);
+    let tag = hosts_tag(&config, os);
+    let mut names_file = hosts::Keeper::new(Path::new(hosts::HOSTS), &tag, config.hosts);
     names_file.keep(&names);
     let mut names_looked = Instant::now();
     crate::errln!(
@@ -787,5 +794,15 @@ mod tests {
         // `forward = true` does not bypass the engine's certificate checks;
         // here it only turns the OS side on
         assert!(should_forward(&plain, Some(true)));
+    }
+
+    #[test]
+    fn two_meshd_on_one_computer_keep_a_block_each() {
+        let mut one = config::Config::new("h:1", &[1; 32]);
+        let mut two = one.clone();
+        two.runtime_dir = "/var/run/meshd2".into();
+        assert_ne!(hosts_tag(&one, Os::MacOs), hosts_tag(&two, Os::MacOs));
+        one.interface = "mesh1".into();
+        assert_ne!(hosts_tag(&one, Os::Linux), hosts_tag(&two, Os::Linux));
     }
 }
