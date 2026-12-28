@@ -164,6 +164,11 @@ yours with Caddy, `... | sh -s -- --web your.domain` lets your computers reach i
 by HTTPS to that website
 ([how](docs/INSTALL.md#the-https-fallback-through-your-website)).
 
+**Backup, and moving.** `sudo meshd-setup --backup FILE` on the lighthouse
+writes everything it holds to one encrypted file, `--restore FILE` sets up a new
+server from it, and `--lighthouse HOST:PORT` tells the mesh where it went
+([how](docs/INSTALL.md#backup-and-restore)).
+
 `sudo meshd-setup --help` lists every option; the full reference, what the wizard
 changes on the machine, and the manual steps it automates are in
 [docs/INSTALL.md](docs/INSTALL.md#the-quick-way-the-wizard).

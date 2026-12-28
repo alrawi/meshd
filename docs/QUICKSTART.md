@@ -67,6 +67,8 @@ means the server passes their (encrypted) packets on.
 ## Where to go next
 
 - [INSTALL.md](INSTALL.md): everything the wizard does, and by hand.
+- [Back up the server](INSTALL.md#backup-and-restore), once your computers
+  have joined.
 - [Reach a whole home network](INSTALL.md#a-subnet-router) or
   [use a computer as your way out](INSTALL.md#an-exit-node).
 - [When it does not work](INSTALL.md#troubleshooting).

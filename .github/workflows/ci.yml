@@ -85,6 +85,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo -E env "PATH=$PATH" tests/e2e/away.sh
+      # Backup, the lighthouse gone, restored elsewhere, moved to another port.
+      - name: End-to-end, backup and a moved lighthouse
+        if: runner.os == 'Linux'
+        run: |
+          sudo -E env "PATH=$PATH" tests/e2e/move.sh
       # Stealth mode behind a router that forgets idle TCP (namespaces too).
       - name: End-to-end, stealth mode
         if: runner.os == 'Linux'

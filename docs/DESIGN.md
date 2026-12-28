@@ -162,6 +162,31 @@ exclusive lock on `ca.lock` in the state directory, so concurrent commands
 cannot issue the same serial or address or overwrite each other's CRL. Files and
 their parent directories are fsynced after every write or rename.
 
+## Backup, restore and a moved lighthouse
+
+`lighthouse backup FILE` writes every file of the state directory (not the
+locks, `pending/` or `renew.ran`) under `ca.lock` into one new file of mode 0600
+and reads it back. The file is a header (`meshdbak`, version, the scrypt
+parameters, salt, nonce) and the AES-256-GCM encryption of the files with the
+header as associated data; the key is scrypt (N = 2^17, r = 8, p = 1) of a
+password of at least 12 characters, asked on the terminal or read from a file,
+never taken from the command line. Both primitives are BoringSSL's.
+
+`restore` takes only an empty state directory, and checks and decrypts
+everything before it writes. It also writes `restored.floor` (the time of the
+restore): new serials and revocation list versions go on above it, so that a
+number given after the backup was made is not given again. The restored list
+itself keeps its old version, which computers that hold a newer one ignore;
+their revocations stand until the next `revoke` publishes a list above theirs.
+What else happened after the backup is lost: a certificate signed since is
+accepted by its signature but cannot be revoked by name.
+
+`lighthouse endpoint HOST:PORT` changes what join strings give.
+`lighthouse-address HOST:PORT` on a node contacts the lighthouse there with the
+node's own key and certificate (as `rekey` does; the website of the HTTPS
+fallback left out, and UDP unless the node is set to TCP only) and writes
+`config.toml` only after an authenticated answer. No wire message is new.
+
 ## Wire protocol (UDP)
 
 Every datagram on the UDP socket is wrapped in the obfuscation layer (next
@@ -1712,13 +1737,17 @@ meshd join | up | status                                                 (nodes)
 meshd lighthouse join-string                       (print the join string again)
 meshd lighthouse tcp [PORT|off]                    (show or change the TCP fallback)
 meshd lighthouse renew [--dry-run]                 (run daily by meshd-renew.timer)
+meshd lighthouse backup|restore FILE               (the state directory, encrypted)
+meshd lighthouse endpoint HOST:PORT                (the address in join strings)
+meshd lighthouse-address HOST:PORT                 (node: the lighthouse moved)
 meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 ```
 
 - VPS state dir (default `/var/lib/meshd`): `ca.key` (0600), `ca.pub`,
   `lighthouse.key` (0600), `lighthouse.cert`, `secrets/mesh.secrets` (0600, in
   a 0700 directory), `mesh.toml`, `pending/`, `issued/`,
-  `revoked/`, `expired/`, `superseded/`, `crl`, `crl.version`, `ca.lock`. Loading `ca.key`,
+  `revoked/`, `expired/`, `superseded/`, `crl`, `crl.version`, `ca.lock`,
+  `renew.ran`, after a restore `restored.floor`. Loading `ca.key`,
   `lighthouse.key` or `secrets/mesh.secrets` fails if the file has any group or
   other permission bit set.
 - Node dir (default `/etc/meshd`): `node.key` (0600), `secrets/mesh.secrets`

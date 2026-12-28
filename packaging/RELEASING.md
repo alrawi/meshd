@@ -30,7 +30,7 @@ carry it, `LICENSE` and the full licence texts.
 its `# meshd-setup-layout:` line, without which a newer wizard does not accept
 the copy. `meshd-setup --upgrade` runs the `install.sh` that the new release's
 archive carries. Say in `docs/INSTALL.md`, "Upgrading", that two releases work together
-only after checking it (0.5 to 0.8 do: the wire format is the same).
+only after checking it (0.5 to 0.9 do: the wire format is the same).
 
 **Same release everywhere.** Unless that section says otherwise, the lighthouse
 and all nodes run the same release: a release that changes the wire format (a packet layout, a field)
