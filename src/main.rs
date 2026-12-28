@@ -211,10 +211,6 @@ enum Command {
         /// (testing)
         #[arg(long, hide = true, value_name = "SECONDS")]
         tcp_reprobe_cap_secs: Option<u64>,
-        /// Seconds before, and between, asking for a renewed certificate
-        /// (testing)
-        #[arg(long, hide = true, value_name = "SECONDS")]
-        renew_after_secs: Option<u64>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -924,12 +920,8 @@ fn run(cli: Cli) -> Result<()> {
             tcp_fallback_secs,
             tcp_reprobe_secs,
             tcp_reprobe_cap_secs,
-            renew_after_secs,
             dir,
         } => {
-            if let Some(s) = renew_after_secs {
-                meshd::platform::set_renew_timing(Duration::from_secs(s.max(1)));
-            }
             meshd::platform::set_tcp_timing(
                 tcp_fallback_secs.map(|s| Duration::from_secs(s.max(1))),
                 tcp_reprobe_secs.map(|s| Duration::from_secs(s.max(1))),

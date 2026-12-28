@@ -38,4 +38,4 @@ pub mod up;
 pub mod veth;
 
 pub use signals::Shutdown;
-pub use up::{remove_leftovers, run_lighthouse, run_up, set_renew_timing, set_tcp_timing};
+pub use up::{remove_leftovers, run_lighthouse, run_up, set_tcp_timing};

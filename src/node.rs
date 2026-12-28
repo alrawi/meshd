@@ -1145,6 +1145,9 @@ struct Engine {
     creds: Arc<Creds>,
     /// Our certificate (the one in `creds`).
     cert: Cert,
+    /// The one in `node.cert`: `cert`, unless a renewed one could not be saved.
+    /// What the status shows, and what decides when to ask.
+    saved_cert: Cert,
     /// When to ask for a new certificate next, while ours is due.
     next_renew: Instant,
     /// When a new certificate was taken up.
@@ -1360,6 +1363,7 @@ impl Engine {
                 cert: cert.encode()?,
             }),
             cert: cert.clone(),
+            saved_cert: cert.clone(),
             next_renew: now + timing.renew_after_start,
             cert_since: None,
             ca_pub,
@@ -1916,7 +1920,7 @@ impl Engine {
         if self.mode != NodeMode::Normal
             || now < self.next_renew
             || !self.lh_usable()
-            || !self.cert.renewal_due(now_unix())
+            || !self.saved_cert.renewal_due(now_unix())
         {
             return;
         }
@@ -1942,7 +1946,7 @@ impl Engine {
         let Ok(cert) = Cert::decode(bytes) else {
             return;
         };
-        let old = &self.cert;
+        let old = &self.saved_cert;
         if cert.kind != Kind::Node
             || cert.pubkey != old.pubkey
             || cert.name != old.name
@@ -1953,6 +1957,11 @@ impl Engine {
                 .verify(&self.ca_pub, now_unix(), self.crl.as_ref())
                 .is_err()
         {
+            return;
+        }
+        // in use already: only saving it failed
+        if cert == self.cert {
+            out.persist_cert = Some(cert);
             return;
         }
         crate::errln!(
@@ -4432,7 +4441,7 @@ impl Engine {
             line
         });
         Status {
-            cert: self.cert.clone(),
+            cert: self.saved_cert.clone(),
             stealth,
             repair: self.coding.mode(),
             web: self
@@ -4702,8 +4711,8 @@ impl Shared {
             }
         }
         if let Some(cert) = out.persist_cert.take() {
-            if !self.ephemeral {
-                self.save_cert(&cert);
+            if self.ephemeral || self.save_cert(&cert) {
+                lock(&self.state).saved_cert = cert;
             }
         }
         for (cmd, dialer) in std::mem::take(&mut out.probes) {
@@ -4904,7 +4913,8 @@ impl Shared {
 
     /// Keep a renewed certificate, unless `node.cert` is for another key or
     /// no older any more (`meshd join` ran meanwhile).
-    fn save_cert(&self, cert: &Cert) {
+    /// Whether it is kept; if not, it is asked for again the next day.
+    fn save_cert(&self, cert: &Cert) -> bool {
         let saved = config::lock_node(&self.dir).and_then(|_lock| {
             let old = config::load_node_cert(&self.dir)?;
             if old.pubkey != cert.pubkey || old.not_after >= cert.not_after {
@@ -4912,9 +4922,10 @@ impl Shared {
             }
             config::write_node_cert(&self.dir, cert)
         });
-        if let Err(e) = saved {
+        if let Err(e) = &saved {
             crate::errln!("meshd: cannot save the renewed certificate: {e}");
         }
+        saved.is_ok()
     }
 
     fn stopping(&self) -> bool {

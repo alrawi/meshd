@@ -174,3 +174,28 @@ fn the_lighthouse_takes_up_its_renewed_certificate_without_a_restart() {
         shown(&m) == new.serial
     });
 }
+
+#[test]
+fn a_certificate_that_could_not_be_saved_is_asked_for_again() {
+    let m = Mesh::new();
+    let a = node_aged(&m, "a", 700, NodeCfg::default());
+    wait_until("the lighthouse to mark a", WAIT, || {
+        m.ca_dir.join("pending/a.renew").exists()
+    });
+    // nothing can be saved (as with a full or read-only disk)
+    let lock = a.dir.join("node.lock");
+    let _ = fs::remove_file(&lock);
+    fs::create_dir(&lock).unwrap();
+    ca::renew(&m.ca_dir, false).unwrap();
+    let new = ca::lookup_issued(&m.ca_dir, "a").unwrap().unwrap();
+    // it is used at once, but the status goes by what is on disk
+    let requests = m.lh().stats().enroll_accepted;
+    wait_until("more requests", WAIT, || {
+        m.lh().stats().enroll_accepted >= requests + 4
+    });
+    assert_eq!(on_disk(&a), a.cert);
+    assert_eq!(a.status().cert, a.cert);
+    fs::remove_dir(&lock).unwrap();
+    wait_until("a to save it", WAIT, || on_disk(&a) == new);
+    wait_until("the status to say so", WAIT, || a.status().cert == new);
+}

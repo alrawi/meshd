@@ -117,7 +117,7 @@ sed -i "s|^runtime_dir = .*|runtime_dir = \"$WORK/run\"|" "$NODE/config.toml"
 grep -q '^runtime_dir' "$NODE/config.toml" || printf 'runtime_dir = "%s"\n' "$WORK/run" >>"$NODE/config.toml"
 
 info "the computer connects; the daily run renews"
-ip netns exec "$P-a" "$MESHD" up --dir "$NODE" --renew-after-secs 2 >"$WORK/node.log" 2>&1 &
+ip netns exec "$P-a" "$MESHD" up --dir "$NODE" >"$WORK/node.log" 2>&1 &
 NODE_PID=$!
 PIDS+=("$NODE_PID")
 ping_b() { nsx a ping -c1 -W2 10.77.0.3; }
@@ -130,13 +130,22 @@ ok "and the lighthouse's own" grep -q '^lighthouse: renewed' "$WORK/renew.log"
 ok "the old one is kept under superseded/" bash -c "ls '$LH'/superseded/a.*.cert"
 ok "listed with a new serial and end" bash -c "[ \"\$('$MESHD' list --dir '$LH' | awk '\$1 == \"a\"')\" != '$before' ]"
 
-new_cert() { ! cmp -s "$NODE/node.cert" "$WORK/node.cert.old"; }
-eventually "the computer fetched and stored it" 30 new_cert
+eventually "the daemon took up its own new certificate" 90 grep -q 'its certificate has been renewed' "$WORK/lighthouse.log"
+eventually "ping still works with the old certificate" 20 ping_b
+
+# (a running computer asks by itself, 10 minutes after its start and then daily;
+# tests/renew.rs covers that with a short timing)
+info "join again: the renewed certificate, with no approval"
+kill "$NODE_PID"
+wait "$NODE_PID" 2>/dev/null || true
+ok "join" ip netns exec "$P-a" timeout 30 "$MESHD" join "$JOIN" --name a --dir "$NODE" --poll-ms 500
+ok "the new certificate is stored" bash -c "! cmp -s '$NODE/node.cert' '$WORK/node.cert.old'"
+ip netns exec "$P-a" "$MESHD" up --dir "$NODE" >"$WORK/node.log" 2>&1 &
+NODE_PID=$!
+PIDS+=("$NODE_PID")
 renewed_status() { grep -q '^certificate: valid until .*renews by itself' "$WORK/run/status"; }
 eventually "meshd status says it renews by itself" 30 renewed_status
-eventually "the daemon took up its own new certificate" 90 grep -q 'its certificate has been renewed' "$WORK/lighthouse.log"
-ok "still the same processes" kill -0 "$NODE_PID"
-eventually "ping still works" 20 ping_b
+eventually "ping works with the new one" 30 ping_b
 
 info "revoke covers both certificates of the name"
 ok "revoked" "$MESHD" revoke a --dir "$LH"
