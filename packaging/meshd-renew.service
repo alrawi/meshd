@@ -1,7 +1,8 @@
 [Unit]
+Description=meshd: renew the certificates that are due
+# a clock that is not set yet would date certificates wrongly
 After=time-sync.target
 Wants=time-sync.target
-Description=meshd: renew the certificates that are due
 Documentation=https://github.com/alrawi/meshd/blob/main/docs/INSTALL.md
 
 [Service]
