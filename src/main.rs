@@ -694,7 +694,10 @@ fn run(cli: Cli) -> Result<()> {
                 // (do not ask for a password where there is nothing to back up)
                 ca::load_mesh(&dir.dir)?;
                 let password = backup_password(password_file.as_deref(), true)?;
-                meshd::backup::backup(&dir.dir, &file, &password)?;
+                let skipped = meshd::backup::backup(&dir.dir, &file, &password)?;
+                if !skipped.is_empty() {
+                    errln!("meshd: not in the backup: {}", skipped.join(", "));
+                }
                 outln!(
                     "Wrote {} and read it back. It holds the CA key: keep it, and the \
                      password, somewhere safe and off this server. Take a new one after \

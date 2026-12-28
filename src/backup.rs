@@ -7,8 +7,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
 use boring::pkcs5::scrypt;
 use boring::symm::{decrypt_aead, encrypt_aead, Cipher};
@@ -128,28 +128,43 @@ fn open(password: &str, file: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 /// Every file and directory of the state directory, but for locks, temporary
-/// files, what the daemon leaves in `pending/` and `renew.ran`.
-fn collect(dir: &Path, prefix: &str, into: &mut Vec<Entry>) -> Result<()> {
+/// files, what the daemon leaves in `pending/` and `renew.ran`. What a restore
+/// would refuse (a name meshd does not write, a directory in a directory) and
+/// earlier backups are left out and named in `skipped`.
+fn collect(
+    dir: &Path,
+    prefix: &str,
+    into: &mut Vec<Entry>,
+    skipped: &mut Vec<String>,
+) -> Result<()> {
     let here = dir.join(prefix);
     let mut names = Vec::new();
     for entry in fs::read_dir(&here).map_err(|e| io_ctx(&here, e))? {
         let entry = entry.map_err(|e| io_ctx(&here, e))?;
-        match entry.file_name().into_string() {
-            Ok(name) => names.push(name),
-            Err(name) => return Err(state(format!("{name:?} in {}: odd name", here.display()))),
-        }
+        names.push(entry.file_name());
     }
     names.sort();
     for name in names {
+        let name = match name.into_string() {
+            Ok(name) => name,
+            Err(name) => {
+                skipped.push(format!("{prefix}{}", name.to_string_lossy()));
+                continue;
+            }
+        };
         if name.starts_with('.')
             || (prefix.is_empty() && ["ca.lock", "renew.ran"].contains(&&*name))
         {
             continue;
         }
         let path = here.join(&name);
+        let name = format!("{prefix}{name}");
+        if !name_ok(&name) {
+            skipped.push(name);
+            continue;
+        }
         let meta = fs::metadata(&path).map_err(|e| io_ctx(&path, e))?;
         let mode = meta.permissions().mode() & 0o777;
-        let name = format!("{prefix}{name}");
         if meta.is_dir() && prefix.is_empty() {
             let name = format!("{name}/");
             into.push(Entry {
@@ -158,19 +173,20 @@ fn collect(dir: &Path, prefix: &str, into: &mut Vec<Entry>) -> Result<()> {
                 data: Zeroizing::new(Vec::new()),
             });
             if name != "pending/" {
-                collect(dir, &name, into)?;
+                collect(dir, &name, into, skipped)?;
             }
         } else if meta.is_file() {
             if meta.len() > MAX_BYTES as u64 {
                 return Err(state(format!("{} is too large", path.display())));
             }
             let data = Zeroizing::new(fs::read(&path).map_err(|e| io_ctx(&path, e))?);
-            into.push(Entry { name, mode, data });
+            if data.starts_with(MAGIC) {
+                skipped.push(name);
+            } else {
+                into.push(Entry { name, mode, data });
+            }
         } else {
-            return Err(state(format!(
-                "{} is neither a file nor a directory of the state directory",
-                path.display()
-            )));
+            skipped.push(name);
         }
     }
     Ok(())
@@ -227,8 +243,8 @@ fn decode(plain: &[u8]) -> Result<(u64, Vec<Entry>)> {
 }
 
 /// Write the state directory `dir` to the new file `file` (mode 0600) and
-/// read it back.
-pub fn backup(dir: &Path, file: &Path, password: &str) -> Result<()> {
+/// read it back. Returns what was left out (see [`collect`]).
+pub fn backup(dir: &Path, file: &Path, password: &str) -> Result<Vec<String>> {
     if password.chars().count() < MIN_PASSWORD_CHARS {
         return Err(Error::invalid(format!(
             "the password must have at least {MIN_PASSWORD_CHARS} characters"
@@ -237,10 +253,11 @@ pub fn backup(dir: &Path, file: &Path, password: &str) -> Result<()> {
     // before the lock: that would create ca.lock in any directory named here
     let mesh = dir.join("mesh.toml");
     fs::metadata(&mesh).map_err(|e| io_ctx(&mesh, e))?;
+    let mut skipped = Vec::new();
     let plain = {
         let _lock = ca::lock_ca(dir)?;
         let mut entries = Vec::new();
-        collect(dir, "", &mut entries)?;
+        collect(dir, "", &mut entries, &mut skipped)?;
         if let Some(missing) = NEEDED
             .iter()
             .find(|n| !entries.iter().any(|e| e.name == **n))
@@ -271,7 +288,10 @@ pub fn backup(dir: &Path, file: &Path, password: &str) -> Result<()> {
         .map_err(|e| io_ctx(file, e))
         .and_then(|()| {
             let back = fs::read(file).map_err(|e| io_ctx(file, e))?;
-            if *open(password, &back)? != *plain {
+            let back = open(password, &back)?;
+            // (what the restore will do with it)
+            decode(&back)?;
+            if *back != *plain {
                 return Err(state("the file does not read back as it was written"));
             }
             Ok(())
@@ -286,7 +306,7 @@ pub fn backup(dir: &Path, file: &Path, password: &str) -> Result<()> {
             parent
         });
     }
-    written
+    written.map(|()| skipped)
 }
 
 /// What [`restore`] put back.
@@ -304,11 +324,13 @@ fn read_backup(file: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Put the backup `file` into `dir`, which must be empty or not there.
+/// Put the backup `file` into `dir`, which must be empty or not there. It is
+/// built in a directory beside it and renamed, so that nothing half-done is
+/// ever in `dir`.
 pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
-    let empty = match fs::read_dir(dir) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+    let (empty, there) = match fs::read_dir(dir) {
+        Ok(mut entries) => (entries.next().is_none(), true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, false),
         Err(e) => return Err(io_ctx(dir, e)),
     };
     if !empty {
@@ -326,44 +348,63 @@ pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
         return Err(state(format!("the backup has no {missing}")));
     }
     // Serials and list versions given after the backup was made are not in
-    // it: go on from a number that is above any of them.
-    let floor = now_unix().max(created);
+    // it: go on from a number that is above any of them. After an earlier
+    // restore those went on from its number, one by one.
+    let earlier = entries
+        .iter()
+        .find(|e| e.name == ca::RESTORED_FLOOR)
+        .and_then(|e| {
+            std::str::from_utf8(&e.data)
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+    let floor = now_unix()
+        .max(created)
+        .max(earlier.map_or(0, |f| f.saturating_add(1 << 20)));
     entries.retain(|e| e.name != ca::RESTORED_FLOOR);
     entries.push(Entry {
         name: ca::RESTORED_FLOOR.to_owned(),
         mode: 0o644,
         data: Zeroizing::new(format!("{floor}\n").into_bytes()),
     });
-    // mesh.toml last: with it the directory is a lighthouse
-    entries.sort_by_key(|e| e.name == "mesh.toml");
-    let was_there = dir.is_dir();
-    let mut made = Vec::new();
-    let written = put_back(dir, &entries, &mut made);
+    // (a link to an empty directory stays one)
+    let dir = if there {
+        fs::canonicalize(dir).map_err(|e| io_ctx(dir, e))?
+    } else {
+        dir.to_owned()
+    };
+    let parent = match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent).map_err(|e| io_ctx(parent, e))?;
+    let stage = parent.join(format!(".restore-{:016x}", rand::random::<u64>()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(|e| io_ctx(&stage, e))?;
+    let written = put_back(&stage, &entries).and_then(|()| {
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))
+            .and_then(|()| fs::rename(&stage, &dir))
+            .map_err(|e| io_ctx(&dir, e))
+    });
     if let Err(e) = written {
-        for path in made.iter().rev() {
-            let _ = if path.is_dir() {
-                fs::remove_dir(path)
-            } else {
-                fs::remove_file(path)
-            };
-        }
-        if !was_there {
-            let _ = fs::remove_dir(dir);
-        }
+        let _ = fs::remove_dir_all(&stage);
         return Err(e);
     }
+    sync_dir(parent).map_err(|e| io_ctx(parent, e))?;
     Ok(Restored { created })
 }
 
-fn put_back(dir: &Path, entries: &[Entry], made: &mut Vec<PathBuf>) -> Result<()> {
-    fs::create_dir_all(dir).map_err(|e| io_ctx(dir, e))?;
+fn put_back(dir: &Path, entries: &[Entry]) -> Result<()> {
     // (never writable by others, whatever the file says)
     let permissions = |mode: u32| fs::Permissions::from_mode(mode & 0o755);
     for e in entries {
         let path = dir.join(&e.name);
         if e.name.ends_with('/') {
             fs::create_dir(&path).map_err(|e| io_ctx(&path, e))?;
-            made.push(path.clone());
         } else {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -371,7 +412,6 @@ fn put_back(dir: &Path, entries: &[Entry], made: &mut Vec<PathBuf>) -> Result<()
                 .mode(0o600)
                 .open(&path)
                 .map_err(|e| io_ctx(&path, e))?;
-            made.push(path.clone());
             f.write_all(&e.data)
                 .and_then(|()| f.sync_all())
                 .map_err(|e| io_ctx(&path, e))?;
@@ -382,6 +422,8 @@ fn put_back(dir: &Path, entries: &[Entry], made: &mut Vec<PathBuf>) -> Result<()
         let path = dir.join(&e.name);
         sync_dir(&path).map_err(|e| io_ctx(&path, e))?;
     }
+    // (the service file names it: without it the service does not start)
+    drop(ca::lock_ca(dir)?);
     sync_dir(dir).map_err(|e| io_ctx(dir, e))
 }
 
@@ -389,6 +431,7 @@ fn put_back(dir: &Path, entries: &[Entry], made: &mut Vec<PathBuf>) -> Result<()
 mod tests {
     use super::*;
     use crate::ca::ApproveOpts;
+    use std::path::PathBuf;
 
     const PASSWORD: &str = "correct horse battery";
 
@@ -536,5 +579,81 @@ mod tests {
         assert!(backup(&d, &file, PASSWORD).is_err());
         assert!(!file.exists());
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+    }
+
+    /// (the service file names it: without it the service does not start)
+    #[test]
+    fn a_restored_lighthouse_has_its_lock_file() {
+        let (d, file) = lighthouse();
+        backup(&d, &file, PASSWORD).unwrap();
+        let new = tmp().join("new");
+        restore(&new, &file, PASSWORD).unwrap();
+        assert!(new.join("ca.lock").is_file());
+    }
+
+    /// What the restore would refuse is not written, and said.
+    #[test]
+    fn what_cannot_be_restored_is_left_out_and_named() {
+        let (d, file) = lighthouse();
+        backup(&d, &file, PASSWORD).unwrap();
+        for stray in [
+            "mesh.toml~",
+            "mesh copy.toml",
+            "mesh.toml.10:00",
+            "issued/a b",
+        ] {
+            fs::write(d.join(stray), "x").unwrap();
+        }
+        fs::create_dir(d.join("lost+found")).unwrap();
+        fs::create_dir(d.join("issued/older")).unwrap();
+        // an earlier backup kept here
+        fs::copy(&file, d.join("old.backup")).unwrap();
+        let second = file.with_extension("2");
+        let skipped = backup(&d, &second, PASSWORD).unwrap();
+        assert_eq!(
+            skipped,
+            [
+                "issued/a b",
+                "issued/older",
+                "lost+found",
+                "mesh copy.toml",
+                "mesh.toml.10:00",
+                "mesh.toml~",
+                "old.backup"
+            ]
+        );
+        restore(&tmp(), &second, PASSWORD).unwrap();
+    }
+
+    #[test]
+    fn the_floor_of_an_earlier_restore_is_passed() {
+        let (d, file) = lighthouse();
+        // an earlier restore with the clock far ahead
+        fs::write(d.join("restored.floor"), "4102444800\n").unwrap();
+        backup(&d, &file, PASSWORD).unwrap();
+        // given after the backup, above that floor
+        let published = ca::revoke(&d, "studio").unwrap();
+        let new = tmp().join("new");
+        restore(&new, &file, PASSWORD).unwrap();
+        let crl = ca::revoke(&new, "studio").unwrap();
+        assert!(crl.version > published.version, "{}", crl.version);
+    }
+
+    /// Built beside it and renamed: nothing half-done is ever there, the modes
+    /// do not depend on the umask, and a link to an empty directory stays.
+    #[test]
+    fn a_restore_leaves_nothing_beside_it() {
+        let (d, file) = lighthouse();
+        backup(&d, &file, PASSWORD).unwrap();
+        let t = tmp();
+        let empty = t.join("empty");
+        fs::create_dir(&empty).unwrap();
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&empty, t.join("link")).unwrap();
+        restore(&t.join("link"), &file, PASSWORD).unwrap();
+        assert!(t.join("link").is_symlink());
+        assert_eq!(mode(&empty), 0o755);
+        assert!(empty.join("mesh.toml").is_file());
+        assert_eq!(fs::read_dir(&t).unwrap().count(), 2);
     }
 }
