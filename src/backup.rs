@@ -100,8 +100,12 @@ fn seal(password: &str, plain: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// What a password that does not open the file gives (or a damaged file,
+/// which cannot be told apart).
+pub const WRONG_PASSWORD: &str = "wrong password, or the file is damaged";
+
 fn open(password: &str, file: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    let wrong = || state("wrong password, or the file is damaged");
+    let wrong = || state(WRONG_PASSWORD);
     if file.len() < HEADER + TAG || &file[..8] != MAGIC {
         return Err(state("this is not a meshd backup"));
     }
@@ -335,7 +339,8 @@ pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
     };
     if !empty {
         return Err(state(format!(
-            "{} is not empty; a backup is only restored into an empty directory",
+            "{0} is not empty; a backup is only restored into an empty directory (to put it \
+             aside: sudo mv {0} {0}.old)",
             dir.display()
         )));
     }

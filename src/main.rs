@@ -603,20 +603,30 @@ fn backup_password(
             })
         })
     };
-    let password = ask("Password of the backup: ")?;
-    if twice {
-        let min = meshd::backup::MIN_PASSWORD_CHARS;
-        if password.chars().count() < min {
-            return Err(Error::state(format!(
-                "the password must have at least {min} characters"
-            )));
-        }
-        if *ask("The same again: ")? != *password {
-            return Err(Error::state("the two passwords differ"));
-        }
+    if !twice {
+        return ask("Password of the backup: ");
     }
-    Ok(password)
+    let mut tries = 1;
+    loop {
+        let password = ask("Password of the backup: ")?;
+        let min = meshd::backup::MIN_PASSWORD_CHARS;
+        let wrong = if password.chars().count() < min {
+            format!("the password must have at least {min} characters")
+        } else if *ask("The same again: ")? != *password {
+            "the two passwords differ".to_owned()
+        } else {
+            return Ok(password);
+        };
+        if tries == PASSWORD_TRIES {
+            return Err(Error::state(wrong));
+        }
+        errln!("meshd: {wrong}");
+        tries += 1;
+    }
 }
+
+/// How often a password typed at the terminal is asked for before giving up.
+const PASSWORD_TRIES: u32 = 3;
 
 fn warn_renewal_overdue(dir: &std::path::Path) {
     if let Some(warning) = ca::renewal_overdue(dir, now_unix()) {
@@ -711,8 +721,22 @@ fn run(cli: Cli) -> Result<()> {
                 password_file,
                 dir,
             } => {
-                let password = backup_password(password_file.as_deref(), false)?;
-                let made = meshd::backup::restore(&dir.dir, &file, &password)?.created;
+                let mut tries = 1;
+                let made = loop {
+                    let password = backup_password(password_file.as_deref(), false)?;
+                    match meshd::backup::restore(&dir.dir, &file, &password) {
+                        // typed wrong: ask again
+                        Err(e)
+                            if password_file.is_none()
+                                && tries < PASSWORD_TRIES
+                                && e.to_string().contains(meshd::backup::WRONG_PASSWORD) =>
+                        {
+                            errln!("meshd: {}", meshd::backup::WRONG_PASSWORD);
+                            tries += 1;
+                        }
+                        done => break done?.created,
+                    }
+                };
                 let made = format_date(made);
                 outln!(
                     "Restored the backup of {made} into {}.\n\
