@@ -97,6 +97,8 @@ nsx lh sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
 nsx nat sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
 ip -n "$P-a" route add default via 10.1.0.1
 ip -n "$P-b" route add default via 198.51.100.5
+# the lighthouse has two addresses: it answers B from the one B calls
+ip -n "$P-lh" route add 198.51.100.6/32 dev l-b src "$LH_IP" || exit 2
 
 # The router. What it has forgotten is "invalid" to it (no picking up a
 # connection in the middle): dropped on the way out, and on the way in before
@@ -227,13 +229,12 @@ while (($(date +%s%N) - started < 30000000000)); do
     break
   fi
 done
-# A is an active node: it hears that B is back with the answer to its next
-# REGISTER, one every 10 s, as with stealth off. (Counted from the start of B's
-# process, which has to connect first.)
-if [ -n "$first" ] && [ "$first" -le 15000 ]; then
+# The lighthouse tells A that B is back as soon as B registers. (Counted from
+# the start of B's process, which has to connect first: about 2 s here.)
+if [ -n "$first" ] && [ "$first" -le 5000 ]; then
   pass "first reply through the exit node ${first} ms after it was started"
 else
-  fail "no reply through the exit node within 15 s (${first:-none} ms)"
+  fail "no reply through the exit node within 5 s (${first:-none} ms)"
 fi
 if kill -0 "$LH_PID" 2>/dev/null; then pass "the lighthouse is still running"; else fail "the lighthouse died"; fi
 
