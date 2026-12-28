@@ -26,6 +26,7 @@ pub mod node;
 pub mod obfs;
 pub mod out;
 pub mod pad;
+pub mod peers;
 pub mod platform;
 pub mod probe;
 pub mod repair;

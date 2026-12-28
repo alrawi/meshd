@@ -12,7 +12,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
-use crate::node::{bind_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
+use crate::node::{bind_node_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
 use crate::platform::cmd::{Runner, SystemRunner};
 use crate::platform::devsel;
 use crate::platform::iface::{configure_interface, mesh_mtu};
@@ -496,7 +496,7 @@ fn run_node(
         fwmark: (os == Os::Linux).then_some(config.fwmark),
         bound_if,
     };
-    let sock = bind_socket(config.listen_port, socket_opts)
+    let sock = bind_node_socket(dir, config.listen_port, socket_opts)
         .map_err(|e| Error::state(format!("cannot bind the UDP socket: {e}")))?;
     let port = sock.local_addr()?.port();
     net.set_socket_port(port);

@@ -593,6 +593,11 @@ pub fn crl_path(dir: &Path) -> PathBuf {
     dir.join("crl")
 }
 
+/// The other computers this node remembers (see [`crate::peers`]).
+pub fn peers_path(dir: &Path) -> PathBuf {
+    dir.join("peers.cache")
+}
+
 /// The last address the lighthouse name resolved to.
 pub fn last_lighthouse_path(dir: &Path) -> PathBuf {
     dir.join("lighthouse.addr")

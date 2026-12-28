@@ -1190,6 +1190,26 @@ power it lacked.
   ones dropped) while a handshake runs; if the handshake fails the queue is
   discarded. Packets for a mesh address with no known peer are dropped.
 
+**Remembered computers (0.9).** `peers.cache` in the node directory (0600,
+text) holds the node's own UDP port and, per peer, the certificate, the listed
+endpoints and the last proven direct address. It is written when its content
+changed, first 10 s after the start, then at most every 5 minutes, and at a
+clean stop. A file that does not parse is ignored whole. A certificate in it
+counts only if it verifies against the CA and the saved revocation list, and a
+newer list removes entries.
+
+With no lighthouse session for 5 s, the remembered peers are put in the peer
+table with those addresses; handshakes and PINGs then go to them as to any
+peer. They add no route and are no exit until they have a session. When a
+lighthouse session comes up, those without a session are removed, and `PEER`
+brings back what is listed. A `relay_only` node does not use them.
+
+With `listen_port = 0` the node binds the port in the file if it is free.
+Without that, two restarted computers would have no address for each other.
+It also means a restarted node is reached on the address its peers still use
+for the old session, which it has lost; so a node that has its old port starts
+one handshake with each peer that was direct, as soon as it knows it.
+
 ## Routing
 
 - Outbound from TUN: destination in the mesh network -> that peer; else longest

@@ -80,6 +80,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo -E env "PATH=$PATH" tests/e2e/renew.sh
+      # With the lighthouse gone, restarted computers find each other again.
+      - name: End-to-end, lighthouse away
+        if: runner.os == 'Linux'
+        run: |
+          sudo -E env "PATH=$PATH" tests/e2e/away.sh
       # Stealth mode behind a router that forgets idle TCP (namespaces too).
       - name: End-to-end, stealth mode
         if: runner.os == 'Linux'

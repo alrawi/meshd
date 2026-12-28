@@ -19,6 +19,7 @@ Everything from "Install from a prebuilt binary" on is the manual procedure
 - [Approving a machine](#approving-a-machine)
 - [A subnet router](#a-subnet-router)
 - [An exit node](#an-exit-node)
+- [While the lighthouse is away](#while-the-lighthouse-is-away)
 - [Revoking a machine](#revoking-a-machine)
 - [Certificates and their renewal](#certificates-and-their-renewal)
 - [Upgrading](#upgrading)
@@ -1069,6 +1070,25 @@ global IPv6 address or an IPv6 default route, and shows it in `meshd status`.
 To stop the leak, turn IPv6 off on the machine while you use the exit
 (`sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1` on Linux,
 `networksetup -setv6off Wi-Fi` on macOS), or block it with your firewall.
+
+## While the lighthouse is away
+
+Each computer keeps what it knows of the others in `peers.cache` in its
+directory (`/etc/meshd`, readable by root only): their certificates, the
+addresses the lighthouse listed and the last address that worked directly. When
+there has been no lighthouse for 5 seconds, after a restart or at any later
+time, the computer calls the others at those addresses, and `meshd status`
+marks them `(remembered)`. A node also comes back on the UDP port it had, if it
+is free, so that the others find it.
+
+This works only between computers that can reach each other directly: on the
+same network, or where one of them has a port that is open from outside. There
+is no relay and no hole punching help without the lighthouse, and a computer
+that moved to another network is not found until the lighthouse is back. New
+computers cannot join, and revocations do not spread; one that a computer had
+already received holds. As soon as the lighthouse is back, its list alone
+counts. A remembered computer's subnet routes and exit node are used only once
+it has answered. To forget everything, stop meshd and delete the file.
 
 ## Revoking a machine
 
