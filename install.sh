@@ -999,6 +999,7 @@ step_binary() {
   say "meshd $VERSION"
   # downloaded and checked again, never copied from where it could be changed
   fetch_archive
+  hand_over "$@"
   install_bin "$ARCHIVE_BIN"
   if [ -z "$sb_old" ]; then
     ok "installed $("$MESHD" --version) to $MESHD"
@@ -1010,6 +1011,19 @@ step_binary() {
   fi
   did "installed $MESHD"
   binary_notes
+}
+# `meshd-setup --upgrade` leaves the rest to the new release's own script: an
+# upgrade can need steps that this copy does not know. The script comes in the
+# archive, whose checksum was just checked. (Releases before 0.9 have none.)
+hand_over() { # the arguments of this run
+  [ -n "$UPGRADE" ] && [ -z "${MESHD_HANDED_OVER:-}" ] && [ "${0##*/}" = meshd-setup ] || return 0
+  ho_sh="${ARCHIVE_BIN%/meshd}/install.sh"
+  [ -f "$ho_sh" ] && whole_script "$ho_sh" || return 0
+  ho_rc=0
+  HOME="$CALLER_HOME" MESHD_HANDED_OVER=1 MESHD_INSTALL_DIR="$INSTALL_DIR" \
+    sh "$ho_sh" "$@" --version "$VERSION" || ho_rc=$?
+  BOXED=1  # it has said how it ended
+  exit "$ho_rc"
 }
 binary_notes() {
   if [ "$UNSAFE_PLACE" = 1 ]; then
@@ -2431,7 +2445,11 @@ install_renew_timer() {
 # missing, with no question: without it its certificates run out.
 renew_timer_step() {
   [ "$OS" = Linux ] && [ "$HAVE_SYSTEMD" = 1 ] && [ -f "$UNIT_DIR/$LH_UNIT.service" ] || return 0
-  [ -n "$BIN_CHANGED_FROM" ] || [ ! -f "$UNIT_DIR/$RENEW_UNIT.timer" ] || return 0
+  # (--upgrade is what the warning about certificates says to run: it also
+  # starts a timer that is there and stopped)
+  [ -n "$BIN_CHANGED_FROM" ] || [ ! -f "$UNIT_DIR/$RENEW_UNIT.timer" ] ||
+    { [ -n "$UPGRADE" ] && ! svc_active "$RENEW_UNIT.timer"; } || return 0
+  "$MESHD" lighthouse renew --help >/dev/null 2>&1 || return 0
   [ -n "$PKG_DIR" ] || [ -z "$LOCAL_BIN" ] || return 0
   can_be_root || return 0
   ensure_root
@@ -4013,7 +4031,7 @@ main() {
 
   say "${C_B}meshd installer${C_0}"
   SETUP_STARTED=1
-  step_binary
+  step_binary "$@"
   install_helper
   link_programs
   secure_services

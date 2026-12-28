@@ -154,6 +154,8 @@ jobs:
           cp docs/INSTALL.md docs/QUICKSTART.md "dist/$name/docs/"
           python3 .github/notices.py "$TARGET" > "dist/$name/THIRD-PARTY-NOTICES.txt"
           cp -R packaging "dist/$name/packaging"
+          # (`meshd-setup --upgrade` runs the new release's script)
+          cp install.sh "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
           if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

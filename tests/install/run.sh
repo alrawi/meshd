@@ -2062,8 +2062,55 @@ RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "
 a_rc 0 "upgrade: exit 0"
 a_file "$(timer)" "timer installed by the upgrade"
 a_log "systemctl enable --now meshd-renew.timer" "and enabled"
+rm -f "$T/fake/active.meshd-renew.timer"
+RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" --upgrade --yes
+a_rc 0 "--upgrade with nothing newer: exit 0"
+a_file "$T/fake/active.meshd-renew.timer" "starts a stopped timer again"
 stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
 REAL_MESHD="$REAL_BEFORE"
+fi
+
+if want handover; then
+# a release archive with a script of its own in it
+add_script() { # TAG
+  n="meshd-$1-x86_64-unknown-linux-musl"
+  sed 's/^  SETUP_STARTED=1$/  SETUP_STARTED=1; say "this is the script of '"$1"'"/' "$SCRIPT" > "$T/build/$n/install.sh"
+  (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
+  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
+}
+setup_helper() { # a computer set up with v0.3.0 by the wizard
+  start_release_server; make_release v0.3.0; make_release v0.3.1; serve_raw main "$SCRIPT"
+  echo v0.3.0 > "$T/srv/latest"
+  run_dl --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  a_rc 0 "set up with v0.3.0"
+  a_file "$T/bin/meshd-setup" "meshd-setup is there"
+}
+upgrade_by_helper() {
+  RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" sh "$T/bin/meshd-setup" --upgrade --yes
+}
+
+new_test "handover: meshd-setup --upgrade runs the new release's script"
+setup_helper; add_script v0.3.1; echo v0.3.1 > "$T/srv/latest"
+upgrade_by_helper
+a_rc 0 "upgrade: exit 0"
+a_out "this is the script of v0.3.1" "the new script ran"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "upgraded"
+a_grep "this is the script of v0.3.1" "$T/bin/meshd-setup" "and it is meshd-setup now"
+a_log "systemctl restart meshd-lighthouse" "the service is restarted"
+
+new_test "handover: a release without a script is installed by the old one"
+setup_helper; echo v0.3.1 > "$T/srv/latest"
+upgrade_by_helper
+a_rc 0 "upgrade: exit 0"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "upgraded"
+
+new_test "handover: an archive that fails its checksum runs nothing"
+setup_helper; add_script v0.3.1; echo v0.3.1 > "$T/srv/latest"
+echo "0000000000000000000000000000000000000000000000000000000000000000  x" \
+  > "$T/srv/dl/v0.3.1/meshd-v0.3.1-x86_64-unknown-linux-musl.tar.gz.sha256"
+upgrade_by_helper
+a_rc 1 "fails"
+a_noout "this is the script of" "nothing of it ran"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
