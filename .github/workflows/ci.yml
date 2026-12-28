@@ -60,6 +60,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: THIRD_PARTY.md is current
+        run: python3 packaging/third_party.py | diff THIRD_PARTY.md -
       - name: pcap_check.py rejects un-obfuscated traffic (self-test)
         run: python3 tests/e2e/pcap_check.py selftest
       - name: Build the binary for the end-to-end scripts

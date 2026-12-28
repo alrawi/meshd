@@ -7,6 +7,9 @@ private mesh IP and talks to the others over UDP using meshd's own protocol
 when NAT gets in the way. On networks that drop UDP a node falls back to a TCP
 connection to the lighthouse (port 443 by default) and is relayed from there. Targets macOS and Ubuntu Linux.
 
+**New here? [docs/QUICKSTART.md](docs/QUICKSTART.md)**: a server and two
+computers in ten minutes, one command at a time.
+
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design and
 [docs/INSTALL.md](docs/INSTALL.md) for installing and running it.
 
@@ -367,3 +370,8 @@ price of about N/2 bytes per datagram; `"mtu"` hides them entirely, costs nothin
 transfers of full-size packets, but 8 to 15 times the traffic for small
 packets and about 47 MB a day per idle peer. `meshd status` shows the value in
 use and where it came from. See DESIGN.md, "Padding and overhead".
+
+## License
+
+MIT, see [LICENSE](LICENSE). The software that is linked into the program, and
+its licences, is listed in [THIRD_PARTY.md](THIRD_PARTY.md).

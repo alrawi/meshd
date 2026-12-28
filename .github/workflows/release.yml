@@ -150,8 +150,8 @@ jobs:
         run: |
           name="meshd-$VERSION-$TARGET"
           mkdir -p "dist/$name/docs"
-          cp "target/$TARGET/release/meshd" README.md "dist/$name/"
-          cp docs/INSTALL.md "dist/$name/docs/"
+          cp "target/$TARGET/release/meshd" README.md LICENSE THIRD_PARTY.md "dist/$name/"
+          cp docs/INSTALL.md docs/QUICKSTART.md "dist/$name/docs/"
           python3 .github/notices.py "$TARGET" > "dist/$name/THIRD-PARTY-NOTICES.txt"
           cp -R packaging "dist/$name/packaging"
           tar -C dist -czf "dist/$name.tar.gz" "$name"

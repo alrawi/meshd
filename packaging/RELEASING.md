@@ -22,6 +22,10 @@ release` job only runs for tags. A pull request that edits `release.yml` builds
 the same matrix with the version `0.0.0-<short sha>` and uploads workflow
 artifacts without publishing.
 
+**Third-party list.** After a change of dependencies run
+`python3 packaging/third_party.py > THIRD_PARTY.md` (CI checks it). The archives
+carry it, `LICENSE` and the full licence texts.
+
 **The installer.** `meshd-setup` is the `install.sh` of the release's tag; keep
 its `# meshd-setup-layout:` line, without which a newer wizard does not accept
 the copy. Say in `docs/INSTALL.md`, "Upgrading", that two releases work together
