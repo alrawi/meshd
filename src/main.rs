@@ -535,6 +535,12 @@ fn describe(c: &Cert) -> String {
     )
 }
 
+fn warn_renewal_overdue(dir: &std::path::Path) {
+    if let Some(warning) = ca::renewal_overdue(dir, now_unix()) {
+        errln!("meshd: {warning}");
+    }
+}
+
 fn probe(mode: DeviceMode) -> Result<&'static str> {
     // a Ctrl-C between making and removing the test pair would leave it
     platform::signals::defer(|| {
@@ -748,6 +754,14 @@ fn run(cli: Cli) -> Result<()> {
                 "Signed the key with verification code {}",
                 verification_code(&cert.name, &cert.pubkey)
             );
+            // it is due for too short a time for the daily run to catch it
+            if days < 7 {
+                errln!(
+                    "meshd: note: a certificate for less than 7 days is not renewed in time; \
+                     approve the computer again when it runs out"
+                );
+            }
+            warn_renewal_overdue(&dir.dir);
             Ok(())
         }
         Command::Deny { name, dir } => {
@@ -796,8 +810,17 @@ fn run(cli: Cli) -> Result<()> {
             if issued.is_empty() {
                 outln!("No certificates issued.");
             }
+            let replaced = ca::list_superseded(&d.dir).unwrap_or_default();
             for c in issued {
-                outln!("{}", describe(&c));
+                // a computer on 0.8 or older never takes the new certificate
+                let earlier = replaced
+                    .iter()
+                    .filter(|o| o.name == c.name && o.kind == c.kind && o.not_after >= now_unix())
+                    .map(|o| o.not_after)
+                    .max()
+                    .map(|t| format!("  (the earlier one ends {})", format_date(t)))
+                    .unwrap_or_default();
+                outln!("{}{earlier}", describe(&c));
             }
             // (on stderr: scripts read the list)
             if let Ok(lh) = ca::load_lighthouse_cert(&d.dir) {
@@ -808,6 +831,7 @@ fn run(cli: Cli) -> Result<()> {
                     );
                 }
             }
+            warn_renewal_overdue(&d.dir);
             Ok(())
         }
         Command::Join {

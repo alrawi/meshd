@@ -1481,7 +1481,6 @@ fn revoke_locked(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl
     let older: Vec<Cert> = list_superseded(dir)?
         .into_iter()
         .filter(|c| c.name == name && c.kind == Kind::Node)
-        .filter(|c| c.not_after.saturating_add(CRL_PRUNE_MARGIN_SECS) >= now)
         .collect();
     if cert.is_none() && older.is_empty() {
         return Err(Error::state(format!("no issued certificate for {name:?}")));
@@ -1508,6 +1507,7 @@ fn revoke_locked(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl
     let expired: HashSet<u64> = revoked
         .iter()
         .chain(&cert)
+        .chain(&older)
         .filter(|c| c.not_after.saturating_add(CRL_PRUNE_MARGIN_SECS) < now)
         .map(|c| c.serial)
         .collect();
@@ -1645,9 +1645,22 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
     names.sort();
     let lh = load_lighthouse_cert(dir)?;
     // (its own is renewed also when it has run out: nothing works without it)
-    let lh_due = lh.renewal_due(now) || now > lh.not_after;
+    // also one dated in the future, which a run with the clock far ahead
+    // leaves behind: nothing accepts it until then. (Not one that is older
+    // than the first lighthouse certificate: then it is today's clock that is
+    // wrong.)
+    let first = list_superseded(dir)?
+        .into_iter()
+        .filter(|c| c.kind == Kind::Lighthouse)
+        .map(|c| c.not_before)
+        .min();
+    let from_the_future = now < lh.not_before && first.is_some_and(|t| now >= t);
+    let lh_due = lh.renewal_due(now) || now > lh.not_after || from_the_future;
     let mut done = Vec::new();
     if names.is_empty() && !lh_due {
+        if !dry_run {
+            note_renewal_run(dir, now)?;
+        }
         return Ok(done);
     }
     let ca_pub = load_ca_pub(dir)?;
@@ -1695,6 +1708,9 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
         }
         done.push(Renewal { name, outcome });
     }
+    if !dry_run {
+        note_renewal_run(dir, now)?;
+    }
     Ok(done)
 }
 
@@ -1710,17 +1726,72 @@ fn sign_again(dir: &Path, old: &Cert, path: &Path, now: u64) -> Result<RenewOutc
     new.not_after = now.saturating_add(old.life());
     new.sign(&key)?;
     let encoded = new.encode()?;
-    let superseded = dir.join("superseded");
-    ensure_dir(&superseded)?;
-    let kept = superseded.join(format!("{}.{}.cert", old.name, old.serial));
-    match fs::hard_link(path, &kept) {
-        Err(e) if !is_exists(&e) => return Err(io_ctx(&kept, e)),
-        _ => sync_dir(&superseded)?,
-    }
+    keep_superseded(dir, old)?;
     atomic_write(path, &encoded, MODE_PUBLIC).map_err(|e| io_ctx(path, e))?;
     Ok(RenewOutcome::Renewed {
         serial: new.serial,
         not_after: new.not_after,
+    })
+}
+
+/// Keep `old` in `superseded/`.
+fn keep_superseded(dir: &Path, old: &Cert) -> Result<()> {
+    let superseded = dir.join("superseded");
+    ensure_dir(&superseded)?;
+    sync_dir(dir)?;
+    let kept = superseded.join(format!("{}.{}.cert", old.name, old.serial));
+    // a copy, not a link: `revoke` moves both, and a rename onto another link
+    // of the same file does nothing
+    atomic_write(&kept, &old.encode()?, MODE_PUBLIC).map_err(|e| io_ctx(&kept, e))
+}
+
+/// The one command that puts a lighthouse's renewal timer back (on a Mac,
+/// where there is none, the run itself).
+pub const REPAIR_RENEWAL: &str = if cfg!(target_os = "macos") {
+    "sudo meshd lighthouse renew"
+} else {
+    "curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --upgrade"
+};
+
+/// When [`renew`] last finished, in seconds. Read by the daemon.
+fn renewal_run_path(dir: &Path) -> PathBuf {
+    dir.join("renew.ran")
+}
+
+fn note_renewal_run(dir: &Path, now: u64) -> Result<()> {
+    let path = renewal_run_path(dir);
+    let text = format!("{now}\n");
+    atomic_write(&path, text.as_bytes(), MODE_PUBLIC).map_err(|e| io_ctx(&path, e))
+}
+
+/// A warning if certificates should have been renewed and nothing does it: no
+/// run for two days, and a request that old, or a certificate due that long.
+/// (The timer is missing after `meshd-setup --upgrade` from 0.8.)
+pub fn renewal_overdue(dir: &Path, now: u64) -> Option<String> {
+    const GRACE: u64 = 2 * SECS_PER_DAY;
+    let ran = fs::read_to_string(renewal_run_path(dir)).ok();
+    let ran = ran.and_then(|t| t.trim().parse::<u64>().ok());
+    if ran.is_some_and(|t| now.abs_diff(t) <= GRACE) {
+        return None;
+    }
+    let waiting = fs::read_dir(dir.join("pending")).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name().to_string_lossy().ends_with(".renew")
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .is_some_and(|t| now.saturating_sub(t.as_secs()) > GRACE)
+        })
+    });
+    let long_due = |c: &Cert| now > c.due_since().saturating_add(GRACE);
+    let due = load_lighthouse_cert(dir).is_ok_and(|c| long_due(&c))
+        || list_issued(dir).is_ok_and(|l| l.iter().any(|c| now <= c.not_after && long_due(c)));
+    (waiting || due).then(|| {
+        format!(
+            "certificates are due and have not been renewed for two days: is the daily \
+             renewal missing? Repair it with:\n  {REPAIR_RENEWAL}"
+        )
     })
 }
 
@@ -3220,5 +3291,77 @@ mod tests {
         assert!(new.serial > old.serial);
         assert!(revoke(&d, LIGHTHOUSE_NAME).is_err());
         assert!(aged(&d, "studio", 1, 0, 730).serial > new.serial);
+    }
+
+    /// A renewal cut short between keeping the old certificate and writing
+    /// the new one, then `revoke`: nothing stays behind.
+    #[test]
+    fn revoke_after_a_renewal_cut_short() {
+        let (d, _) = setup();
+        let old = aged(&d, "studio", 1, 700, 730);
+        keep_superseded(&d, &old).unwrap();
+        let crl = revoke(&d, "studio").unwrap();
+        assert!(crl.contains(old.serial));
+        assert_eq!(lookup_issued(&d, "studio").unwrap(), None);
+        assert!(list_superseded(&d).unwrap().is_empty());
+    }
+
+    /// The clock was far ahead for one run: the lighthouse's certificate is
+    /// dated in the future and the next run signs it again.
+    #[test]
+    fn lighthouse_certificate_from_the_future_is_renewed() {
+        let (d, _) = setup();
+        let ca = load_ca_pub(&d).unwrap();
+        let now = now_unix();
+        let day = SECS_PER_DAY;
+        renew_at(&d, false, now + 11 * 365 * day).unwrap();
+        renew_at(&d, false, now).unwrap();
+        let lh = load_lighthouse_cert(&d).unwrap();
+        lh.verify(&ca, now, None).unwrap();
+        // the right clock again: nothing more to do
+        assert!(renew_at(&d, false, now + day).unwrap().is_empty());
+    }
+
+    /// Certificates that are due and that nothing renews are noticed.
+    #[test]
+    fn missing_renewal_is_noticed() {
+        let (d, _) = setup();
+        let now = now_unix();
+        let day = SECS_PER_DAY;
+        assert_eq!(renewal_overdue(&d, now), None);
+        // due for 10 days (90 days before the end of 730), never renewed
+        aged(&d, "studio", 1, 650, 730);
+        let w = renewal_overdue(&d, now).unwrap();
+        assert!(w.contains("--upgrade"), "{w}");
+        // a run that found nothing to do for it (it did not ask) counts
+        renew_at(&d, false, now - day).unwrap();
+        assert_eq!(renewal_overdue(&d, now), None);
+        // but not one from last week
+        renew_at(&d, false, now - 7 * day).unwrap();
+        assert!(renewal_overdue(&d, now).is_some());
+        // a dry run is no run
+        renew_at(&d, true, now).unwrap();
+        assert!(renewal_overdue(&d, now).is_some());
+
+        // a request that has waited for three days, nothing else due
+        let (d, _) = setup();
+        aged(&d, "nas", 2, 0, 730);
+        mark_renewal(&d, "nas").unwrap();
+        assert_eq!(renewal_overdue(&d, now), None);
+        assert!(renewal_overdue(&d, now + 3 * day).is_some());
+    }
+
+    /// `revoke` takes every replaced certificate with it, whatever the clock
+    /// says, and keeps off the list what has run out.
+    #[test]
+    fn revoke_leaves_no_superseded_certificate() {
+        let (d, _) = setup();
+        let old = aged(&d, "studio", 1, 800, 730);
+        mark_renewal(&d, "studio").unwrap();
+        renew_at(&d, false, now_unix() - 100 * SECS_PER_DAY).unwrap();
+        assert_eq!(list_superseded(&d).unwrap().len(), 1);
+        let crl = revoke(&d, "studio").unwrap();
+        assert!(list_superseded(&d).unwrap().is_empty());
+        assert!(!crl.contains(old.serial), "{:?}", crl.serials);
     }
 }

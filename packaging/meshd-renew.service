@@ -1,9 +1,13 @@
 [Unit]
+After=time-sync.target
+Wants=time-sync.target
 Description=meshd: renew the certificates that are due
 Documentation=https://github.com/alrawi/meshd/blob/main/docs/INSTALL.md
 
 [Service]
 Type=oneshot
+# (a run that waits for ca.lock forever would stop every later one)
+TimeoutStartSec=10min
 # Signs again, with the CA key, the certificates of the computers that asked
 # (the lighthouse daemon leaves pending/NAME.renew when a computer with a due
 # certificate connects to it) and the lighthouse's own when it is due. The

@@ -133,6 +133,11 @@ impl Cert {
         }
     }
 
+    /// From when on it is [`Cert::renewal_due`].
+    pub fn due_since(&self) -> u64 {
+        self.not_after.saturating_sub(self.renewal_window())
+    }
+
     /// Is it time to renew: still valid, with less than 90 days left (a third
     /// of its life for one issued for less than 270 days)?
     pub fn renewal_due(&self, now: u64) -> bool {

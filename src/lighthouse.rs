@@ -1144,6 +1144,7 @@ use crate::fsutil::{file_key, FileKey};
 struct Core {
     /// `lighthouse.cert` as last looked at.
     cert_key: Option<FileKey>,
+    next_renewal_check: Instant,
     sock: Arc<UdpSocket>,
     /// The TCP side, if any listens: how to send on, and close, connections.
     tcp: HubCell,
@@ -1467,6 +1468,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         key,
         cert_bytes: cert.encode()?,
         cert_key: file_key(&dir.join("lighthouse.cert")),
+        next_renewal_check: now,
         cert,
         ca_pub,
         crl_key: file_key(&dir.join("crl")),
@@ -3137,6 +3139,12 @@ impl Core {
         self.next_secrets_check = now + self.timing.secrets_check;
         self.check_web();
         self.check_cert();
+        if now >= self.next_renewal_check {
+            self.next_renewal_check = now + Duration::from_secs(24 * 60 * 60);
+            if let Some(warning) = ca::renewal_overdue(&self.dir, now_unix()) {
+                crate::errln!("meshd: lighthouse: {warning}");
+            }
+        }
         let path = secrets::path(&self.dir);
         let key = file_key(&path);
         if key != self.secrets_key && key != self.secrets_err_key {
