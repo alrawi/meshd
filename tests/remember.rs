@@ -154,3 +154,17 @@ fn a_damaged_file_is_ignored() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(na.status().peer("b").is_none());
 }
+
+#[test]
+fn a_file_that_could_not_be_saved_is_saved_later() {
+    let m = Mesh::new();
+    let (a, b) = (id(&m, "a"), id(&m, "b"));
+    let na = start(&m, &a);
+    // in the way of the file
+    fs::create_dir(cache(&na)).unwrap();
+    let nb = start(&m, &b);
+    m.wait_peers(&[&na, &nb]);
+    std::thread::sleep(Duration::from_secs(1));
+    fs::remove_dir(cache(&na)).unwrap();
+    wait_until("the file", WAIT, || cache(&na).is_file());
+}

@@ -3653,7 +3653,15 @@ impl Engine {
                 *slot = c;
             }
         }
-        let mut v: Vec<(Ipv4Addr, String)> = by_name
+        // and by address, which may have been given to another computer since
+        let mut by_ip: BTreeMap<Ipv4Addr, &Cert> = BTreeMap::new();
+        for c in by_name.into_values() {
+            let slot = by_ip.entry(c.ip).or_insert(c);
+            if c.serial > slot.serial {
+                *slot = c;
+            }
+        }
+        let mut v: Vec<(Ipv4Addr, String)> = by_ip
             .into_values()
             .map(|c| (c.ip, c.name.clone()))
             .collect();
@@ -4725,8 +4733,9 @@ impl Shared {
             }
         }
         if let Some(text) = out.persist_peers.take() {
-            if !self.ephemeral {
-                self.save_peers(&text);
+            if !self.ephemeral && !self.save_peers(&text) {
+                // (not what is on disk: written again at the next look)
+                lock(&self.state).cache_text.clear();
             }
         }
         if let Some(cert) = out.persist_cert.take() {
@@ -4923,11 +4932,13 @@ impl Shared {
         }
     }
 
-    fn save_peers(&self, text: &str) {
+    fn save_peers(&self, text: &str) -> bool {
         let path = config::peers_path(&self.dir);
-        if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PRIVATE) {
+        let saved = atomic_write(&path, text.as_bytes(), MODE_PRIVATE);
+        if let Err(e) = &saved {
             crate::errln!("meshd: cannot save {}: {e}", path.display());
         }
+        saved.is_ok()
     }
 
     /// Keep a renewed certificate, unless `node.cert` is for another key or
@@ -7344,6 +7355,33 @@ mod tests {
         let [exit, other] = calls;
         assert!(exit.iter().any(|ms| *ms > 180_000), "{exit:?}");
         assert!(other.is_empty(), "{other:?}");
+    }
+
+    /// An address that now belongs to another computer keeps one name, though
+    /// the old certificate is still in `peers.cache`.
+    #[test]
+    fn an_address_given_to_another_computer_has_its_new_name_only() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let old = w.party_kind("old", 3, Kind::Node, |c| c.serial = 3);
+        let new = w.party_kind("new", 3, Kind::Node, |c| c.serial = 30);
+        let entry = crate::peers::Entry {
+            cert: old.cert.clone(),
+            endpoints: Vec::new(),
+            direct: None,
+        };
+        let text = crate::peers::render(4000, &[&entry]);
+        let mut f = engine_cached(&w, &me, text, |_| {}, |_| {});
+        assert!(f.e.names().iter().any(|(_, n)| n == "old"));
+        let cert = new.cert.encode().unwrap();
+        f.e.on_peer_msg(w.at(10), Vec::new(), &cert);
+        let there: Vec<String> =
+            f.e.names()
+                .into_iter()
+                .filter(|(ip, _)| *ip == old.ip())
+                .map(|(_, n)| n)
+                .collect();
+        assert_eq!(there, ["new"]);
     }
 
     /// A source address is anyone's to write: nothing comes of data for an
