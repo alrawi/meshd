@@ -8,6 +8,7 @@
 //! `unsafe` is allowed.
 #![deny(unsafe_code)]
 
+pub mod backup;
 pub mod ca;
 pub mod cert;
 pub mod codec;

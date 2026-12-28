@@ -240,6 +240,21 @@ enum Command {
         #[command(flatten)]
         dir: NodeDir,
     },
+    /// Change where this machine looks for its lighthouse (it has moved):
+    /// the new address is kept only if the lighthouse answers there; restart
+    /// meshd to apply
+    LighthouseAddress {
+        #[arg(value_name = "HOST:PORT")]
+        address: String,
+        /// Seconds to wait for the answer
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
+        /// How to try it: UDP unless this machine is set to TCP only
+        #[arg(long, value_name = "auto|udp|tcp")]
+        transport: Option<TransportMode>,
+        #[command(flatten)]
+        dir: NodeDir,
+    },
     /// Show peers and paths
     Status(NodeDir),
     /// Check that this machine can create the mesh interface: creates one,
@@ -345,6 +360,36 @@ enum LighthouseCommand {
         /// Tell nodes the address (after `--hold`)
         #[arg(long, conflicts_with = "new_path")]
         announce: bool,
+        #[command(flatten)]
+        dir: LhDir,
+    },
+    /// Write the whole state directory (CA key included) to one new file,
+    /// encrypted with a password
+    Backup {
+        file: PathBuf,
+        /// Read the password from the first line of this file instead of
+        /// asking for it
+        #[arg(long, value_name = "FILE")]
+        password_file: Option<PathBuf>,
+        #[command(flatten)]
+        dir: LhDir,
+    },
+    /// Put a backup into an empty state directory. The lighthouse it was
+    /// made on must stay off
+    Restore {
+        file: PathBuf,
+        /// Read the password from the first line of this file instead of
+        /// asking for it
+        #[arg(long, value_name = "FILE")]
+        password_file: Option<PathBuf>,
+        #[command(flatten)]
+        dir: LhDir,
+    },
+    /// Change the public address that new join strings give (computers that
+    /// have joined keep theirs: see `meshd lighthouse-address`)
+    Endpoint {
+        #[arg(value_name = "HOST:PORT")]
+        address: String,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -531,6 +576,48 @@ fn describe(c: &Cert) -> String {
     )
 }
 
+/// The password of a backup: from `file`, else asked on the terminal, twice
+/// when it is new. Never from the command line.
+fn backup_password(
+    file: Option<&std::path::Path>,
+    twice: bool,
+) -> Result<zeroize::Zeroizing<String>> {
+    if let Some(path) = file {
+        let text = zeroize::Zeroizing::new(
+            std::fs::read_to_string(path)
+                .map_err(|e| Error::state(format!("{}: {e}", path.display())))?,
+        );
+        return Ok(zeroize::Zeroizing::new(
+            text.lines().next().unwrap_or_default().to_owned(),
+        ));
+    }
+    let ask = |prompt| {
+        platform::sys::read_password(prompt).map_err(|e| {
+            Error::state(match e.kind() {
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::UnexpectedEof => {
+                    "given up; nothing was done".to_owned()
+                }
+                _ => {
+                    format!("cannot ask for the password ({e}); give it with --password-file FILE")
+                }
+            })
+        })
+    };
+    let password = ask("Password of the backup: ")?;
+    if twice {
+        let min = meshd::backup::MIN_PASSWORD_CHARS;
+        if password.chars().count() < min {
+            return Err(Error::state(format!(
+                "the password must have at least {min} characters"
+            )));
+        }
+        if *ask("The same again: ")? != *password {
+            return Err(Error::state("the two passwords differ"));
+        }
+    }
+    Ok(password)
+}
+
 fn warn_renewal_overdue(dir: &std::path::Path) {
     if let Some(warning) = ca::renewal_overdue(dir, now_unix()) {
         errln!("meshd: {warning}");
@@ -597,6 +684,52 @@ fn run(cli: Cli) -> Result<()> {
                 let running = ca::lighthouse_running(&dir.dir);
                 let r = ca::rotate_secret(&dir.dir, grace, rotation.force)?;
                 print_rotation(&r, grace, running);
+                Ok(())
+            }
+            LighthouseCommand::Backup {
+                file,
+                password_file,
+                dir,
+            } => {
+                // (do not ask for a password where there is nothing to back up)
+                ca::load_mesh(&dir.dir)?;
+                let password = backup_password(password_file.as_deref(), true)?;
+                meshd::backup::backup(&dir.dir, &file, &password)?;
+                outln!(
+                    "Wrote {} and read it back. It holds the CA key: keep it, and the \
+                     password, somewhere safe and off this server. Take a new one after \
+                     you approve or revoke a computer.",
+                    file.display()
+                );
+                Ok(())
+            }
+            LighthouseCommand::Restore {
+                file,
+                password_file,
+                dir,
+            } => {
+                let password = backup_password(password_file.as_deref(), false)?;
+                let made = meshd::backup::restore(&dir.dir, &file, &password)?.created;
+                let made = format_date(made);
+                outln!(
+                    "Restored the backup of {made} into {}.\n\
+                     - The lighthouse it was made on must stay off: two with one key would \
+                     sign the same numbers.\n\
+                     - What was done there after {made} is not known here: revoke again \
+                     what you revoked since (until you do, the next revocation lets it \
+                     back in), and join again what you approved since.",
+                    dir.dir.display()
+                );
+                Ok(())
+            }
+            LighthouseCommand::Endpoint { address, dir } => {
+                if ca::set_endpoint(&dir.dir, &address)? {
+                    outln!(
+                        "New join strings give {address}. If the port changed, the \
+                         lighthouse must listen on it too: sudo meshd-setup --lighthouse \
+                         {address}"
+                    );
+                }
                 Ok(())
             }
             LighthouseCommand::Renew { dry_run, dir } => {
@@ -948,6 +1081,21 @@ fn run(cli: Cli) -> Result<()> {
             };
             let kind = probe(mode)?;
             outln!("{kind}");
+            Ok(())
+        }
+        Command::LighthouseAddress {
+            address,
+            timeout,
+            transport,
+            dir,
+        } => {
+            let wait = Duration::from_secs(timeout);
+            if enroll::move_lighthouse(&dir.dir, &address, wait, transport)? {
+                outln!("The lighthouse answers at {address}; that is its address now.");
+                errln!("meshd: restart meshd to apply this");
+            } else {
+                outln!("{address} is its address already; nothing to do.");
+            }
             Ok(())
         }
         Command::LighthouseTcp { port, dir } => {

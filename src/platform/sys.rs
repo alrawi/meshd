@@ -121,6 +121,64 @@ pub fn if_index(name: &str) -> Option<u32> {
     (i != 0).then_some(i)
 }
 
+/// Ask on the controlling terminal for a line that is not shown: a password.
+/// Fails where there is no terminal. Ctrl-C gives up; the terminal is put back
+/// as it was either way.
+pub fn read_password(prompt: &str) -> std::io::Result<zeroize::Zeroizing<String>> {
+    use std::io::{Error, ErrorKind, Read, Write};
+    use std::os::fd::AsRawFd;
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    let fd = tty.as_raw_fd();
+    // SAFETY: `termios` is plain data, so all zeroes is a value of it;
+    // `tcgetattr` fills it in for the open descriptor `fd`.
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut old) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    // no echo, byte by byte, and Ctrl-C as a byte instead of a signal
+    let mut quiet = old;
+    quiet.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+    quiet.c_cc[libc::VMIN] = 1;
+    quiet.c_cc[libc::VTIME] = 0;
+    // SAFETY: both structures outlive the calls, which only read them.
+    if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &quiet) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    // (all of the space at once: nothing is left behind by growing)
+    let mut line = zeroize::Zeroizing::new(Vec::with_capacity(4096));
+    let read = tty.write_all(prompt.as_bytes()).and_then(|()| loop {
+        let mut byte = [0u8];
+        match tty.read(&mut byte)? {
+            0 => break Ok(()),
+            _ => match byte[0] {
+                b'\n' | b'\r' => break Ok(()),
+                // Ctrl-C, or Ctrl-D with nothing typed
+                3 => break Err(Error::new(ErrorKind::Interrupted, "given up")),
+                4 if line.is_empty() => {
+                    break Err(Error::new(ErrorKind::UnexpectedEof, "given up"))
+                }
+                8 | 127 => {
+                    // one character, however many bytes it has
+                    while line.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
+                }
+                b if line.len() < line.capacity() => line.push(b),
+                _ => break Err(Error::new(ErrorKind::InvalidData, "too long")),
+            },
+        }
+    });
+    // SAFETY: as above.
+    unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &old) };
+    let _ = tty.write_all(b"\n");
+    read?;
+    match std::str::from_utf8(&line) {
+        Ok(s) => Ok(zeroize::Zeroizing::new(s.to_owned())),
+        Err(_) => Err(Error::new(ErrorKind::InvalidData, "not UTF-8")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

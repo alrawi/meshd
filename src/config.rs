@@ -472,6 +472,50 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
     Ok(true)
 }
 
+/// Set the lighthouse's address in the `config.toml` of `dir`. A
+/// `lighthouse_tcp` on the same host moves along, with its port. Everything
+/// else stays; whether the file changed.
+pub fn set_lighthouse(dir: &Path, endpoint: &str) -> Result<bool> {
+    crate::ca::validate_endpoint(endpoint)?;
+    let path = config_path(dir);
+    // before the lock: that would create node.lock in any directory named here
+    fs::metadata(&path).map_err(|e| io_ctx(&path, e))?;
+    let _lock = lock_node(dir)?;
+    let old = Config::load(&path)?;
+    if old.lighthouse == endpoint {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    doc["lighthouse"] = toml_edit::value(endpoint);
+    match moved_tcp(&old, endpoint) {
+        None => {
+            doc.remove("lighthouse_tcp");
+        }
+        Some(tcp) => doc["lighthouse_tcp"] = toml_edit::value(tcp),
+    }
+    let new_text = doc.to_string();
+    // never write a file meshd could not start from
+    let new: Config =
+        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    new.validate()?;
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
+}
+
+/// `lighthouse_tcp` once the lighthouse is at `endpoint`.
+pub(crate) fn moved_tcp(old: &Config, endpoint: &str) -> Option<String> {
+    let host_of = |s: &str| s.rsplit_once(':').map_or(s, |(h, _)| h).to_owned();
+    let tcp = old.lighthouse_tcp.as_deref()?;
+    if host_of(tcp) != host_of(&old.lighthouse) {
+        return Some(tcp.to_owned());
+    }
+    let port = tcp.rsplit_once(':').map_or("", |(_, p)| p);
+    Some(format!("{}:{port}", host_of(endpoint)))
+}
+
 /// Turn `stealth` on or off in `config.toml`; whether that changed it.
 pub fn set_stealth(dir: &Path, on: bool) -> Result<bool> {
     let value = on.then(|| toml_edit::value(true));

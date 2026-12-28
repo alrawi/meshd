@@ -459,6 +459,31 @@ pub enum WebChange {
     Off,
 }
 
+/// Set the address that join strings give (`endpoint`) in the `mesh.toml` of
+/// `dir`; every other setting stays. Returns whether the file changed. A
+/// `listen_tcp` default follows it as it did before.
+pub fn set_endpoint(dir: &Path, endpoint: &str) -> Result<bool> {
+    validate_endpoint(endpoint)?;
+    let path = p(dir, "mesh.toml");
+    // before the lock: that would create ca.lock in any directory named here
+    read_file(&path)?;
+    let _lock = lock_ca(dir)?;
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let bad = |e: &dyn std::fmt::Display| Error::state(format!("bad mesh.toml: {e}"));
+    let old: MeshConfig = toml::from_str(&text).map_err(|e| bad(&e))?;
+    if old.endpoint == endpoint {
+        return Ok(false);
+    }
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| bad(&e))?;
+    doc["endpoint"] = toml_edit::value(endpoint);
+    let new_text = doc.to_string();
+    // never write a file the lighthouse could not start from
+    let new: MeshConfig = toml::from_str(&new_text).map_err(|e| bad(&e))?;
+    new.listen_tcp_default()?;
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
+}
+
 /// Change `[web]` in the `mesh.toml` of `dir`; every other setting (comments
 /// included) stays. Returns whether the file changed.
 pub fn set_web(dir: &Path, change: WebChange) -> Result<bool> {
@@ -622,7 +647,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
 // ---------- locking ----------
 
 /// Exclusive lock on `<dir>/ca.lock`, held until the guard is dropped.
-fn lock_ca(dir: &Path) -> Result<FileLock> {
+pub(crate) fn lock_ca(dir: &Path) -> Result<FileLock> {
     let path = p(dir, "ca.lock");
     lock_exclusive(&path).map_err(|e| io_ctx(&path, e))
 }
@@ -1177,8 +1202,24 @@ fn read_crl_floor(dir: &Path) -> Result<u64> {
     }
 }
 
+/// Written by `lighthouse restore`: serials and revocation list versions go
+/// on above this number, so that none given after the backup is used again.
+pub(crate) const RESTORED_FLOOR: &str = "restored.floor";
+
+fn restored_floor(dir: &Path) -> Result<u64> {
+    let path = p(dir, RESTORED_FLOOR);
+    match fs::read_to_string(&path) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|_| Error::state(format!("{}: not a number", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io_ctx(&path, e)),
+    }
+}
+
 fn next_serial(dir: &Path) -> Result<u64> {
-    let mut max = load_lighthouse_cert(dir)?.serial;
+    let mut max = load_lighthouse_cert(dir)?.serial.max(restored_floor(dir)?);
     for c in list_issued(dir)?
         .iter()
         .chain(list_revoked(dir)?.iter())
@@ -1531,6 +1572,7 @@ fn revoke_locked(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl
             let base = existing
                 .map_or(0, |e| e.version)
                 .max(floor)
+                .max(restored_floor(dir)?)
                 .max(revocations.saturating_sub(1));
             crl.version = base
                 .checked_add(1)
