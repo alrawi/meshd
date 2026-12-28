@@ -63,7 +63,7 @@ cleanup() {
   for pid in "${PIDS[@]}"; do kill -TERM "$pid" 2>/dev/null; done
   sleep 1
   for pid in "${PIDS[@]}"; do kill -KILL "$pid" 2>/dev/null; done
-  for ns in lh nat a b; do ip netns del "$P-$ns" 2>/dev/null; done
+  for ns in lh nat a b; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
   if [ "$FAILS" != 0 ] || [ "$rc" != 0 ]; then
     for f in "$WORK"/*.log "$WORK"/run-?/status "$WORK"/a/stealth.toml; do
       [ -f "$f" ] && { echo "----- $f"; tail -n 60 "$f"; }
@@ -77,6 +77,8 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM HUP
 for ns in lh nat a b; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces" >&2; exit 2; }
+  # (meshd writes the .mesh names into /etc/hosts: each namespace has its own)
+  mkdir -p "/etc/netns/$P-$ns" && cp /etc/hosts "/etc/netns/$P-$ns/hosts"
   ip -n "$P-$ns" link set lo up
 done
 

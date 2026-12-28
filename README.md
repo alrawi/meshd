@@ -6,6 +6,7 @@ private mesh IP and talks to the others over UDP using meshd's own protocol
 "lighthouse"). Direct paths are preferred; the lighthouse relays ciphertext
 when NAT gets in the way. On networks that drop UDP a node falls back to a TCP
 connection to the lighthouse (port 443 by default) and is relayed from there. Targets macOS and Ubuntu Linux.
+Computers are reached by name (`studio.mesh`, kept in `/etc/hosts`).
 Certificates renew by themselves, and computers that can reach each other
 directly keep doing so while the lighthouse is away.
 

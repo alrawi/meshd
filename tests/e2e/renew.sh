@@ -54,7 +54,7 @@ cleanup() {
   for pid in "${PIDS[@]}"; do kill -TERM "$pid" 2>/dev/null; done
   sleep 1
   for pid in "${PIDS[@]}"; do kill -KILL "$pid" 2>/dev/null; done
-  for ns in lh a; do ip netns del "$P-$ns" 2>/dev/null; done
+  for ns in lh a; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
   if [ "$FAILS" != 0 ]; then
     for f in "$WORK"/*.log "$WORK"/run/status; do [ -f "$f" ] && { echo "----- $f"; tail -n 40 "$f"; }; done
   fi
@@ -67,6 +67,8 @@ for ns in lh a; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
   ip -n "$P-$ns" link set lo up
+  # (meshd writes the .mesh names into /etc/hosts: each namespace has its own)
+  mkdir -p "/etc/netns/$P-$ns" && cp /etc/hosts "/etc/netns/$P-$ns/hosts"
 done
 ip link add a-lh type veth peer name lh-a || exit 2
 ip link set a-lh netns "$P-a"

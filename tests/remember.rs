@@ -83,6 +83,8 @@ fn without_the_lighthouse_restarted_nodes_find_each_other_again() {
         &packet(nb.ip(), na.ip(), 3),
         Duration::from_secs(15),
     );
+    let both = [(a.cert.ip, "a".to_owned()), (b.cert.ip, "b".to_owned())];
+    assert_eq!(na.handle.names(), both);
     let s = na.status();
     assert!(s.peer("b").unwrap().remembered, "{}", s.render());
     assert!(s.render().contains("remembered"), "{}", s.render());
@@ -122,7 +124,9 @@ fn a_revoked_peer_is_not_called() {
     met(&m, &a, &b);
     let na = start(&m, &a);
     let kept = fs::read(cache(&na)).unwrap();
+    assert_eq!(na.handle.names().len(), 2);
     ca::revoke(&m.ca_dir, "b").unwrap();
+    wait_until("b to lose its name", WAIT, || na.handle.names().len() == 1);
     wait_until("a to save the revocation list", WAIT, || {
         na.dir.join("crl").exists()
     });

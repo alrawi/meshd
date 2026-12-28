@@ -52,11 +52,11 @@ On either computer:
 sudo meshd status
 ```
 
-It shows `lighthouse: ... up` and the other computer with its address, such as
-`10.77.0.3`. Reach it at that address:
+It shows `lighthouse: ... up` and the other computer with its name and address,
+such as `laptop` and `10.77.0.3`. Reach it by name, with `.mesh` after it:
 
 ```sh
-ping 10.77.0.3
+ping laptop.mesh
 ```
 
 `direct` in the status means the two computers talk to each other; `relayed`

@@ -53,7 +53,7 @@ cleanup() {
   for n in "${!PID[@]}"; do kill -TERM "${PID[$n]}" 2>/dev/null; done
   sleep 1
   for n in "${!PID[@]}"; do kill -KILL "${PID[$n]}" 2>/dev/null; done
-  for ns in lh a b; do ip netns del "$P-$ns" 2>/dev/null; done
+  for ns in lh a b; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
   if [ "$FAILS" != 0 ]; then
     for f in "$WORK"/*.log "$WORK"/run-*/status; do [ -f "$f" ] && { echo "----- $f"; tail -n 40 "$f"; }; done
   fi
@@ -66,6 +66,8 @@ for ns in lh a b; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
   ip -n "$P-$ns" link set lo up
+  # (meshd writes the .mesh names into /etc/hosts: each namespace has its own)
+  mkdir -p "/etc/netns/$P-$ns" && cp /etc/hosts "/etc/netns/$P-$ns/hosts"
 done
 join_link() { # computer third-octet
   ip link add "$1-lh" type veth peer name "lh-$1" || exit 2
@@ -119,13 +121,21 @@ eventually "a reaches b" 30 a_to_b
 eventually "directly" 30 direct a b
 eventually "and b knows a directly" 30 direct b a
 
+info "names"
+eventually "a.mesh and b.mesh are in the hosts file of a" 10 nsx a grep -q "^$B.b\.mesh$" /etc/hosts
+ok "ping by name" nsx a ping -c1 -W2 b.mesh
+ok "its own name too" nsx a ping -c1 -W2 a.mesh
+ok "the other lines are as they were" bash -c "sed '/^# meshd mesh0 begin/,/^# meshd mesh0 end/d' '/etc/netns/$P-a/hosts' | cmp -s - /etc/hosts"
+
 info "the lighthouse goes away; both computers restart"
 down lh
 down a; down b
+ok "a clean stop takes the names out again" cmp -s "/etc/netns/$P-a/hosts" /etc/hosts
 ok "peers.cache is kept, for root only" bash -c "[ \"\$(stat -c %a '$WORK/a/peers.cache')\" = 600 ]"
 up a; up b
 eventually "a reaches b again" 15 a_to_b
 eventually "b reaches a" 5 b_to_a
+ok "the names are there without the lighthouse" nsx a ping -c1 -W2 b.mesh
 shows_remembered() { grep -E "^  b .*\(remembered\)" "$WORK/run-a/status"; }
 eventually "meshd status says b is remembered" 10 shows_remembered
 

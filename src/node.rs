@@ -3571,40 +3571,70 @@ impl Engine {
         }
     }
 
+    /// Take what is known of this peer into `cache`.
+    fn keep(&mut self, ip: Ipv4Addr, now: Instant) {
+        let Some(p) = self.peers.get(&ip) else {
+            return;
+        };
+        let old = self
+            .cache
+            .get(&ip)
+            .filter(|e| e.cert.pubkey == p.cert.pubkey);
+        // (a remembered one's list holds what was recalled, not what the
+        // lighthouse said)
+        let endpoints = match old {
+            Some(e) if p.remembered || p.endpoints.is_empty() => e.endpoints.clone(),
+            _ => p.endpoints.clone(),
+        };
+        let e = peers::Entry {
+            cert: p.cert.clone(),
+            endpoints,
+            direct: self
+                .direct_endpoint(ip, now)
+                .or_else(|| old.and_then(|e| e.direct)),
+        };
+        // the same computer under another address was enrolled again
+        self.cache.retain(|ip, o| {
+            *ip == e.cert.ip || o.cert.name != e.cert.name || o.cert.serial > e.cert.serial
+        });
+        if self.cache.len() < MAX_PEERS || self.cache.contains_key(&e.cert.ip) {
+            self.cache.insert(e.cert.ip, e);
+        }
+    }
+
+    /// The computers of the mesh by name, this one included, from
+    /// certificates that verified.
+    fn names(&self) -> Vec<(Ipv4Addr, String)> {
+        let unix = now_unix();
+        // by name: the newest certificate speaks for it
+        let mut by_name: BTreeMap<&str, &Cert> = BTreeMap::new();
+        let known = self.cache.values().map(|e| &e.cert);
+        for c in known
+            .chain(self.peers.values().map(|p| &p.cert))
+            .chain([&self.cert])
+        {
+            if c.not_after < unix || self.crl.as_ref().is_some_and(|r| r.contains(c.serial)) {
+                continue;
+            }
+            let slot = by_name.entry(&c.name).or_insert(c);
+            if c.serial > slot.serial {
+                *slot = c;
+            }
+        }
+        let mut v: Vec<(Ipv4Addr, String)> = by_name
+            .into_values()
+            .map(|c| (c.ip, c.name.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+
     /// The new content of `peers.cache`, if it differs from the last.
     fn cache_changed(&mut self, now: Instant) -> Option<String> {
         let unix = now_unix();
-        let known: Vec<peers::Entry> = self
-            .peers
-            .iter()
-            .map(|(ip, p)| {
-                let old = self
-                    .cache
-                    .get(ip)
-                    .filter(|e| e.cert.pubkey == p.cert.pubkey);
-                // (a remembered one's list holds what was recalled, not what
-                // the lighthouse said)
-                let endpoints = match old {
-                    Some(e) if p.remembered || p.endpoints.is_empty() => e.endpoints.clone(),
-                    _ => p.endpoints.clone(),
-                };
-                peers::Entry {
-                    cert: p.cert.clone(),
-                    endpoints,
-                    direct: self
-                        .direct_endpoint(*ip, now)
-                        .or_else(|| old.and_then(|e| e.direct)),
-                }
-            })
-            .collect();
-        for e in known {
-            // the same computer under another address was enrolled again
-            self.cache.retain(|ip, o| {
-                *ip == e.cert.ip || o.cert.name != e.cert.name || o.cert.serial > e.cert.serial
-            });
-            if self.cache.len() < MAX_PEERS || self.cache.contains_key(&e.cert.ip) {
-                self.cache.insert(e.cert.ip, e);
-            }
+        let ips: Vec<Ipv4Addr> = self.peers.keys().copied().collect();
+        for ip in ips {
+            self.keep(ip, now);
         }
         self.cache.retain(|_, e| e.cert.not_after >= unix);
         let all: Vec<&peers::Entry> = self.cache.values().collect();
@@ -3860,6 +3890,8 @@ impl Engine {
                     && now.saturating_duration_since(p.listed_at) >= self.timing.peer_prune_after
             });
             if prune {
+                // (its name stays)
+                self.keep(ip, now);
                 self.remove_peer(ip);
             }
         }
@@ -5519,6 +5551,12 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
+    /// The computers of the mesh that are known, this one included, by mesh
+    /// address and name.
+    pub fn names(&self) -> Vec<(Ipv4Addr, String)> {
+        lock(&self.shared.state).names()
+    }
+
     /// A snapshot of the node's state.
     pub fn status(&self) -> Status {
         self.shared.status()

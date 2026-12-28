@@ -1258,6 +1258,21 @@ one handshake with each peer that was direct, as soon as it knows it.
   by construction: the route is in and the packets have no session to go to.
   IPv6 is never tunnelled; see the warning in INSTALL.md.
 
+**Names (0.9).** While `meshd up` runs, `/etc/hosts` holds a block between
+`# meshd <interface> begin` and `# meshd <interface> end` with `NAME.mesh` for
+this node and every node it knows: the peers and `peers.cache`, so only from
+certificates that verified and are not revoked; per name the newest serial.
+The file is written in place (it can be a bind mount), from the first byte that
+differs, without truncating first, under a lock on the file (two instances),
+with a copy of the old content at `/etc/hosts.meshd-copy` until the new one is
+on disk; a copy left behind by a cut-off write is put back if lines of it are
+missing. Lines outside the block are not changed; a name they define is left
+out. A change of names is written within a second, and the file is looked at
+again every `refresh_secs`. The block is removed at a clean stop and by
+`remove-device` (uninstall), and replaced at the next start. `hosts = false`
+turns it off and removes it. The same on macOS. There is no resolver and no
+listening service.
+
 ## Platform layer
 
 Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
@@ -1726,7 +1741,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   (51900), `fwmark` (51900), `pad_data` (unset, which follows the lighthouse's
   default and then means off; `0`, a number from 2 to 1472, or `"mtu"`; see
   "Padding and overhead"), `rule_priority` (31900, 2 to 32763; the rules use
-  P-1 to P+2) (Linux only), `refresh_secs` (30), `exit_strict` (false).
+  P-1 to P+2) (Linux only), `refresh_secs` (30), `exit_strict` (false), `hosts` (true).
   Unknown keys are an error. A re-join replaces
   `lighthouse` and `ca_pubkey` and keeps everything else.
 - `meshd status` prints the status file `<runtime_dir>/status`, which the

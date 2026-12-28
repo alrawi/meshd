@@ -20,6 +20,7 @@
 
 pub mod cmd;
 pub mod devsel;
+pub mod hosts;
 pub mod iface;
 pub mod ifaddrs;
 pub mod loopback;

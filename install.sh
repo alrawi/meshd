@@ -3724,21 +3724,20 @@ do_uninstall() {
     un_l=$(cat "$un_s/.linkdir" 2>/dev/null) || un_l=""
     [ -z "$un_l" ] || ! valid_unit_path "$un_l" || [ "$un_l" = "$INSTALL_DIR" ] || un_dirs="$un_dirs $un_l"
   done
-  # a veth pair (no TUN) that a killed meshd left; only the program can tell
-  if [ "$OS" = Linux ]; then
-    for un_d in $un_dirs; do
-      # never run as root a file that others can replace
-      if [ ! -x "$un_d/meshd" ] || ! safe_path "$un_d/meshd"; then continue; fi
-      un_rc=0
-      un_said=$(priv "$un_d/meshd" remove-device --dir "$NODE_DIR" 2>&1) || un_rc=$?
-      case "$un_rc:$un_said" in
-        0:*"removed the veth pair"*) ok "removed the veth pair that meshd had left"; un_any=1 ;;
-        0:*|2:*"unrecognized subcommand"*) ;;
-        *) warn "could not look for a leftover veth pair; see:  ip link" ;;
-      esac
-      break
-    done
-  fi
+  # what a killed meshd left, which only the program can tell: a veth pair (no
+  # TUN) and the .mesh names in /etc/hosts
+  for un_d in $un_dirs; do
+    # never run as root a file that others can replace
+    if [ ! -x "$un_d/meshd" ] || ! safe_path "$un_d/meshd"; then continue; fi
+    un_rc=0
+    un_said=$(priv "$un_d/meshd" remove-device --dir "$NODE_DIR" 2>&1) || un_rc=$?
+    case "$un_rc:$un_said" in
+      0:*"removed the veth pair"*) ok "removed the veth pair that meshd had left"; un_any=1 ;;
+      0:*|2:*"unrecognized subcommand"*) ;;
+      *) warn "could not clean up after an earlier meshd; see:  ip link  and /etc/hosts" ;;
+    esac
+    break
+  done
   for un_d in $un_dirs; do
     for un_bin in "$un_d/meshd" "$un_d/meshd-setup"; do
       if test_p -e "$un_bin" || test_p -L "$un_bin"; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi

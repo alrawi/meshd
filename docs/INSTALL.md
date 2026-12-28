@@ -20,6 +20,7 @@ Everything from "Install from a prebuilt binary" on is the manual procedure
 - [A subnet router](#a-subnet-router)
 - [An exit node](#an-exit-node)
 - [While the lighthouse is away](#while-the-lighthouse-is-away)
+- [Names](#names)
 - [Revoking a machine](#revoking-a-machine)
 - [Certificates and their renewal](#certificates-and-their-renewal)
 - [Upgrading](#upgrading)
@@ -1089,6 +1090,26 @@ computers cannot join, and revocations do not spread; one that a computer had
 already received holds. As soon as the lighthouse is back, its list alone
 counts. A remembered computer's subnet routes and exit node are used only once
 it has answered. To forget everything, stop meshd and delete the file.
+
+## Names
+
+While `meshd up` runs, every computer of the mesh that this one knows has the
+name `NAME.mesh`, this one included: `ssh studio.mesh`. meshd keeps the names in
+a block in `/etc/hosts` between `# meshd mesh0 begin` and `# meshd mesh0 end`;
+the rest of the file is left as it is. The names come from the computers'
+certificates, so they cannot be made up by anyone without the CA key. A computer
+that has not been online since this one joined is not known yet; after that its
+name stays (from `peers.cache`) until it is revoked or its certificate runs out.
+The lighthouse has no name.
+
+A name that a line of your own in `/etc/hosts` already defines is left to that
+line (meshd logs it once). The block is put back if something rewrites the file
+(checked every `refresh_secs`), removed when meshd stops and by uninstalling.
+While a write is under way there is a copy of the old file at
+`/etc/hosts.meshd-copy`. To turn the names off, put `hosts = false` in
+`config.toml` and restart meshd (a release before 0.9 does not start with that
+line: remove it before going back). Containers and programs with their own name
+resolution may not look at `/etc/hosts`.
 
 ## Revoking a machine
 

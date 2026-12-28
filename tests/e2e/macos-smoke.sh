@@ -276,8 +276,13 @@ ok "the first one is untouched" lighthouse_up
 ok "pf and forwarding carry a mesh source address out and the answer back" \
   python3 -I "$HERE/macos_nat.py" 10.77.0.200 1.1.1.1
 
+# smoke.mesh is in /etc/hosts while meshd runs, and resolves
+eventually "/etc/hosts names this computer smoke.mesh" 10 grep -q "^$MESH_IP.smoke\.mesh$" /etc/hosts
+eventually "ping by name works" 20 ping -c1 -t3 smoke.mesh
+
 # ---- SIGTERM ----------------------------------------------------------------
 stop_up
+ok "a clean stop takes the .mesh names out of /etc/hosts" bash -c "! grep -q -e '\.mesh$' -e '^# meshd ' /etc/hosts"
 grep -q "meshd: stopped" "$WORK/up.log" && pass "meshd up logged a clean stop" || fail "meshd up did not log a clean stop"
 if [ -n "$IF" ]; then ok "the interface $IF is gone" bash -c "! ifconfig '$IF'"; fi
 ok "no route to the mesh network remains" bash -c "! netstat -rn -f inet | grep -q '^10.77.0'"

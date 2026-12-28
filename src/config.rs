@@ -36,6 +36,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 fn default_runtime_dir() -> PathBuf {
     PathBuf::from(DEFAULT_RUNTIME_DIR)
 }
@@ -224,6 +228,10 @@ pub struct Config {
     /// Seconds without user traffic before the node rests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stealth_quiet_after: Option<u64>,
+    /// Keep `NAME.mesh` for the computers of the mesh in `/etc/hosts`. A
+    /// meshd older than 0.9 does not start with this line.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub hosts: bool,
     /// Repairing packets lost on the way, at the price of some extra data.
     /// `"on"`: this computer's line may lose packets; repair with every peer
     /// that can. `"auto"` (the default): only with a peer that has it `"on"`.
@@ -311,6 +319,7 @@ impl Config {
             stealth_ladder: None,
             stealth_min_gap: None,
             stealth_quiet_after: None,
+            hosts: true,
             repair: RepairMode::Auto,
         }
     }

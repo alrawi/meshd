@@ -158,8 +158,7 @@ cleanup() {
   if [ -f "$WORK/hang.pids" ]; then
     while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$WORK/hang.pids"
   fi
-  for ns in inet nat1 nat2 a b c lan e nat3; do ip netns del "$P-$ns" 2>/dev/null; done
-  rm -rf "/etc/netns/$P-a"
+  for ns in inet nat1 nat2 a b c lan e nat3; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
   [ "$NETNS_ETC_NEW" = 1 ] && rmdir /etc/netns 2>/dev/null
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
@@ -180,6 +179,8 @@ for d in /tmp/meshd-e2e.*; do [ -d "$d" ] && [ "$d" != "$WORK" ] && rm -rf "$d";
 for ns in inet nat1 nat2 a b c lan; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
+  # (meshd writes the .mesh names into /etc/hosts: each namespace has its own)
+  mkdir -p "/etc/netns/$P-$ns" && cp /etc/hosts "/etc/netns/$P-$ns/hosts"
   ip -n "$P-$ns" link set lo up
   nsx "$ns" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
   # loose reverse-path filtering, as on Ubuntu (and the CI runner): a new
@@ -1204,6 +1205,8 @@ info "phase 5d: TCP fallback: E behind a router that drops all UDP"
 for ns in nat3 e; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespace $ns" >&2; exit 2; }
+  # (meshd writes the .mesh names into /etc/hosts: each namespace has its own)
+  mkdir -p "/etc/netns/$P-$ns" && cp /etc/hosts "/etc/netns/$P-$ns/hosts"
   ip -n "$P-$ns" link set lo up
   nsx "$ns" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward; echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter'
 done
