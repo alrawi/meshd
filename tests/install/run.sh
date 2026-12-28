@@ -2076,7 +2076,7 @@ add_script() { # TAG
   n="meshd-$1-x86_64-unknown-linux-musl"
   sed 's/^  SETUP_STARTED=1$/  SETUP_STARTED=1; say "this is the script of '"$1"'"/' "$SCRIPT" > "$T/build/$n/install.sh"
   (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
-  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
+  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
 }
 setup_helper() { # a computer set up with v0.3.0 by the wizard
   start_release_server; make_release v0.3.0; make_release v0.3.1; serve_raw main "$SCRIPT"

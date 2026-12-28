@@ -3374,7 +3374,7 @@ mod tests {
         // due for 10 days (90 days before the end of 730), never renewed
         aged(&d, "studio", 1, 650, 730);
         let w = renewal_overdue(&d, now).unwrap();
-        assert!(w.contains("--upgrade"), "{w}");
+        assert!(w.contains(REPAIR_RENEWAL), "{w}");
         // a run that found nothing to do for it (it did not ask) counts
         renew_at(&d, false, now - day).unwrap();
         assert_eq!(renewal_overdue(&d, now), None);
