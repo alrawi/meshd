@@ -1587,6 +1587,7 @@ web_code() { # DOMAIN PORT PATH [upgrade]
 }
 web_answers_like() { [ "$(web_code "$1" "$2" / )" = "$3" ]; } # DOMAIN PORT CODE
 web_upgrades() { [ "$(web_code "$1" "$2" "$3" upgrade)" = 101 ]; } # DOMAIN PORT PATH
+web_got() { if [ "$1" = 000 ]; then printf 'no answer'; else printf 'got %s' "$1"; fi; } # STATUS
 
 web_restart_lighthouse() {
   priv systemctl restart "$LH_UNIT" >/dev/null 2>&1 || return 1
@@ -1612,7 +1613,7 @@ web_keep() { # COPY FILE
 # (WEB_OLD: domain, port and path that answered before the change)
 web_old_answers() {
   # shellcheck disable=SC2086
-  poll 5 web_upgrades $WEB_OLD
+  poll 10 web_upgrades $WEB_OLD
 }
 
 # Everything as it was before this run changed it. The website first. Nothing
@@ -2074,8 +2075,8 @@ web_on() { # DOMAIN[:PORT]
     done
   fi
   ok "your website https://$WEB_D answers"
-  poll 5 web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH" ||
-    web_fail "a test connection to the secret path did not reach meshd (another rule in the Caddyfile probably takes it first)"
+  poll 10 web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH" ||
+    web_fail "a test connection to the secret path did not reach meshd: $(web_got "$(web_code "$WEB_D" "$WEB_P" "$WEB_PATH" upgrade)") (another rule in the Caddyfile probably takes it first)"
   ok "a test connection to the secret path reaches meshd"
   [ "$(web_code "$WEB_D" "$WEB_P" "$wo_rnd")" = "$wo_rnd_before" ] ||
     web_fail "another path is answered differently than before"
@@ -2108,7 +2109,7 @@ web_drop_old() { # who was connected, who of all had the old address
   if cmp -s "$tmp/web/want" "$tmp/web/first"; then return 0; fi
   if caddy_put "$tmp/web/want" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1 &&
     { [ -z "$WEB_BEFORE" ] || poll 10 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE"; } &&
-    poll 5 web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH"; then
+    poll 10 web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH"; then
     ok "took the old line out of $WEB_CF"
   else
     caddy_put "$tmp/web/first" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1
