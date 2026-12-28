@@ -963,7 +963,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::List(d) => {
             if let Err(e) = ca::take_in(&d.dir) {
-                errln!("meshd: cannot record what connected since the restore: {e}");
+                errln!(
+                    "meshd: computers that connected since the restore are not recorded yet \
+                     (`sudo meshd list` does it): {e}"
+                );
             }
             let issued = ca::list_issued(&d.dir)?;
             if issued.is_empty() {

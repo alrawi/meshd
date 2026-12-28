@@ -1293,18 +1293,30 @@ fn file_found(dir: &Path, cert: &Cert, floor: u64) -> Result<()> {
     };
     // (if the list cannot be signed, `revoke` of the name still covers both)
     let again = |c: &Cert| c.pubkey == older.pubkey && c.serial < newest.serial;
-    if let Err(e) = revoke_matching(dir, &cert.name, false, again) {
-        crate::errln!(
+    match revoke_matching(dir, &cert.name, false, again) {
+        Ok(_) => crate::errln!(
+            "meshd: {} was revoked and given to another key after the backup; the earlier key is \
+             revoked again. Whatever else you revoked since the backup, revoke again now: this \
+             new list does not know of it",
+            cert.name
+        ),
+        Err(e) => crate::errln!(
             "meshd: the earlier certificate of {} could not be revoked again: {e}",
             cert.name
-        );
+        ),
     }
     Ok(())
 }
 
 /// [`take_in_found`] for `meshd list`.
 pub fn take_in(dir: &Path) -> Result<()> {
-    if !p(dir, RESTORED_FLOOR).exists() {
+    // nothing to record: no lock, which `list` may have no right to take
+    let waiting = fs::read_dir(dir.join("pending")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "found"))
+    });
+    if !p(dir, RESTORED_FLOOR).exists() || !waiting {
         return Ok(());
     }
     let _lock = lock_ca(dir)?;
@@ -1426,13 +1438,18 @@ fn allocate_ip(
     prefix: u8,
     lh: Ipv4Addr,
     used: &HashMap<Ipv4Addr, String>,
+    from_the_top: bool,
 ) -> Result<Ipv4Addr> {
     let base = u32::from(net);
     let bcast = base | !(u32::MAX << (32 - u32::from(prefix)));
-    (base + 1..bcast)
-        .map(Ipv4Addr::from)
-        .find(|ip| *ip != lh && !used.contains_key(ip))
-        .ok_or_else(|| Error::state("no free addresses left in the mesh network"))
+    let free = |ip: &Ipv4Addr| *ip != lh && !used.contains_key(ip);
+    let mut all = (base + 1..bcast).map(Ipv4Addr::from);
+    if from_the_top {
+        all.rfind(free)
+    } else {
+        all.find(free)
+    }
+    .ok_or_else(|| Error::state("no free addresses left in the mesh network"))
 }
 
 /// Approve a pending request and issue its certificate.
@@ -1505,7 +1522,9 @@ pub fn approve_at(dir: &Path, name: &str, opts: ApproveOpts, now: u64) -> Result
             check_ip(ip, net, prefix, lh.ip, &used)?;
             ip
         }
-        None => allocate_ip(net, prefix, lh.ip, &used)?,
+        // (after a restore from the other end: those given since the backup
+        // came from the bottom, and are not known before they connect)
+        None => allocate_ip(net, prefix, lh.ip, &used, restored_on(dir).is_some())?,
     };
     let serial = next_serial(dir)?;
     let key = load_ca_key(dir)?;
@@ -1790,7 +1809,6 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
     // before the lock: that would create ca.lock in any directory named here
     read_file(&p(dir, "mesh.toml"))?;
     let _lock = lock_ca(dir)?;
-    take_in_found(dir)?;
     let mut names = Vec::new();
     let pending = dir.join("pending");
     for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
@@ -2162,6 +2180,46 @@ mod tests {
             );
             assert!(revoked(&d, &old) && !revoked(&d, &new), "{old_first}");
         }
+    }
+
+    /// Nobody is there when the daily renewal runs: it must not publish a
+    /// list, which would not have what else was revoked since the backup.
+    #[test]
+    fn the_daily_renewal_takes_nothing_in() {
+        let (d, old, new) = restored(
+            |d| signed(d, "studio", 1),
+            |d| {
+                super::revoke(d, "studio").unwrap();
+                signed(d, "studio", 2)
+            },
+        );
+        super::note_unrecorded(&d, &old).unwrap();
+        super::note_unrecorded(&d, &new).unwrap();
+        let before = super::load_crl(&d).unwrap().map(|c| c.version);
+        super::renew(&d, false).unwrap();
+        assert_eq!(super::load_crl(&d).unwrap().map(|c| c.version), before);
+        super::take_in(&d).unwrap();
+        assert!(revoked(&d, &old));
+    }
+
+    /// Those approved since the backup got their addresses from the bottom,
+    /// and are not known until they connect.
+    #[test]
+    fn a_restored_lighthouse_gives_addresses_from_the_top() {
+        let (d, (), laptop) = restored(|_| (), |d| signed(d, "laptop", 2));
+        let tablet = signed(&d, "tablet", 3);
+        assert_ne!(tablet.ip, laptop.ip);
+        assert_eq!(tablet.ip.to_string(), "10.77.0.254");
+    }
+
+    /// `meshd list` runs without root: with nothing to record there is no
+    /// lock to take.
+    #[test]
+    fn nothing_found_takes_no_lock() {
+        let (d, (), ()) = restored(|_| (), |_| ());
+        std::fs::remove_file(d.join("ca.lock")).unwrap();
+        super::take_in(&d).unwrap();
+        assert!(!d.join("ca.lock").exists());
     }
 
     #[test]
