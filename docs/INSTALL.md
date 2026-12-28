@@ -1080,7 +1080,10 @@ there has been no lighthouse for 5 seconds, after a restart or at any later
 time, the computer calls the others at those addresses, and `meshd status`
 marks them `(remembered)`. A node also comes back on the UDP port it had, if it
 is free, so that the others find it. (A router that still holds the mapping of
-the old run can then go on using it for a couple of minutes.)
+the old run can then go on using it for a couple of minutes.) A port that stays
+also lets whoever watches several networks recognise a laptop by it; there is no
+setting against that, but removing `peers.cache` while meshd is stopped gives
+the next start a new one.
 
 This works only between computers that can reach each other directly: on the
 same network, or where one of them has a port that is open from outside. There

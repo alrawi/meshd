@@ -1780,7 +1780,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   0644 and only used while the setting is unchanged. When the name cannot be
   resolved, handshakes go on with that address and the resolver keeps trying in
   the background, so a node whose resolver is only reachable through its exit
-  node still finds the lighthouse), `ca_pubkey` (base64), `listen_port` (default 0, ephemeral),
+  node still finds the lighthouse), `ca_pubkey` (base64), `listen_port` (default 0: the port of the last run if it is free, else any),
   `relay_only` (false), `accept_routes` (true), `exit_node` (none), `forward`
   (unset: on iff the certificate grants routes or exit), `runtime_dir`
   (`/var/run/meshd`), `interface` (`mesh0`; Linux only), `route_table`
