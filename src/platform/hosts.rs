@@ -185,6 +185,11 @@ fn put(f: &mut impl Disk, old: &[u8], new: &[u8], users: usize) -> io::Result<()
         }
         return Err(e);
     }
+    // (the lines that moved are on disk in their new place before the copy
+    // behind the end goes)
+    if moved {
+        f.sync()?;
+    }
     f.cut(new.len() as u64)?;
     f.sync()
 }
@@ -400,6 +405,48 @@ mod tests {
         fn sync(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Where lines of the user move, everything written is synced before the
+    /// file is cut: a power loss may keep the cut and not the writes.
+    #[test]
+    fn moved_lines_are_on_disk_before_the_cut() {
+        struct Order(io::Cursor<Vec<u8>>, bool);
+        impl Write for Order {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.1 = true;
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Order {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        impl Disk for Order {
+            fn cut(&mut self, len: u64) -> io::Result<()> {
+                assert!(!self.1, "cut with writes not synced");
+                self.0.get_mut().truncate(len as usize);
+                Ok(())
+            }
+            fn sync(&mut self) -> io::Result<()> {
+                self.1 = false;
+                Ok(())
+            }
+        }
+        let mut moved = 0;
+        for (old, new, _) in cases() {
+            let users = rewrite(&old, "mesh0", &[]).0.len();
+            if old.iter().zip(&new).take_while(|(a, b)| a == b).count() < users {
+                moved += 1;
+                let mut f = Order(io::Cursor::new(old.clone()), false);
+                put(&mut f, &old, &new, users).unwrap();
+            }
+        }
+        assert!(moved > 0);
     }
 
     /// Lines of the user before and after a block, some of those after longer
