@@ -2151,8 +2151,115 @@ listens_on "$P" "the service listens where it did"
 a_log "systemctl enable --now meshd-lighthouse" "started"
 a_file "$T/units/meshd-renew.timer" "with the renewal timer"
 a_out "must stay off" "and the old one is to stay off"
+a_out "would give out the same addresses" "with the reason"
 run_installer --backup "$T/none" --password-file "$T/pw" --role node
 a_rc 1 "--backup goes with no other work"
+
+new_test "backup: the file is the caller's, whom sudo ran it for; a second restore says how to make room"
+FAKE_RUN=1; export FAKE_RUN; pwfile
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+: > "$FAKE_LOG"
+SUDO_UID=1234 SUDO_GID=1235; export SUDO_UID SUDO_GID
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+unset SUDO_UID SUDO_GID
+a_rc 0 "--backup: exit 0"
+a_log "chown -h 1234:1235 $T/mesh.backup" "given to them"
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_out "mv $T/lh $T/lh.old" "the command that moves the lighthouse aside"
+stop_fake_lh
+
+new_test "backup: --restore on another server replaces an address that was the old server's"
+FAKE_RUN=; export FAKE_RUN; pwfile
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 0 "--backup"
+new_server() { mv "$T/lh" "$T/lh.gone.$1"; rm -f "$T/units"/* "$T/fake"/active.* "$T/fake/bound"; }
+new_server a
+FAKE_SRC=198.51.100.20; export FAKE_SRC
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 0 "--restore: exit 0"
+a_grep "^endpoint = \"198.51.100.20:$P\"" "$T/lh/mesh.toml" "this server's address"
+a_out "taking 198.51.100.20" "and it says so"
+a_out "sudo meshd-setup --lighthouse 198.51.100.20:$P" "the line for the computers has the new one"
+new_server b
+printf '2: eth0    inet 203.0.113.5/24 brd 203.0.113.255 scope global eth0\n' > "$T/fake/ifaddrs"
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_grep "^endpoint = \"203.0.113.5:$P\"" "$T/lh/mesh.toml" "the address moved with the server: kept"
+new_server c; rm -f "$T/fake/ifaddrs"
+FAKE_SRC=10.0.0.5
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 0 "behind a NAT: exit 0"
+a_grep "^endpoint = \"203.0.113.5:$P\"" "$T/lh/mesh.toml" "no public address to be found: kept"
+a_out "no public address of this server found" "and it says so"
+new_server d
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --endpoint vps.example.com --yes
+a_grep "^endpoint = \"vps.example.com:$P\"" "$T/lh/mesh.toml" "--endpoint wins"
+unset FAKE_SRC
+
+new_test "backup: a move to a taken port changes nothing; one that does not run is undone"
+FAKE_RUN=; export FAKE_RUN
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "a lighthouse"
+tree_sum "$T/lh/mesh.toml" "$T/units" > "$T/sum1"
+P2=$((P + 2000))
+echo "UNCONN 0 0 0.0.0.0:$P2 0.0.0.0:*" > "$T/fake/bound"
+: > "$FAKE_LOG"
+run_installer --lighthouse "203.0.113.5:$P2" --yes
+a_rc 1 "taken: refused"
+a_out "already in use" "says why"
+tree_sum "$T/lh/mesh.toml" "$T/units" > "$T/sum2"
+cmp -s "$T/sum1" "$T/sum2" && pass "nothing changed" || fail "changed"
+a_nolog "systemctl restart" "nothing restarted"
+rm -f "$T/fake/bound"; touch "$T/fake/fail-start-once"
+run_installer --lighthouse "203.0.113.5:$P2" --yes
+a_rc 1 "does not stay running: exit 1"
+a_out "the move was undone" "says so"
+a_grep "^endpoint = \"203.0.113.5:$P\"" "$T/lh/mesh.toml" "the old address"
+listens_on "$P" "the old service file"
+[ -f "$T/fake/active.meshd-lighthouse" ] && pass "running again" || fail "not running"
+a_grep '^CapabilityBoundingSet=$' "$T/units/meshd-lighthouse.service" "no capability yet"
+run_installer --lighthouse "203.0.113.5:443" --yes
+a_rc 0 "to 443: exit 0"
+listens_on 443 "listens on 443"
+a_grep '^CapabilityBoundingSet=CAP_NET_BIND_SERVICE$' "$T/units/meshd-lighthouse.service" "may bind it"
+
+new_test "backup: --lighthouse on a computer tries TCP when UDP gets no answer"
+node_setup
+stop_bg "$LH_PID"
+PT=$((P + 3000))
+"$REAL_MESHD" lighthouse run --dir "$T/lhd" --listen "127.0.0.1:$P" --listen-tcp "127.0.0.1:$PT" >"$T/lh.log" 2>&1 &
+BGPIDS="$BGPIDS $!"; LH_PID=$!
+sleep 1
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 0 "joined"
+"$REAL_MESHD" lighthouse-tcp "$PT" --dir "$T/node" >/dev/null 2>&1
+: > "$FAKE_LOG"
+run_installer --lighthouse "localhost:9" --yes
+a_rc 0 "over TCP: exit 0"
+a_out "trying TCP" "says so"
+a_grep '^lighthouse = "localhost:9"' "$T/node/config.toml" "changed"
+a_log "systemctl restart meshd" "restarted"
+stop_bg "$LH_PID"
+
+new_test "backup: a password typed wrong is asked again, three times in all"
+"$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$P" --dir "$T/lh" >/dev/null
+typed() { RC=0; python3 -I "$HERE/pty_run.py" "$T/out" "$T/script" -- "$@" || RC=$?; }
+printf '%s\t%s\n' 'Password of the backup: ' short 'at least' %WAIT% \
+  'Password of the backup: ' 'correct horse battery' 'The same again: ' 'correct horse batterx' 'differ' %WAIT% \
+  'Password of the backup: ' 'correct horse battery' 'The same again: ' 'correct horse battery' 'read it back' %WAIT% > "$T/script"
+typed "$REAL_MESHD" lighthouse backup "$T/mesh.backup" --dir "$T/lh"
+a_rc 0 "backup: the third time"
+a_file "$T/mesh.backup" "written"
+printf '%s\t%s\n' 'Password of the backup: ' 'wrong horse battery' 'wrong password' %WAIT% \
+  'Password of the backup: ' 'correct horse battery' 'Restored the backup' %WAIT% > "$T/script"
+typed "$REAL_MESHD" lighthouse restore "$T/mesh.backup" --dir "$T/again"
+a_rc 0 "restore: the second time"
+a_file "$T/again/ca.key" "restored"
+printf '%s\t%s\n' 'Password of the backup: ' 'wrong one' 'Password of the backup: ' 'wrong two' \
+  'Password of the backup: ' 'wrong three' 'wrong password' %WAIT% > "$T/script"
+typed "$REAL_MESHD" lighthouse restore "$T/mesh.backup" --dir "$T/third"
+a_rc 1 "three wrong ones: given up"
+a_nofile "$T/third" "nothing restored"
 
 new_test "backup: --lighthouse on the lighthouse changes the join string's address and the port"
 FAKE_RUN=1; export FAKE_RUN
@@ -2182,6 +2289,8 @@ a_rc 0 "joined"
 cp "$T/node/config.toml" "$T/config.before"
 run_installer --lighthouse "127.0.0.1:9" --yes
 a_rc 1 "nothing answers there: exit 1"
+a_out "meshd rekey" "names rekey"
+a_noout "add --transport" "no option that meshd-setup does not have"
 cmp -s "$T/node/config.toml" "$T/config.before" && pass "config.toml unchanged" || fail "config changed"
 a_nolog "systemctl restart" "nothing restarted"
 run_installer --lighthouse "localhost:$P" --yes

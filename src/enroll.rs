@@ -753,13 +753,20 @@ pub fn move_lighthouse(
         TransportMode::Tcp => TransportMode::Tcp,
         _ => TransportMode::Udp,
     });
+    let udp = cfg.transport != TransportMode::Tcp;
     if ask_lighthouse(dir, cfg, held, timeout)?.0.is_none() {
         return Err(Error::state(format!(
             "no answer from the lighthouse at {endpoint} within {}s; the address was not \
              changed. Check that it runs there, that its firewall lets the port in and that \
-             this machine's certificate and mesh secret are current. On a network that \
-             blocks UDP, add `--transport tcp`",
-            timeout.as_secs()
+             this machine's certificate and mesh secret are current (a secret that was \
+             rotated while this machine was away: run `meshd rekey` with a new join string \
+             first){}",
+            timeout.as_secs(),
+            if udp {
+                ". On a network that blocks UDP, add `--transport tcp`"
+            } else {
+                ""
+            }
         )));
     }
     config::set_lighthouse(dir, endpoint)

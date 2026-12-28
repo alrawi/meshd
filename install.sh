@@ -1035,7 +1035,11 @@ step_binary() {
 hand_over() { # the arguments of this run
   [ -n "$UPGRADE" ] && [ -z "${MESHD_HANDED_OVER:-}" ] && [ "${0##*/}" = meshd-setup ] || return 0
   ho_sh="${ARCHIVE_BIN%/meshd}/install.sh"
-  [ -f "$ho_sh" ] && whole_script "$ho_sh" || return 0
+  [ -f "$ho_sh" ] || return 0
+  if ! whole_script "$ho_sh"; then
+    warn "the install.sh in the release's archive is damaged or not this script; going on with this one"
+    return 0
+  fi
   ho_rc=0
   HOME="$CALLER_HOME" MESHD_HANDED_OVER=1 MESHD_INSTALL_DIR="$INSTALL_DIR" \
     sh "$ho_sh" "$@" --version "$VERSION" || ho_rc=$?
@@ -3988,14 +3992,22 @@ do_backup() {
   lh_exists || die "this machine is not a lighthouse; there is nothing to back up"
   priv "$PROG" lighthouse backup "$BACKUP_FILE" ${PW_FILE:+--password-file "$PW_FILE"} --dir "$STATE_DIR" ||
     die "no backup was made (see the message above)"
+  give_to_caller "$BACKUP_FILE"
+}
+# A file written as root for someone who used sudo is theirs, so that they can
+# copy it off the server. It stays mode 0600, and it is encrypted.
+give_to_caller() { # FILE
+  gc_uid="$MY_UID"; gc_gid=$(id -g)
+  [ "$MY_UID" != 0 ] || { gc_uid=${SUDO_UID:-0}; gc_gid=${SUDO_GID:-0}; }
+  case "$gc_uid:$gc_gid" in 0:*|:*|*:|*[!0-9:]*) return 0 ;; esac
+  priv chown -h "$gc_uid:$gc_gid" "$1" || warn "$1 stays root's; to copy it: sudo chown $gc_uid:$gc_gid $1"
 }
 # before anything is installed
 restore_check() {
   [ "$OS" = Linux ] || die "a lighthouse needs an always-on Linux server with a public address"
   [ -r "$RESTORE_FILE" ] || [ -e "$RESTORE_FILE" ] || die "no such file: $RESTORE_FILE"
   ensure_root
-  ! lh_exists || die "this machine is a lighthouse already (keys in $STATE_DIR)" \
-    "a backup is restored on a server that has none"
+  ! lh_exists || die "this machine is a lighthouse already (keys in $STATE_DIR); a backup is restored on a server that has none. To put this one aside:  sudo sh -c 'systemctl stop $LH_UNIT; mv $STATE_DIR $STATE_DIR.old'"
 }
 do_restore() {
   need_program lighthouse restore
@@ -4003,14 +4015,55 @@ do_restore() {
   priv "$PROG" lighthouse restore "$RESTORE_FILE" ${PW_FILE:+--password-file "$PW_FILE"} --dir "$STATE_DIR" ||
     die "nothing was restored (see the message above)"
   did "restored $STATE_DIR from $RESTORE_FILE"
+  restore_address
   do_lighthouse
   head1 "The old lighthouse"
-  say "It must stay off: two lighthouses with one key would sign the same numbers."
+  say "It must stay off: two lighthouses of one mesh would give out the same addresses,"
+  say "and what is revoked on one is still let in by the other."
   say "Computers that know it by name find this server once the name points here;"
   say "on each of the others run:  sudo meshd-setup --lighthouse $(mesh_toml_value endpoint)"
   if (cat "$STATE_DIR/mesh.toml" 2>/dev/null || priv cat "$STATE_DIR/mesh.toml") | grep -q '^\[web\]'; then
     say "The HTTPS fallback was set up: point your web server here too (meshd-setup --web)."
   fi
+}
+# is this IPv4 address one of this machine's own?
+own_address() { # ADDRESS
+  case "$1" in 127.*) return 0 ;; esac
+  { ip -4 -o addr show 2>/dev/null || hostname -I 2>/dev/null; } | grep -qwF -- "$1"
+}
+# A restored mesh.toml names the old server. A name can be pointed here; an IP
+# of another machine cannot, so it is replaced before anything starts.
+restore_address() {
+  rs_old=$(mesh_toml_value endpoint)
+  rs_host="${rs_old%:*}"; rs_port="${rs_old##*:}"
+  if [ -n "$ENDPOINT" ]; then
+    case "$ENDPOINT" in
+      *:*:*) die "--endpoint: meshd needs an IPv4 address or a host name; IPv6 is not supported" ;;
+      *:*) rs_host="${ENDPOINT%:*}"; rs_port="${ENDPOINT##*:}" ;;
+      *) rs_host="$ENDPOINT"; rs_port="${PORT:-$rs_port}" ;;
+    esac
+    if ! valid_host "$rs_host" || ! valid_port "$rs_port"; then die "--endpoint: not HOST[:PORT]: $ENDPOINT"; fi
+  else
+    valid_ipv4 "$rs_host" || return 0
+    ! own_address "$rs_host" || return 0
+    say "The backup says this lighthouse is at $rs_host, which is not an address of this server."
+    if [ "$INTERACTIVE" = 1 ]; then
+      ask_endpoint_host
+      rs_host="$EP_HOST"
+    else
+      rs_def=$(default_route_addr)
+      if [ -z "$rs_def" ] || ! is_public_v4 "$rs_def"; then
+        warn "no public address of this server found, so $rs_host stays. If it has changed, afterwards:  sudo meshd-setup --lighthouse ADDRESS:$rs_port"
+        return 0
+      fi
+      rs_host="$rs_def"
+      say "  taking $rs_host, this server's address (if that is wrong: sudo meshd-setup --lighthouse ADDRESS:$rs_port)"
+    fi
+  fi
+  [ "$rs_host:$rs_port" != "$rs_old" ] || return 0
+  priv "$PROG" lighthouse endpoint "$rs_host:$rs_port" --dir "$STATE_DIR" >/dev/null ||
+    die "could not change the address in $STATE_DIR/mesh.toml"
+  ok "new join strings give $rs_host:$rs_port (it was $rs_old)"
 }
 # --lighthouse HOST:PORT: on the lighthouse the address in new join strings (and
 # the port it listens on), on a computer where it looks for the lighthouse.
@@ -4024,18 +4077,34 @@ do_move() {
   fi
 }
 move_here() {
+  MESHD="$PROG"
   mh_old=$(mesh_toml_value endpoint)
   mh_was="${mh_old##*:}"; mh_port="${MOVE_ADDR##*:}"
+  mh_unit="$UNIT_DIR/$LH_UNIT.service"
+  # it listens where the old address said: then it moves too
+  mh_moves=0
+  if [ "$mh_port" != "$mh_was" ] && [ -f "$mh_unit" ] && [ "$(unit_port "$mh_unit")" = "$mh_was" ]; then
+    mh_moves=1
+    # before anything is changed. (TCP ports are a setting of their own and
+    # stay as they are.)
+    if port_state "$mh_port"; then
+      mh_who=$(port_owner "$mh_port")
+      die "UDP port $mh_port is already in use${mh_who:+ by $mh_who}; nothing was changed. Stop that program, or choose another port."
+    fi
+  fi
   priv "$PROG" lighthouse endpoint "$MOVE_ADDR" --dir "$STATE_DIR" >/dev/null 2>&1 ||
     die "could not change the address in $STATE_DIR/mesh.toml"
   ok "new join strings give $MOVE_ADDR (it was $mh_old)"
-  mh_unit="$UNIT_DIR/$LH_UNIT.service"
-  # it listens where the old address said: then it moves too
-  if [ "$mh_port" != "$mh_was" ] && [ -f "$mh_unit" ] && [ "$(unit_port "$mh_unit")" = "$mh_was" ]; then
+  if [ "$mh_moves" = 1 ]; then
     sed -e "/^ExecStart=/s/\(--listen[= ][^ ]*\):$mh_was\$/\1:$mh_port/" \
       -e "/^ExecStart=/s/\(--listen[= ][^ ]*\):$mh_was /\1:$mh_port /" "$mh_unit" > "$tmp/move.service"
+    # (a port below 1024 needs the capability, which the wizard leaves out otherwise)
+    tcp_ports
+    # shellcheck disable=SC2086
+    set_bind_cap "$tmp/move.service" "$mh_port" $TCP_LISTEN
     check_unit_dir
-    priv cp -p "$mh_unit" "$mh_unit.bak-$(date +%Y%m%d-%H%M%S)" || die "could not back up $mh_unit"
+    mh_bak="$mh_unit.bak-$(date +%Y%m%d-%H%M%S)"
+    priv cp -p "$mh_unit" "$mh_bak" || die "could not back up $mh_unit"
     priv cp "$tmp/move.service" "$mh_unit" || die "could not write $mh_unit"
     if [ "$HAVE_SYSTEMD" = 1 ]; then
       priv systemctl daemon-reload || die "systemctl daemon-reload failed"
@@ -4043,7 +4112,8 @@ move_here() {
         firewall_step "$mh_port" udp
         mark_start
         priv systemctl restart "$LH_UNIT" || warn "could not restart $LH_UNIT"
-        check_restarted "$LH_UNIT" "on UDP port $mh_port"
+        stays_up "$LH_UNIT" || move_back
+        ok "$LH_UNIT is running on UDP port $mh_port"
       fi
     fi
     say "  Your provider's firewall must let UDP $mh_port in."
@@ -4051,8 +4121,32 @@ move_here() {
   say "  Computers that have joined keep the old address. On each, unless it is a"
   say "  name that now points here with the same port:  sudo meshd-setup --lighthouse $MOVE_ADDR"
 }
+# The lighthouse does not run where it was moved to: as it was before.
+move_back() {
+  bad "$LH_UNIT does not stay running on UDP port $mh_port"
+  explain_failure "$LH_UNIT"
+  priv cp "$mh_bak" "$mh_unit" || die "could not put $mh_unit back; the old one is $mh_bak"
+  priv "$PROG" lighthouse endpoint "$mh_old" --dir "$STATE_DIR" >/dev/null 2>&1 ||
+    warn "could not put the old address, $mh_old, back in $STATE_DIR/mesh.toml"
+  priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+  priv systemctl reset-failed "$LH_UNIT" 2>/dev/null || true
+  mark_start
+  priv systemctl restart "$LH_UNIT" || warn "could not restart $LH_UNIT"
+  stays_up "$LH_UNIT" ||
+    die "the old service file and address are back, but $LH_UNIT does not run with them either. Run:  $SETUP_CMD   and choose 'check / repair'"
+  die "the move was undone: the old service file and address are back, and the lighthouse runs as before at $mh_old"
+}
 move_node() { # also the lighthouse (0|1)
-  if ! priv "$PROG" lighthouse-address "$MOVE_ADDR" --dir "$NODE_DIR" >"$tmp/move.out" 2>&1; then
+  mn_ok=0
+  try_address || mn_ok=1
+  # no answer over UDP: perhaps this network blocks it. (Not where config.toml
+  # says which of the two to use.)
+  if [ "$mn_ok" = 1 ] && grep -q 'no answer from the lighthouse' "$tmp/move.out" &&
+    ! priv grep -Eq '^transport *= *"(udp|tcp)"' "$NODE_DIR/config.toml"; then
+    say "  no answer over UDP; trying TCP"
+    if try_address --transport tcp; then mn_ok=0; fi
+  fi
+  if [ "$mn_ok" = 1 ]; then
     cat "$tmp/move.out" >&2
     # (a server often cannot reach its own public address)
     [ "$1" = 0 ] || { warn "this server's own membership keeps the old address"; return 0; }
@@ -4064,6 +4158,9 @@ move_node() { # also the lighthouse (0|1)
   else
     ok "$MOVE_ADDR is its address already"
   fi
+}
+try_address() { # [OPTION...]
+  priv "$PROG" lighthouse-address "$MOVE_ADDR" "$@" --dir "$NODE_DIR" >"$tmp/move.out" 2>&1
 }
 
 # --- main --------------------------------------------------------------------------------------------------
