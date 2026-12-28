@@ -1197,16 +1197,15 @@ power it lacked.
   gone while the two ends reach each other directly.
   Without this the sender goes on into the old session until it gives up on
   it, 60 s later. A PING counts here, as it cannot be told from data. Data
-  that arrives directly for an unknown session does nothing: its source
-  address can be forged, and a restarted node has proven no address anyway.
-  With the rule above, a peer in use reaches a restarted node within seconds.
-  A peer that was still direct when the session went (it had a PONG just
-  before) finds out once that lapses, up to about 20 s. A restarted hub's
+  that arrives directly for an unknown session starts the same handshake if
+  it comes from an address listed for a peer (or last proven direct,
+  `peers.cache`), and nothing otherwise; a node at rest ignores it. A source
+  address can be forged, but that buys no more than the one handshake in 3 s,
+  which goes through the lighthouse, or to the peer's own addresses without it.
+  So a restarted node that has its old address is found at once. A restarted hub's
   relay-only handshakes all draw on the lighthouse's budget for the handshake
   packets it has relayed (32, then 8 per second), so with 60 to 100 peers in use the last
   one is heard after about 13 to 26 s.
-  A node with a fixed `listen_port` comes back on the same address, so its
-  peer stays direct, and finds it only when the 15 s are over.
 - `relay_only = true` in the config disables direct paths: nothing is sent
   to a peer's endpoints, and HS1/HS2/HS3 or DATA arriving directly from a peer
   are ignored.
@@ -1242,8 +1241,9 @@ brings back what is listed. A `relay_only` node does not use them.
 With `listen_port = 0` the node binds the port in the file if it is free.
 Without that, two restarted computers would have no address for each other.
 It also means a restarted node is reached on the address its peers still use
-for the old session, which it has lost; so a node that has its old port starts
-one handshake with each peer that was direct, as soon as it knows it.
+for the old session, which it has lost: what they send there starts a handshake
+(above). A node that sends nothing of its own calls nobody when it starts, so
+that a restart wakes no resting node.
 
 ## Routing
 

@@ -1162,9 +1162,6 @@ struct Engine {
     /// The file as last read or written, and when to look again.
     cache_text: String,
     cache_next: Instant,
-    /// Peers to call once, as soon as they are known: this node has the port
-    /// it had before, so they may still be sending on a session it has lost.
-    greet: HashSet<Ipv4Addr>,
     ca_pub: [u8; 32],
     /// Our listening port, for the endpoints we report.
     port: u16,
@@ -1337,9 +1334,7 @@ impl Engine {
             .map(|ip| SocketAddrV4::new(*ip, port))
             .collect();
         let mut cache = BTreeMap::new();
-        let mut greet = HashSet::new();
         if let Some(c) = peers::parse(&cached).filter(|_| mode == NodeMode::Normal) {
-            let was_here = c.port == Some(port);
             for e in c.peers.into_iter().take(MAX_PEERS) {
                 // (the signature and the revocation list, as for one the
                 // lighthouse sends)
@@ -1349,9 +1344,6 @@ impl Engine {
                     && e.cert.serial != cert.serial
                     && e.cert.verify(&ca_pub, now_unix(), crl.as_ref()).is_ok()
                 {
-                    if was_here && e.direct.is_some() && !config.relay_only {
-                        greet.insert(e.cert.ip);
-                    }
                     cache.insert(e.cert.ip, e);
                 }
             }
@@ -1360,7 +1352,6 @@ impl Engine {
             cache,
             cache_text: cached,
             cache_next: now + timing.cache_first,
-            greet,
             name: cert.name.clone(),
             started: now_unix(),
             creds: Arc::new(Creds {
@@ -2585,7 +2576,21 @@ impl Engine {
     ) {
         let relay_only = self.relay_only;
         let Some(s) = self.sessions.get_mut(&idx) else {
-            if let NetPath::Relay(ip) = path {
+            let from = match path {
+                NetPath::Relay(ip) => Some(ip),
+                // (this node is back on its old port; at rest, the sender's
+                // PINGs are not to wake it)
+                NetPath::Direct(a) if !relay_only && !self.quiet() => self
+                    .peers
+                    .iter()
+                    .find(|(ip, p)| {
+                        p.endpoints.contains(&a)
+                            || self.cache.get(ip).is_some_and(|e| e.direct == Some(a))
+                    })
+                    .map(|(ip, _)| *ip),
+                _ => None,
+            };
+            if let Some(ip) = from {
                 self.on_unknown_session(ip, now, out);
             }
             return;
@@ -2652,7 +2657,8 @@ impl Engine {
             return;
         }
         self.stealth_traffic(now, out);
-        if self.ensure_handshake_by(ip, true, now, out) {
+        // (through the relay only; without the lighthouse there is none)
+        if self.ensure_handshake_by(ip, self.lh_usable(), now, out) {
             if let Some(p) = self.peers.get_mut(&ip) {
                 p.unknown_at = Some(now);
             }
@@ -3520,20 +3526,6 @@ impl Engine {
             && now.saturating_duration_since(self.lh.waiting_since) >= self.timing.remember_after
         {
             self.recall(now);
-        }
-        let due: Vec<Ipv4Addr> = self
-            .greet
-            .iter()
-            .filter(|ip| {
-                self.peers
-                    .get(ip)
-                    .is_some_and(|p| p.remembered || self.lh_usable())
-            })
-            .copied()
-            .collect();
-        for ip in due {
-            self.greet.remove(&ip);
-            self.ensure_handshake(ip, now, out);
         }
         if now >= self.cache_next {
             out.persist_peers = self.cache_changed(now);
@@ -7282,16 +7274,40 @@ mod tests {
     }
 
     /// A source address is anyone's to write: nothing comes of data for an
-    /// unknown session that did not come through the lighthouse.
+    /// unknown session from one that no peer is listed with.
     #[test]
-    fn data_for_an_unknown_session_from_an_address_is_ignored() {
+    fn data_for_an_unknown_session_from_an_unlisted_address_is_ignored() {
         let mut n = net();
         let now = n.w.at(10);
         let cert = n.x.cert.encode().unwrap();
         n.f.e.on_peer_msg(now, vec![sa(X_ADDR)], &cert);
-        let out = feed(&mut n.f.e, now, direct(X_ADDR), &stray_data());
+        let out = feed(&mut n.f.e, now, direct("198.51.100.66:4000"), &stray_data());
         assert!(out.udp.is_empty() && out.tcp.is_empty());
         assert!(n.f.e.peers[&n.x.ip()].hs.is_none());
+    }
+
+    /// From a peer's own address it may be that this node restarted and lost
+    /// the session: a handshake, through the relay alone, and no more than one
+    /// every 3 s.
+    #[test]
+    fn data_for_an_unknown_session_from_a_listed_address_starts_a_handshake() {
+        let mut n = net();
+        let cert = n.x.cert.encode().unwrap();
+        n.f.e.on_peer_msg(n.w.at(10), vec![sa(X_ADDR)], &cert);
+        let mut calls = Vec::new();
+        for ms in (10..8_000).step_by(100) {
+            let now = n.w.at(ms);
+            let out = feed(&mut n.f.e, now, direct(X_ADDR), &stray_data());
+            // (nothing goes to the address itself)
+            assert!(out.udp.iter().all(|(to, ..)| *to == LH_ADDR), "{ms} ms");
+            if !out.udp.is_empty() {
+                calls.push(ms);
+            }
+            // the handshake fails, so that another may follow
+            n.f.e.peers.get_mut(&n.x.ip()).unwrap().hs = None;
+        }
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls.windows(2).all(|w| w[1] - w[0] >= 3_000), "{calls:?}");
     }
 
     #[test]
