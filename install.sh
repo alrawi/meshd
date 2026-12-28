@@ -4033,8 +4033,11 @@ do_restore() {
   # (a service file left by a lighthouse set up here before has its port, which
   # would be carried over)
   rs_unit="$UNIT_DIR/$LH_UNIT.service"
-  [ ! -f "$rs_unit" ] || priv mv "$rs_unit" "$rs_unit.bak-$(date +%Y%m%d-%H%M%S)" ||
-    die "could not move $rs_unit aside"
+  if [ -f "$rs_unit" ]; then
+    rs_bak="$rs_unit.bak-$(date +%Y%m%d-%H%M%S)"
+    priv mv "$rs_unit" "$rs_bak" || die "could not move $rs_unit aside"
+    say "  A service file was there already. It is now $rs_bak; options added to it are not carried over."
+  fi
   do_lighthouse
   head1 "The old lighthouse"
   say "It must stay off: two lighthouses of one mesh would give out the same addresses,"

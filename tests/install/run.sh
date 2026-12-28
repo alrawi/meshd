@@ -2158,6 +2158,7 @@ a_out "On each of the others run:" "the next step is in the box"
 a_out "would give out the same addresses" "with the reason"
 run_installer --backup "$T/none" --password-file "$T/pw" --role node
 a_rc 1 "--backup goes with no other work"
+stop_fake_lh
 
 new_test "backup: the file is the caller's, whom sudo ran it for; a second restore says how to make room"
 FAKE_RUN=1; export FAKE_RUN; pwfile
@@ -2188,6 +2189,7 @@ sed -i.tmp "s/--listen 0.0.0.0:$P\$/--listen 0.0.0.0:$((P + 1))/" "$T/units/mesh
 run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
 a_rc 0 "--restore: exit 0"
 listens_on "$P" "the port of the backup"
+a_out "A service file was there already. It is now $T/units/meshd-lighthouse.service.bak-" "and it says where the old one went"
 
 new_test "backup: --restore on another server replaces an address that was the old server's"
 FAKE_RUN=; export FAKE_RUN; pwfile

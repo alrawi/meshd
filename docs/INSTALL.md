@@ -1217,7 +1217,8 @@ then a move needs nothing on the computers.
    ```
 
 2. Point the lighthouse's name at the new server, and open the port in the
-   provider's firewall.
+   provider's firewall (UDP 443, or 51820 in a mesh set up before 0.8; step 4
+   tells you which).
 3. On your computer:
 
    ```sh
