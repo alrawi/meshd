@@ -2004,6 +2004,68 @@ a_out "this one is not" "says so"
 REAL_MESHD="$REAL_BEFORE"
 fi
 
+# ---------------------------------------------------------------- renewal
+if want renew; then
+REAL_BEFORE="$REAL_MESHD"
+MESHD_NEW="${MESHD_NEW:-$ROOT/target/debug/meshd}"
+[ -x "$MESHD_NEW" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+REAL_MESHD="$MESHD_NEW"; export REAL_MESHD
+timer() { echo "$T/units/meshd-renew.timer"; }
+
+new_test "renew: a lighthouse gets the daily timer, the status shows it, uninstall removes it"
+FAKE_RUN=1; export FAKE_RUN
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "exit 0"
+a_file "$(timer)" "timer installed"
+a_grep "^ExecStart=$T/bin/meshd lighthouse renew --dir $T/lh\$" "$T/units/meshd-renew.service" "it runs this program on this directory"
+a_grep "^ReadWritePaths=$T/lh\$" "$T/units/meshd-renew.service" "and may write only there"
+a_log "systemctl enable --now meshd-renew.timer" "enabled"
+# what the service runs does run
+cmd=$(sed -n 's/^ExecStart=//p' "$T/units/meshd-renew.service"); $cmd >"$T/renew.out" 2>&1 && pass "its command succeeds" || fail "renew failed" "$(cat "$T/renew.out")"
+: > "$FAKE_LOG"
+echo 2 > "$T/ans"
+run_answers "$T/ans"
+a_out "certificates are renewed once a day (meshd-renew.timer)" "status names the timer"
+rm -f "$T/fake/active.meshd-renew.timer"
+run_answers "$T/ans"
+a_out "meshd-renew.timer is not running" "a stopped timer is said"
+a_out "needs attention" "and the verdict is not healthy"
+run_installer --role lighthouse --yes
+a_file "$T/fake/active.meshd-renew.timer" "a further run starts it again"
+run_installer --uninstall
+a_rc 0 "uninstall: exit 0"
+a_nofile "$(timer)" "timer gone"
+a_nofile "$T/units/meshd-renew.service" "its service gone"
+a_log "systemctl disable --now meshd-renew.timer" "disabled"
+
+new_test "renew: no timer for a computer, and none for a release that cannot renew"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_nofile "$(timer)" "no timer on a computer"
+stop_bg "$LH_PID"
+REAL_MESHD="$REAL_BEFORE"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "an older meshd: exit 0"
+a_nofile "$(timer)" "no timer with an older meshd"
+REAL_MESHD="$MESHD_NEW"
+
+new_test "renew: --upgrade brings the timer to an existing lighthouse"
+: "${MESHD_OLD:?set MESHD_OLD to the v0.5.0 release binary}"
+start_release_server; make_real_release v0.5.0 "$MESHD_OLD"; serve_raw main "$SCRIPT"
+echo v0.5.0 > "$T/srv/latest"; FAKE_RUN=1; export FAKE_RUN
+run_dl --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "set up with v0.5.0"
+a_nofile "$(timer)" "which has no timer"
+make_real_release v0.8.0 "$MESHD_NEW"; echo v0.8.0 > "$T/srv/latest"
+printf '\n\n' > "$T/ans"
+RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
+a_rc 0 "upgrade: exit 0"
+a_file "$(timer)" "timer installed by the upgrade"
+a_log "systemctl enable --now meshd-renew.timer" "and enabled"
+stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
+REAL_MESHD="$REAL_BEFORE"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

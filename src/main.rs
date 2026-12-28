@@ -211,6 +211,10 @@ enum Command {
         /// (testing)
         #[arg(long, hide = true, value_name = "SECONDS")]
         tcp_reprobe_cap_secs: Option<u64>,
+        /// Seconds before, and between, asking for a renewed certificate
+        /// (testing)
+        #[arg(long, hide = true, value_name = "SECONDS")]
+        renew_after_secs: Option<u64>,
         #[command(flatten)]
         dir: NodeDir,
     },
@@ -294,6 +298,16 @@ enum LighthouseCommand {
     RotateSecret {
         #[command(flatten)]
         rotation: RotationArgs,
+        #[command(flatten)]
+        dir: LhDir,
+    },
+    /// Sign again the certificates that are due: for the computers that asked
+    /// (`pending/*.renew`, made when a due one connects) and the lighthouse's
+    /// own. Run once a day by meshd-renew.timer
+    Renew {
+        /// Only say what would be done
+        #[arg(long)]
+        dry_run: bool,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -508,11 +522,11 @@ fn describe(c: &Cert) -> String {
         extras.push(format_cidr(*ip, *p));
     }
     format!(
-        "{:<20} {:<15} serial {:<4} expires {}{}",
+        "{:<20} {:<15} serial {:<4} {}{}",
         c.name,
         c.ip,
         c.serial,
-        format_date(c.not_after),
+        c.validity(now_unix()),
         if extras.is_empty() {
             String::new()
         } else {
@@ -581,6 +595,23 @@ fn run(cli: Cli) -> Result<()> {
                 let running = ca::lighthouse_running(&dir.dir);
                 let r = ca::rotate_secret(&dir.dir, grace, rotation.force)?;
                 print_rotation(&r, grace, running);
+                Ok(())
+            }
+            LighthouseCommand::Renew { dry_run, dir } => {
+                for r in ca::renew(&dir.dir, dry_run)? {
+                    let name = r.name;
+                    match r.outcome {
+                        ca::RenewOutcome::Renewed { serial, not_after } => outln!(
+                            "{name}: renewed, serial {serial}, valid until {}",
+                            format_date(not_after)
+                        ),
+                        ca::RenewOutcome::Due { not_after } => outln!(
+                            "{name}: would be renewed (valid until {})",
+                            format_date(not_after)
+                        ),
+                        ca::RenewOutcome::Refused(why) => outln!("{name}: not renewed: {why}"),
+                    }
+                }
                 Ok(())
             }
             LighthouseCommand::Migrate { dir } => {
@@ -768,6 +799,15 @@ fn run(cli: Cli) -> Result<()> {
             for c in issued {
                 outln!("{}", describe(&c));
             }
+            // (on stderr: scripts read the list)
+            if let Ok(lh) = ca::load_lighthouse_cert(&d.dir) {
+                if lh.expiry_warning(now_unix()) {
+                    errln!(
+                        "meshd: the lighthouse's certificate: {}",
+                        lh.validity(now_unix())
+                    );
+                }
+            }
             Ok(())
         }
         Command::Join {
@@ -860,8 +900,12 @@ fn run(cli: Cli) -> Result<()> {
             tcp_fallback_secs,
             tcp_reprobe_secs,
             tcp_reprobe_cap_secs,
+            renew_after_secs,
             dir,
         } => {
+            if let Some(s) = renew_after_secs {
+                meshd::platform::set_renew_timing(Duration::from_secs(s.max(1)));
+            }
             meshd::platform::set_tcp_timing(
                 tcp_fallback_secs.map(|s| Duration::from_secs(s.max(1))),
                 tcp_reprobe_secs.map(|s| Duration::from_secs(s.max(1))),

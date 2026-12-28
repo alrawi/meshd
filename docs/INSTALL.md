@@ -20,7 +20,7 @@ Everything from "Install from a prebuilt binary" on is the manual procedure
 - [A subnet router](#a-subnet-router)
 - [An exit node](#an-exit-node)
 - [Revoking a machine](#revoking-a-machine)
-- [Renewing an expired certificate](#renewing-an-expired-certificate)
+- [Certificates and their renewal](#certificates-and-their-renewal)
 - [Upgrading](#upgrading)
 - [Troubleshooting](#troubleshooting)
 
@@ -1086,21 +1086,50 @@ trusts the old certificate.
 To let a machine back in under the same name, run `meshd join` on it again and
 approve the new request; it gets a new certificate and a new address.
 
-## Renewing an expired certificate
+## Certificates and their renewal
 
-Certificates last 730 days unless `approve --days` said otherwise. There is
-no automatic renewal. When one expires, `meshd up` stops with a message that
-the certificate is not usable. On the machine:
+Certificates last 730 days unless `approve --days` said otherwise, the
+lighthouse's own included, and they renew by themselves. Nobody has to join
+again, and nothing is restarted.
+
+- With less than 90 days left (a third of its life, for a certificate issued
+  for less than 270 days), a computer that is connected gets noted on the
+  lighthouse.
+- Once a day `meshd-renew.timer` runs `meshd lighthouse renew` as root, which
+  signs those certificates again: the same name, key, address, routes, exit
+  flag and length of life, with a new serial number. The CA key stays out of
+  reach of the running lighthouse. The lighthouse's own certificate is renewed
+  the same way.
+- The computer asks for its new certificate once a day and takes it into use.
+
+So a certificate is renewed within about two days of becoming due, and only for
+a computer that still connects: one that has been gone for the whole 90 days
+runs out. `meshd status` on a computer and `meshd list` on the lighthouse show
+each certificate's end; from 30 days before it they warn if it has not been
+renewed. The installer sets up the timer with a lighthouse and on `--upgrade`.
+If you installed by hand, copy `packaging/meshd-renew.service` and
+`meshd-renew.timer` to `/etc/systemd/system`, then
+`sudo systemctl enable --now meshd-renew.timer`. To look at what a run would do:
+
+```sh
+sudo meshd lighthouse renew --dry-run
+```
+
+`revoke` is what stops a certificate from being renewed. It also covers the
+earlier certificates of that name that have not yet run out (kept in
+`superseded/`).
+
+A certificate that has run out is not renewed: `meshd up` stops with a message
+that the certificate is not usable. On that machine:
 
 ```sh
 sudo meshd join - --name studio    # paste the join string, then Ctrl-D
 ```
 
 It keeps its private key and settings, prints a verification code and waits;
-approve it on the VPS exactly as the first time (no `revoke` is needed, and
-the old address is free again). Then `sudo systemctl restart meshd` (or
-restart the launchd job). To renew early, `revoke` first, as an unexpired
-certificate is returned to the machine unchanged by `join`.
+approve it on the lighthouse as the first time (no `revoke` is needed, and the
+old address is free again). Then `sudo systemctl restart meshd` (or restart the
+launchd job).
 
 ## Upgrading
 
@@ -1108,7 +1137,15 @@ certificate is returned to the machine unchanged by `join`.
 installs the latest release on this machine, restarts what runs, and does
 nothing else.
 
-**0.5 to 0.8 work together** (the wire format is the same), so upgrade
+**0.9** renews certificates by itself. Upgrade the lighthouse with the command
+above, which also installs `meshd-renew.timer`. A computer still on an earlier
+release keeps working and keeps its old certificate until that runs out; its
+certificate is renewed on the lighthouse, so it gets the new one when it is
+upgraded before then (or with `meshd join`, without a new approval). After a
+renewal, do not go back to 0.8 on the lighthouse: 0.8's `revoke` does not know
+the superseded certificates.
+
+**0.5 to 0.9 work together** (the wire format is the same), so upgrade
 the lighthouse and the computers in any order. What 0.8.0 adds (stealth, repair of
 lost packets, a restarted computer reached again within seconds) works between
 machines that both run it. 0.7.0 fixes exit nodes on macOS:
@@ -1459,7 +1496,7 @@ restart meshd): that is the point of the option.
 - `cannot create interface mesh0 ... already exists`: another meshd is running
   (or a previous one is stuck); `systemctl status meshd`.
 - `this node's certificate is not usable`: expired, revoked or issued to
-  another key; [renew it](#renewing-an-expired-certificate).
+  another key; [see renewal](#certificates-and-their-renewal).
 - `config: ... unknown field`: `config.toml` rejects keys it does not know, so a
   typo cannot silently leave a setting at its default.
 - `join` or `up` never connects, though the lighthouse is up: the mesh secret

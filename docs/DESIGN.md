@@ -19,8 +19,6 @@ Targets: macOS (arm64, x86_64) and Ubuntu Linux (x86_64, arm64). Language: Rust.
 
 - IPv6, in the overlay or the underlay.
 - Windows.
-- Automatic certificate renewal (after a certificate expires, re-run `join` and
-  `approve` again; no `revoke` is needed, see Enrollment).
 - DNS management.
 
 ## Anti-goals
@@ -123,9 +121,37 @@ key gets "pending" rather than "name taken", and `approve` accepts it. On
 approval the expired certificate moves to `expired/<name>.<serial>.cert`; it is
 not added to the revocation list because it can no longer validate. Serials are
 never reused: the next one exceeds every serial in `issued/`, `revoked/`,
-`expired/`, the lighthouse certificate and the CRL.
+`expired/`, `superseded/`, the lighthouse certificate and the CRL.
 
-All CA mutations (`init`, enrollment writes, `deny`, `approve`, `revoke`) hold an
+**Renewal (0.9).** A certificate is due when less than 90 days remain, or a
+third of its life if that is shorter than 270 days. Three parties take part,
+and the CA key stays with root:
+
+1. The lighthouse daemon, on an authenticated session of a node whose
+   certificate is due, creates `pending/<name>.renew`. An enrollment request
+   proves no key and causes nothing.
+2. `meshd lighthouse renew` (root, `meshd-renew.timer`, daily, no network)
+   trusts only the name in the marker. Under `ca.lock` it reads
+   `issued/<name>.cert`, checks it against the CA and the revocation list, and
+   if it is due signs the same name, key, address, routes and exit flag with a
+   new serial and the same length of life. The old file is linked to
+   `superseded/<name>.<serial>.cert` before the new one replaces it. The
+   lighthouse's own certificate is renewed by the same command; the daemon
+   reads the new file without a restart.
+3. A node with a due certificate sends its ordinary enrollment request (same
+   key, same name) 10 minutes after start and daily; `0x12` carries the issued
+   certificate. It takes it only if the CA signed it for the same key, name and
+   address, with a later end and a higher serial, writes it, and starts a new
+   handshake with the lighthouse; peers learn it from `PEER`. A resting node
+   (stealth) asks over the connection of its check-in.
+
+No wire message is new. `revoke` covers every unexpired serial of a name,
+superseded ones included, and serial and address allocation count them. A
+compromised daemon can at most have a due certificate renewed that would
+otherwise have run out; `revoke` stops that. A node before 0.9 never asks; its
+old certificate stays valid to its end.
+
+All CA mutations (`init`, enrollment writes, `deny`, `approve`, `revoke`, `renew`) hold an
 exclusive lock on `ca.lock` in the state directory, so concurrent commands
 cannot issue the same serial or address or overwrite each other's CRL. Files and
 their parent directories are fsynced after every write or rename.
@@ -1632,7 +1658,8 @@ directory is migrated by `up`, `join` and `rekey` the same way, under the node l
 same directory (two writers of the secrets file) does not start.
 
 `meshd approve` and `revoke`, which need the key, are run by hand outside the
-service. There is no separate `meshd` user and no group-ownership scheme:
+service, and `meshd lighthouse renew` by `meshd-renew.service` (no network,
+no capabilities, only the state directory writable). There is no separate `meshd` user and no group-ownership scheme:
 the key is hidden from the daemon by systemd instead of by file modes, so a
 bug in the daemon cannot leak it.
 
@@ -1643,13 +1670,14 @@ meshd lighthouse init|run      meshd pending|approve|deny|revoke|list   (VPS)
 meshd join | up | status                                                 (nodes)
 meshd lighthouse join-string                       (print the join string again)
 meshd lighthouse tcp [PORT|off]                    (show or change the TCP fallback)
+meshd lighthouse renew [--dry-run]                 (run daily by meshd-renew.timer)
 meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 ```
 
 - VPS state dir (default `/var/lib/meshd`): `ca.key` (0600), `ca.pub`,
   `lighthouse.key` (0600), `lighthouse.cert`, `secrets/mesh.secrets` (0600, in
   a 0700 directory), `mesh.toml`, `pending/`, `issued/`,
-  `revoked/`, `expired/`, `crl`, `crl.version`, `ca.lock`. Loading `ca.key`,
+  `revoked/`, `expired/`, `superseded/`, `crl`, `crl.version`, `ca.lock`. Loading `ca.key`,
   `lighthouse.key` or `secrets/mesh.secrets` fails if the file has any group or
   other permission bit set.
 - Node dir (default `/etc/meshd`): `node.key` (0600), `secrets/mesh.secrets`

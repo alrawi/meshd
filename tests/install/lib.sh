@@ -169,7 +169,7 @@ run_piped() {
 # releases v0.3.0 and v0.3.1 (the same program, another version number)
 make_release() { # tag
   target=x86_64-unknown-linux-musl; n="meshd-$1-$target"; d="$T/build/$n"
-  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/com.meshd.plist "$d/packaging/"
+  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/meshd-renew.service "$PKG"/meshd-renew.timer "$PKG"/com.meshd.plist "$d/packaging/"
   # shellcheck disable=SC2016
   printf '#!/bin/sh\n[ "$1" = --version ] && { echo "meshd %s"; exit 0; }\nexec "%s" "$@"\n' "${1#v}" "$SHIM" > "$d/meshd"
   chmod 755 "$d/meshd"
@@ -197,7 +197,7 @@ owner_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
 # a release with a REAL meshd in it (the tag it reports is its own)
 make_real_release() { # tag binary
   target=x86_64-unknown-linux-musl; n="meshd-$1-$target"; d="$T/build/$n"
-  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/com.meshd.plist "$d/packaging/"
+  mkdir -p "$d/packaging" "$T/srv/dl/$1"; cp "$PKG"/meshd.service "$PKG"/meshd-lighthouse.service "$PKG"/meshd-renew.service "$PKG"/meshd-renew.timer "$PKG"/com.meshd.plist "$d/packaging/"
   cp "$2" "$d/meshd"; chmod 755 "$d/meshd"
   (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
   (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"

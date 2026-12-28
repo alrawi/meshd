@@ -43,7 +43,7 @@ a subnet router and an exit node, in network namespaces) and a macOS smoke test
 (`tests/e2e/macos-smoke.sh`) run in CI. The Linux path has been exercised end to
 end; on macOS the single-node smoke test is what has run so far, so expect rough
 edges with peers and exit nodes there. Not supported: IPv6, Windows, DNS
-management, automatic certificate renewal.
+management.
 
 **IPv6 is not tunnelled.** An exit node carries IPv4 only: on a machine with
 IPv6 connectivity, IPv6 traffic keeps going out directly, with the machine's
@@ -196,7 +196,7 @@ machine, and the macOS note for downloads made in a browser, are in
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
 **Run the same release on the lighthouse and every node** unless the upgrade
-notes say that two work together (0.5 to 0.8 do). The wire format changes
+notes say that two work together (0.5 to 0.9 do). The wire format changes
 between some releases (0.2.0 changed it), and machines whose releases differ in
 it refuse each other's datagrams. To upgrade, replace the binary on
 every machine and restart, lighthouse first; keys, certificates and the join

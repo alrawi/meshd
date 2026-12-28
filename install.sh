@@ -77,6 +77,7 @@ SAFE_DIR_GIVEN="${MESHD_SAFE_DIR:-}"
 DIR_GIVEN=${MESHD_INSTALL_DIR:+1}
 
 LH_UNIT="meshd-lighthouse"
+RENEW_UNIT="meshd-renew"
 NODE_UNIT="meshd"
 MAC_LABEL="com.meshd"
 
@@ -571,7 +572,7 @@ relocated_dir() {
 # --- what the installed services run ------------------------------------------------
 service_files() {
   if [ "$OS" = Darwin ]; then printf '%s\n' "$UNIT_DIR/$MAC_LABEL.plist"
-  else printf '%s\n' "$UNIT_DIR/$LH_UNIT.service" "$UNIT_DIR/$NODE_UNIT.service"; fi
+  else printf '%s\n' "$UNIT_DIR/$LH_UNIT.service" "$UNIT_DIR/$NODE_UNIT.service" "$UNIT_DIR/$RENEW_UNIT.service"; fi
 }
 services_exist() {
   for se_f in $(service_files); do [ ! -f "$se_f" ] || return 0; done
@@ -2401,6 +2402,42 @@ make_plist() { # OUT
   grep -q "<string>$MESHD</string>" "$1" || die "could not adapt the launchd file"
 }
 
+# --- certificate renewal (the lighthouse) --------------------------------------
+# Once a day, as root: `meshd lighthouse renew`, which signs again what is due.
+install_renew_timer() {
+  [ "$OS" = Linux ] && [ "$HAVE_SYSTEMD" = 1 ] || return 0
+  # (an older release cannot, and has no such files)
+  "$MESHD" lighthouse renew --help >/dev/null 2>&1 || return 0
+  ensure_packaging
+  [ -f "$PKG_DIR/$RENEW_UNIT.service" ] && [ -f "$PKG_DIR/$RENEW_UNIT.timer" ] || return 0
+  check_unit_paths "$STATE_DIR"
+  sed -e "s|/usr/local/bin/meshd|$MESHD|g" -e "s|/var/lib/meshd|$STATE_DIR|g" \
+    "$PKG_DIR/$RENEW_UNIT.service" > "$tmp/renew.service"
+  grep -q "^ExecStart=$MESHD lighthouse renew --dir $STATE_DIR\$" "$tmp/renew.service" ||
+    die "could not adapt the renewal service file"
+  cp "$PKG_DIR/$RENEW_UNIT.timer" "$tmp/renew.timer"
+  it_changed=0
+  put_unit "$tmp/renew.service" "$UNIT_DIR/$RENEW_UNIT.service" || die "could not write the renewal service file"
+  it_changed=$CHANGED
+  put_unit "$tmp/renew.timer" "$UNIT_DIR/$RENEW_UNIT.timer" || die "could not write the renewal timer"
+  [ "$it_changed$CHANGED" = 00 ] || priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+  if priv systemctl enable --now "$RENEW_UNIT.timer" >/dev/null 2>&1; then
+    [ "$it_changed$CHANGED" = 00 ] || did "enabled $RENEW_UNIT.timer (certificates are renewed once a day)"
+  else
+    warn "could not start $RENEW_UNIT.timer; certificates are not renewed until it runs: sudo systemctl enable --now $RENEW_UNIT.timer"
+  fi
+}
+# A lighthouse that is set up gets the timer with an upgrade, and whenever it is
+# missing, with no question: without it its certificates run out.
+renew_timer_step() {
+  [ "$OS" = Linux ] && [ "$HAVE_SYSTEMD" = 1 ] && [ -f "$UNIT_DIR/$LH_UNIT.service" ] || return 0
+  [ -n "$BIN_CHANGED_FROM" ] || [ ! -f "$UNIT_DIR/$RENEW_UNIT.timer" ] || return 0
+  [ -n "$PKG_DIR" ] || [ -z "$LOCAL_BIN" ] || return 0
+  can_be_root || return 0
+  ensure_root
+  install_renew_timer
+}
+
 svc_active() { # linux unit name
   systemctl is-active --quiet "$1" 2>/dev/null
 }
@@ -3087,6 +3124,7 @@ lh_service_step() { # port
   if [ "$HAVE_SYSTEMD" != 1 ]; then
     say "  systemd is not running here, so I cannot install a service. Start it by hand:"
     say "    sudo $MESHD lighthouse run --dir $STATE_DIR --listen 0.0.0.0:$1"
+    say "  and, once a day (cron), to renew certificates:  sudo $MESHD lighthouse renew --dir $STATE_DIR"
     return 0
   fi
   case "$SERVICE" in
@@ -3122,6 +3160,7 @@ lh_service_step() { # port
   # mesh.toml is read when the service starts: a TCP change needs a restart too
   if { [ "$CHANGED" = 1 ] || [ "$TCP_CHANGED" = 1 ]; } && [ "$was_active" = 1 ]; then priv systemctl restart "$LH_UNIT" || say "  systemd reports that it did not restart; checking why"; fi
   [ "$CHANGED" = 0 ] || did "enabled and started $LH_UNIT"
+  install_renew_timer
 }
 
 lh_finish() {
@@ -3177,6 +3216,11 @@ lh_status() {
       elif svc_active "$LH_UNIT" && { [ -z "$ls_who" ] || [ "${ls_who#meshd }" != "$ls_who" ]; }; then ok "TCP port $ls_t is open on this server"
       else bad "TCP port $ls_t is in use by another program${ls_who:+: $ls_who}"; ls_bad=1; fi
     done
+    if svc_active "$RENEW_UNIT.timer"; then ok "certificates are renewed once a day ($RENEW_UNIT.timer)"
+    elif [ -f "$UNIT_DIR/$LH_UNIT.service" ] && "$MESHD" lighthouse renew --help >/dev/null 2>&1; then
+      bad "$RENEW_UNIT.timer is not running: certificates run out unrenewed"
+      say "      fix: choose 'check / repair the lighthouse service' in this menu"; ls_bad=1
+    fi
     if svc_active "$LH_UNIT"; then
       priv systemctl kill -s USR1 "$LH_UNIT" >/dev/null 2>&1 || true
       sleep "$POLL_SLEEP"
@@ -3655,6 +3699,11 @@ do_uninstall() {
       ok "stopped and removed the launchd service"; un_any=1
     fi
   else
+    if [ -f "$UNIT_DIR/$RENEW_UNIT.timer" ] || [ -f "$UNIT_DIR/$RENEW_UNIT.service" ]; then
+      if [ "$HAVE_SYSTEMD" = 1 ]; then priv systemctl disable --now "$RENEW_UNIT.timer" >/dev/null 2>&1 || true; fi
+      priv rm -f "$UNIT_DIR/$RENEW_UNIT.timer" "$UNIT_DIR/$RENEW_UNIT.service"
+      ok "removed the certificate renewal timer"; un_any=1
+    fi
     for un_u in "$LH_UNIT" "$NODE_UNIT"; do
       un_f="$UNIT_DIR/$un_u.service"
       if [ -f "$un_f" ]; then
@@ -3971,6 +4020,7 @@ main() {
   secure_services
   if services_exist && can_be_root; then ensure_root; secure_files; fi
   restart_after_upgrade
+  renew_timer_step
 
   if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ]; then
     [ -n "$END_STATE" ] || say "meshd $("$MESHD" --version | awk 'NR==1{print $2}') is installed, and services that were running run it."

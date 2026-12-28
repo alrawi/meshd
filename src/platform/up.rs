@@ -187,6 +187,14 @@ pub fn set_tcp_timing(
     let _ = TCP_TIMING.set((fallback_after, reprobe_every, reprobe_cap));
 }
 
+static RENEW_TIMING: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+/// Set once, before [`run_up`], by tests: how soon after its start, and then
+/// how often, a node asks for a renewed certificate (`--renew-after-secs`).
+pub fn set_renew_timing(every: Duration) {
+    let _ = RENEW_TIMING.set(every);
+}
+
 /// Bring the mesh up and run until SIGINT/SIGTERM. Requires root.
 pub fn run_up(
     dir: &Path,
@@ -513,6 +521,10 @@ fn run_node(
         if let Some(d) = cap {
             opts.timing.tcp_reprobe_cap = *d;
         }
+    }
+    if let Some(d) = RENEW_TIMING.get() {
+        opts.timing.renew_after_start = *d;
+        opts.timing.renew_every = *d;
     }
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
