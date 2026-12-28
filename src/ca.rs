@@ -7,6 +7,7 @@
 //! secrets/mesh.secrets
 //! pending/<name>.req   issued/<name>.cert
 //! revoked/<name>.<serial>.cert   expired/<name>.<serial>.cert
+//! superseded/<name>.<serial>.cert    pending/<name>.renew
 //! ```
 //!
 //! Every function takes the state directory explicitly. All writes are
@@ -16,7 +17,7 @@
 //! # Concurrency
 //!
 //! Every operation that mutates CA state (`init`, `write_pending`, `deny`,
-//! `approve`, `revoke`) holds an exclusive lock on `<dir>/ca.lock` for its
+//! `approve`, `revoke`, `renew`) holds an exclusive lock on `<dir>/ca.lock` for its
 //! whole duration, so concurrent processes or threads cannot hand out the
 //! same serial or IP, or lose each other's revocations. Read-only functions
 //! take no lock.
@@ -24,7 +25,8 @@
 //! # Serials, expiry and revocation
 //!
 //! A serial is never reused: the next one is above every serial found in
-//! `issued/`, `revoked/`, `expired/`, the lighthouse certificate and the CRL.
+//! `issued/`, `revoked/`, `expired/`, `superseded/`, the lighthouse
+//! certificate and the CRL.
 //! A certificate past `not_after` counts as absent for enrollment and
 //! `approve`; re-approving moves it to `expired/` (it is *not* put on the
 //! CRL; it cannot validate anyway). Revoking unions the old CRL with every
@@ -46,8 +48,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cert::{
     check_pubkey, format_cidr, format_date, net_contains, nets_overlap, normalize_code, now_unix,
-    parse_cidr, validate_name, verification_code, Cert, Crl, Kind, CERT_VERSION, MAX_CRL_SERIALS,
-    MAX_ROUTES,
+    parse_cidr, validate_name, verification_code, Cert, Crl, Kind, BACKDATE_SECS, CERT_VERSION,
+    MAX_CRL_SERIALS, MAX_ROUTES,
 };
 use crate::error::{Error, Result};
 use crate::fsutil::{
@@ -65,8 +67,6 @@ pub const DEFAULT_DAYS: u64 = 730;
 pub const MAX_DAYS: u64 = 3650;
 /// Reserved certificate name of the lighthouse itself.
 pub const LIGHTHOUSE_NAME: &str = "lighthouse";
-/// `not_before` is set this far in the past to tolerate clock skew.
-const BACKDATE_SECS: u64 = 300;
 const SECS_PER_DAY: u64 = 86_400;
 
 fn p(dir: &Path, name: &str) -> PathBuf {
@@ -1183,6 +1183,7 @@ fn next_serial(dir: &Path) -> Result<u64> {
         .iter()
         .chain(list_revoked(dir)?.iter())
         .chain(list_expired(dir)?.iter())
+        .chain(list_superseded(dir)?.iter())
     {
         max = max.max(c.serial);
     }
@@ -1223,7 +1224,11 @@ impl Default for ApproveOpts {
 /// that has not seen the newest CRL would still accept it.
 fn ips_in_use(dir: &Path, now: u64) -> Result<HashMap<Ipv4Addr, String>> {
     let mut used = HashMap::new();
-    for c in list_issued(dir)?.into_iter().filter(|c| c.not_after >= now) {
+    for c in list_issued(dir)?
+        .into_iter()
+        .chain(list_superseded(dir)?)
+        .filter(|c| c.not_after >= now)
+    {
         used.insert(c.ip, format!("already issued to {:?}", c.name));
     }
     for c in list_revoked(dir)?
@@ -1467,9 +1472,20 @@ fn check_crl_history(
 }
 
 /// [`revoke`] with `ca.lock` already held by the caller.
+///
+/// Every certificate of `name` that has not expired is revoked: the issued one
+/// and those a renewal replaced.
 fn revoke_locked(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl> {
-    let cert = lookup_issued(dir, name)?
-        .ok_or_else(|| Error::state(format!("no issued certificate for {name:?}")))?;
+    let cert = lookup_issued(dir, name)?;
+    let now = now_unix();
+    let older: Vec<Cert> = list_superseded(dir)?
+        .into_iter()
+        .filter(|c| c.name == name && c.kind == Kind::Node)
+        .filter(|c| c.not_after.saturating_add(CRL_PRUNE_MARGIN_SECS) >= now)
+        .collect();
+    if cert.is_none() && older.is_empty() {
+        return Err(Error::state(format!("no issued certificate for {name:?}")));
+    }
     let key = load_ca_key(dir)?;
     let existing = load_crl(dir)?;
     let floor = read_crl_floor(dir)?;
@@ -1483,16 +1499,15 @@ fn revoke_locked(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl
         .map(|c| c.serials.clone())
         .unwrap_or_default();
     serials.extend(revoked.iter().map(|c| c.serial));
-    serials.push(cert.serial);
+    serials.extend(older.iter().chain(&cert).map(|c| c.serial));
     // A certificate that has expired is refused anyway, so its serial need
     // not stay on the list (the list must fit one datagram). Only serials
     // whose not_after is known (from `revoked/`) are pruned, and only a day
     // after expiry, to allow for clocks that run slow. Everything else the
     // previous signed list had stays.
-    let now = now_unix();
     let expired: HashSet<u64> = revoked
         .iter()
-        .chain(std::iter::once(&cert))
+        .chain(&cert)
         .filter(|c| c.not_after.saturating_add(CRL_PRUNE_MARGIN_SECS) < now)
         .map(|c| c.serial)
         .collect();
@@ -1533,13 +1548,180 @@ fn revoke_locked(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl
         )?;
     }
     atomic_write(&p(dir, "crl"), &encoded, MODE_PUBLIC)?;
-    // CRL first: if we crash before the move, a re-run finishes the job.
+    // CRL first: if we crash before the moves, a re-run finishes the job.
     ensure_dir(&dir.join("revoked"))?;
-    let dest = dir
-        .join("revoked")
-        .join(format!("{name}.{}.cert", cert.serial));
-    rename_durable(&issued_path(dir, name), &dest).map_err(|e| io_ctx(&dest, e))?;
+    let moved = |c: &Cert| {
+        dir.join("revoked")
+            .join(format!("{name}.{}.cert", c.serial))
+    };
+    // (the issued one last: it is what a re-run starts from)
+    for c in &older {
+        let dest = moved(c);
+        let from = dir
+            .join("superseded")
+            .join(format!("{name}.{}.cert", c.serial));
+        rename_durable(&from, &dest).map_err(|e| io_ctx(&dest, e))?;
+    }
+    if let Some(c) = &cert {
+        let dest = moved(c);
+        rename_durable(&issued_path(dir, name), &dest).map_err(|e| io_ctx(&dest, e))?;
+    }
     Ok(crl)
+}
+
+// ---------- renewal ----------
+
+fn renew_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join("pending").join(format!("{name}.renew"))
+}
+
+/// Ask for `name`'s certificate to be renewed: an empty file in `pending/`,
+/// which is all the lighthouse daemon may write. It does this for a node whose
+/// certificate is due and who has just authenticated with it.
+pub fn mark_renewal(dir: &Path, name: &str) -> io::Result<()> {
+    if validate_name(name).is_err() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(renew_path(dir, name))
+    {
+        Err(e) if !is_exists(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// What [`renew`] did about one certificate.
+#[derive(Debug)]
+pub enum RenewOutcome {
+    /// A new one was signed.
+    Renewed { serial: u64, not_after: u64 },
+    /// A dry run: it would be.
+    Due { not_after: u64 },
+    /// Nothing was signed, and why.
+    Refused(String),
+}
+
+#[derive(Debug)]
+pub struct Renewal {
+    pub name: String,
+    pub outcome: RenewOutcome,
+}
+
+/// Certificates that were replaced by a renewal. They stay valid until they
+/// end, so they keep their serial and address, and `revoke` revokes them too.
+pub fn list_superseded(dir: &Path) -> Result<Vec<Cert>> {
+    read_certs(&dir.join("superseded"))
+}
+
+/// Sign the certificates that were asked for (see [`mark_renewal`]) and, when
+/// it is due, the lighthouse's own. For root, once a day (`meshd-renew.timer`).
+///
+/// Nothing in a marker is trusted but its name: the certificate is the one in
+/// `issued/`, and it is signed again only if it is valid, not revoked and due,
+/// for the same name, key, address, routes and exit flag, for as long as the
+/// old one was issued for.
+pub fn renew(dir: &Path, dry_run: bool) -> Result<Vec<Renewal>> {
+    renew_at(dir, dry_run, now_unix())
+}
+
+/// Like [`renew`] with an explicit clock (used by tests).
+pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
+    // before the lock: that would create ca.lock in any directory named here
+    read_file(&p(dir, "mesh.toml"))?;
+    let _lock = lock_ca(dir)?;
+    let mut names = Vec::new();
+    let pending = dir.join("pending");
+    for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
+        let entry = entry.map_err(|e| io_ctx(&pending, e))?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(name) = file.strip_suffix(".renew") {
+            if validate_name(name).is_ok() {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names.sort();
+    let lh = load_lighthouse_cert(dir)?;
+    // (its own is renewed also when it has run out: nothing works without it)
+    let lh_due = lh.renewal_due(now) || now > lh.not_after;
+    let mut done = Vec::new();
+    if names.is_empty() && !lh_due {
+        return Ok(done);
+    }
+    let ca_pub = load_ca_pub(dir)?;
+    let crl = load_crl(dir)?;
+    check_crl_history(dir, crl.as_ref(), read_crl_floor(dir)?, &list_revoked(dir)?)?;
+    if lh_due {
+        let outcome = if dry_run {
+            RenewOutcome::Due {
+                not_after: lh.not_after,
+            }
+        } else {
+            sign_again(dir, &lh, &p(dir, "lighthouse.cert"), now)?
+        };
+        done.push(Renewal {
+            name: LIGHTHOUSE_NAME.to_owned(),
+            outcome,
+        });
+    }
+    for name in names {
+        let due = check_enroll_name(&name)
+            .and_then(|()| lookup_issued(dir, &name))
+            .map_err(|e| e.to_string())
+            .and_then(|c| c.ok_or_else(|| "no certificate is issued for it".to_owned()))
+            .and_then(|c| {
+                c.verify(&ca_pub, now, crl.as_ref())
+                    .map_err(|e| e.to_string())?;
+                if c.name != name || c.kind != Kind::Node {
+                    return Err("the certificate on file is not this computer's".to_owned());
+                }
+                if !c.renewal_due(now) {
+                    return Err(format!("not due: valid until {}", format_date(c.not_after)));
+                }
+                Ok(c)
+            });
+        let outcome = match due {
+            Err(why) => RenewOutcome::Refused(why),
+            Ok(c) if dry_run => RenewOutcome::Due {
+                not_after: c.not_after,
+            },
+            Ok(c) => sign_again(dir, &c, &issued_path(dir, &name), now)?,
+        };
+        if !dry_run {
+            // (a node that is still due is marked again when it next connects)
+            let _ = remove_durable(&renew_path(dir, &name));
+        }
+        done.push(Renewal { name, outcome });
+    }
+    Ok(done)
+}
+
+/// Sign `old` again with a new serial and new dates and put it at `path`; the
+/// old one is kept in `superseded/`. `ca.lock` is held by the caller. There is
+/// no moment without a certificate at `path`: a run that is cut short leaves
+/// the old one there, and the next run does it again.
+fn sign_again(dir: &Path, old: &Cert, path: &Path, now: u64) -> Result<RenewOutcome> {
+    let key = load_ca_key(dir)?;
+    let mut new = old.clone();
+    new.serial = next_serial(dir)?;
+    new.not_before = now.saturating_sub(BACKDATE_SECS);
+    new.not_after = now.saturating_add(old.life());
+    new.sign(&key)?;
+    let encoded = new.encode()?;
+    let superseded = dir.join("superseded");
+    ensure_dir(&superseded)?;
+    let kept = superseded.join(format!("{}.{}.cert", old.name, old.serial));
+    match fs::hard_link(path, &kept) {
+        Err(e) if !is_exists(&e) => return Err(io_ctx(&kept, e)),
+        _ => sync_dir(&superseded)?,
+    }
+    atomic_write(path, &encoded, MODE_PUBLIC).map_err(|e| io_ctx(path, e))?;
+    Ok(RenewOutcome::Renewed {
+        serial: new.serial,
+        not_after: new.not_after,
+    })
 }
 
 // ---------- is a lighthouse daemon running? ----------
@@ -2872,5 +3054,171 @@ mod tests {
         fs::remove_file(d.join("revoked").join("r0.5000.cert")).unwrap();
         let crl = revoke_with(&d, "next", true).unwrap();
         assert_eq!(crl.serials.len(), MAX_CRL_SERIALS);
+    }
+
+    // ---------- renewal ----------
+
+    /// A certificate approved `ago` days ago for `days` days.
+    fn aged(d: &Path, name: &str, seed: u8, ago: u64, days: u64) -> Cert {
+        enroll(d, name, seed);
+        let opts = ApproveOpts {
+            days,
+            ..ApproveOpts::default()
+        };
+        approve_at(d, name, opts, now_unix() - ago * SECS_PER_DAY).unwrap()
+    }
+
+    #[test]
+    fn revoke_after_renewal_revokes_every_unexpired_serial() {
+        let (d, _) = setup();
+        let old = aged(&d, "studio", 1, 700, 730);
+        mark_renewal(&d, "studio").unwrap();
+        renew(&d, false).unwrap();
+        let new = lookup_issued(&d, "studio").unwrap().unwrap();
+        assert!(new.serial > old.serial);
+        let crl = revoke(&d, "studio").unwrap();
+        assert!(crl.contains(new.serial), "the current certificate");
+        assert!(crl.contains(old.serial), "the one it replaced, still valid");
+        assert!(list_superseded(&d).unwrap().is_empty());
+        assert_eq!(list_revoked(&d).unwrap().len(), 2);
+        // and a later revocation keeps both
+        aged(&d, "nas", 2, 0, 730);
+        let crl = revoke(&d, "nas").unwrap();
+        assert!(crl.contains(old.serial) && crl.contains(new.serial));
+    }
+
+    #[test]
+    fn renewal_keeps_everything_but_serial_and_dates() {
+        let (d, _) = setup();
+        enroll(&d, "studio", 1);
+        let now = now_unix();
+        let old = approve_at(
+            &d,
+            "studio",
+            ApproveOpts {
+                ip: Some(Ipv4Addr::new(10, 77, 0, 9)),
+                routes: vec![(Ipv4Addr::new(192, 168, 1, 0), 24)],
+                exit: true,
+                days: 400,
+                expect_code: None,
+            },
+            now - 320 * SECS_PER_DAY,
+        )
+        .unwrap();
+        mark_renewal(&d, "studio").unwrap();
+        // a dry run changes nothing
+        let out = renew_at(&d, true, now).unwrap();
+        assert!(
+            matches!(out[0].outcome, RenewOutcome::Due { .. }),
+            "{out:?}"
+        );
+        assert_eq!(lookup_issued(&d, "studio").unwrap().unwrap(), old);
+        assert!(d.join("pending/studio.renew").exists());
+        let out = renew_at(&d, false, now).unwrap();
+        assert!(
+            matches!(out[0].outcome, RenewOutcome::Renewed { .. }),
+            "{out:?}"
+        );
+        assert!(!d.join("pending/studio.renew").exists());
+        let new = lookup_issued(&d, "studio").unwrap().unwrap();
+        new.verify(&load_ca_pub(&d).unwrap(), now, None).unwrap();
+        assert_eq!(
+            (
+                &new.name,
+                new.pubkey,
+                new.ip,
+                new.prefix,
+                &new.routes,
+                new.exit
+            ),
+            (
+                &old.name,
+                old.pubkey,
+                old.ip,
+                old.prefix,
+                &old.routes,
+                old.exit
+            )
+        );
+        assert_eq!(new.life(), old.life());
+        assert_eq!(new.not_after, now + 400 * SECS_PER_DAY);
+        assert_eq!(list_superseded(&d).unwrap(), vec![old.clone()]);
+        // not due any more: a second marker does nothing
+        mark_renewal(&d, "studio").unwrap();
+        let out = renew_at(&d, false, now).unwrap();
+        assert!(
+            matches!(out[0].outcome, RenewOutcome::Refused(_)),
+            "{out:?}"
+        );
+        assert_eq!(lookup_issued(&d, "studio").unwrap().unwrap(), new);
+        // the node's own request answers with the new certificate
+        assert_eq!(
+            write_pending(&d, "studio", &[1; 32], src()).unwrap(),
+            EnrollStatus::Issued(new)
+        );
+    }
+
+    #[test]
+    fn renewal_is_refused_without_a_marker_or_a_due_certificate() {
+        let (d, _) = setup();
+        let gone = aged(&d, "gone", 1, 700, 730); // due, never asks
+        let young = aged(&d, "young", 2, 1, 730);
+        let dead = aged(&d, "dead", 3, 800, 730);
+        let revoked = aged(&d, "revoked", 4, 700, 730);
+        revoke(&d, "revoked").unwrap();
+        for name in ["young", "dead", "revoked", "nobody", "lighthouse"] {
+            mark_renewal(&d, name).unwrap();
+        }
+        let out = renew(&d, false).unwrap();
+        assert_eq!(out.len(), 5, "{out:?}");
+        assert!(
+            out.iter()
+                .all(|r| matches!(r.outcome, RenewOutcome::Refused(_))),
+            "{out:?}"
+        );
+        for c in [&gone, &young, &dead] {
+            assert_eq!(&lookup_issued(&d, &c.name).unwrap().unwrap(), c);
+        }
+        assert!(lookup_issued(&d, "revoked").unwrap().is_none());
+        assert!(list_superseded(&d).unwrap().is_empty());
+        assert_eq!(list_revoked(&d).unwrap(), vec![revoked]);
+    }
+
+    #[test]
+    fn superseded_certificates_hold_their_serial_and_address() {
+        let (d, _) = setup();
+        let old = aged(&d, "studio", 1, 700, 730);
+        mark_renewal(&d, "studio").unwrap();
+        renew(&d, false).unwrap();
+        let new = lookup_issued(&d, "studio").unwrap().unwrap();
+        // as if issued/ had been lost: the old one still counts
+        fs::remove_file(d.join("issued/studio.cert")).unwrap();
+        let next = aged(&d, "nas", 2, 0, 730);
+        assert!(next.serial > old.serial);
+        assert_ne!(next.ip, old.ip);
+        // and it can still be revoked
+        assert!(revoke(&d, "studio").unwrap().contains(old.serial));
+        assert!(new.serial > old.serial);
+    }
+
+    #[test]
+    fn the_lighthouse_certificate_is_renewed_when_due() {
+        let (d, _) = setup();
+        let old = load_lighthouse_cert(&d).unwrap();
+        assert!(renew(&d, false).unwrap().is_empty());
+        let later = old.not_after - 80 * SECS_PER_DAY;
+        let out = renew_at(&d, false, later).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, LIGHTHOUSE_NAME);
+        let new = load_lighthouse_cert(&d).unwrap();
+        new.verify(&load_ca_pub(&d).unwrap(), later, None).unwrap();
+        assert_eq!(
+            (new.kind, new.pubkey, new.ip),
+            (old.kind, old.pubkey, old.ip)
+        );
+        assert_eq!(new.life(), old.life());
+        assert!(new.serial > old.serial);
+        assert!(revoke(&d, LIGHTHOUSE_NAME).is_err());
+        assert!(aged(&d, "studio", 1, 0, 730).serial > new.serial);
     }
 }
