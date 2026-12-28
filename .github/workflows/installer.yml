@@ -506,6 +506,77 @@ jobs:
         if: failure()
         run: sudo tail -n 60 /var/log/meshd.log || true
 
+  # A backup restored, and a lighthouse moved, under a real systemd: what the
+  # stand-in cannot show (the sandbox of the unit, a low port's capability).
+  real-linux-restore:
+    name: real systemd, backup, restore and a moved lighthouse (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: meshd built from this tree
+        run: |
+          set -eu
+          cargo build --locked
+          mkdir -p "$RUNNER_TEMP/new"
+          cp target/debug/meshd "$RUNNER_TEMP/new/meshd"
+          echo "NEW=$RUNNER_TEMP/new/meshd" >> "$GITHUB_ENV"
+          (umask 077; echo 'correct horse battery' > "$RUNNER_TEMP/pw")
+          sudo chown root:root /usr/local /usr/local/bin
+          sudo chmod go-w /usr/local /usr/local/bin
+      - name: A lighthouse, and its backup
+        run: |
+          set -eu
+          sh install.sh --binary "$NEW" --packaging packaging \
+            --role lighthouse --endpoint 127.0.0.1:51820 --tcp-port off --yes
+          sh install.sh --backup "$RUNNER_TEMP/mesh.backup" --password-file "$RUNNER_TEMP/pw"
+          # theirs who asked, though root wrote it
+          [ "$(stat -c '%U %a' "$RUNNER_TEMP/mesh.backup")" = "$(id -un) 600" ]
+      - name: Restored where there is nothing, it runs and stays up
+        run: |
+          set -eu
+          sudo cp /var/lib/meshd/ca.pub "$RUNNER_TEMP/ca.before"
+          sh install.sh --uninstall
+          sudo mv /var/lib/meshd "$RUNNER_TEMP/lighthouse.gone"
+          sh install.sh --binary "$NEW" --packaging packaging \
+            --restore "$RUNNER_TEMP/mesh.backup" --password-file "$RUNNER_TEMP/pw" --yes
+          sudo cmp /var/lib/meshd/ca.pub "$RUNNER_TEMP/ca.before"
+          started=$(systemctl show -p InvocationID --value meshd-lighthouse)
+          sleep 20
+          systemctl is-active meshd-lighthouse
+          [ "$(systemctl show -p InvocationID --value meshd-lighthouse)" = "$started" ]
+      - name: Moved to port 443, then refused a port that is taken
+        run: |
+          set -eu
+          listens_on() {
+            sleep 5
+            systemctl is-active meshd-lighthouse
+            sudo ss -ulnp | grep -E "[:.]$1[[:space:]].*meshd"
+            sudo grep "^endpoint = \"127.0.0.1:$1\"" /var/lib/meshd/mesh.toml
+          }
+          sh install.sh --lighthouse 127.0.0.1:443 --yes
+          listens_on 443
+          python3 -I -c 'import socket,time; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 5443)); time.sleep(120)' &
+          holder=$!
+          sleep 1
+          if sh install.sh --lighthouse 127.0.0.1:5443 --yes > taken.out 2>&1; then cat taken.out; exit 1; fi
+          cat taken.out
+          grep -q 'already in use' taken.out
+          listens_on 443
+          kill "$holder"
+      - name: Logs on failure
+        if: failure()
+        run: sudo journalctl -u meshd-lighthouse -n 60 --no-pager || true
+
   # meshd-setup --web against the Caddy that Ubuntu ships: the Caddyfile edit,
   # the checks and the rollback (tests/install/web.sh). It listens on 443 in a
   # network namespace of its own, not on the runner's.
