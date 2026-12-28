@@ -1129,9 +1129,10 @@ approve the new request; it gets a new certificate and a new address.
 
 ## Certificates and their renewal
 
-Certificates last 730 days unless `approve --days` said otherwise, the
-lighthouse's own included, and they renew by themselves. Nobody has to join
-again, and nothing is restarted.
+A computer's certificate lasts 730 days unless `approve --days` said
+otherwise, the lighthouse's own 3650 days, and they renew by themselves.
+Nobody has to join again, and nothing is restarted. (One issued for less than 7
+days is due too short a time to be renewed; `approve` says so.)
 
 - With less than 90 days left (a third of its life, for a certificate issued
   for less than 270 days), a computer that is connected gets noted on the
@@ -1148,6 +1149,10 @@ a computer that still connects: one that has been gone for the whole 90 days
 runs out. `meshd status` on a computer and `meshd list` on the lighthouse show
 each certificate's end; from 30 days before it they warn if it has not been
 renewed. The installer sets up the timer with a lighthouse and on `--upgrade`.
+If certificates are due and no renewal has run for two days, `meshd list`,
+`meshd approve` and the lighthouse's log say so, with the command that repairs
+it. After a renewal `list` also shows when the earlier certificate ends: a
+computer on 0.8 or older goes on using that one.
 If you installed by hand, copy `packaging/meshd-renew.service` and
 `meshd-renew.timer` to `/etc/systemd/system`, then
 `sudo systemctl enable --now meshd-renew.timer`. To look at what a run would do:
@@ -1178,13 +1183,21 @@ launchd job).
 installs the latest release on this machine, restarts what runs, and does
 nothing else.
 
-**0.9** renews certificates by itself. Upgrade the lighthouse with the command
-above, which also installs `meshd-renew.timer`. A computer still on an earlier
-release keeps working and keeps its old certificate until that runs out; its
+**From 0.8 or earlier, use that command**, not `meshd-setup --upgrade`: the
+`meshd-setup` of 0.8 brings the new program but not the daily renewal timer of
+0.9. (If that happened, running the command above puts it right.) From 0.9 on,
+`sudo meshd-setup --upgrade` runs the script of the release it installs.
+
+**0.9** renews certificates by itself. Upgrade the lighthouse first. A computer
+still on an earlier release keeps working and keeps its old certificate until that runs out; its
 certificate is renewed on the lighthouse, so it gets the new one when it is
-upgraded before then (or with `meshd join`, without a new approval). After a
-renewal, do not go back to 0.8 on the lighthouse: 0.8's `revoke` does not know
-the superseded certificates.
+upgraded before then (or with `meshd join`, without a new approval).
+
+**Going back to 0.8** on the lighthouse: 0.8 knows nothing of the certificates
+that a renewal replaced, so its `revoke` leaves them valid. Before going back,
+`revoke` on 0.9 every computer that is to stay out. If you revoked a computer
+on 0.8 after its certificate had been renewed, run `sudo meshd revoke NAME`
+again once the lighthouse is on 0.9.
 
 **0.5 to 0.9 work together** (the wire format is the same), so upgrade
 the lighthouse and the computers in any order. What 0.8.0 adds (stealth, repair of

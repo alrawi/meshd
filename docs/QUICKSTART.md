@@ -16,7 +16,8 @@ curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 ```
 
 Answer the questions; Enter takes the answer in `[brackets]`. Choose **the
-lighthouse**. At the end, say yes to showing the **join string**
+lighthouse**. Many cloud servers sit behind a NAT and have no public address of
+their own: then type the one that your provider's console shows. At the end, say yes to showing the **join string**
 (`meshd://...`). Copy it, and keep it to yourself: it is a secret.
 
 ## 2. The first computer
@@ -36,7 +37,8 @@ On the server, approve it, after you have compared the code:
 sudo meshd-setup
 ```
 
-Choose **approve a computer**. The computer finishes by itself; accept the offer
+Choose **approve a computer** and answer `y` (Enter alone means no). The
+computer finishes by itself; accept the offer
 to start meshd now and at every boot.
 
 ## 3. The second computer

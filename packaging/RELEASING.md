@@ -28,7 +28,8 @@ carry it, `LICENSE` and the full licence texts.
 
 **The installer.** `meshd-setup` is the `install.sh` of the release's tag; keep
 its `# meshd-setup-layout:` line, without which a newer wizard does not accept
-the copy. Say in `docs/INSTALL.md`, "Upgrading", that two releases work together
+the copy. `meshd-setup --upgrade` runs the `install.sh` that the new release's
+archive carries. Say in `docs/INSTALL.md`, "Upgrading", that two releases work together
 only after checking it (0.5 to 0.8 do: the wire format is the same).
 
 **Same release everywhere.** Unless that section says otherwise, the lighthouse

@@ -217,6 +217,10 @@ jobs:
 
           \`SHA256SUMS\` lists the checksum of every archive.
 
+          **Upgrading a lighthouse from 0.8 or earlier:** use
+          \`curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --upgrade\`,
+          not \`meshd-setup --upgrade\`, which would not set up the certificate renewal of 0.9.
+
           Install and set up with the wizard (detects the machine, verifies the checksum,
           then asks what the machine is and sets it up; run it on the server first, then on each computer):
 

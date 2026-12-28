@@ -134,8 +134,9 @@ and the CA key stays with root:
    trusts only the name in the marker. Under `ca.lock` it reads
    `issued/<name>.cert`, checks it against the CA and the revocation list, and
    if it is due signs the same name, key, address, routes and exit flag with a
-   new serial and the same length of life. The old file is linked to
-   `superseded/<name>.<serial>.cert` before the new one replaces it. The
+   new serial and the same length of life. A copy of the old certificate is
+   written to `superseded/<name>.<serial>.cert` before the new one replaces it
+   (a copy, not a hard link: `revoke` moves both files). The
    lighthouse's own certificate is renewed by the same command; the daemon
    reads the new file without a restart.
 3. A node with a due certificate sends its ordinary enrollment request (same
@@ -144,6 +145,11 @@ and the CA key stays with root:
    address, with a later end and a higher serial, writes it, and starts a new
    handshake with the lighthouse; peers learn it from `PEER`. A resting node
    (stealth) asks over the connection of its check-in.
+
+`renew` notes in `renew.ran` when it last finished. If that is more than two
+days ago and a marker or a due certificate is older than that, `list`,
+`approve` and the daemon's log say that renewal is not running (the timer is
+missing after `meshd-setup --upgrade` from 0.8).
 
 No wire message is new. `revoke` covers every unexpired serial of a name,
 superseded ones included, and serial and address allocation count them. A
