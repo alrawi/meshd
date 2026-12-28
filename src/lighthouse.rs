@@ -3399,6 +3399,9 @@ impl Core {
         for ip in gone {
             if let Some(rec) = self.nodes.get_mut(&ip) {
                 rec.up = false;
+                // (off the lists: whoever started since has not heard of it,
+                // so its return is news even at the same address)
+                rec.advertised = None;
             }
         }
         let n = self
