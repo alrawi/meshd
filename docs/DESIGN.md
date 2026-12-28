@@ -1234,9 +1234,11 @@ newer list removes entries.
 
 With no lighthouse session for 5 s, the remembered peers are put in the peer
 table with those addresses; handshakes and PINGs then go to them as to any
-peer. They add no route and are no exit until they have a session. When a
-lighthouse session comes up, those without a session are removed, and `PEER`
-brings back what is listed. A `relay_only` node does not use them.
+peer. They add no route and are no exit until they have a session, so no
+traffic calls a remembered exit node or router: one without a session is called
+every 30 s meanwhile. When a lighthouse session comes up, those without a
+session are removed, and `PEER` brings back what is listed. A `relay_only` node
+does not use them.
 
 With `listen_port = 0` the node binds the port in the file if it is free.
 Without that, two restarted computers would have no address for each other.

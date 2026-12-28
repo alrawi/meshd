@@ -377,6 +377,9 @@ fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
+/// Without the lighthouse, how often a silent exit node or router is called.
+const RECALL_EVERY: Duration = Duration::from_secs(30);
+
 /// Print a message at most once per `every`, counting what was held back.
 struct LogLimit {
     every: Duration,
@@ -1162,6 +1165,8 @@ struct Engine {
     /// The file as last read or written, and when to look again.
     cache_text: String,
     cache_next: Instant,
+    /// When remembered exit nodes and routers are called next.
+    recall_next: Instant,
     ca_pub: [u8; 32],
     /// Our listening port, for the endpoints we report.
     port: u16,
@@ -1352,6 +1357,7 @@ impl Engine {
             cache,
             cache_text: cached,
             cache_next: now + timing.cache_first,
+            recall_next: now,
             name: cert.name.clone(),
             started: now_unix(),
             creds: Arc::new(Creds {
@@ -3526,6 +3532,21 @@ impl Engine {
             && now.saturating_duration_since(self.lh.waiting_since) >= self.timing.remember_after
         {
             self.recall(now);
+            // (no route leads to a remembered exit node or router until it
+            // has answered, so no traffic calls it: this does)
+            if now >= self.recall_next {
+                self.recall_next = now + RECALL_EVERY;
+                let quiet: Vec<Ipv4Addr> = self
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| p.remembered && p.sessions.is_empty())
+                    .filter(|(_, p)| p.cert.exit || !p.cert.routes.is_empty())
+                    .map(|(ip, _)| *ip)
+                    .collect();
+                for ip in quiet {
+                    self.ensure_handshake(ip, now, out);
+                }
+            }
         }
         if now >= self.cache_next {
             out.persist_peers = self.cache_changed(now);
@@ -5955,6 +5976,17 @@ mod tests {
         edit_cfg: impl FnOnce(&mut Config),
         edit_timing: impl FnOnce(&mut Timing),
     ) -> Fixture {
+        engine_cached(w, me, String::new(), edit_cfg, edit_timing)
+    }
+
+    /// [`engine_with`], started with `cached` in `peers.cache`.
+    fn engine_cached(
+        w: &World,
+        me: &Party,
+        cached: String,
+        edit_cfg: impl FnOnce(&mut Config),
+        edit_timing: impl FnOnce(&mut Timing),
+    ) -> Fixture {
         let mut cfg = Config::new("lighthouse.example:51820", &w.ca_pub);
         edit_cfg(&mut cfg);
         // no jitter unless a test asks for it: the engine tests pin timers
@@ -5981,7 +6013,7 @@ mod tests {
             secrets: SecretSet::initial([7u8; 32]),
             mode: NodeMode::Normal,
             profiles: Profiles::default(),
-            cached: String::new(),
+            cached,
             now: w.t0,
         })
         .unwrap();
@@ -7271,6 +7303,47 @@ mod tests {
         assert!(out.udp.iter().all(|(to, ..)| *to == LH_ADDR));
         let straight = want_x(&mut n, now);
         assert!(matches!(straight[..], [Packet::Hs3 { .. }]), "{straight:?}");
+    }
+
+    /// No route leads to a remembered exit node or router before it has
+    /// answered, so no traffic calls it: it is called again while the
+    /// lighthouse is away. Another computer is not.
+    #[test]
+    fn a_remembered_exit_node_that_is_not_up_yet_is_called_again() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let x = w.party_kind("x", 3, Kind::Node, |c| c.exit = true);
+        let y = w.party("y", 4);
+        let entry = |p: &Party, a: &str| crate::peers::Entry {
+            cert: p.cert.clone(),
+            endpoints: vec![sa(a)],
+            direct: None,
+        };
+        let entries = [
+            entry(&x, "198.51.100.3:4000"),
+            entry(&y, "198.51.100.4:4000"),
+        ];
+        let text = crate::peers::render(4000, &entries.iter().collect::<Vec<_>>());
+        let mut f = engine_cached(&w, &me, text, |_| {}, |_| {});
+        let mut out = Out::default();
+        f.e.lh_resolved(w.t0, Some(LH_ADDR), &mut out);
+        let mut calls = [Vec::new(), Vec::new()];
+        for ms in (0..200_000).step_by(100) {
+            let out = tick(&mut f.e, w.at(ms));
+            for (calls, to) in calls
+                .iter_mut()
+                .zip(["198.51.100.3:4000", "198.51.100.4:4000"])
+            {
+                let hs1 =
+                    |x: &Sent| matches!(x, Sent::Direct(a, Packet::Hs1 { .. }) if *a == sa(to));
+                if sent(&out, None).iter().any(hs1) {
+                    calls.push(ms);
+                }
+            }
+        }
+        let [exit, other] = calls;
+        assert!(exit.iter().any(|ms| *ms > 180_000), "{exit:?}");
+        assert!(other.is_empty(), "{other:?}");
     }
 
     /// A source address is anyone's to write: nothing comes of data for an
