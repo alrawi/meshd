@@ -3,13 +3,14 @@
 //! host keep one each. The lines outside it are not changed.
 //!
 //! The file is written in place (in a container it can be a bind mount, which
-//! a rename cannot replace): only from the first byte that differs, without
-//! emptying it first, and with a copy of the old content beside it until the
-//! new one is on disk.
+//! a rename cannot replace). A block that changes goes to the end of the file,
+//! so that the bytes of the lines before it are never written: a write that
+//! is cut off costs names of the mesh, not lines of the user. (See `put` for
+//! the one time lines of the user have to move.)
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Read as _, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -110,7 +111,16 @@ pub fn rewrite(old: &[u8], tag: &str, names: &[(Ipv4Addr, String)]) -> (Vec<u8>,
              {block}{end}\n"
         );
     }
-    // where it was, else at the end
+    // unchanged: where it is; else at the end
+    let at = at.filter(|at| {
+        let same = [
+            &keep[..*at].concat()[..],
+            block.as_bytes(),
+            &keep[*at..].concat()[..],
+        ]
+        .concat();
+        same == old
+    });
     let at = at.unwrap_or(keep.len());
     let mut new: Vec<u8> = keep[..at].concat();
     if !block.is_empty() {
@@ -123,12 +133,6 @@ pub fn rewrite(old: &[u8], tag: &str, names: &[(Ipv4Addr, String)]) -> (Vec<u8>,
     (new, left_out)
 }
 
-fn copy_path(path: &Path) -> PathBuf {
-    let mut p = path.as_os_str().to_owned();
-    p.push(".meshd-copy");
-    PathBuf::from(p)
-}
-
 fn read_all(f: &mut File) -> io::Result<Vec<u8>> {
     let mut v = Vec::new();
     f.seek(SeekFrom::Start(0))?;
@@ -139,49 +143,69 @@ fn read_all(f: &mut File) -> io::Result<Vec<u8>> {
     Ok(v)
 }
 
-fn put(f: &mut File, old: &[u8], new: &[u8]) -> io::Result<()> {
-    let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    f.seek(SeekFrom::Start(same as u64))?;
-    f.write_all(&new[same..])?;
-    f.set_len(new.len() as u64)?;
-    f.sync_all()
+/// What [`put`] writes to (the tests have a disk that can fill up).
+trait Disk: Write + Seek {
+    fn cut(&mut self, len: u64) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl Disk for File {
+    fn cut(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+/// Write what differs. `users` is the length of what is not the block.
+///
+/// Where lines of the user move (the block was not at the end), all that is
+/// about to be written is put behind the end of the file first: whatever cuts
+/// the write off, each of those lines is whole in one place.
+fn put(f: &mut impl Disk, old: &[u8], new: &[u8], users: usize) -> io::Result<()> {
+    let at = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let moved = at < users;
+    if moved {
+        let line = new[..at].iter().rposition(|b| *b == b'\n');
+        let mut spare = vec![b'\n'; new.len().saturating_sub(old.len()) + 1];
+        spare.extend_from_slice(&new[line.map_or(0, |i| i + 1)..]);
+        f.seek(SeekFrom::Start(old.len() as u64))?;
+        if let Err(e) = f.write_all(&spare).and_then(|()| f.sync()) {
+            f.cut(old.len() as u64)?;
+            return Err(e);
+        }
+    }
+    f.seek(SeekFrom::Start(at as u64))?;
+    if let Err(e) = f.write_all(&new[at..]) {
+        // (the disk is full: no half block)
+        if !moved {
+            f.cut(users as u64)?;
+        }
+        return Err(e);
+    }
+    f.cut(new.len() as u64)?;
+    f.sync()
 }
 
 /// Bring the block of `tag` in the file at `path` up to date. Returns the
 /// names left out (see [`rewrite`]). Nothing is written if nothing changes.
 pub fn update(path: &Path, tag: &str, names: &[(Ipv4Addr, String)]) -> io::Result<Vec<String>> {
-    let mut f = OpenOptions::new().read(true).open(path)?;
-    let copy = copy_path(path);
-    let old = read_all(&mut f)?;
+    let old = read_all(&mut File::open(path)?)?;
     let (new, left_out) = rewrite(&old, tag, names);
-    if new == old && !copy.exists() {
+    if new == old {
         return Ok(left_out);
     }
     let mut f = OpenOptions::new().read(true).write(true).open(path)?;
     // another meshd on this host writes the same file
     f.lock()?;
-    let mut old = read_all(&mut f)?;
-    // A copy left behind: a write was cut off. If lines of the copy are
-    // gone, it is put back.
-    if let Ok(mut kept) = File::open(&copy) {
-        let kept = read_all(&mut kept)?;
-        let have: HashSet<&[u8]> = outside(&old, tag).0.into_iter().collect();
-        if outside(&kept, tag).0.iter().any(|l| !have.contains(l)) {
-            put(&mut f, &old, &kept)?;
-            old = kept;
-        }
-        std::fs::remove_file(&copy)?;
-    }
+    // (read again right before the write: other programs do not lock)
+    let old = read_all(&mut f)?;
     let (new, left_out) = rewrite(&old, tag, names);
     if new != old {
-        let mut c = File::create(&copy)?;
-        c.write_all(&old)?;
-        c.sync_all()?;
-        if let Some(dir) = copy.parent() {
-            File::open(dir)?.sync_all()?;
-        }
-        put(&mut f, &old, &new)?;
-        std::fs::remove_file(&copy)?;
+        let users = rewrite(&old, tag, &[]).0.len();
+        put(&mut f, &old, &new, users)?;
     }
     Ok(left_out)
 }
@@ -288,8 +312,10 @@ mod tests {
         let mut old = text(USER, TWO);
         old.push_str("198.51.100.9 added-later\r\n203.0.113.4 no-newline");
         let new = text(&old, &TWO[..1]);
-        assert!(new.starts_with(USER));
-        assert!(new.ends_with("end\n198.51.100.9 added-later\r\n203.0.113.4 no-newline"));
+        // a block that changes goes to the end
+        assert!(new.starts_with(&format!(
+            "{USER}198.51.100.9 added-later\r\n203.0.113.4 no-newline\n# meshd mesh0 begin"
+        )));
         assert_eq!(
             text(&old, &[]),
             format!("{USER}198.51.100.9 added-later\r\n203.0.113.4 no-newline")
@@ -322,8 +348,132 @@ mod tests {
         assert_eq!(text("# meshd mesh0 end\na\n", &[]), "a\n");
     }
 
+    /// A file that grows to `room` bytes at most, and of which `writes` more
+    /// bytes can be written before the power goes.
+    struct Full {
+        data: io::Cursor<Vec<u8>>,
+        room: usize,
+        writes: usize,
+    }
+
+    impl Full {
+        fn new(data: &[u8], room: usize, writes: usize) -> Full {
+            Full {
+                data: io::Cursor::new(data.to_vec()),
+                room,
+                writes,
+            }
+        }
+    }
+
+    impl Write for Full {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let free = self.room.saturating_sub(self.data.position() as usize);
+            let n = buf.len().min(free).min(self.writes);
+            if n == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.writes -= n;
+            self.data.write(&buf[..n])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Full {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.data.seek(to)
+        }
+    }
+
+    impl Disk for Full {
+        fn cut(&mut self, len: u64) -> io::Result<()> {
+            if self.writes == 0 {
+                return Err(io::ErrorKind::Other.into());
+            }
+            self.data.get_mut().truncate(len as usize);
+            Ok(())
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Lines of the user before and after a block, some of those after longer
+    /// than the block is, and what the names change to.
+    fn cases() -> Vec<(Vec<u8>, Vec<u8>, Vec<String>)> {
+        let after = format!(
+            "198.51.100.9 {}\n198.51.100.10 nas\n",
+            "long-name.example ".repeat(20)
+        );
+        let users: Vec<String> = format!("{USER}{after}")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let with = |list| text(USER, list) + &after;
+        [
+            (USER.to_owned() + &after, TWO),
+            (with(TWO), &TWO[..1]),
+            (with(&TWO[..1]), TWO),
+            (with(TWO), &[]),
+        ]
+        .into_iter()
+        .map(|(old, list)| {
+            let new = text(&old, list);
+            (old.into_bytes(), new.into_bytes(), users.clone())
+        })
+        .collect()
+    }
+
+    fn assert_kept(file: &[u8], users: &[String], what: &str) {
+        let file = String::from_utf8_lossy(file);
+        for l in users {
+            assert!(file.lines().any(|x| x == l), "{what}: {l:?} gone:\n{file}");
+        }
+    }
+
     #[test]
-    fn the_file_is_updated_in_place_and_a_cut_off_write_is_undone() {
+    fn a_full_disk_costs_no_line_of_the_user() {
+        for (old, new, users) in cases() {
+            let mine = rewrite(&old, "mesh0", &[]).0.len();
+            // no room to grow, then ever more
+            let ample = old.len() + 2 * new.len() + 1;
+            for room in old.len()..=ample {
+                let mut f = Full::new(&old, room, usize::MAX);
+                let done = put(&mut f, &old, &new, mine).is_ok();
+                let got = f.data.into_inner();
+                assert_kept(&got, &users, "full disk");
+                assert!(done || room < ample, "room {room}");
+                if done {
+                    assert_eq!(got, new);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_cut_off_at_any_byte_costs_no_line_of_the_user() {
+        for (old, new, users) in cases() {
+            let mine = rewrite(&old, "mesh0", &[]).0.len();
+            for writes in 0.. {
+                let mut f = Full::new(&old, usize::MAX, writes);
+                let done = put(&mut f, &old, &new, mine).is_ok();
+                // what the next look finds, and what it makes of it
+                let cut = f.data.into_inner();
+                let next = rewrite(&cut, "mesh0", &names(TWO)).0;
+                assert_kept(&next, &users, &format!("cut after {writes}"));
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_file_is_updated_in_place_and_nothing_is_left_beside_it() {
         let dir = std::env::temp_dir().join(format!("meshd-hosts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hosts");
@@ -334,24 +484,30 @@ mod tests {
             std::fs::metadata(&path).unwrap().ino()
         };
         update(&path, "mesh0", &names(TWO)).unwrap();
-        let with = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(with, text(USER, TWO));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text(USER, TWO));
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
             assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         }
-        assert!(!copy_path(&path).exists());
-        // cut off while writing: the copy is there, the file is half
-        std::fs::write(copy_path(&path), &with).unwrap();
-        std::fs::write(&path, &USER[..30]).unwrap();
-        update(&path, "mesh0", &names(TWO)).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), with);
-        assert!(!copy_path(&path).exists());
-        // a copy left after a complete write changes nothing
-        std::fs::write(copy_path(&path), USER).unwrap();
+        // the user edits the file before the next start: the edit stays
+        let edited = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("printer", "new-printer");
+        std::fs::write(&path, &edited).unwrap();
         update(&path, "mesh0", &[]).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), USER);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            USER.replace("printer", "new-printer")
+        );
+        // two with their own hosts files (network namespaces) do not meet
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let second = other.join("hosts");
+        std::fs::write(&second, "192.0.2.1 second\n").unwrap();
+        update(&second, "mesh0", &names(TWO)).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

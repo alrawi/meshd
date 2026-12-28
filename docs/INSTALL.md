@@ -1105,8 +1105,7 @@ The lighthouse has no name.
 A name that a line of your own in `/etc/hosts` already defines is left to that
 line (meshd logs it once). The block is put back if something rewrites the file
 (checked every `refresh_secs`), removed when meshd stops and by uninstalling.
-While a write is under way there is a copy of the old file at
-`/etc/hosts.meshd-copy`. To turn the names off, put `hosts = false` in
+To turn the names off, put `hosts = false` in
 `config.toml` and restart meshd (a release before 0.9 does not start with that
 line: remove it before going back). Containers and programs with their own name
 resolution may not look at `/etc/hosts`.

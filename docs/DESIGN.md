@@ -1298,10 +1298,13 @@ one handshake with each peer that was direct, as soon as it knows it.
 this node and every node it knows: the peers and `peers.cache`, so only from
 certificates that verified and are not revoked; per name the newest serial.
 The file is written in place (it can be a bind mount), from the first byte that
-differs, without truncating first, under a lock on the file (two instances),
-with a copy of the old content at `/etc/hosts.meshd-copy` until the new one is
-on disk; a copy left behind by a cut-off write is put back if lines of it are
-missing. Lines outside the block are not changed; a name they define is left
+differs, without truncating first, under a lock on the file (two instances). A
+block that changes goes to the end of the file, so that the lines before it are
+never written; a disk that fills up leaves no half block. Where lines of the
+user follow the block, they move once: what is to be written is put behind the
+end of the file first, so that each of them is whole in one place whatever cuts
+the write off (the next look then finds some twice). No copy is kept beside the
+file. Lines outside the block are not changed; a name they define is left
 out. A change of names is written within a second, and the file is looked at
 again every `refresh_secs`. The block is removed at a clean stop and by
 `remove-device` (uninstall), and replaced at the next start. `hosts = false`
