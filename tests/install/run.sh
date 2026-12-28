@@ -2113,6 +2113,85 @@ a_rc 1 "fails"
 a_noout "this is the script of" "nothing of it ran"
 fi
 
+if want backup; then
+REAL_BEFORE="$REAL_MESHD"
+MESHD_NEW="${MESHD_NEW:-$ROOT/target/debug/meshd}"
+[ -x "$MESHD_NEW" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+REAL_MESHD="$MESHD_NEW"; export REAL_MESHD
+pwfile() { printf 'correct horse battery\n' > "$T/pw"; chmod 600 "$T/pw"; }
+stop_fake_lh() { [ ! -f "$T/fake/pid.meshd-lighthouse" ] || stop_bg "$(cat "$T/fake/pid.meshd-lighthouse")"; }
+listens_on() { a_grep "^ExecStart=.* --listen 0.0.0.0:$1\$" "$T/units/meshd-lighthouse.service" "$2"; }
+
+new_test "backup: --backup writes one private file, --restore sets the lighthouse up from it"
+FAKE_RUN=1; export FAKE_RUN; pwfile
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "a lighthouse"
+a_out "meshd-setup --backup" "and it says how to back it up"
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 0 "--backup: exit 0"
+a_file "$T/mesh.backup" "the file is there"
+[ "$(mode_of "$T/mesh.backup")" = 600 ] && pass "mode 600" || fail "mode $(mode_of "$T/mesh.backup")"
+a_nolog "systemctl restart" "nothing restarted"
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 1 "an existing file is not overwritten"
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 1 "--restore on a lighthouse: refused"
+a_out "is a lighthouse already" "says why"
+cp "$T/lh/ca.pub" "$T/ca.pub.before"
+run_installer --uninstall
+mv "$T/lh" "$T/lh.gone"; rm -f "$T/fake"/active.* "$T/fake"/pid.*; : > "$FAKE_LOG"
+printf 'wrong horse battery\n' > "$T/bad"
+run_installer --restore "$T/mesh.backup" --password-file "$T/bad" --yes
+a_rc 1 "a wrong password"
+a_nofile "$T/units/meshd-lighthouse.service" "nothing set up"
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 0 "--restore: exit 0"
+cmp -s "$T/lh/ca.pub" "$T/ca.pub.before" && pass "the same CA" || fail "another CA"
+listens_on "$P" "the service listens where it did"
+a_log "systemctl enable --now meshd-lighthouse" "started"
+a_file "$T/units/meshd-renew.timer" "with the renewal timer"
+a_out "must stay off" "and the old one is to stay off"
+run_installer --backup "$T/none" --password-file "$T/pw" --role node
+a_rc 1 "--backup goes with no other work"
+
+new_test "backup: --lighthouse on the lighthouse changes the join string's address and the port"
+FAKE_RUN=1; export FAKE_RUN
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "a lighthouse"
+: > "$FAKE_LOG"
+P2=$((P + 2000))
+run_installer --lighthouse "127.0.0.1:$P2" --yes
+a_rc 0 "--lighthouse: exit 0"
+a_grep "^endpoint = \"127.0.0.1:$P2\"" "$T/lh/mesh.toml" "new join strings give it"
+listens_on "$P2" "it listens on the new port"
+a_log "systemctl restart meshd-lighthouse" "restarted"
+: > "$FAKE_LOG"
+run_installer --lighthouse "vps.example.com:$P2" --yes
+a_rc 0 "a name: exit 0"
+listens_on "$P2" "the port stays"
+a_nolog "systemctl restart" "nothing to restart"
+run_installer --lighthouse "nonsense" --yes
+a_rc 1 "not an address"
+stop_fake_lh
+
+new_test "backup: --lighthouse on a computer keeps the old address unless the new one answers"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 0 "joined"
+: > "$FAKE_LOG"
+cp "$T/node/config.toml" "$T/config.before"
+run_installer --lighthouse "127.0.0.1:9" --yes
+a_rc 1 "nothing answers there: exit 1"
+cmp -s "$T/node/config.toml" "$T/config.before" && pass "config.toml unchanged" || fail "config changed"
+a_nolog "systemctl restart" "nothing restarted"
+run_installer --lighthouse "localhost:$P" --yes
+a_rc 0 "the same lighthouse by name: exit 0"
+a_grep "^lighthouse = \"localhost:$P\"" "$T/node/config.toml" "changed"
+a_log "systemctl restart meshd" "and the service restarted"
+stop_bg "$LH_PID"
+REAL_MESHD="$REAL_BEFORE"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

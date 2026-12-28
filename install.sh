@@ -58,6 +58,10 @@ OPEN_FW="${MESHD_OPEN_FIREWALL:-}"
 YES="${MESHD_YES:-}"
 UNINSTALL=""
 UPGRADE=""
+BACKUP_FILE=""
+RESTORE_FILE=""
+PW_FILE=""
+MOVE_ADDR=""
 STATE_DIR="${MESHD_STATE_DIR:-/var/lib/meshd}"
 NODE_DIR="${MESHD_NODE_DIR:-/etc/meshd}"
 UNIT_DIR="${MESHD_UNIT_DIR:-}"
@@ -227,6 +231,15 @@ Scripting (no questions are asked when every answer is given):
   --upgrade                       install the latest release, restart the
                                   services that run, and do nothing else
   --uninstall                     remove services and the program; keep keys
+  --backup FILE                   lighthouse: write its keys and certificates to
+                                  FILE, encrypted with a password
+  --restore FILE                  set up a new lighthouse from such a file
+                                  (the old one must stay off)
+  --password-file FILE            the password for --backup and --restore, from
+                                  the first line of FILE (default: ask)
+  --lighthouse HOST:PORT          the lighthouse has moved: on a computer, look
+                                  for it there (kept only if it answers); on the
+                                  lighthouse, give this address in join strings
 Other:
   --version vX.Y.Z   release to install (default: the latest)   [MESHD_VERSION]
   --dir DIR          where to put the binary (/usr/local/bin)   [MESHD_INSTALL_DIR]
@@ -250,10 +263,10 @@ USAGE
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--web|--path|--network|--name|--join-string-file|--join-string|--service|--open-firewall|--stealth|--repair)
+      --version|--dir|--binary|--packaging|--role|--endpoint|--port|--tcp-port|--web|--path|--network|--name|--join-string-file|--join-string|--service|--open-firewall|--stealth|--repair|--backup|--restore|--password-file|--lighthouse)
         [ $# -ge 2 ] || die "$1 needs a value"
         pa_opt="$1"; pa_val="$2"; shift 2 ;;
-      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--web=*|--path=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*|--stealth=*|--repair=*)
+      --version=*|--dir=*|--binary=*|--packaging=*|--role=*|--endpoint=*|--port=*|--tcp-port=*|--web=*|--path=*|--network=*|--name=*|--join-string-file=*|--join-string=*|--service=*|--open-firewall=*|--stealth=*|--repair=*|--backup=*|--restore=*|--password-file=*|--lighthouse=*)
         pa_opt="${1%%=*}"; pa_val="${1#*=}"; shift ;;
       --keep) KEEP=1; shift; continue ;;
       --upgrade) UPGRADE=1; shift; continue ;;
@@ -283,6 +296,10 @@ parse_args() {
         JOIN_STDIN=1 ;;
       --service) SERVICE="$pa_val" ;;
       --open-firewall) OPEN_FW="$pa_val" ;;
+      --backup) BACKUP_FILE="$pa_val"; [ -n "$pa_val" ] || die "--backup needs the file to write" ;;
+      --restore) RESTORE_FILE="$pa_val"; [ -n "$pa_val" ] || die "--restore needs the backup file" ;;
+      --password-file) PW_FILE="$pa_val" ;;
+      --lighthouse) MOVE_ADDR="$pa_val"; [ -n "$pa_val" ] || die "--lighthouse needs HOST:PORT" ;;
     esac
   done
 }
@@ -3110,7 +3127,7 @@ do_lighthouse() {
     priv "$MESHD" lighthouse init --network "$NETWORK" --endpoint "$EP_SHOW" ${dl_tcp:+--tcp-port $dl_tcp} --dir "$STATE_DIR" >/dev/null || die "creating the lighthouse failed (see the message above); nothing else was changed"
     ok "created the mesh $NETWORK (keys in $STATE_DIR)"
     did "created the certificate authority and keys in $STATE_DIR"
-    note "  Keep a backup of $STATE_DIR (ca.key and secrets/) somewhere safe."
+    note "  Keep a backup of it, off this server:  $SETUP_CMD --backup FILE"
   fi
   lh_service_step "$PORT"
   lh_listen=$(unit_port "$UNIT_DIR/$LH_UNIT.service")
@@ -3957,6 +3974,98 @@ check_restarted() { # unit [how]
   fi
 }
 
+# --- backup, restore, and a lighthouse that moved -------------------------------
+# Sets PROG to the installed meshd, which must have the command (0.9 has).
+need_program() { # COMMAND...
+  choose_bin_dir
+  PROG=$(installed_program) || die "meshd is not installed here" "install it first:  $CURL_CMD"
+  "$PROG" "$@" --help >/dev/null 2>&1 ||
+    die "the installed meshd cannot do this (it is older than 0.9)" "upgrade first:  $CURL_CMD -s -- --upgrade"
+}
+do_backup() {
+  need_program lighthouse backup
+  ensure_root
+  lh_exists || die "this machine is not a lighthouse; there is nothing to back up"
+  priv "$PROG" lighthouse backup "$BACKUP_FILE" ${PW_FILE:+--password-file "$PW_FILE"} --dir "$STATE_DIR" ||
+    die "no backup was made (see the message above)"
+}
+# before anything is installed
+restore_check() {
+  [ "$OS" = Linux ] || die "a lighthouse needs an always-on Linux server with a public address"
+  [ -r "$RESTORE_FILE" ] || [ -e "$RESTORE_FILE" ] || die "no such file: $RESTORE_FILE"
+  ensure_root
+  ! lh_exists || die "this machine is a lighthouse already (keys in $STATE_DIR)" \
+    "a backup is restored on a server that has none"
+}
+do_restore() {
+  need_program lighthouse restore
+  check_unit_paths "$STATE_DIR"
+  priv "$PROG" lighthouse restore "$RESTORE_FILE" ${PW_FILE:+--password-file "$PW_FILE"} --dir "$STATE_DIR" ||
+    die "nothing was restored (see the message above)"
+  did "restored $STATE_DIR from $RESTORE_FILE"
+  do_lighthouse
+  head1 "The old lighthouse"
+  say "It must stay off: two lighthouses with one key would sign the same numbers."
+  say "Computers that know it by name find this server once the name points here;"
+  say "on each of the others run:  sudo meshd-setup --lighthouse $(mesh_toml_value endpoint)"
+  if (cat "$STATE_DIR/mesh.toml" 2>/dev/null || priv cat "$STATE_DIR/mesh.toml") | grep -q '^\[web\]'; then
+    say "The HTTPS fallback was set up: point your web server here too (meshd-setup --web)."
+  fi
+}
+# --lighthouse HOST:PORT: on the lighthouse the address in new join strings (and
+# the port it listens on), on a computer where it looks for the lighthouse.
+do_move() {
+  need_program lighthouse-address
+  ensure_root
+  dm_lh=0
+  if lh_exists; then move_here; dm_lh=1; fi
+  if node_exists; then move_node "$dm_lh"
+  elif [ "$dm_lh" = 0 ]; then die "meshd is not set up on this machine"
+  fi
+}
+move_here() {
+  mh_old=$(mesh_toml_value endpoint)
+  mh_was="${mh_old##*:}"; mh_port="${MOVE_ADDR##*:}"
+  priv "$PROG" lighthouse endpoint "$MOVE_ADDR" --dir "$STATE_DIR" >/dev/null 2>&1 ||
+    die "could not change the address in $STATE_DIR/mesh.toml"
+  ok "new join strings give $MOVE_ADDR (it was $mh_old)"
+  mh_unit="$UNIT_DIR/$LH_UNIT.service"
+  # it listens where the old address said: then it moves too
+  if [ "$mh_port" != "$mh_was" ] && [ -f "$mh_unit" ] && [ "$(unit_port "$mh_unit")" = "$mh_was" ]; then
+    sed -e "/^ExecStart=/s/\(--listen[= ][^ ]*\):$mh_was\$/\1:$mh_port/" \
+      -e "/^ExecStart=/s/\(--listen[= ][^ ]*\):$mh_was /\1:$mh_port /" "$mh_unit" > "$tmp/move.service"
+    check_unit_dir
+    priv cp -p "$mh_unit" "$mh_unit.bak-$(date +%Y%m%d-%H%M%S)" || die "could not back up $mh_unit"
+    priv cp "$tmp/move.service" "$mh_unit" || die "could not write $mh_unit"
+    if [ "$HAVE_SYSTEMD" = 1 ]; then
+      priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+      if svc_active "$LH_UNIT"; then
+        firewall_step "$mh_port" udp
+        mark_start
+        priv systemctl restart "$LH_UNIT" || warn "could not restart $LH_UNIT"
+        check_restarted "$LH_UNIT" "on UDP port $mh_port"
+      fi
+    fi
+    say "  Your provider's firewall must let UDP $mh_port in."
+  fi
+  say "  Computers that have joined keep the old address. On each, unless it is a"
+  say "  name that now points here with the same port:  sudo meshd-setup --lighthouse $MOVE_ADDR"
+}
+move_node() { # also the lighthouse (0|1)
+  if ! priv "$PROG" lighthouse-address "$MOVE_ADDR" --dir "$NODE_DIR" >"$tmp/move.out" 2>&1; then
+    cat "$tmp/move.out" >&2
+    # (a server often cannot reach its own public address)
+    [ "$1" = 0 ] || { warn "this server's own membership keeps the old address"; return 0; }
+    die "the address was not changed"
+  fi
+  if grep -q 'that is its address now' "$tmp/move.out"; then
+    ok "this computer now looks for its lighthouse at $MOVE_ADDR"
+    node_tcp_restart
+  else
+    ok "$MOVE_ADDR is its address already"
+  fi
+}
+
 # --- main --------------------------------------------------------------------------------------------------
 main() {
   # directories and files made here are never writable by others
@@ -4002,7 +4111,24 @@ main() {
   esac
   [ "$TCP_OPT" != off ] || [ "$ROLE" != node ] || die "--tcp-port off is for the lighthouse" "on a computer, leave it out (or set --transport udp by hand)"
   [ -z "$NETWORK" ] || valid_cidr "$NETWORK" || die "not a valid network: $NETWORK (like 10.77.0.0/24)"
-  if [ "$YES" = 1 ] && [ -z "$UNINSTALL$UPGRADE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
+  case "${BACKUP_FILE:+b}${RESTORE_FILE:+r}${MOVE_ADDR:+m}" in
+    '') [ -z "$PW_FILE" ] || die "--password-file is for --backup and --restore" ;;
+    b|r|m)
+      if [ -n "$ROLE$UNINSTALL$UPGRADE$WEB_OPT$STEALTH_OPT$REPAIR_OPT$JOIN_FILE" ] || [ "$JOIN_STDIN" != 0 ]; then
+        die "--backup, --restore and --lighthouse are used on their own"
+      fi ;;
+    *) die "give one of --backup, --restore and --lighthouse" ;;
+  esac
+  if [ -n "$MOVE_ADDR" ]; then
+    case "$MOVE_ADDR" in
+      *:*:*|:*) die "--lighthouse takes HOST:PORT (an IPv4 address or a name, and a port)" ;;
+      *:*) if ! valid_host "${MOVE_ADDR%:*}" || ! valid_port "${MOVE_ADDR##*:}"; then
+        die "--lighthouse: not an address: $MOVE_ADDR"
+      fi ;;
+      *) die "--lighthouse takes HOST:PORT, like vps.example.com:443" ;;
+    esac
+  fi
+  if [ "$YES" = 1 ] && [ -z "$UNINSTALL$UPGRADE$WEB_OPT$STEALTH_OPT$REPAIR_OPT$BACKUP_FILE$RESTORE_FILE$MOVE_ADDR" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
     die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"
   fi
 
@@ -4029,6 +4155,18 @@ main() {
     exit 0
   fi
 
+  if [ -n "$BACKUP_FILE" ]; then
+    do_backup
+    exit 0
+  fi
+  if [ -n "$MOVE_ADDR" ]; then
+    do_move
+    mn_rc=0
+    [ "$END_STATE" != failed ] || mn_rc=1
+    exit "$mn_rc"
+  fi
+  if [ -n "$RESTORE_FILE" ]; then restore_check; fi
+
   say "${C_B}meshd installer${C_0}"
   SETUP_STARTED=1
   step_binary "$@"
@@ -4041,6 +4179,14 @@ main() {
 
   if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ]; then
     [ -n "$END_STATE" ] || say "meshd $("$MESHD" --version | awk 'NR==1{print $2}') is installed, and services that were running run it."
+    print_summary
+    mn_rc=0
+    [ "$END_STATE" != failed ] || mn_rc=1
+    final_box
+    exit "$mn_rc"
+  fi
+  if [ -n "$RESTORE_FILE" ]; then
+    do_restore
     print_summary
     mn_rc=0
     [ "$END_STATE" != failed ] || mn_rc=1
