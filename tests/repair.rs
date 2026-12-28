@@ -394,13 +394,6 @@ fn two_nodes_that_call_at_once_still_renew_their_sessions() {
         at_b.len()
     );
     println!("{said}");
-    for g in [&at_a, &at_b] {
-        let miss: Vec<u32> = (0..PACKETS).filter(|s| !g.contains(s)).collect();
-        println!("TMP missing {miss:?}");
-    }
-    for n in [&a, &b] {
-        println!("TMP {}", n.status().render());
-    }
     for (now, then) in after.iter().zip(before) {
         assert!(now - then >= least, "{said}");
     }

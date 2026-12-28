@@ -4541,6 +4541,8 @@ struct Shared {
     /// Node directory (the CRL is saved there) and the version last saved.
     dir: PathBuf,
     crl_saved: Mutex<u64>,
+    /// `peers.cache` could not be saved and that has been said.
+    peers_unsaved: AtomicBool,
     /// `mesh.secrets` as last seen on disk (written by us or read), and when
     /// to look again: `meshd rekey` replaces the file under a running node.
     secrets_key: Mutex<Option<FileKey>>,
@@ -4935,7 +4937,9 @@ impl Shared {
     fn save_peers(&self, text: &str) -> bool {
         let path = config::peers_path(&self.dir);
         let saved = atomic_write(&path, text.as_bytes(), MODE_PRIVATE);
-        if let Err(e) = &saved {
+        // (tried again at every look: said once, until it works again)
+        let said = self.peers_unsaved.swap(saved.is_err(), Ordering::Relaxed);
+        if let (Err(e), false) = (&saved, said) {
             crate::errln!("meshd: cannot save {}: {e}", path.display());
         }
         saved.is_ok()
@@ -5503,6 +5507,7 @@ impl Node {
                 me: weak.clone(),
                 dir: engine_dir,
                 crl_saved: Mutex::new(crl_version),
+                peers_unsaved: AtomicBool::new(false),
                 secrets_key: Mutex::new(secrets_key),
                 web_disk: Mutex::new(web_disk),
                 resolve_tx,
