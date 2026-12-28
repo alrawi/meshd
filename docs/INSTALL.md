@@ -403,6 +403,15 @@ repaired for a peer reached through the lighthouse over TCP. With
 `pad_data = "mtu"` it is off, as a repair is a little larger than the constant
 size.
 
+**Turn it on only where it helps.** It is for lines that lose packets by
+themselves: mobile, satellite, weak Wi-Fi. On a line that loses nothing by
+itself, but whose router can hold back very little data (less than about 10 ms),
+it makes downloads slower: in our tests to between half and 85 % at 20 Mbit/s,
+and to about a third at 8 Mbit/s. The line does not show which kind it is, so
+measure: load a large file through the mesh for at least 30 seconds, three times
+with `on` and three times with `off`, taking turns, and compare the middle
+values. Keep `on` only if it is clearly faster.
+
 The setting is the line `repair = "on"` or `repair = "off"` in `config.toml`
 (`auto` is no line); `meshd repair on|off|auto` writes it, then restart meshd.
 Before going back to an older release run `meshd-setup --repair auto`: an older
