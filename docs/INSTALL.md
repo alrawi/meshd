@@ -1201,38 +1201,63 @@ The server's own membership of the mesh (`/etc/meshd`: it is a computer too, if
 you joined it, for instance as an exit) is not in the backup. On a new server,
 `sudo meshd revoke NAME` and join it again.
 
-**Give your lighthouse a name today** (`sudo meshd-setup --lighthouse
-vps.example.com:443`, and the same on each computer); then a move needs nothing
-on the computers.
+**Give your lighthouse a name today**, with the port it has now (`sudo
+meshd-setup --lighthouse vps.example.com:PORT`, and the same on each computer);
+then a move needs nothing on the computers.
 
-### A new server, in four steps
+### A new server, in six steps
 
-1. Make a backup on the old server, copy it off, and switch the old lighthouse
-   off (`sudo systemctl disable --now meshd-lighthouse`). **It must stay off:**
-   two lighthouses of one mesh would give out the same addresses, and what is
-   revoked on one is still let in by the other.
-2. Copy the file to the new server and run, there:
+1. If the old server still runs, back it up, copy the file off and switch the
+   old lighthouse off. If it is gone, take the backup you have.
+
+   ```sh
+   sudo meshd-setup --backup mesh.backup                    # on the old server
+   scp USER@OLDSERVER:mesh.backup .                         # on your computer
+   sudo systemctl disable --now meshd-lighthouse            # on the old server
+   ```
+
+2. Point the lighthouse's name at the new server, and open the port in the
+   provider's firewall.
+3. On your computer:
+
+   ```sh
+   scp mesh.backup USER@NEWSERVER:
+   ```
+
+4. On the new server:
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --restore mesh.backup
    ```
 
-   That installs meshd, puts the state back and sets up the service as for a
-   new lighthouse. It needs a server without a lighthouse; where one was set up
-   by mistake: `sudo sh -c 'systemctl stop meshd-lighthouse; mv /var/lib/meshd
-   /var/lib/meshd.old'`.
-3. Open the port in the provider's firewall, and point the lighthouse's name at
-   the new server. If the computers know it by an IP address instead, the
-   restore asks for the new one (with `--yes` it takes this server's address
-   if that is a public one; `--endpoint HOST[:PORT]` says which).
-4. With a name, the computers come back by themselves. Otherwise run
-   `sudo meshd-setup --lighthouse HOST:PORT` on each
-   ([Moving the lighthouse](#moving-the-lighthouse)).
+5. Only where the computers know the lighthouse by an IP address and not a
+   name: run on each the command that the restore prints.
+
+   ```sh
+   sudo meshd-setup --lighthouse HOST:PORT
+   ```
+
+6. On the new server, look at what is there, and revoke what should not be:
+
+   ```sh
+   sudo meshd list
+   ```
+
+**The old lighthouse must stay off:** two lighthouses of one mesh would give out
+the same addresses, and what is revoked on one is still let in by the other.
+
+The restore needs a server without a lighthouse; where one was set up there by
+mistake, `sudo sh -c 'systemctl stop meshd-lighthouse; mv /var/lib/meshd
+/var/lib/meshd.old'` puts it aside. Where the backup names an IP address that is
+not the new server's, the restore asks for the new one (with `--yes` it takes
+this server's address if that is a public one; `--endpoint HOST[:PORT]` says
+which).
 
 What happened after the backup was made is not in it:
 
 - A computer you revoked since is let in at once: `sudo meshd revoke NAME`
-  again.
+  again. (Not where the name was given to another computer since: that is seen
+  once the new one connects, and the earlier one is revoked again for you.)
 - A computer approved or renewed since is recorded when it first connects;
   `sudo meshd list` then shows it, and it can be revoked by name. Look there
   after the computers have come back. If one of them was revoked and you do not
