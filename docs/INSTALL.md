@@ -716,9 +716,8 @@ web server. (Only there: the packets themselves are not QUIC.)
   changed; the same if you copy the shipped unit over yours.
 - **To move an existing mesh to 443:** open UDP 443 in the provider's
   firewall and run `sudo meshd-setup --lighthouse HOST:443` on the lighthouse,
-  then on each computer ([Moving the lighthouse](#moving-the-lighthouse)). The
-  unit needs `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, which the shipped one
-  has.
+  then on each computer ([Moving the lighthouse](#moving-the-lighthouse), which
+  also says what to do first about computers you only reach through the mesh).
 
 ## Enroll a machine on Ubuntu
 
@@ -1184,62 +1183,88 @@ launchd job).
 
 The lighthouse's state directory is the mesh: the CA key, the lighthouse's own
 keys, the mesh secret, and what has been approved and revoked. Back it up to one
-file, encrypted with a password of at least 12 characters:
+file, encrypted with a password of at least 12 characters, and copy it off the
+server:
 
 ```sh
-sudo meshd-setup --backup /root/mesh.backup
+sudo meshd-setup --backup mesh.backup        # on the server
+scp USER@vps.example.com:mesh.backup .       # on your computer
 ```
 
 It asks for the password twice (or takes `--password-file FILE`), reads the file
-back, and never overwrites one. Copy it off the server, and take a new one after
-you approve or revoke a computer or change the mesh secret.
+back, and never overwrites one. With `sudo`, the file belongs to you, mode 0600.
+Take a new one after you approve or revoke a computer or change the mesh secret.
 
-To set up a new lighthouse from it, on a server that has none:
+The server's own membership of the mesh (`/etc/meshd`: it is a computer too, if
+you joined it, for instance as an exit) is not in the backup. On a new server,
+`sudo meshd revoke NAME` and join it again.
 
-```sh
-sudo meshd-setup --restore mesh.backup
-```
+**Give your lighthouse a name today** (`sudo meshd-setup --lighthouse
+vps.example.com:443`, and the same on each computer); then a move needs nothing
+on the computers.
 
-That installs meshd, puts the state back and sets up the service as for a new
-lighthouse. **The old lighthouse must stay off**: two with one key would sign
-the same serial numbers. Then:
+### A new server, in four steps
 
-- If the computers know the lighthouse by a name, point the name at the new
-  server; they come back by themselves. Otherwise see
-  [Moving the lighthouse](#moving-the-lighthouse).
-- What happened after the backup was made is not in it. Run `sudo meshd revoke
-  NAME` again for what you revoked since (the next revocation list that the new
-  lighthouse publishes would let it back in otherwise), and `meshd join` again
-  on what you approved since. A certificate that is not on record here, also one
-  that was renewed since the backup, cannot be revoked by name: if such a
-  computer is lost, start a new mesh.
-- If the mesh secret was rotated since, computers need `meshd rekey`.
+1. Make a backup on the old server, copy it off, and switch the old lighthouse
+   off (`sudo systemctl disable --now meshd-lighthouse`). **It must stay off:**
+   two lighthouses of one mesh would give out the same addresses, and what is
+   revoked on one is still let in by the other.
+2. Copy the file to the new server and run, there:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --restore mesh.backup
+   ```
+
+   That installs meshd, puts the state back and sets up the service as for a
+   new lighthouse. It needs a server without a lighthouse; where one was set up
+   by mistake: `sudo sh -c 'systemctl stop meshd-lighthouse; mv /var/lib/meshd
+   /var/lib/meshd.old'`.
+3. Open the port in the provider's firewall, and point the lighthouse's name at
+   the new server. If the computers know it by an IP address instead, the
+   restore asks for the new one (with `--yes` it takes this server's address
+   if that is a public one; `--endpoint HOST[:PORT]` says which).
+4. With a name, the computers come back by themselves. Otherwise run
+   `sudo meshd-setup --lighthouse HOST:PORT` on each
+   ([Moving the lighthouse](#moving-the-lighthouse)).
+
+What happened after the backup was made is not in it:
+
+- A computer you revoked since is let in at once: `sudo meshd revoke NAME`
+  again.
+- A computer approved or renewed since is recorded when it first connects;
+  `sudo meshd list` then shows it, and it can be revoked by name. Look there
+  after the computers have come back. If one of them was revoked and you do not
+  see it connect, its certificate still works until it expires: when in doubt,
+  start a new mesh.
+- If the mesh secret was rotated since, each computer needs `meshd rekey` with a
+  new join string. If the address changed too, `rekey` first.
 - The HTTPS fallback needs your web server set up again (`meshd-setup --web`).
 
 ## Moving the lighthouse
 
-To a name, to another port or to a new server, run on the lighthouse (on the new
-one, after `--restore`):
+To a name or to another port, run on the lighthouse:
 
 ```sh
 sudo meshd-setup --lighthouse vps.example.com:443
 ```
 
 New join strings give that address, and if the port differs, the service listens
-on the new one (open it in the provider's firewall). A computer that has joined
-keeps the address it has. Where that is a name that now points at the new server,
-with the same port, there is nothing to do. Elsewhere run the same command on
-the computer:
+on the new one (open it in the provider's firewall). It first checks that the
+port is free, and if the lighthouse does not stay running there, puts the old
+port and address back. **A computer you can only reach through the mesh may be
+out of reach once the old port is gone:** have another way in before you move.
+
+A computer that has joined keeps the address it has. Where that is a name that
+points at the server, with the same port, there is nothing to do. Elsewhere run
+the same command on the computer:
 
 ```sh
 sudo meshd-setup --lighthouse vps.example.com:443
 ```
 
-It tries the new address first and keeps the old one if the lighthouse does not
-answer there (over UDP; on a network that blocks it, `sudo meshd
-lighthouse-address HOST:PORT --transport tcp` and restart meshd). So move the
-lighthouse first, then the computers; one that cannot be reached meanwhile can
-be done later.
+It tries the new address first (over UDP, then TCP) and keeps the old one if the
+lighthouse does not answer there. So move the lighthouse first, then the
+computers; one that cannot be reached meanwhile can be done later.
 
 ## Upgrading
 

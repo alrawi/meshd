@@ -173,19 +173,31 @@ password of at least 12 characters, asked on the terminal or read from a file,
 never taken from the command line. Both primitives are BoringSSL's.
 
 `restore` takes only an empty state directory, and checks and decrypts
-everything before it writes. It also writes `restored.floor` (the time of the
-restore): new serials and revocation list versions go on above it, so that a
-number given after the backup was made is not given again. The restored list
-itself keeps its old version, which computers that hold a newer one ignore;
-their revocations stand until the next `revoke` publishes a list above theirs.
-What else happened after the backup is lost: a certificate signed since is
-accepted by its signature but cannot be revoked by name.
+everything before it writes; it builds the directory beside the target and
+renames it into place. It also writes `restored.floor` (the time of the restore,
+or above the floor of an earlier one): new serials and revocation list versions
+go on above it, so that a number given after the backup was made is not given
+again. The restored list itself keeps its old version, which computers that hold
+a newer one ignore; their revocations stand until the next `revoke` publishes a
+list above theirs.
+
+A certificate signed after the backup is accepted by its signature, and is not
+on record. When a computer connects to a restored lighthouse with one, the
+daemon leaves it in `pending/NAME.SERIAL.found` (it can write nowhere else);
+`list`, `approve`, `revoke` and the renewal verify it against the CA and file
+it. Of two certificates for one name, the one with the higher serial goes to
+`issued/`, the other to `superseded/`. If their keys differ and the newer serial
+is from before the restore, the name had been revoked and given again, and the
+older key's certificates go on the revocation list. A lost revocation cannot be
+found this way, and unknown certificates are not refused.
 
 `lighthouse endpoint HOST:PORT` changes what join strings give.
 `lighthouse-address HOST:PORT` on a node contacts the lighthouse there with the
 node's own key and certificate (as `rekey` does; the website of the HTTPS
 fallback left out, and UDP unless the node is set to TCP only) and writes
-`config.toml` only after an authenticated answer. No wire message is new.
+`config.toml` only after an authenticated answer. `meshd-setup --lighthouse`
+asks again over TCP when UDP gets no answer and `config.toml` sets no
+`transport`. No wire message is new.
 
 ## Wire protocol (UDP)
 
