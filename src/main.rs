@@ -716,11 +716,11 @@ fn run(cli: Cli) -> Result<()> {
                 let made = format_date(made);
                 outln!(
                     "Restored the backup of {made} into {}.\n\
-                     - The lighthouse it was made on must stay off: two with one key would \
-                     sign the same numbers.\n\
-                     - What was done there after {made} is not known here: revoke again \
-                     what you revoked since (until you do, the next revocation lets it \
-                     back in), and join again what you approved since.",
+                     - The lighthouse it was made on must stay off: what one of two revokes, \
+                     the other does not know of.\n\
+                     - What was done there after {made} is not known here. A computer you \
+                     revoked since is let in at once: revoke it again. One you approved or \
+                     that renewed since is recorded here when it connects (`meshd list`).",
                     dir.dir.display()
                 );
                 Ok(())
@@ -938,6 +938,9 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::List(d) => {
+            if let Err(e) = ca::take_in(&d.dir) {
+                errln!("meshd: cannot record what connected since the restore: {e}");
+            }
             let issued = ca::list_issued(&d.dir)?;
             if issued.is_empty() {
                 outln!("No certificates issued.");
@@ -953,6 +956,13 @@ fn run(cli: Cli) -> Result<()> {
                     .map(|t| format!("  (the earlier one ends {})", format_date(t)))
                     .unwrap_or_default();
                 outln!("{}{earlier}", describe(&c));
+            }
+            if let Some(day) = ca::restored_on(&d.dir) {
+                errln!(
+                    "meshd: this lighthouse was restored from a backup on {}: computers \
+                     approved since the backup appear here when they connect",
+                    format_date(day)
+                );
             }
             // (on stderr: scripts read the list)
             if let Ok(lh) = ca::load_lighthouse_cert(&d.dir) {

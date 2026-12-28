@@ -2401,6 +2401,11 @@ impl Core {
                 );
             }
         }
+        if let Err(e) = ca::note_unrecorded(&self.dir, &ident.cert) {
+            crate::errln!(
+                "meshd: lighthouse: cannot note a certificate that is not on record: {e}"
+            );
+        }
         if let Some(rec) = self.nodes.get(&ip) {
             // An older certificate for the same address, with another key,
             // is a stale identity.

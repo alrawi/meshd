@@ -1206,6 +1206,111 @@ fn read_crl_floor(dir: &Path) -> Result<u64> {
 /// on above this number, so that none given after the backup is used again.
 pub(crate) const RESTORED_FLOOR: &str = "restored.floor";
 
+/// When this lighthouse was put back from a backup, if it was.
+pub fn restored_on(dir: &Path) -> Option<u64> {
+    let time = fs::metadata(p(dir, RESTORED_FLOOR)).ok()?.modified().ok()?;
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(since.as_secs())
+}
+
+fn found_mark(cert: &Cert) -> String {
+    format!("{}.{}.found", cert.name, cert.serial)
+}
+
+/// For the daemon of a restored lighthouse: `cert`, which has just proved its
+/// key, may have been signed after the backup. If it is not on record, leave
+/// it in `pending/` for the tools, which file it (see [`take_in_found`]).
+pub fn note_unrecorded(dir: &Path, cert: &Cert) -> io::Result<()> {
+    if !p(dir, RESTORED_FLOOR).exists() {
+        return Ok(());
+    }
+    let same = |b: Vec<u8>| Cert::decode(&b).is_ok_and(|c| c.serial == cert.serial);
+    let replaced = format!("{}.{}.cert", cert.name, cert.serial);
+    if fs::read(issued_path(dir, &cert.name)).is_ok_and(same)
+        || dir.join("superseded").join(replaced).exists()
+    {
+        return Ok(());
+    }
+    let bytes = cert.encode().map_err(io::Error::other)?;
+    let mark = dir.join("pending").join(found_mark(cert));
+    match write_new(&mark, &bytes, MODE_PUBLIC) {
+        Err(e) if !is_exists(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Put what [`note_unrecorded`] left on record, so that it is listed, renewed
+/// and can be revoked, and its address is not given again. Nothing is trusted
+/// but the CA's signature. `ca.lock` is held by the caller.
+///
+/// Where a name then has two keys and both certificates are from before the
+/// restore, the older one had been revoked (a name is only given to another
+/// key after that), and it is revoked again.
+fn take_in_found(dir: &Path) -> Result<()> {
+    if !p(dir, RESTORED_FLOOR).exists() {
+        return Ok(());
+    }
+    let (ca_pub, crl) = (load_ca_pub(dir)?, load_crl(dir)?);
+    let floor = restored_floor(dir)?;
+    let pending = dir.join("pending");
+    for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
+        let path = entry.map_err(|e| io_ctx(&pending, e))?.path();
+        if path.extension().is_none_or(|e| e != "found") {
+            continue;
+        }
+        let cert = fs::read(&path).ok().and_then(|b| Cert::decode(&b).ok());
+        let cert = cert.filter(|c| {
+            c.kind == Kind::Node
+                && validate_name(&c.name).is_ok()
+                && c.verify(&ca_pub, now_unix(), crl.as_ref()).is_ok()
+        });
+        if let Some(cert) = cert {
+            file_found(dir, &cert, floor)?;
+        }
+        let _ = remove_durable(&path);
+    }
+    Ok(())
+}
+
+fn file_found(dir: &Path, cert: &Cert, floor: u64) -> Result<()> {
+    let issued = issued_path(dir, &cert.name);
+    let (newest, older) = match lookup_issued(dir, &cert.name)? {
+        Some(known) if known.serial == cert.serial => return Ok(()),
+        Some(known) if known.serial > cert.serial => {
+            keep_superseded(dir, cert)?;
+            (known, Some(cert.clone()))
+        }
+        known => {
+            if let Some(known) = &known {
+                keep_superseded(dir, known)?;
+            }
+            atomic_write(&issued, &cert.encode()?, MODE_PUBLIC).map_err(|e| io_ctx(&issued, e))?;
+            (cert.clone(), known)
+        }
+    };
+    let Some(older) = older.filter(|o| o.pubkey != newest.pubkey && newest.serial < floor) else {
+        return Ok(());
+    };
+    // (if the list cannot be signed, `revoke` of the name still covers both)
+    let again = |c: &Cert| c.pubkey == older.pubkey && c.serial < newest.serial;
+    if let Err(e) = revoke_matching(dir, &cert.name, false, again) {
+        crate::errln!(
+            "meshd: the earlier certificate of {} could not be revoked again: {e}",
+            cert.name
+        );
+    }
+    Ok(())
+}
+
+/// [`take_in_found`] for `meshd list`.
+pub fn take_in(dir: &Path) -> Result<()> {
+    if !p(dir, RESTORED_FLOOR).exists() {
+        return Ok(());
+    }
+    let _lock = lock_ca(dir)?;
+    take_in_found(dir)
+}
+
 fn restored_floor(dir: &Path) -> Result<u64> {
     let path = p(dir, RESTORED_FLOOR);
     match fs::read_to_string(&path) {
@@ -1353,6 +1458,7 @@ pub fn approve_at(dir: &Path, name: &str, opts: ApproveOpts, now: u64) -> Result
         .transpose()?;
 
     let _lock = lock_ca(dir)?;
+    take_in_found(dir)?;
     let cfg = load_mesh(dir)?;
     let (net, prefix) = cfg.net()?;
     if !(8..=30).contains(&prefix) {
@@ -1517,11 +1623,22 @@ fn check_crl_history(
 /// Every certificate of `name` that has not expired is revoked: the issued one
 /// and those a renewal replaced.
 fn revoke_locked(dir: &Path, name: &str, accept_missing_crl: bool) -> Result<Crl> {
-    let cert = lookup_issued(dir, name)?;
+    take_in_found(dir)?;
+    revoke_matching(dir, name, accept_missing_crl, |_| true)
+}
+
+/// Revoke those certificates of `name` that `which` picks.
+fn revoke_matching(
+    dir: &Path,
+    name: &str,
+    accept_missing_crl: bool,
+    which: impl Fn(&Cert) -> bool,
+) -> Result<Crl> {
+    let cert = lookup_issued(dir, name)?.filter(&which);
     let now = now_unix();
     let older: Vec<Cert> = list_superseded(dir)?
         .into_iter()
-        .filter(|c| c.name == name && c.kind == Kind::Node)
+        .filter(|c| c.name == name && c.kind == Kind::Node && which(c))
         .collect();
     if cert.is_none() && older.is_empty() {
         return Err(Error::state(format!("no issued certificate for {name:?}")));
@@ -1673,6 +1790,7 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
     // before the lock: that would create ca.lock in any directory named here
     read_file(&p(dir, "mesh.toml"))?;
     let _lock = lock_ca(dir)?;
+    take_in_found(dir)?;
     let mut names = Vec::new();
     let pending = dir.join("pending");
     for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
@@ -1972,6 +2090,112 @@ pub fn revoke_and_rotate_with(
 
 #[cfg(test)]
 mod tests {
+    /// A lighthouse restored from a backup made after `before`, and before
+    /// `after`, on the one it was made on.
+    fn restored<B, A>(
+        before: impl FnOnce(&Path) -> B,
+        after: impl FnOnce(&Path) -> A,
+    ) -> (std::path::PathBuf, B, A) {
+        let t = std::env::temp_dir().join(format!("meshd-found-{:016x}", rand::random::<u64>()));
+        let d = t.join("state");
+        super::init(&d, "10.77.0.0/24", "vps.example.com:4242").unwrap();
+        let b = before(&d);
+        let file = t.join("backup");
+        crate::backup::backup(&d, &file, "correct horse battery").unwrap();
+        let a = after(&d);
+        let new = t.join("new");
+        crate::backup::restore(&new, &file, "correct horse battery").unwrap();
+        (new, b, a)
+    }
+
+    fn signed(d: &Path, name: &str, seed: u8) -> Cert {
+        let from = "203.0.113.9:5555".parse().unwrap();
+        super::write_pending(d, name, &[seed; 32], from).unwrap();
+        super::approve(d, name, super::ApproveOpts::default()).unwrap()
+    }
+
+    fn revoked(d: &Path, cert: &Cert) -> bool {
+        super::load_crl(d)
+            .unwrap()
+            .is_some_and(|c| c.contains(cert.serial))
+    }
+
+    #[test]
+    fn a_computer_approved_after_the_backup_is_recorded_when_it_connects() {
+        let (d, (), laptop) = restored(|_| (), |d| signed(d, "laptop", 2));
+        super::note_unrecorded(&d, &laptop).unwrap();
+        super::note_unrecorded(&d, &laptop).unwrap();
+        // its address is not given again
+        let tablet = signed(&d, "tablet", 3);
+        assert_ne!(tablet.ip, laptop.ip);
+        assert_eq!(
+            super::lookup_issued(&d, "laptop").unwrap(),
+            Some(laptop.clone())
+        );
+        super::revoke(&d, "laptop").unwrap();
+        assert!(revoked(&d, &laptop));
+    }
+
+    /// The name was given to another key after the backup: the earlier
+    /// certificate had been revoked, and is again, whichever connects first.
+    #[test]
+    fn a_name_given_to_another_key_after_the_backup() {
+        for old_first in [true, false] {
+            let (d, old, new) = restored(
+                |d| signed(d, "studio", 1),
+                |d| {
+                    super::revoke(d, "studio").unwrap();
+                    signed(d, "studio", 2)
+                },
+            );
+            let mut order = [&old, &new];
+            if !old_first {
+                order.reverse();
+            }
+            for c in order {
+                super::note_unrecorded(&d, c).unwrap();
+                super::take_in(&d).unwrap();
+            }
+            assert_eq!(
+                super::lookup_issued(&d, "studio").unwrap(),
+                Some(new.clone())
+            );
+            assert!(revoked(&d, &old) && !revoked(&d, &new), "{old_first}");
+        }
+    }
+
+    #[test]
+    fn revoke_covers_a_certificate_renewed_after_the_backup() {
+        let now = now_unix();
+        let (d, (), renewed) = restored(
+            |d| {
+                let from = "203.0.113.9:5555".parse().unwrap();
+                super::write_pending(d, "studio", &[1; 32], from).unwrap();
+                // due now: signed 700 days ago
+                super::approve_at(d, "studio", ApproveOpts::default(), now - 700 * 86_400).unwrap();
+            },
+            |d| {
+                super::mark_renewal(d, "studio").unwrap();
+                super::renew(d, false).unwrap();
+                super::lookup_issued(d, "studio").unwrap().unwrap()
+            },
+        );
+        super::note_unrecorded(&d, &renewed).unwrap();
+        let crl = super::revoke(&d, "studio").unwrap();
+        assert!(crl.contains(renewed.serial));
+    }
+
+    #[test]
+    fn a_lighthouse_that_was_not_restored_notes_nothing() {
+        let d = std::env::temp_dir().join(format!("meshd-found-{:016x}", rand::random::<u64>()));
+        super::init(&d, "10.77.0.0/24", "vps.example.com:4242").unwrap();
+        let c = signed(&d, "studio", 1);
+        super::revoke(&d, "studio").unwrap();
+        super::note_unrecorded(&d, &c).unwrap();
+        assert_eq!(std::fs::read_dir(d.join("pending")).unwrap().count(), 0);
+        assert_eq!(super::restored_on(&d), None);
+    }
+
     use super::*;
     use std::collections::HashSet;
     use std::os::unix::fs::PermissionsExt;
