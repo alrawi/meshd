@@ -1076,8 +1076,10 @@ Each computer keeps what it knows of the others in `peers.cache` in its
 directory (`/etc/meshd`, readable by root only): their certificates, the
 addresses the lighthouse listed and the last address that worked directly. When
 there has been no lighthouse for 5 seconds, after a restart or at any later
-time, the computer calls the others at those addresses, and `meshd status`
-marks them `(remembered)`. A node also comes back on the UDP port it had, if it
+time, the computer takes the others from that file, and `meshd status` marks
+them `(remembered)`. It does not call them all by itself: it calls one when
+something is sent to it, and exit nodes and subnet routers every 30 seconds.
+A node also comes back on the UDP port it had, if it
 is free, so that the others find it. (A router that still holds the mapping of
 the old run can then go on using it for a couple of minutes.) A port that stays
 also lets whoever watches several networks recognise a laptop by it; there is no
