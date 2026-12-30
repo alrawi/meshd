@@ -94,7 +94,6 @@ fi
 VPN_IF=""
 VPN_PID=""
 NET2=""
-REAL_GW=""
 if [ "$OS" = Darwin ]; then
   default_gw() { route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }'; }
   set_default() { route -n delete default >/dev/null 2>&1; route -n add default "$1" >/dev/null 2>&1; }
@@ -111,7 +110,7 @@ if [ "$OS" = Darwin ]; then
   first_network() {
     [ -n "$NET2" ] || return 0
     route -n delete default >/dev/null 2>&1
-    route -n add default "$REAL_GW" >/dev/null 2>&1
+    restore_default
     ifconfig feth7 destroy; ifconfig feth8 destroy
     NET2=""
   }
@@ -132,7 +131,7 @@ if [ "$OS" = Darwin ]; then
   }
   vpn_gives() { route -n delete -net "$1" -interface "$VPN_IF" >/dev/null 2>&1; }
   vpn_takes_default() { route -n delete default >/dev/null && route -n add default -interface "$VPN_IF" >/dev/null; }
-  vpn_gives_default() { route -n delete default >/dev/null 2>&1; route -n add default "$REAL_GW" >/dev/null; }
+  vpn_gives_default() { route -n delete default >/dev/null 2>&1; restore_default; }
 else
   default_gw() { ip -4 route show default | awk '{ print $3; exit }'; }
   set_default() { ip route replace default via "$1" dev "$DEFAULT_IF"; }
@@ -146,7 +145,7 @@ else
   }
   first_network() {
     [ -n "$NET2" ] || return 0
-    ip route replace default via "$REAL_GW" dev "$DEFAULT_IF"
+    restore_default
     ip link del meshd-net2
     NET2=""
   }
@@ -158,6 +157,7 @@ restore_default() {
   [ -n "$gw" ] && [ "$(default_gw)" != "$gw" ] || return 0
   set_default "$gw"
 }
+default_as_found() { [ "$(default_gw)" = "$(cat "$WORK/default-route")" ]; }
 vpn_down() {
   [ -n "$VPN_PID" ] || return 0
   kill "$VPN_PID" 2>/dev/null; wait "$VPN_PID" 2>/dev/null
@@ -413,9 +413,15 @@ lighthouse_away() {
   s=$(status) && kill -0 "$UP_PID" && echo "$s" | grep -q '^lighthouse: ' &&
     ! echo "$s" | grep -q '^lighthouse: .* up'
 }
-# (macOS) how often meshd has moved its socket to another interface
-bindings() { grep -c "now sending through interface index" "$WORK/up.log"; }
-moved_since() { [ "$(bindings)" -gt "$1" ]; }
+# (macOS) the interface meshd last said its socket is bound to is this one.
+# (It says "index None" when it finds no default route and unbinds: a line in
+# the log alone shows only that it noticed something.)
+sends_through() { # interface
+  local idx
+  idx=$(python3 -I -c 'import socket, sys; print(socket.if_nametoindex(sys.argv[1]))' "$1") || return 1
+  [ "$(grep 'now sending through interface index' "$WORK/up.log" | tail -n 1)" = \
+    "meshd: now sending through interface index Some($idx)" ]
+}
 
 # A capture on the uplink that is to stay empty counts only if it was alive:
 # at its end one ping is sent into the captured network, bound to the uplink,

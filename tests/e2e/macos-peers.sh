@@ -166,8 +166,9 @@ else
 fi
 ok "(control) the NAT rule is there" nat_there
 gone=""
-# (meshd may be quicker than the look: a few tries)
-for _ in 1 2 3 4 5; do remove_them >/dev/null 2>&1 && { gone=1; break; }; sleep 1; done
+# (meshd may be quicker than the look: a second try, not more, as a route it
+# has to repair three times in a minute waits for the next refresh)
+for _ in 1 2; do remove_them >/dev/null 2>&1 && { gone=1; break; }; sleep 1; done
 if [ -n "$gone" ]; then
   pass "(setup) they are gone"
   forget client
@@ -222,8 +223,9 @@ if eventually "the exit becomes active" 45 exit_on; then
       [ "$(route_iface 203.0.113.9)" != "$IF" ]
     }
     gone=""
-    # (meshd may be quicker than the look: a few tries)
-    for _ in 1 2 3 4 5; do halves_gone && { gone=1; break; }; sleep 1; done
+    # (meshd may be quicker than the look: a second try, not more, as a route
+    # it has to repair three times in a minute waits for the next refresh)
+    for _ in 1 2; do halves_gone && { gone=1; break; }; sleep 1; done
     if [ -n "$gone" ]; then
       pass "(setup) they are gone"
       # (Linux looks every refresh_secs, 30 s; macOS is told of the change)
@@ -518,7 +520,6 @@ info "the network changes and comes back"
 start_up
 eventually "a peer is reached" 30 ping1 "$PEER"
 probes peer "ping $MAC"
-n=$(bindings)
 if eventually "(setup) the lighthouse session is up before" 20 lighthouse_up && other_network; then
   arm_watchdog 90
   # macOS: the socket follows the default route to the other network, where the
@@ -526,15 +527,15 @@ if eventually "(setup) the lighthouse session is up before" 20 lighthouse_up && 
   # lighthouse is a local address, reached whatever the default route: there is
   # nothing to wait for, so just stay as long as a session needs to die (35 s).
   if [ "$OS" = Darwin ]; then
-    eventually "meshd sends through the other interface" 10 moved_since "$n"
+    eventually "meshd sends through the other interface" 10 sends_through feth7
     eventually "... and loses the lighthouse there" 60 lighthouse_away
   else
     sleep 40
   fi
-  n=$(bindings)
   first_network
   disarm_watchdog
-  [ "$OS" != Darwin ] || eventually "back: meshd sends through $DEFAULT_IF again" 10 moved_since "$n"
+  setup "the default route is back as it was" 10 default_as_found
+  [ "$OS" != Darwin ] || eventually "back: meshd sends through $DEFAULT_IF again" 10 sends_through "$DEFAULT_IF"
   forget peer
   eventually "... the peer reaches this machine within 15 s" 15 heard peer "reply ping $MAC"
   eventually "... and this machine the peer" 15 ping1 "$PEER"
@@ -599,13 +600,12 @@ eventually "all three routes deleted: the peer is reached again within 8 s" 8 pi
 ok "... the halves are back" halves_on_us
 eventually "... and status no longer names the other one" 10 not_held
 arm_watchdog 60
-n=$(bindings)
 vpn_takes_default
-eventually "the default route goes to it: meshd follows within 5 s, no address changed" 5 moved_since "$n"
-n=$(bindings)
+eventually "the default route goes to it: meshd follows within 5 s, no address changed" 5 sends_through "$VPN_IF"
 vpn_gives_default
 disarm_watchdog
-eventually "... and follows it back within 5 s" 5 moved_since "$n"
+setup "the default route is back as it was" 10 default_as_found
+eventually "... and follows it back within 5 s" 5 sends_through "$DEFAULT_IF"
 eventually "... the peer is reached" 10 ping1 "$PEER"
 eventually "... and the lighthouse session is up" 30 status_has '^lighthouse: .* up'
 stop_up
