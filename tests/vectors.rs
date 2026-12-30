@@ -47,6 +47,8 @@ const NOT_AFTER: u64 = 4_102_444_800;
 const INIT_IDX: u32 = 0x0102_0304;
 const RESP_IDX: u32 = 0x0a0b_0c0d;
 const PASSWORD: &str = "test vectors only";
+/// What a later version might add to a message.
+const AFTER_THE_FIELDS: [u8; 3] = [0xff, 0x00, 0x07];
 const NOISE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 const WEB: &str = "mesh.example.com/AAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -786,6 +788,18 @@ fn build() -> String {
         o.bytes("data_packet", &data_packet(t, to, counter, &plain));
     }
 
+    // From 29 on a message may get longer: what follows the known fields is
+    // ignored (section 16).
+    for (_, _, m) in messages() {
+        if matches!(m, Message::Register6(_) | Message::Peer6 { .. }) {
+            let mut plain = m.encode().unwrap();
+            o.section(&format!("longer_{}", plain[0]));
+            plain.extend(AFTER_THE_FIELDS);
+            o.text("fields", &fields(&m));
+            o.bytes("plain", &plain);
+        }
+    }
+
     o.section("repair");
     let [first, second] = repair_packets();
     o.bytes("packet_at_100", &first);
@@ -869,7 +883,12 @@ fn the_vectors_are_what_the_code_makes() {
 }
 
 fn session_vectors() -> toml::Table {
-    toml::from_str(&fs::read_to_string(path()).unwrap()).unwrap()
+    // (while the file is being written, the other test may not be done)
+    let text = match std::env::var_os("MESHD_WRITE_VECTORS") {
+        Some(_) => build(),
+        None => fs::read_to_string(path()).unwrap(),
+    };
+    toml::from_str(&text).unwrap()
 }
 
 #[test]
@@ -931,6 +950,16 @@ fn the_code_reads_the_vectors() {
     seen.sort_unstable();
     let all: Vec<u8> = [0, 1, 2].into_iter().chain(10..=30).collect();
     assert_eq!(seen, all);
+
+    // longer than the fields known here: taken, the rest ignored
+    for number in [29, 30] {
+        let longer = bytes(&format!("longer_{number}"), "plain");
+        let m = Message::decode(&longer).unwrap();
+        assert_eq!(fields(&m), text(&format!("longer_{number}"), "fields"));
+        let short = bytes(&format!("message_{number}"), "plain");
+        assert_eq!(m.encode().unwrap(), short);
+        assert_eq!(longer, [&short[..], &AFTER_THE_FIELDS].concat());
+    }
 
     // repair: the second packet is lost, and the vector repair restores it
     let mut rx = Rx::new();

@@ -704,6 +704,13 @@ def verify(v):
         plains[number] = plain
     same(sorted(plains), [0, 1, 2] + list(range(10, 31)), "one of every message")
 
+    for number in (29, 30):
+        longer = v["longer_%d" % number]
+        plain = h(longer["plain"])
+        same(plain, plains[number] + b"\xff\x00\x07", "longer %d" % number)
+        same(fields(plain), longer["fields"], "longer %d: the rest is ignored" % number)
+        same(longer["fields"], v["message_%d" % number]["fields"], "longer %d" % number)
+
     n = v["node_list"]
     same(endpoints4(plains[10][6:]), n["endpoints"], "the node's endpoints")
     cert = h(n["cert"])

@@ -15,8 +15,8 @@ Conventions:
 
 **Test vectors.** [`tests/vectors/protocol.toml`](../tests/vectors/protocol.toml)
 holds keys, secrets, nonces and times, and the exact bytes that follow from them:
-a datagram, the handshake, enrollment, one of every message in its DATA packet, a
-repair symbol, the node list digest, both directions of the TCP stream, the HTTPS
+a datagram, the handshake, enrollment, one of every message in its DATA packet,
+29 and 30 with bytes after their fields, a repair symbol, the node list digest, both directions of the TCP stream, the HTTPS
 upgrade, certificates, revocation list, join strings, `mesh.secrets` and a backup
 file. It is made from the code (`tests/vectors.rs`), and
 [`tests/vectors.py`](../tests/vectors.py) reads it with Python's standard library
@@ -298,15 +298,22 @@ Total 6 + 6n bytes.
 | 1 | 1 | n, 0 to 32 |
 | 2 | 18·n | endpoints: IPv6[16], port u16 |
 
-Total 2 + 18n bytes. n = 0 means: no address to report. The lighthouse also notes
-the source address if the datagram came over IPv6 UDP. It does **not** move the
-session to that address. A node sends it with every REGISTER, after it.
+Total 2 + 18n bytes. n = 0 means: no address to report. A node that has an IPv6
+socket sends one after every REGISTER (none while it rests, [section
+9](#9-resting-nodes)). It lists the addresses of its interfaces that are up, the
+mesh interface and link-local and loopback addresses left out, each with the port
+of its IPv6 socket, 31 at most. When they change it sends REGISTER and REGISTER6
+at once.
 
-A node sends it over IPv6 UDP if it knows an IPv6 address of the lighthouse,
-otherwise the usual way. It sends n = 0 today.
+It goes over UDP: to the lighthouse's IPv6 address if the node knows one,
+otherwise to its usual address. The lighthouse also notes the source address if
+the datagram came over IPv6 UDP. It does **not** move the session to that
+address.
 
-*To be filled in (M2): a node's own addresses in REGISTER6, and what a node does
-with PEER6 (today it ignores it).*
+The lighthouse tells the others the source address first, then the listed ones
+that are of use (below). It keeps what the last REGISTER6 said until it has taken
+5 REGISTERs with no REGISTER6 among them, however long that takes, and then drops
+it. Over which family, or TCP, a REGISTER comes makes no difference.
 
 ### 11 PEER
 
@@ -330,6 +337,15 @@ n = 0 is valid. The receiver verifies the certificate itself.
 Total 6 + 18n bytes. Sent only to a node that has sent REGISTER6: after each PEER
 it belongs to (with n = 0 if there is no address), and once for every peer that
 has some, when the first REGISTER6 arrives.
+
+A node takes it from the lighthouse session only. The listed addresses replace
+the IPv6 addresses it holds for the peer with that mesh IP, and leave the IPv4
+ones; PEER in turn replaces the IPv4 ones only. It ignores a PEER6 for a peer it
+does not hold. It leaves out addresses that are of no use: port 0, unspecified,
+loopback, multicast, link- or site-local, anything in `::/96`, IPv4-mapped, the
+lighthouse's own; and all of them if it has no IPv6 socket. With n = 0 the peer
+has no address now, and a direct path already proven is kept until it falls
+silent, as after a PEER with no endpoint.
 
 ### 12 RELAY
 
@@ -826,9 +842,6 @@ every later message:
 
 So such a message may get new fields at its end, and new flags, and can be sent
 to any peer that takes the message at all.
-
-*Not yet true in the code for 29 and 30, which refuse extra bytes. It has to be
-before 1.0 is released.*
 
 ### How something new is added
 

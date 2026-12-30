@@ -179,6 +179,13 @@ pub(crate) fn check_format_text(text: &[u8]) -> Result<()> {
     if text.parse::<u64>().is_ok_and(|n| n <= DIR_FORMAT) {
         return Ok(());
     }
+    if text.is_empty() {
+        return Err(Error::state(format!(
+            "the file `{FORMAT_FILE}` in this directory is empty, so which layout the directory \
+             has is not known; a newer meshd may have written it. Use that release or a newer \
+             one, or restore the directory from a backup"
+        )));
+    }
     // (whatever the file holds goes to a terminal)
     let shown: String = text
         .chars()
@@ -1288,6 +1295,16 @@ pub fn note_unrecorded(dir: &Path, cert: &Cert) -> io::Result<()> {
     }
 }
 
+/// The entries of `pending/`; none if the directory is not there (a lighthouse
+/// directory put together by hand may lack it: nothing is waiting then).
+fn read_pending_dir(pending: &Path) -> Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    match fs::read_dir(pending) {
+        Ok(entries) => Ok(Some(entries).into_iter().flatten()),
+        Err(e) if is_missing(&e) => Ok(None.into_iter().flatten()),
+        Err(e) => Err(io_ctx(pending, e)),
+    }
+}
+
 /// Put what [`note_unrecorded`] left on record, so that it is listed, renewed
 /// and can be revoked, and its address is not given again. Nothing is trusted
 /// but the CA's signature. `ca.lock` is held by the caller.
@@ -1302,7 +1319,7 @@ fn take_in_found(dir: &Path) -> Result<()> {
     let (ca_pub, crl) = (load_ca_pub(dir)?, load_crl(dir)?);
     let floor = restored_floor(dir)?;
     let pending = dir.join("pending");
-    for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
+    for entry in read_pending_dir(&pending)? {
         let path = entry.map_err(|e| io_ctx(&pending, e))?.path();
         if path.extension().is_none_or(|e| e != "found") {
             continue;
@@ -1860,7 +1877,7 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
     let _lock = lock_ca(dir)?;
     let mut names = Vec::new();
     let pending = dir.join("pending");
-    for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
+    for entry in read_pending_dir(&pending)? {
         let entry = entry.map_err(|e| io_ctx(&pending, e))?;
         let file = entry.file_name().to_string_lossy().into_owned();
         if let Some(name) = file.strip_suffix(".renew") {

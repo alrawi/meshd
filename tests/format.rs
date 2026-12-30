@@ -106,7 +106,11 @@ fn every_command_stops_at_the_directory_of_a_newer_release() {
         for command in commands {
             let (status, err) = meshd(command, &lh);
             assert_eq!(status, Some(false), "{mark:?} {command:?}: {err}");
-            let want = NEWER.replace("format 2", &format!("format {}", mark.trim()));
+            let want = if mark.is_empty() {
+                "the file `format` in this directory is empty".to_owned()
+            } else {
+                NEWER.replace("format 2", &format!("format {}", mark.trim()))
+            };
             assert!(err.contains(&want), "{mark:?} {command:?}: {err}");
             assert_eq!(contents(&lh), before, "{mark:?} {command:?} wrote");
         }

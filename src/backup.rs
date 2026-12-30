@@ -540,6 +540,19 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_pending_directory_counts_as_empty() {
+        let (dir, file) = lighthouse();
+        backup(&dir, &file, PASSWORD).unwrap();
+        // (a restored one: it looks in pending/ for what connected since)
+        let back = tmp().join("lh");
+        restore(&back, &file, PASSWORD).unwrap();
+        fs::remove_dir_all(back.join("pending")).unwrap();
+        ca::revoke(&back, "studio").unwrap();
+        ca::renew(&back, false).unwrap();
+        assert!(ca::list_pending(&back).unwrap().is_empty());
+    }
+
+    #[test]
     fn the_format_mark_goes_along_and_a_newer_one_is_refused() {
         let (dir, file) = lighthouse();
         fs::write(dir.join("format"), "1\n").unwrap();
