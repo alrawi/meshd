@@ -436,6 +436,9 @@ fn run_node(
     // between removing them and putting ours in `exit_strict` must not be open.
     let resolve = || initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
     let early = config::load_last_lighthouse(dir, &config.lighthouse).and_then(|_| resolve());
+    if config.exit_strict && config.exit_node.is_some() {
+        net.hold_strict();
+    }
     net.remove_stale(prev.as_ref());
     // another rule at one of our priorities: not ours to remove, so not ours
     // to run beside

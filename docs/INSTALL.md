@@ -1014,7 +1014,14 @@ it, take `exit_node` out of `config.toml` and restart meshd. Only revoking the
 exit node makes meshd let go of it by itself (and traffic then goes out
 directly, as above). A restart does too: after a restart of meshd, a reboot or
 a crash while the exit node is dead, traffic goes out directly until it is back,
-and `meshd status` says so; `exit_strict` (Linux) prevents that.
+and `meshd status` says so; `exit_strict` (Linux) prevents that once meshd runs
+again.
+
+What `exit_strict` does not cover: a stop takes its rules out with all the
+others, so between a stop and the next start (`systemctl restart` too, and at
+boot until meshd has started) traffic goes out directly. After a crash or a
+`kill -9` the blackhole rule stays, and the next start leaves it in until its
+own is in place.
 
 When the exit node is dead and the lighthouse has a new address, the ordinary
 lookup of its name would go into the dead tunnel. meshd then asks the machine's

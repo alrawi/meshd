@@ -1072,6 +1072,11 @@ kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
 nsx inet nft add table ip mute
 nsx inet nft add chain ip mute i '{ type filter hook input priority 0; policy accept; }'
 nsx inet nft add rule ip mute i udp dport 53 drop
+# (what happens to the rules during the start, whenever it happens)
+ip netns exec "$P-a" ip monitor rule >"$WORK/rules.monitor" 2>&1 &
+MONITOR=$!
+EXTRA_PIDS+=($MONITOR)
+sleep 0.5
 start_node a --exit-node c
 LEAKED=0
 for _ in $(seq 1 30); do
@@ -1080,6 +1085,9 @@ for _ in $(seq 1 30); do
   sleep 0.1
 done
 ok "N2: strict, restart after kill -9 with a mute resolver: nothing got out during the start" test "$LEAKED" = 0
+kill "$MONITOR" 2>/dev/null; wait "$MONITOR" 2>/dev/null
+ok "N2: ... the monitor saw the start" grep -q '^Deleted.*lookup 51900' "$WORK/rules.monitor"
+ok "N2: ... and the blackhole rule was never taken out" bash -c "! grep -q '^Deleted.*blackhole' $WORK/rules.monitor"
 eventually "N2: ... and a connects" 40 lh_up a
 eventually "N2: ... with the exit active" 40 status_has a '^exit: ACTIVE'
 nsx inet nft delete table ip mute

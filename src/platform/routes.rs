@@ -203,6 +203,9 @@ pub trait RouteNet: Send + Sync {
     /// Make the machine match `want`; return what is installed afterwards.
     /// Must be safe to call at any time, any number of times.
     fn sync(&self, want: &Want) -> Installed;
+    /// This run has `exit_strict`: what a killed run's strict mode left in
+    /// place stays through `remove_stale`, until this run's own takes over.
+    fn hold_strict(&self) {}
     /// At start: remove what a crashed earlier run left (`prev` is its state
     /// file, if any; without one, what is recognisably ours is removed).
     /// Returns whether something was found.
@@ -495,6 +498,17 @@ pub fn effective_rp_filter(proc_root: &std::path::Path, uplink: Option<&str>) ->
     all.max(dev)
 }
 
+/// A rule of an earlier strict run that is left in place for now.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Held {
+    v6: bool,
+    prio: u32,
+    text: String,
+    kind: RuleKind,
+    fwmark: u32,
+    table: u32,
+}
+
 pub struct LinuxNet {
     pub runner: Arc<dyn Runner>,
     pub mesh_if: String,
@@ -510,6 +524,10 @@ pub struct LinuxNet {
     said: Mutex<BTreeSet<String>>,
     /// `ip -6 rule` said it is not supported: there are no rules to look for.
     no_rules6: AtomicBool,
+    /// See [`RouteNet::hold_strict`].
+    hold_strict: AtomicBool,
+    /// Rules of an earlier strict run, kept until this run's blackhole is in.
+    held: Mutex<Vec<Held>>,
     /// The mesh network.
     base: Mutex<Option<(Ipv4Addr, u8)>>,
 }
@@ -534,6 +552,8 @@ impl LinuxNet {
             proc_root: PathBuf::from("/proc"),
             said: Mutex::new(BTreeSet::new()),
             no_rules6: AtomicBool::new(false),
+            hold_strict: AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
             base: Mutex::new(None),
         }
     }
@@ -614,6 +634,66 @@ impl LinuxNet {
         (found, failed)
     }
 
+    /// Hold back from `rules` what keeps a strict start closed: the
+    /// blackhole (IPv6: the refusal) of an earlier run, at whatever priority
+    /// and mark it had, and the rule ahead of it that keeps the local networks
+    /// reachable. Nothing without a blackhole, or when this run is not strict.
+    fn hold(&self, rules: &mut Vec<(u32, String)>, pairs: &[(u32, u32)], v6: bool) {
+        if !self.hold_strict.load(Ordering::Relaxed) {
+            return;
+        }
+        let classify = if v6 { classify_rule6 } else { classify_rule };
+        let found: Vec<Held> = rules
+            .iter()
+            .filter_map(|(prio, text)| {
+                pairs.iter().find_map(|&(table, fwmark)| {
+                    let kind = classify(text, fwmark, table)?;
+                    matches!(kind, RuleKind::MainSuppress | RuleKind::Blackhole).then(|| Held {
+                        v6,
+                        prio: *prio,
+                        text: text.clone(),
+                        kind,
+                        fwmark,
+                        table,
+                    })
+                })
+            })
+            .collect();
+        if !found.iter().any(|h| h.kind == RuleKind::Blackhole) {
+            return;
+        }
+        rules.retain(|(p, t)| !found.iter().any(|h| h.prio == *p && h.text == *t));
+        lock_set(&self.held).extend(found);
+    }
+
+    /// Is the rule at `prio` one that is being held back?
+    fn is_held(&self, v6: bool, prio: u32, text: &str) -> bool {
+        lock_set(&self.held)
+            .iter()
+            .any(|h| h.v6 == v6 && h.prio == prio && h.text == text)
+    }
+
+    /// Delete the held rules, but not one that is this run's own by now.
+    /// Returns whether all went.
+    fn release_held(&self) -> bool {
+        let mut clean = true;
+        // the refusing rules first, as ever
+        let mut held = std::mem::take(&mut *lock_set(&self.held));
+        held.sort_by_key(|h| h.kind != RuleKind::Blackhole);
+        for h in held {
+            if h.prio == h.kind.priority(self.rule_priority) && h.fwmark == self.fwmark {
+                continue;
+            }
+            clean &= if h.v6 {
+                let del = linux_rule6_cmd("del", h.kind, h.prio, h.fwmark);
+                self.quiet(&del).is_some()
+            } else {
+                self.delete_rule(h.prio, h.kind, h.fwmark, h.table)
+            };
+        }
+        clean
+    }
+
     /// Note in the state file that our table and mark are in use (before
     /// they are).
     fn record_table(&self) -> bool {
@@ -640,7 +720,7 @@ impl LinuxNet {
         for (_, t) in rules.iter().filter(|(p, _)| *p == prio) {
             if classify_rule(t, self.fwmark, self.table) == Some(kind) {
                 ours += 1;
-            } else {
+            } else if !self.is_held(false, prio, t) {
                 foreign.push(t);
             }
         }
@@ -659,11 +739,13 @@ impl LinuxNet {
             });
             return false;
         }
-        if ours == 1 {
+        // one too many goes; never all of them and one back, which would
+        // leave a moment without the rule
+        if ours > 0 {
+            for _ in 1..ours {
+                self.delete_rule(prio, kind, self.fwmark, self.table);
+            }
             return true;
-        }
-        for _ in 0..ours {
-            self.delete_rule(prio, kind, self.fwmark, self.table);
         }
         if !self.record_table() {
             return false;
@@ -821,11 +903,14 @@ impl LinuxNet {
             for (_, t) in rules.iter().filter(|(p, _)| *p == prio) {
                 if classify_rule6(t, self.fwmark, self.table) == Some(kind) {
                     ours += 1;
-                } else {
+                } else if !self.is_held(true, prio, t) {
                     foreign = Some(t);
                 }
             }
-            if ours == 1 && foreign.is_none() {
+            if ours > 0 && foreign.is_none() {
+                for _ in 1..ours {
+                    self.quiet(&linux_rule6_cmd("del", kind, prio, self.fwmark));
+                }
                 continue;
             }
             let ok = if let Some(t) = foreign {
@@ -837,9 +922,6 @@ impl LinuxNet {
                 });
                 false
             } else {
-                for _ in 0..ours {
-                    self.quiet(&linux_rule6_cmd("del", kind, prio, self.fwmark));
-                }
                 self.record_table()
                     && self
                         .run(&linux_rule6_cmd("add", kind, prio, self.fwmark))
@@ -1048,6 +1130,11 @@ impl RouteNet for LinuxNet {
         let done = self.block_ipv6(block);
         have.ipv6_blocked = block && done && self.ipv6_stack();
         have.ipv6_open = block && !done && self.has_ipv6();
+        // ---- the earlier strict run's rules go once ours hold (or this run
+        // has given up on holding)
+        if have.blackhole || !want.blackhole {
+            self.release_held();
+        }
         // ---- and does the kernel do what was asked for?
         if have.exit {
             have.bypass4 = self.leads_to("-4", PROBE4).filter(|i| *i != self.mesh_if);
@@ -1060,6 +1147,10 @@ impl RouteNet for LinuxNet {
             self.marks.remove();
         }
         have
+    }
+
+    fn hold_strict(&self) {
+        self.hold_strict.store(true, Ordering::Relaxed);
     }
 
     fn remove_stale(&self, prev: Option<&Changes>) -> bool {
@@ -1093,14 +1184,16 @@ impl RouteNet for LinuxNet {
         }
         // rules: ours by table and mark, at whatever priority; nobody
         // else's, even at one of our priorities
-        if let Some(rules) = self.rules() {
+        if let Some(mut rules) = self.rules() {
+            self.hold(&mut rules, &pairs, false);
             for &(t, m) in &pairs {
                 let (n, _) = self.delete_own_rules(&rules, m, t);
                 found |= n > 0;
             }
         }
         if self.ipv6_stack() {
-            if let Some(rules) = self.rules6() {
+            if let Some(mut rules) = self.rules6() {
+                self.hold(&mut rules, &pairs, true);
                 for (t, m) in pairs {
                     let (n, _) = self.delete_own_rules6(&rules, m, t);
                     found |= n > 0;
@@ -1128,7 +1221,10 @@ impl RouteNet for LinuxNet {
         };
         for kind in RuleKind::ALL {
             let prio = kind.priority(self.rule_priority);
-            if let Some((_, text)) = rules.iter().find(|(p, _)| *p == prio) {
+            if let Some((_, text)) = rules
+                .iter()
+                .find(|(p, t)| *p == prio && !self.is_held(false, prio, t))
+            {
                 return Err(Error::state(format!(
                     "the policy rule priority {prio} is already used by another rule (`{prio}: \
                      {text}`); meshd needs {}, {}, {} and {}. Set another `rule_priority` in \
@@ -1172,6 +1268,7 @@ impl RouteNet for LinuxNet {
             Some(_) => clean &= self.flush_table(self.table),
             None => clean = false,
         }
+        clean &= self.release_held();
         clean &= self.marks.remove();
         clean
     }
@@ -3629,6 +3726,92 @@ mod tests {
         let have = net.sync(&want(&[], false, false));
         assert!(!have.blackhole);
         assert!(k.rules().is_empty());
+    }
+
+    #[test]
+    fn linux_a_strict_start_after_a_kill_is_never_open() {
+        // the same settings, the priority moved by one and far, another mark
+        for (mark, prio) in [(MARK, 31900), (MARK, 31901), (MARK, 400), (0x777, 31900)] {
+            let (old, k, _, proc) = linux6();
+            old.sync(&want(&[], true, true));
+            k.tables.lock().unwrap().clear(); // the routes died with the run
+            let before = [k.rules(), k.rules6.lock().unwrap().clone()];
+            let runner = Arc::new(FakeRunner::new());
+            let net = linux_on(&k, &runner, &proc, 51900, mark, prio, "mesh0");
+            net.hold_strict();
+            let prev = Changes {
+                policy_table: Some(51900),
+                policy_fwmark: Some(MARK),
+                ..Changes::default()
+            };
+            assert!(net.remove_stale(Some(&prev)));
+            net.preflight().expect("held rules are not somebody else's");
+            let have = net.sync(&want(&[], true, true));
+            assert!(have.exit && have.blackhole && have.ipv6_blocked, "{have:?}");
+            // at every step there was a rule that drops, for both families
+            for (family, rules, drops) in [
+                ("-4", &before[0], "blackhole"),
+                ("-6", &before[1], "unreachable"),
+            ] {
+                let mut count = rules
+                    .iter()
+                    .filter(|(_, t)| t.ends_with("blackhole") || t.ends_with("unreachable"))
+                    .count();
+                assert_eq!(count, 1, "{family}: {rules:?}");
+                for line in runner.lines() {
+                    let is = |action| line.starts_with(&format!("ip {family} rule {action} "));
+                    if line.ends_with(drops) && is("add") {
+                        count += 1;
+                    } else if line.ends_with(drops) && is("del") {
+                        count -= 1;
+                    }
+                    assert!(count > 0, "{mark:#x} {prio}: open after `{line}`");
+                }
+                assert_eq!(count, 1, "{family} {mark:#x} {prio}: the old one is gone");
+            }
+            // and what is left is what a fresh start would have
+            let mut left = k.rules();
+            left.sort();
+            net.remove_all();
+            assert!(k.rules().is_empty() && k.rules6.lock().unwrap().is_empty());
+            let (_, k2, runner2, proc2) = linux6();
+            let fresh = linux_on(&k2, &runner2, &proc2, 51900, mark, prio, "mesh0");
+            fresh.sync(&want(&[], true, true));
+            let mut expected = k2.rules();
+            expected.sort();
+            assert_eq!(left, expected, "{mark:#x} {prio}");
+        }
+        // without strict everything of the earlier run goes
+        let (net, k, _) = linux();
+        net.sync(&want(&[], true, true));
+        assert!(net.remove_stale(None));
+        assert!(k.rules().is_empty());
+    }
+
+    #[test]
+    fn linux_a_doubled_rule_loses_the_extra_one_only() {
+        let (net, k, runner, _) = linux6();
+        net.sync(&want(&[], true, true));
+        let (four, six) = (k.rules(), rules6(&k));
+        for rules in [&k.rules, &k.rules6] {
+            let mut rules = rules.lock().unwrap();
+            let twice = rules.clone();
+            rules.extend(twice);
+        }
+        runner.clear();
+        net.sync(&want(&[], true, true));
+        let mut now = k.rules();
+        now.sort();
+        let mut before = four;
+        before.sort();
+        assert_eq!(now, before);
+        assert_eq!(rules6(&k), six);
+        let added: Vec<String> = runner
+            .lines()
+            .into_iter()
+            .filter(|l| l.contains(" rule add "))
+            .collect();
+        assert!(added.is_empty(), "{added:?}");
     }
 
     #[test]

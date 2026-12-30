@@ -1323,6 +1323,9 @@ that a restart wakes no resting node.
   another computer replaces the certificate, and traffic goes out directly,
   with the log line above; an expired exit certificate stays chosen and
   blocked, and status says it does not answer.
+  A start after a killed strict run leaves that run's blackhole (and the
+  main-table rule ahead of it) where it is while it removes the rest, so there
+  is no moment in which traffic for the internet goes out directly.
   A dead exit node is not dropped, so a lighthouse that has moved could never
   be found again where the resolver is only reachable through it. Hence meshd
   has a DNS query of its own: the system's resolver cannot be told to keep off
