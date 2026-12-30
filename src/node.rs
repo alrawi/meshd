@@ -647,7 +647,7 @@ pub struct Status {
     pub exit_silent: bool,
     /// The name server meshd asks by itself for the lighthouse's name,
     /// because the ordinary lookup goes into the exit node's dead tunnel.
-    pub own_lookup: Option<Ipv4Addr>,
+    pub own_lookup: Option<IpAddr>,
     pub counters: Counters,
     /// The `pad_data` in effect and where it comes from.
     pub pad_data: PadData,
@@ -1253,7 +1253,7 @@ struct Engine {
     /// When remembered exit nodes and routers are called next.
     recall_next: Instant,
     /// The name server meshd itself asks for the lighthouse (see [`OwnLookup`]).
-    own_lookup: Option<Ipv4Addr>,
+    own_lookup: Option<IpAddr>,
     /// The exit node in use has been reported silent.
     exit_silent: bool,
     ca_pub: [u8; 32],
@@ -5793,9 +5793,29 @@ impl OwnLookup {
                 fwmark: sh.fwmark,
                 bound_if: Some(sh.bound_if.load(Ordering::Relaxed)).filter(|i| *i != 0),
             };
-            let found = ask_name_servers(name, &system_name_servers(), || bind_marked(0, opts));
+            let servers: Vec<SocketAddr> = system_name_servers()
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, 53))
+                .collect();
+            let socket = |to: &SocketAddr| match to {
+                SocketAddr::V4(_) => bind_marked(0, opts),
+                SocketAddr::V6(_) => bind_marked6(0, opts),
+            };
+            let v4 = ask_name_servers(name, false, &servers, socket).filter(
+                |(ip, _)| matches!(ip, IpAddr::V4(ip) if can_be_lighthouse(*ip)),
+            );
+            // one address of each family, where this node has both
+            let ipv6 = lock(&sh.state).port6.is_some();
+            let v6 = ipv6
+                .then(|| ask_name_servers(name, true, &servers, socket))
+                .flatten()
+                .filter(|(ip, _)| matches!(ip, IpAddr::V6(ip) if can_be_lighthouse6(*ip)));
+            let found = v4.or(v6);
             if let Some((_, server)) = found {
                 let mut e = lock(&sh.state);
+                if let Some((IpAddr::V6(ip), _)) = v6 {
+                    e.lh.addr6 = Some(SocketAddrV6::new(ip, port, 0, 0));
+                }
                 if e.own_lookup.is_none() {
                     crate::errln!(
                         "meshd: the lighthouse does not answer and its name may not resolve through \
@@ -5804,9 +5824,7 @@ impl OwnLookup {
                 }
                 e.own_lookup = Some(server);
             }
-            found
-                .filter(|(ip, _)| can_be_lighthouse(*ip))
-                .map(|(ip, _)| SocketAddr::from((ip, port)))
+            found.map(|(ip, _)| SocketAddr::new(ip, port))
         })
     }
 
@@ -5843,38 +5861,46 @@ const DNS_WAIT: Duration = Duration::from_secs(2);
 /// Name servers asked in one round, at most.
 const DNS_SERVERS: usize = 3;
 
-/// Ask `servers` (port 53) one after another for `name`, each through a
-/// socket made by `socket`. The first address found, and who said it.
+/// Ask `servers` one after another for the A record of `name` (with `v6`,
+/// the AAAA one), each through a socket made by `socket`. The first address
+/// found, and who said it.
 fn ask_name_servers(
     name: &str,
-    servers: &[Ipv4Addr],
-    socket: impl Fn() -> std::io::Result<UdpSocket>,
-) -> Option<(Ipv4Addr, Ipv4Addr)> {
-    servers.iter().take(DNS_SERVERS).find_map(|&server| {
-        let sent = crate::dns::query(rand::random(), name)?;
-        let s = socket().ok()?;
-        // connected: what another address sends is not received
-        s.connect(SocketAddr::from((server, 53))).ok()?;
-        s.send(&sent).ok()?;
-        let deadline = Instant::now() + DNS_WAIT;
-        let mut buf = [0u8; 1500];
-        loop {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
-                .ok()?;
-            let n = s.recv(&mut buf).ok()?;
-            if let Some(a) = crate::dns::answer(&sent, &buf[..n]) {
-                return Some((a, server));
+    v6: bool,
+    servers: &[SocketAddr],
+    socket: impl Fn(&SocketAddr) -> std::io::Result<UdpSocket>,
+) -> Option<(IpAddr, IpAddr)> {
+    servers
+        .iter()
+        // (one there is no way to, say over IPv6 where there is none, does
+        // not count against the number asked)
+        .filter_map(|server| {
+            let sent = crate::dns::query(rand::random(), name, v6)?;
+            let s = socket(server).ok()?;
+            // connected: what another address sends is not received
+            s.connect(server).ok()?;
+            s.send(&sent).ok()?;
+            Some((s, sent, server.ip()))
+        })
+        .take(DNS_SERVERS)
+        .find_map(|(s, sent, server)| {
+            let deadline = Instant::now() + DNS_WAIT;
+            let mut buf = [0u8; 1500];
+            loop {
+                let left = deadline.checked_duration_since(Instant::now())?;
+                s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                    .ok()?;
+                let n = s.recv(&mut buf).ok()?;
+                if let Some(a) = crate::dns::answer(&sent, &buf[..n]) {
+                    return Some((a, server));
+                }
             }
-        }
-    })
+        })
 }
 
 /// The name servers the system is configured with, as far as a socket that
 /// keeps off the tunnel can reach them. Never one that was not configured.
-/// The name servers the system is configured with, as far as a socket that
-/// keeps off the tunnel can reach them. Never one that was not configured.
-fn system_name_servers() -> Vec<Ipv4Addr> {
+fn system_name_servers() -> Vec<IpAddr> {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let resolv = read("/etc/resolv.conf");
     if cfg!(target_os = "macos") {
@@ -5891,8 +5917,8 @@ fn system_name_servers() -> Vec<Ipv4Addr> {
 
 /// The name servers named in `texts`, without local stubs (which would send
 /// the question into the tunnel).
-fn name_servers_in(texts: &[&str]) -> Vec<Ipv4Addr> {
-    let mut all: Vec<Ipv4Addr> = Vec::new();
+fn name_servers_in(texts: &[&str]) -> Vec<IpAddr> {
+    let mut all: Vec<IpAddr> = Vec::new();
     for a in texts.iter().flat_map(|t| crate::dns::name_servers(t)) {
         if !all.contains(&a) && !a.is_loopback() && !a.is_unspecified() {
             all.push(a);
@@ -8306,8 +8332,39 @@ mod tests {
     }
 
     #[test]
+    fn a_name_server_of_either_family_is_asked_for_either_kind() {
+        for at in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(server) = UdpSocket::bind(at) else {
+                crate::errln!("skipped: no IPv6 on this machine");
+                continue;
+            };
+            let to = server.local_addr().unwrap();
+            server.set_read_timeout(Some(DNS_WAIT)).unwrap();
+            let answering = thread::spawn(move || {
+                // the question comes back with one AAAA record
+                let mut buf = [0u8; 600];
+                let (n, from) = server.recv_from(&mut buf).unwrap();
+                let mut r = buf[..n].to_vec();
+                r[2..4].copy_from_slice(&[0x81, 0x80]);
+                r[7] = 1;
+                r.extend([0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+                r.extend("2001:db8::7".parse::<Ipv6Addr>().unwrap().octets());
+                server.send_to(&r, from).unwrap();
+            });
+            // (the first cannot even be sent to, and does not count)
+            let none = SocketAddr::from(([127, 0, 0, 1], 0));
+            let found = ask_name_servers("lh.example.com", true, &[none, to], |to| {
+                UdpSocket::bind(SocketAddr::new(to.ip(), 0))
+            });
+            answering.join().unwrap();
+            assert_eq!(found, Some(("2001:db8::7".parse().unwrap(), to.ip())));
+        }
+    }
+
+    #[test]
     fn name_servers_are_those_configured_without_stubs() {
-        let resolv = "nameserver 127.0.0.53\nnameserver 192.0.2.1\nnameserver 0.0.0.0\n";
+        let resolv = "nameserver 127.0.0.53\nnameserver 192.0.2.1\nnameserver 0.0.0.0\n\
+                      nameserver ::1\n";
         let scutil = "  nameserver[0] : 192.0.2.1\n  nameserver[1] : 192.0.2.2\n";
         let got = name_servers_in(&[resolv, scutil]);
         assert_eq!(

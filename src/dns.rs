@@ -3,21 +3,22 @@
 //! lookup then goes into the dead tunnel; this one is sent from a socket that
 //! keeps off it, like every packet of meshd's own.
 //!
-//! An A query and nothing else (AAAA comes with IPv6 outside). A forged
-//! answer can only name a wrong address: the lighthouse is authenticated by
+//! An A or an AAAA query and nothing else. A forged answer can only name a
+//! wrong address: the lighthouse is authenticated by
 //! the handshake that follows.
 //!
 //! No I/O here: bytes and text in, results out. The asking is in `node.rs`.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
+const TYPE_AAAA: u16 = 28;
 const CLASS_IN: u16 = 1;
 
-/// The query for the A records of `name`; `None` for a name that cannot be
-/// written in one.
-pub fn query(id: u16, name: &str) -> Option<Vec<u8>> {
+/// The query for the A records of `name`, or with `v6` for the AAAA ones;
+/// `None` for a name that cannot be written in one.
+pub fn query(id: u16, name: &str, v6: bool) -> Option<Vec<u8>> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() || name.len() > 253 {
         return None;
@@ -35,7 +36,7 @@ pub fn query(id: u16, name: &str) -> Option<Vec<u8>> {
         q.extend(label.as_bytes());
     }
     q.push(0);
-    q.extend(TYPE_A.to_be_bytes());
+    q.extend(if v6 { TYPE_AAAA } else { TYPE_A }.to_be_bytes());
     q.extend(CLASS_IN.to_be_bytes());
     Some(q)
 }
@@ -76,9 +77,11 @@ fn name_at(b: &[u8], mut at: usize) -> Option<(Vec<u8>, usize)> {
     }
 }
 
-/// The address that `reply` gives for the question `sent`: an A record of the
-/// name, or of what the CNAME records in this same reply lead to.
-pub fn answer(sent: &[u8], reply: &[u8]) -> Option<Ipv4Addr> {
+/// The address that `reply` gives for the question `sent`: a record of the
+/// kind asked for, of the name or of what the CNAME records in this same
+/// reply lead to.
+pub fn answer(sent: &[u8], reply: &[u8]) -> Option<IpAddr> {
+    let asked = u16_at(sent, sent.len().checked_sub(4)?)?;
     let flags = u16_at(reply, 2)?;
     // our id, a response to a standard query, no error, one question
     if reply.get(..2)? != sent.get(..2)? || flags & 0xf80f != 0x8000 || u16_at(reply, 4)? != 1 {
@@ -97,8 +100,12 @@ pub fn answer(sent: &[u8], reply: &[u8]) -> Option<Ipv4Addr> {
         let (kind, class) = (u16_at(reply, next)?, u16_at(reply, next + 2)?);
         let len = usize::from(u16_at(reply, next + 8)?);
         let data = reply.get(next + 10..next + 10 + len)?;
-        if class == CLASS_IN && kind == TYPE_A {
-            addresses.push((owner, Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)));
+        if class == CLASS_IN && kind == asked {
+            let address: IpAddr = match asked {
+                TYPE_A => Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?).into(),
+                _ => Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?).into(),
+            };
+            addresses.push((owner, address));
         } else if class == CLASS_IN && kind == TYPE_CNAME {
             aliases.push((owner, name_at(reply, next + 10)?.0));
         }
@@ -115,8 +122,9 @@ pub fn answer(sent: &[u8], reply: &[u8]) -> Option<Ipv4Addr> {
 }
 
 /// The `nameserver` lines of a `resolv.conf`, or those of `scutil --dns`
-/// (`nameserver[0] : 192.168.1.1`). IPv4 only.
-pub fn name_servers(text: &str) -> Vec<Ipv4Addr> {
+/// (`nameserver[0] : 192.168.1.1`). Link-local ones, which need the name of
+/// an interface, are left out.
+pub fn name_servers(text: &str) -> Vec<IpAddr> {
     let mut all = Vec::new();
     for line in text.lines() {
         let mut words = line.split_whitespace();
@@ -126,8 +134,11 @@ pub fn name_servers(text: &str) -> Vec<Ipv4Addr> {
         if first != "nameserver" && !first.starts_with("nameserver[") {
             continue;
         }
-        let address = words.find(|w| *w != ":").and_then(|w| w.parse().ok());
-        if let Some(a) = address.filter(|a| !all.contains(a)) {
+        let address: Option<IpAddr> = words.find(|w| *w != ":").and_then(|w| w.parse().ok());
+        let usable = |a: &IpAddr| {
+            !all.contains(a) && !matches!(a, IpAddr::V6(v) if v.segments()[0] & 0xffc0 == 0xfe80)
+        };
+        if let Some(a) = address.filter(usable) {
             all.push(a);
         }
     }
@@ -158,15 +169,15 @@ mod tests {
     }
 
     fn wire(name: &str) -> Vec<u8> {
-        let q = query(0, name).unwrap();
+        let q = query(0, name, false).unwrap();
         q[12..q.len() - 4].to_vec()
     }
 
     #[test]
     fn the_answer_to_a_query() {
-        let sent = query(0x1234, "lh.Example.com").unwrap();
+        let sent = query(0x1234, "lh.Example.com", false).unwrap();
         let a = vec![203, 0, 113, 7];
-        let found = Some(Ipv4Addr::new(203, 0, 113, 7));
+        let found = Some(IpAddr::from([203, 0, 113, 7]));
         let plain = reply(&sent, &[(None, TYPE_A, a.clone())]);
         assert_eq!(answer(&sent, &plain), found);
         // through CNAMEs, in any order, and in another case
@@ -185,8 +196,27 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_to_a_query_for_ipv6() {
+        let sent = query(9, "lh.example.com", true).unwrap();
+        let ip: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let both = reply(
+            &sent,
+            &[
+                (None, TYPE_A, vec![203, 0, 113, 7]),
+                (None, TYPE_AAAA, ip.octets().to_vec()),
+            ],
+        );
+        assert_eq!(answer(&sent, &both), Some(IpAddr::V6(ip)));
+        // the question in the reply is the one asked
+        let other = reply(&query(9, "lh.example.com", false).unwrap(), &[]);
+        assert_eq!(answer(&sent, &other), None);
+        let short = reply(&sent, &[(None, TYPE_AAAA, vec![1, 2, 3, 4])]);
+        assert_eq!(answer(&sent, &short), None);
+    }
+
+    #[test]
     fn broken_and_foreign_answers_give_nothing() {
-        let sent = query(7, "lh.example.com").unwrap();
+        let sent = query(7, "lh.example.com", false).unwrap();
         let good = reply(&sent, &[(None, TYPE_A, vec![203, 0, 113, 7])]);
         for n in 0..good.len() {
             assert_eq!(answer(&sent, &good[..n]), None, "cut at {n}");
@@ -228,7 +258,7 @@ mod tests {
     #[test]
     fn names_that_fit_no_query() {
         for name in ["", ".", "a..b", &"x".repeat(64), &"a.".repeat(130)] {
-            assert!(query(1, name).is_none(), "{name}");
+            assert!(query(1, name, false).is_none(), "{name}");
         }
     }
 
@@ -238,8 +268,12 @@ mod tests {
                     nameserver 203.0.113.53\n";
         let scutil = "resolver #1\n  nameserver[0] : 192.168.1.1\n  nameserver[1] : 9.9.9.9\n\
                       resolver #2\n  nameserver[0] : 192.168.1.1\n";
-        let a = |s: &str| s.parse::<Ipv4Addr>().unwrap();
-        assert_eq!(name_servers(conf), [a("192.168.1.1"), a("203.0.113.53")]);
+        let a = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            name_servers(conf),
+            [a("192.168.1.1"), a("fd00::1"), a("203.0.113.53")]
+        );
+        assert!(name_servers("nameserver fe80::1%en0\nnameserver fe80::1\n").is_empty());
         assert_eq!(name_servers(scutil), [a("192.168.1.1"), a("9.9.9.9")]);
     }
 }

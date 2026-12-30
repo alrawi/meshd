@@ -1373,9 +1373,9 @@ that a restart wakes no resting node.
   the tunnel, a DNS library would be far more code, and routing the name
   servers around the tunnel would send the user's own lookups outside it. With
   an exit node configured and no lighthouse session for
-  `lighthouse_dead_after`, an A query for the lighthouse's name alone goes to
-  the system's name servers from a marked (Linux) or bound (macOS) socket, at
-  most every 30 s (`src/dns.rs` parses, `src/node.rs` asks). Never to a server
+  `lighthouse_dead_after`, an A and (where the node has IPv6) an AAAA query for
+  the lighthouse's name alone go to the system's name servers, of either
+  family, from a marked (Linux) or bound (macOS) socket, at most every 30 s (`src/dns.rs` parses, `src/node.rs` asks). Never to a server
   that is not configured; a loopback stub is passed over
   (`/run/systemd/resolve/resolv.conf`, `scutil --dns`). The address that
   last worked is tried every second time, so wrong answers cannot lock the node
