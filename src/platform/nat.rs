@@ -269,10 +269,13 @@ pub fn stale_iptables_deletes(save: &str, table: Option<&'static str>, tag: &str
 /// for the mesh network, so that the LAN and the upstream network cannot
 /// open connections to mesh addresses through this node. (Replies to what
 /// the mesh started match their NAT state and never reach the block.)
+///
+/// `(if:0)` is the interface's own address: a bare `(if)` takes its aliases
+/// in turn too, and replies to those may never come back.
 pub fn pf_rules(egress: &str, mesh_if: &str, mesh_net: (Ipv4Addr, u8)) -> String {
     let net = cidr(mesh_net);
     format!(
-        "nat on {egress} inet from {net} to any -> ({egress})\n\
+        "nat on {egress} inet from {net} to any -> ({egress}:0)\n\
          pass in quick on {mesh_if} inet from {net} to any keep state\n\
          block drop in quick on ! {mesh_if} inet from any to {net}\n"
     )
@@ -1026,7 +1029,7 @@ mod tests {
     fn pf_text_and_token() {
         assert_eq!(
             pf_rules("en0", "utun4", NET),
-            "nat on en0 inet from 10.77.0.0/24 to any -> (en0)\n\
+            "nat on en0 inet from 10.77.0.0/24 to any -> (en0:0)\n\
              pass in quick on utun4 inet from 10.77.0.0/24 to any keep state\n\
              block drop in quick on ! utun4 inet from any to 10.77.0.0/24\n"
         );
@@ -1729,6 +1732,29 @@ table ip filter {\n\
         );
         fw.stop();
         assert_eq!(ipt.lock().unwrap().len(), 2);
+    }
+
+    // 0.9 wrote `-> (en0)`: cleanup goes by the anchor, not by what is in it
+    #[test]
+    fn a_pf_anchor_in_either_spelling_is_emptied() {
+        for target in ["(en0)", "(en0:0)"] {
+            let runner = FakeRunner::new();
+            runner.on(pf_sim());
+            let old = format!(
+                "nat on en0 inet from 10.77.0.0/24 to any -> {target}\n\
+                 pass in quick on utun4 inet from 10.77.0.0/24 to any keep state\n"
+            );
+            let load = Cmd::new("pfctl", &["-a", PF_ANCHOR, "-f", "-"]).stdin(old);
+            let show = Cmd::new("pfctl", &["-a", PF_ANCHOR, "-s", "rules"]);
+            runner.run(&load).unwrap();
+            assert!(!runner.run(&show).unwrap().stdout.is_empty());
+            let prev = Changes {
+                pf_anchor: true,
+                ..Changes::default()
+            };
+            assert!(release_saved_pf(&runner, &prev));
+            assert!(runner.run(&show).unwrap().stdout.is_empty());
+        }
     }
 
     #[test]
