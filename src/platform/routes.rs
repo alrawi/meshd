@@ -496,6 +496,8 @@ pub struct LinuxNet {
     marks: Marks,
     /// Things already said, so that a refresh does not say them again.
     said: Mutex<BTreeSet<String>>,
+    /// `ip -6 rule` said it is not supported: there are no rules to look for.
+    no_rules6: AtomicBool,
     /// The mesh network.
     base: Mutex<Option<(Ipv4Addr, u8)>>,
 }
@@ -519,6 +521,7 @@ impl LinuxNet {
             state,
             proc_root: PathBuf::from("/proc"),
             said: Mutex::new(BTreeSet::new()),
+            no_rules6: AtomicBool::new(false),
             base: Mutex::new(None),
         }
     }
@@ -740,9 +743,20 @@ impl LinuxNet {
         self.proc_root.join("sys/net/ipv6").exists()
     }
 
+    /// The IPv6 rules; none, for good, on a kernel that has IPv6 and no
+    /// policy rules for it.
     fn rules6(&self) -> Option<Vec<(u32, String)>> {
-        let o = self.run(&Cmd::new("ip", &["-6", "rule", "show"]))?;
-        Some(parse_rules(&o.stdout))
+        if self.no_rules6.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        let cmd = Cmd::new("ip", &["-6", "rule", "show"]);
+        match self.runner.run(&cmd) {
+            Ok(o) if !o.ok && o.stderr.contains("not supported") => {
+                self.no_rules6.store(true, Ordering::Relaxed);
+                Some(Vec::new())
+            }
+            _ => self.run(&cmd).map(|o| parse_rules(&o.stdout)),
+        }
     }
 
     /// Delete the IPv6 rules that are ours. Returns (found, failed).
@@ -778,6 +792,14 @@ impl LinuxNet {
         if !wanted {
             self.delete_own_rules6(&rules, self.fwmark, self.table);
             return true;
+        }
+        if self.no_rules6.load(Ordering::Relaxed) {
+            self.say_once("no-rules6", || {
+                "WARNING: this kernel has no policy rules for IPv6, so IPv6 cannot be refused \
+                 while the exit node is in use"
+                    .to_owned()
+            });
+            return false;
         }
         for kind in [RuleKind::MainSuppress, RuleKind::Blackhole] {
             let prio = kind.priority(self.rule_priority);
@@ -3853,6 +3875,39 @@ mod tests {
             lines.iter().any(|l| l.starts_with("exit: ACTIVE")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn linux_without_ipv6_policy_rules_stops_cleanly_and_says_so() {
+        let (net, k, runner, _) = linux6();
+        let kernel = k.handler();
+        runner.on(move |c| {
+            let rules6 = c.args.first().map(String::as_str) == Some("-6")
+                && c.args.get(1).map(String::as_str) == Some("rule");
+            if rules6 {
+                let why = "RTNETLINK answers: Address family not supported by protocol";
+                Some(Ok(Output::failure(why)))
+            } else {
+                kernel(c)
+            }
+        });
+        for _ in 0..3 {
+            net.sync(&want(&[], false, false));
+        }
+        assert!(net.remove_all(), "a clean stop without an exit");
+        let have = net.sync(&want(&[], true, false));
+        assert!(
+            have.exit && have.ipv6_open && !have.ipv6_blocked,
+            "{have:?}"
+        );
+        net.sync(&want(&[], true, false));
+        assert!(net.remove_all());
+        let asked = runner
+            .lines()
+            .iter()
+            .filter(|l| l.contains("-6 rule"))
+            .count();
+        assert_eq!(asked, 1, "asked once: {:?}", runner.lines());
     }
 
     #[test]
