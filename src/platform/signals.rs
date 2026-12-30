@@ -4,7 +4,9 @@
 //! first signal asks for a clean shutdown; a second one means "now": the
 //! emergency cleanup registered with [`Shutdown::on_force`] gets a few
 //! seconds and the process exits, whatever the main thread is stuck in.
-//! A second SIGHUP does not count as one: a closing terminal can send several.
+//! A signal counts as a second one only a second or more after the first:
+//! a closing session can send TERM and HUP together. A second SIGHUP never
+//! counts.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +20,9 @@ use signal_hook::iterator::Signals;
 
 /// How long the emergency cleanup may take after a second signal.
 const FORCE_BUDGET: Duration = Duration::from_secs(3);
+
+/// Signals closer to the first than this belong to the same stop.
+const SAME_STOP: Duration = Duration::from_secs(1);
 
 type ForceHook = Box<dyn Fn() + Send + Sync>;
 
@@ -83,8 +88,11 @@ impl Shutdown {
         thread::Builder::new()
             .name("meshd-signals".into())
             .spawn(move || {
+                let mut first = None;
                 for sig in sigs.forever() {
-                    if !f.swap(true, Ordering::SeqCst) || sig == SIGHUP {
+                    f.store(true, Ordering::SeqCst);
+                    let since = first.get_or_insert_with(Instant::now).elapsed();
+                    if since < SAME_STOP || sig == SIGHUP {
                         continue;
                     }
                     crate::errln!(
@@ -191,7 +199,12 @@ mod tests {
             "first signal: just the flag"
         );
         assert!(!ran.load(Ordering::SeqCst));
-        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        // another at once is the same stop
+        signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();
+        assert!(rx
+            .recv_timeout(SAME_STOP + Duration::from_millis(100))
+            .is_err());
+        assert!(!ran.load(Ordering::SeqCst));
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("exits on the second signal");
@@ -213,7 +226,7 @@ mod tests {
         s.on_force(|| thread::sleep(Duration::from_secs(60)));
         let t0 = Instant::now();
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR2).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(SAME_STOP + Duration::from_millis(100));
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR2).unwrap();
         let t1 = rx.recv_timeout(Duration::from_secs(10)).expect("exits");
         assert!(t1.duration_since(t0) < Duration::from_secs(8));
