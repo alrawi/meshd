@@ -325,55 +325,95 @@ stop_up
 stop_after network
 
 # ---- another VPN takes the routes (F1) --------------------------------------
+# (on Linux netns.sh covers this: the cure there is a policy rule)
+if [ "$OS" != Darwin ]; then
+  info "another VPN: macOS only"
+  finish
+fi
 info "another VPN takes the mesh network's route"
 ROUTES_BEFORE=$(route_snapshot)
-if vpn_up; then
-  holds() { status_has "$VPN_IF"; }
-  no_halves_of_mesh() { ! route_snapshot | grep -q -e '^10\.77\.0[^ ]*/25' -e '^10\.77\.0\.128'; }
-  vpn_has_mesh() { [ "$(route_iface 10.77.0.200)" = "$VPN_IF" ]; }
+if ! vpn_up; then fail "no second tunnel can be made here"; finish; fi
 
-  vpn_takes 10.77.0.0/24
-  start_up
-  eventually "it held the route before meshd started: a peer is reached" 45 ping1 "$PEER"
-  ok "... and meshd status says who holds the route" holds
-  stop_up
-  ok "... and the other's route is still there after the stop" vpn_has_mesh
-  ok "... and none of meshd's" no_halves_of_mesh
-  vpn_gives 10.77.0.0/24
+# both halves of the mesh network lead into meshd's tunnel
+halves_on_us() {
+  [ "$(route_iface 10.77.0.10)" = "$IF" ] && [ "$(route_iface 10.77.0.200)" = "$IF" ] &&
+    [ "$(netstat -rn -f inet | awk -v i="$IF" '$1 ~ /^10\.77.*\/25$/ && $4 == i' | wc -l | tr -d ' ')" = 2 ]
+}
+no_halves_of_mesh() { ! netstat -rn -f inet | awk '$1 ~ /^10\.77.*\/25$/' | grep -q .; }
+vpn_has_mesh() { netstat -rn -f inet | awk -v i="$VPN_IF" '$1 ~ /^10\.77(\.0)?(\.0)?\/24$/ && $4 == i' | grep -q .; }
+holds() { status_has "mesh route: 10.77.0.0/24 leads through $VPN_IF"; }
+not_held() { ! status_has 'mesh route: '; }
+# pings five times a second from here to the end of what is done meanwhile
+ping_start() { ping -i 0.2 "$PEER" >"$WORK/ping.log" 2>&1 & PING_PID=$!; CAPTURES=$!; sleep 1; }
+ping_whole() { # description
+  local d=$1 sent got
+  sleep 1
+  kill -INT "$PING_PID"; wait "$PING_PID" 2>/dev/null; CAPTURES=""
+  sent=$(sed -n 's/^\([0-9]*\) packets transmitted.*/\1/p' "$WORK/ping.log")
+  got=$(sed -n 's/.* \([0-9]*\) packets received.*/\1/p' "$WORK/ping.log")
+  echo "ping: $got of $sent answered"
+  # (the last one may still be on its way)
+  if [ "${sent:-0}" -ge 10 ] && [ "${got:-0}" -ge $((sent - 1)) ]; then pass "$d"; else fail "$d"; fi
+}
 
-  start_up
-  eventually "a peer is reached" 30 ping1 "$PEER"
-  vpn_takes 10.77.0.0/24
-  eventually "it takes the route while meshd runs: the peer is still reached" 45 ping1 "$PEER"
-  eventually "... and meshd status says who holds the route" 45 holds
-  vpn_gives 10.77.0.0/24
-  eventually "it gives the route back: the peer is reached" 45 ping1 "$PEER"
-  not_held() { ! holds; }
-  eventually "... and status no longer names it" 45 not_held
-
-  vpn_takes 10.77.0.0/24
-  sleep 3
-  kill_up
-  start_up
-  eventually "kill -9 while it holds the route, and a start: the peer is reached" 45 ping1 "$PEER"
-  stop_up
-  ok "... the other's route is still there after the stop" vpn_has_mesh
-  ok "... and none of meshd's" no_halves_of_mesh
-  vpn_gives 10.77.0.0/24
-
-  start_up
-  eventually "a peer is reached" 30 ping1 "$PEER"
-  arm_watchdog 90
+info "meshd first, then the other VPN"
+start_up
+eventually "a peer is reached" 30 ping1 "$PEER"
+IF=$(iface_with_ip "$MAC")
+ok "the two halves lead into $IF" halves_on_us
+ping_start
+vpn_takes 10.77.0.0/24
+ok "the other one holds the /24" vpn_has_mesh
+sleep 5
+ok "the halves stay on meshd's tunnel" halves_on_us
+ping_whole "ping goes on all the while"
+eventually "meshd status says who holds the route" 5 holds
+status | grep 'mesh route:'
+# all three gone, as when that client tears its tunnel down and takes them
+for n in 10.77.0.0/24 10.77.0.0/25 10.77.0.128/25; do route -n delete -net "$n" >/dev/null 2>&1; done
+eventually "all three routes deleted: the peer is reached again within 4 s" 4 ping1 "$PEER"
+ok "... the halves are back" halves_on_us
+eventually "... and status no longer names the other one" 10 not_held
+vpn_takes_default_and_back() {
+  arm_watchdog 60
   vpn_takes_default
-  sleep 35
+  sleep 8
   vpn_gives_default
   disarm_watchdog
-  eventually "the default route went to it and back, no address changed: a peer is reached within 5 s" 5 ping1 "$PEER"
-  eventually "... and the lighthouse session is up" 30 status_has '^lighthouse: .* up'
-  stop_up
-  vpn_down
-  ok "after all of it the routes are as before" test "$(route_snapshot)" = "$ROUTES_BEFORE"
-else
-  fail "no second tunnel can be made here"
-fi
+}
+vpn_takes_default_and_back
+eventually "the default route went to it and back, no address changed: followed within 5 s" 5 ping1 "$PEER"
+eventually "... and the lighthouse session is up" 30 status_has '^lighthouse: .* up'
+stop_up
+ok "after the stop none of meshd's routes is left" no_halves_of_mesh
+ok "... and nothing of the mesh network" bash -c "! netstat -rn -f inet | grep -q '^10\.77'"
+
+info "the other VPN first, then meshd"
+route -n add -net 10.77.0.0/24 -interface "$VPN_IF" >/dev/null
+start_up
+eventually "a peer is reached" 30 ping1 "$PEER"
+IF=$(iface_with_ip "$MAC")
+ok "the halves lead into $IF" halves_on_us
+ok "... the other's /24 is left alone" vpn_has_mesh
+eventually "meshd status says who holds the route" 5 holds
+kill_up
+start_up
+eventually "kill -9 and a start: the peer is reached" 30 ping1 "$PEER"
+IF=$(iface_with_ip "$MAC")
+ok "... the halves lead into $IF, none are left over" halves_on_us
+ok "... the other's /24 is still there" vpn_has_mesh
+stop_up
+ok "after the stop none of meshd's halves is left" no_halves_of_mesh
+ok "... and the other's route is still there" vpn_has_mesh
+vpn_gives 10.77.0.0/24
+start_up
+eventually "a peer is reached" 30 ping1 "$PEER"
+kill_up
+sleep 1
+ok "kill -9 without the other one: its routes went with the tunnel" no_halves_of_mesh
+start_up
+eventually "... and a start: the peer is reached" 30 ping1 "$PEER"
+stop_up
+vpn_down
+ok "after all of it the routes are as before" test "$(route_snapshot)" = "$ROUTES_BEFORE"
 finish

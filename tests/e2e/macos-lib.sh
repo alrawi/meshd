@@ -141,20 +141,10 @@ else
     ip link del meshd-net2
     NET2=""
   }
-  vpn_up() {
-    VPN_IF=meshd-vpn
-    ip link add "$VPN_IF" type veth peer name "${VPN_IF}p" && ip link set "${VPN_IF}p" up &&
-      ip addr add 10.66.66.1/32 dev "$VPN_IF" && ip link set "$VPN_IF" up && VPN_PID=link
-  }
-  vpn_takes() { ip route replace "$1" dev "$VPN_IF"; }
-  vpn_gives() { ip route del "$1" dev "$VPN_IF" 2>/dev/null; }
-  vpn_takes_default() { ip route replace default dev "$VPN_IF"; }
-  vpn_gives_default() { ip route replace default via "$REAL_GW" dev "$DEFAULT_IF"; }
 fi
 vpn_down() {
   [ -n "$VPN_PID" ] || return 0
-  if [ "$OS" = Darwin ]; then kill "$VPN_PID" 2>/dev/null; wait "$VPN_PID" 2>/dev/null
-  else ip link del "$VPN_IF"; fi
+  kill "$VPN_PID" 2>/dev/null; wait "$VPN_PID" 2>/dev/null
   VPN_PID=""
 }
 
