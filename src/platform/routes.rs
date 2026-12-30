@@ -107,6 +107,9 @@ pub struct Installed {
     pub bypass4: Option<String>,
     /// The same for IPv6 while it is refused.
     pub bypass6: Option<String>,
+    /// IPv6 is left open on purpose: IPv4 itself goes through this
+    /// translator, which needs IPv6 to carry it (Linux, clatd).
+    pub clat: Option<String>,
     /// Something keeps removing a route of meshd's (macOS): one line, and no
     /// repairs but at the regular refresh.
     pub contested: Option<String>,
@@ -141,12 +144,14 @@ fn is_tunnel(iface: &str) -> bool {
 
 /// The priority of the Linux rule for the mesh network: ahead of the rules
 /// that other VPNs put before `main` (Tailscale's start at 5210). 5100 with
-/// the default `rule_priority`; another instance has another.
+/// the default `rule_priority`; another instance with a lower one has another.
+/// Never later than 5100, whatever `rule_priority` says.
 pub fn mesh_rule_priority(rule_priority: u32) -> u32 {
     match rule_priority.checked_sub(26800) {
         Some(p) if p > 0 => p,
         _ => rule_priority.saturating_sub(2).max(1),
     }
+    .min(5100)
 }
 
 /// `ip -4 rule add|del priority P to NET table main suppress_prefixlength 0`:
@@ -1024,7 +1029,13 @@ impl RouteNet for LinuxNet {
             }
         }
         // ---- IPv6 goes around the tunnel: refused while IPv4 goes in
-        let block = have.exit || have.blackhole;
+        let mut block = have.exit || have.blackhole;
+        if block {
+            // behind a 464XLAT translator meshd's own packets leave it as
+            // unmarked IPv6: refused, the tunnel would have no carrier
+            have.clat = self.uplink().filter(|i| i.starts_with("clat"));
+            block = have.clat.is_none();
+        }
         let done = self.block_ipv6(block);
         have.ipv6_blocked = block && done && self.ipv6_stack();
         have.ipv6_open = block && !done && self.has_ipv6();
@@ -1883,6 +1894,7 @@ impl MacNet {
             ipv6_open: false,
             bypass4: None,
             bypass6: None,
+            clat: None,
             contested: contested(mine),
         }
     }
@@ -2381,6 +2393,13 @@ fn exit_bypassed(other: &str) -> String {
     )
 }
 
+fn ipv6_translated(dev: &str) -> String {
+    format!(
+        "IPv6 is NOT refused while the exit node is in use: IPv4 goes through {dev}, which needs \
+         IPv6 to carry it, so IPv6 goes out directly"
+    )
+}
+
 fn ipv6_bypassed(other: &str) -> String {
     format!(
         "warning: IPv6 is NOT all refused: routes through {other} (another VPN?) win over \
@@ -2624,6 +2643,7 @@ impl Inner {
         let was_open = self.have.ipv6_open;
         let was_waiting = self.ipv6_waiting();
         let before6 = self.have.bypass6.clone();
+        let clat = self.have.clat.is_some();
         let fought = self.have.contested.is_some();
         self.have = self.net.sync(&want);
         if let Some(line) = self.have.contested.as_ref().filter(|_| !fought) {
@@ -2636,6 +2656,9 @@ impl Inner {
             .filter(|_| self.have.bypass6 != before6)
         {
             crate::errln!("meshd: {}", ipv6_bypassed(other));
+        }
+        if let Some(dev) = self.have.clat.as_deref().filter(|_| !clat) {
+            crate::errln!("meshd: WARNING: {}", ipv6_translated(dev));
         }
         if self.ipv6_waiting() != was_waiting {
             if !was_waiting {
@@ -2772,6 +2795,9 @@ impl Inner {
         }
         if self.have.ipv6_open {
             lines.push(format!("warning: {IPV6_OPEN}"));
+        }
+        if let Some(dev) = &self.have.clat {
+            lines.push(format!("warning: {}", ipv6_translated(dev)));
         }
         let repairs = self.net.repairs();
         if repairs > 0 {
@@ -3715,6 +3741,23 @@ mod tests {
         assert_eq!(at_first_change.policy_fwmark, Some(0xca6c));
     }
 
+    /// What the next start needs to remove the mesh network's rule.
+    #[test]
+    fn linux_records_the_mesh_rule() {
+        let dir = std::env::temp_dir().join(format!("meshd-mr-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sp = dir.join("state");
+        let state = Arc::new(StateFile::new(sp.clone(), "mesh0"));
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(Kernel::default().handler());
+        let net = LinuxNet::new(runner, "mesh0", 51900, 0xca6c, 31900, state);
+        net.set_base_route(cidr("10.77.0.0/24"));
+        net.sync(&want(&[], false, false));
+        let c = StateFile::read(&sp).unwrap().unwrap();
+        assert_eq!(c.mesh_rule.as_deref(), Some("10.77.0.0/24"));
+        assert_eq!(c.mesh_rule_priority, Some(5100));
+    }
+
     #[test]
     fn linux_without_state_file_access_changes_nothing() {
         let runner = Arc::new(FakeRunner::new());
@@ -3737,6 +3780,13 @@ mod tests {
         assert_eq!(mesh_rule_priority(31900), 5100);
         assert_eq!(mesh_rule_priority(31800), 5000);
         assert_eq!(mesh_rule_priority(1000), 998);
+        // behind 5210 it would not help; on one of meshd's own priorities it
+        // would be taken for somebody else's rule
+        for p in crate::config::MIN_RULE_PRIORITY..=crate::config::MAX_RULE_PRIORITY {
+            let m = mesh_rule_priority(p);
+            assert!((1..=5100).contains(&m), "{p}: {m}");
+            assert!(!(p - 1..=p + 2).contains(&m), "{p}: {m}");
+        }
         let (net, k, _) = linux();
         net.set_base_route(cidr("10.77.0.0/24"));
         let have = net.sync(&want(&[], false, false));
@@ -3875,6 +3925,39 @@ mod tests {
             lines.iter().any(|l| l.starts_with("exit: ACTIVE")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn linux_behind_a_translator_leaves_ipv6_open_and_says_so() {
+        let (net, k, runner, _) = linux6();
+        let kernel = k.handler();
+        runner.on(move |c| {
+            if c.args == ["-4", "route", "show", "default"] {
+                Some(Ok(Output::success("default dev clat scope link\n")))
+            } else {
+                kernel(c)
+            }
+        });
+        let have = net.sync(&want(&[], true, false));
+        assert_eq!(have.clat.as_deref(), Some("clat"), "{have:?}");
+        assert!(!have.ipv6_blocked && !have.ipv6_open && rules6(&k).is_empty());
+        let os = OsRoutes::new(
+            Arc::new(net),
+            ExitConfig {
+                configured: Some("c".into()),
+                ..ExitConfig::default()
+            },
+            Arc::new(StatusBoard::new()),
+        );
+        os.on_exit_changed(Some(&exit_info()));
+        let lines = os.status_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("warning: IPv6 is NOT refused")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with("ipv6: refused")));
     }
 
     #[test]
@@ -4164,6 +4247,7 @@ mod tests {
                 ipv6_open: held && open,
                 bypass4: None,
                 bypass6: None,
+                clat: None,
                 contested: None,
                 subnets: want.subnets.clone(),
                 exit: want.exit && !fail && !refused,
@@ -5590,6 +5674,55 @@ mod tests {
         assert!(!recorded(&sp).mac_block6);
         net.sync(&exit_want());
         assert!(net.remove_all() && k.block6.lock().unwrap().is_none());
+    }
+
+    /// IPv6 is not opened while IPv4 may still go into the tunnel.
+    #[test]
+    fn macos_keeps_refusing_ipv6_while_the_exit_route_will_not_go() {
+        let k = mac_kernel();
+        let (net, runner) = mac_on(&k, Arc::new(StateFile::memory()));
+        assert!(net.sync(&exit_want()).ipv6_blocked);
+        *k.deletes_fail.lock().unwrap() = true;
+        let have = net.sync(&want(&[], false, false));
+        assert!(have.stuck && have.ipv6_blocked, "{have:?}");
+        assert!(k.block6.lock().unwrap().is_some());
+        // and at stop
+        assert!(!net.remove_all());
+        assert!(k.block6.lock().unwrap().is_some());
+        // (not even tried: that the fake refuses it too proves nothing)
+        let lines = runner.lines();
+        assert!(
+            !lines.iter().any(|l| l.contains("delete -inet6")),
+            "{lines:?}"
+        );
+    }
+
+    /// Nor refused when only a half of the exit route is meshd's.
+    #[test]
+    fn macos_refuses_no_ipv6_for_half_an_exit_route() {
+        let k = mac_kernel();
+        let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+        assert!(net.sync(&exit_want()).ipv6_blocked);
+        // another takes one half, and the other cannot be taken out
+        k.hold("128.0.0.0/1", "utun9");
+        *k.deletes_fail.lock().unwrap() = true;
+        let have = net.sync(&exit_want());
+        assert!(have.stuck && !have.ipv6_blocked, "{have:?}");
+    }
+
+    /// The second signal comes while routes are being changed: the state file
+    /// says what there is to remove, the reject routes among it.
+    #[test]
+    fn macos_emergency_path_removes_the_reject_routes_too() {
+        let k = mac_kernel();
+        let (state, _) = mac_state();
+        let (net, _) = mac_on(&k, state);
+        net.sync(&exit_want());
+        assert!(k.block6.lock().unwrap().is_some());
+        let busy = net.mine.lock().unwrap();
+        net.remove_all_forced();
+        drop(busy);
+        assert!(k.block6.lock().unwrap().is_none() && k.nat64.lock().unwrap().is_none());
     }
 
     #[test]

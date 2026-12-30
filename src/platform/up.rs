@@ -86,10 +86,13 @@ fn old_names<'a>(config: &'a config::Config, prev: Option<&'a Changes>) -> Vec<&
 /// and the names in `/etc/hosts`.
 /// Nothing is touched while a meshd runs with this node's runtime directory.
 pub fn remove_leftovers(dir: &Path) -> Result<()> {
-    let os = Os::current();
-    let runner = SystemRunner;
+    remove_leftovers_with(dir, Os::current(), Arc::new(SystemRunner))
+}
+
+fn remove_leftovers_with(dir: &Path, os: Os, shared: Arc<dyn Runner>) -> Result<()> {
+    let runner = &*shared;
     #[cfg(target_os = "linux")]
-    crate::platform::veth::remove_dead_probes(&runner);
+    crate::platform::veth::remove_dead_probes(runner);
     let path = config::config_path(dir);
     if !path.exists() {
         return Ok(());
@@ -106,7 +109,7 @@ pub fn remove_leftovers(dir: &Path) -> Result<()> {
     drop(hosts::Keeper::new(Path::new(hosts::HOSTS), &tag, true));
     // an unusable state file only means that there are no older names
     let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
-    remove_stale_routes(os, Arc::new(SystemRunner), &config, prev.as_ref());
+    remove_stale_routes(os, shared.clone(), &config, prev.as_ref());
     if os != Os::Linux {
         return Ok(());
     }
@@ -114,7 +117,7 @@ pub fn remove_leftovers(dir: &Path) -> Result<()> {
     let owner = crate::platform::veth::owner_of(runtime_dir);
     #[cfg(not(target_os = "linux"))]
     let owner = String::new();
-    devsel::remove_stale(&runner, os, &owner, &old_names(&config, prev.as_ref()));
+    devsel::remove_stale(runner, os, &owner, &old_names(&config, prev.as_ref()));
     Ok(())
 }
 
@@ -408,6 +411,11 @@ fn run_node(
     if unusable {
         recover_unidentified(&*runner, os, &ifname);
     }
+    // With an address to fall back on, the lighthouse is looked up while a
+    // killed run's rules are still in: the lookup can take seconds, and
+    // between removing them and putting ours in `exit_strict` must not be open.
+    let resolve = || initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
+    let early = config::load_last_lighthouse(dir, &config.lighthouse).and_then(|_| resolve());
     net.remove_stale(prev.as_ref());
     // another rule at one of our priorities: not ours to remove, so not ours
     // to run beside
@@ -525,7 +533,7 @@ fn run_node(
     net.set_socket_port(port);
     // The lighthouse's address, before any route can keep the resolver from
     // answering (its server may only be reachable through the tunnel).
-    let lighthouse_hint = initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
+    let lighthouse_hint = early.or_else(resolve);
     let mut opts = NodeOpts::new(
         dir.to_path_buf(),
         config.clone(),
@@ -619,7 +627,7 @@ fn run_node(
         routes_moved |= route_watch.as_mut().is_some_and(RouteWatch::changed);
         // (in a fight over a route only the regular refresh repairs)
         routes_moved &= !routes.contested();
-        // (not at once: the other program may still be at work)
+        // (at most once in 2 s: the other program may still be at work)
         if routes_moved && last_moved.elapsed() >= Duration::from_secs(2) {
             routes_moved = false;
             last_moved = Instant::now();
@@ -765,6 +773,33 @@ mod tests {
     use super::*;
     use crate::cert::Kind;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn what_uninstall_removes_includes_the_routes_and_rules() {
+        let dir = std::env::temp_dir().join(format!("meshd-left-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = config::Config::new("lighthouse.example:51820", &[1; 32]);
+        config.runtime_dir = dir.join("run");
+        config.save(&config::config_path(&dir)).unwrap();
+        let runner = Arc::new(crate::platform::cmd::FakeRunner::new());
+        runner.on(|c| {
+            (c.args == ["-4", "rule", "show"]).then(|| {
+                Ok(crate::platform::cmd::Output::success(
+                    "31900:\tnot from all fwmark 0xcabc lookup main suppress_prefixlength 0\n",
+                ))
+            })
+        });
+        remove_leftovers_with(&dir, Os::Linux, runner.clone()).unwrap();
+        assert!(
+            runner
+                .lines()
+                .iter()
+                .any(|l| l.starts_with("ip -4 rule del priority 31900")),
+            "{:?}",
+            runner.lines()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn cert(exit: bool, routes: Vec<(Ipv4Addr, u8)>) -> Cert {
         Cert {

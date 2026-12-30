@@ -685,6 +685,14 @@ if exit_up "before losing the state file" 90; then
   stop_up
   # (the scoped default has only the record to go by)
   route -n delete -ifscope "$DEFAULT_IF" -net default "$REAL_GW" >/dev/null 2>&1
+  # documented leftover: forwarding stays on and pf enabled, for the record of
+  # what they were went with the state file. Put back by hand: the cases below
+  # would take them for their own.
+  echo "lost state leaves: net.inet.ip.forwarding=$(sysctl -n net.inet.ip.forwarding) pf=$(pf_status)"
+  sysctl -w net.inet.ip.forwarding="$PREV_FWD" >/dev/null
+  [ "$PREV_PF" = Disabled ] && pfctl -d >/dev/null 2>&1
+  ok "lost state: forwarding is put back by hand" test "$(sysctl -n net.inet.ip.forwarding)" = "$PREV_FWD"
+  ok "lost state: ... and pf" test "$(pf_status)" = "$PREV_PF"
 fi
 stop_gw
 fi

@@ -64,8 +64,9 @@ pub const DEFAULT_REFRESH_SECS: u64 = 30;
 /// `exit_strict`'s blackhole).
 pub const DEFAULT_RULE_PRIORITY: u32 = 31900;
 /// The largest and smallest `rule_priority`: the four rules must fit
-/// between the `local` rule (0) and the `main` rule (32766).
-pub const MIN_RULE_PRIORITY: u32 = 2;
+/// between the `local` rule (0) and the `main` rule (32766), with one more
+/// place below them for the mesh network's rule.
+pub const MIN_RULE_PRIORITY: u32 = 3;
 pub const MAX_RULE_PRIORITY: u32 = 32763;
 
 fn default_route_table() -> u32 {
@@ -976,12 +977,12 @@ mod tests {
         bad.fwmark = 0;
         assert!(bad.validate().is_err());
         assert_eq!(c.rule_priority, 31900);
-        for p in [0, 1, 32764, 40000] {
+        for p in [0, 1, 2, 32764, 40000] {
             let mut bad = c.clone();
             bad.rule_priority = p;
             assert!(bad.validate().is_err(), "{p}");
         }
-        for p in [2, 100, 32763] {
+        for p in [3, 100, 32763] {
             let mut ok = c.clone();
             ok.rule_priority = p;
             assert!(ok.validate().is_ok(), "{p}");
