@@ -27,6 +27,7 @@ use crate::platform::nat::{
 use crate::platform::net::Gateway;
 use crate::platform::net::{default_network, local_nets, network_of, LocalNets};
 use crate::platform::routes::{ExitConfig, LinuxNet, MacNet, OsRoutes, RouteNet};
+use crate::platform::routewatch::RouteWatch;
 use crate::platform::signals::Shutdown;
 use crate::platform::state::{
     quarantine, Changes, StateFile, StatusBoard, LOCK_FILE, STATE_FILE, STATUS_FILE,
@@ -541,8 +542,8 @@ fn run_node(
     opts.lighthouse_hint = lighthouse_hint;
     // what the configuration asks for before any peer is known (the mesh
     // network route on macOS, the blackhole of `exit_strict`)
+    routes.add_base_route(mesh_net);
     if os == Os::MacOs {
-        routes.add_base_route(mesh_net);
         routes.set_bound(bound_if.is_some());
     }
     routes.start()?;
@@ -573,6 +574,11 @@ fn run_node(
     let every = Duration::from_secs(config.refresh_secs);
     let mut next = Instant::now() + every;
     let mut last_rebind = Instant::now();
+    // macOS tells of changed routes; another VPN switched on or off moves or
+    // removes them without any address changing
+    let mut route_watch = (os == Os::MacOs).then(RouteWatch::open).flatten();
+    let mut routes_moved = false;
+    let mut last_moved = Instant::now();
     let mut fatal: Option<String> = None;
     while !shutdown.sleep(Duration::from_millis(250)) {
         if let Some(e) = handle.fatal_error() {
@@ -592,6 +598,13 @@ fn run_node(
             && (handle.take_network_error() || routes.retry_soon())
         {
             last_rebind = Instant::now();
+            due = true;
+        }
+        routes_moved |= route_watch.as_mut().is_some_and(RouteWatch::changed);
+        // (not at once: the other program may still be at work)
+        if routes_moved && last_moved.elapsed() >= Duration::from_secs(2) {
+            routes_moved = false;
+            last_moved = Instant::now();
             due = true;
         }
         // The addresses are cheap to list, so that is done on every tick: a

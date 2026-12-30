@@ -1311,6 +1311,24 @@ that a restart wakes no resting node.
   route is up. An exit node that resolves but is offline is fail-closed
   by construction: the route is in and the packets have no session to go to.
   IPv6 is never tunnelled; see the warning in INSTALL.md.
+- **Another VPN on the same machine.** A VPN client with its exit node on may
+  take the networks of every other interface into its own tunnel, the mesh
+  network with them (Tailscale does). meshd keeps the mesh out of that:
+  - Linux: a policy rule `to <mesh network> lookup main
+    suppress_prefixlength 0` at priority 5100 (`rule_priority` - 26800), ahead
+    of such a client's rules, which come before `main` (Tailscale: table 52 at
+    5270).
+  - macOS: beside the mesh network's route meshd always has its two halves
+    (`/25`, `/25` for a `/24`) through its interface. They are more specific,
+    so they win when the whole route is taken over or removed. None are added
+    when the interface holding the range is a real network (a LAN with the
+    same addresses stays reachable).
+  `meshd status` and the log name the interface that holds the route. A client
+  that takes the halves or goes ahead of the rule is not fought; status then
+  says the mesh is not reachable. On macOS meshd also watches the routing
+  table (`PF_ROUTE`) and looks again within 2 to 3 seconds of a change to a
+  network or default route, so the socket follows the default route without
+  waiting for the refresh.
 
 **Names (0.9).** While `meshd up` runs, `/etc/hosts` holds a block between
 `# meshd <interface> begin` and `# meshd <interface> end` (on macOS, where the

@@ -21,7 +21,8 @@
 # lighthouse: nodes must refuse to install it.
 #
 # Phases: 1 mesh, routing in meshd's own table, subnet-route precedence, a
-# node killed (-9) and started again that a peer in use reaches within 5 s;
+# node killed (-9) and started again that a peer in use reaches within 5 s,
+# another VPN that takes the mesh network's route;
 # 2 exit node (policy rules, direct paths while the exit is in use, firewall:
 # nothing initiated outside the mesh gets in, uplink flap, rules removed
 # behind meshd's back, a route covering the lighthouse, IPv6 warning);
@@ -576,6 +577,41 @@ for start in "its start" "a second start, right after"; do
 done
 kill -TERM "$PINGER" 2>/dev/null; wait "$PINGER" 2>/dev/null
 eventually "A and B are direct again" 40 direct_to b a
+
+# F1: another VPN that sends the networks of all other interfaces into its own
+# tunnel, the way Tailscale does with its exit node on: a route in table 52 and
+# a rule for that table ahead of `main`
+info "F1: another VPN takes the mesh network's route"
+mesh_rule() { nsx a ip -4 rule show | grep -q "^5100:.*to $MESH_NET lookup main suppress_prefixlength 0"; }
+ip -n "$P-a" link add ts0 type veth peer name ts0p
+ip -n "$P-a" link set ts0 up
+ip -n "$P-a" link set ts0p up
+ip -n "$P-a" route add "$MESH_NET" dev ts0 table 52
+ip -n "$P-a" rule add priority 5270 lookup 52
+ok "F1: A has its rule for the mesh network ahead of the other VPN's" mesh_rule
+ok "F1: traffic for B stays in the mesh" test "$(route_dev a "$B_IP")" = mesh0
+ok "F1: and A pings B" has_ping a "$B_IP"
+ip -n "$P-a" rule del priority 5100
+ok "F1: control: without the rule the other tunnel takes it" test "$(route_dev a "$B_IP")" = ts0
+eventually "F1: meshd puts the rule back" 40 mesh_rule
+ok "F1: A pings B again" has_ping a "$B_IP"
+# (stop_node compares A's rules with those of before meshd: the other VPN's
+# rule is taken out around it; its route goes back before meshd starts)
+ip -n "$P-a" rule del priority 5270
+stop_node a
+ok "F1: the rule goes at stop" bash -c "! ip netns exec $P-a ip -4 rule show | grep -q '^5100:'"
+ip -n "$P-a" rule add priority 5270 lookup 52
+start_node a
+eventually "F1: started while the other VPN is on: B answers" 60 has_ping a "$B_IP"
+ok "F1: ... through the mesh" test "$(route_dev a "$B_IP")" = mesh0
+ip -n "$P-a" rule add priority 100 lookup 52
+eventually "F1: a rule ahead of meshd's: status says where the mesh network leads" 40 status_has a "^warning: $MESH_NET leads through ts0"
+ok "F1: ... and the log says it once" test "$(grep -c "leads through ts0" "$LOG/a.log")" = 1
+ip -n "$P-a" rule del priority 100
+eventually "F1: and no longer once that rule is gone" 40 bash -c "! grep -q 'leads through ts0' '$WORK/run/a/status'"
+ip -n "$P-a" rule del priority 5270
+ip -n "$P-a" link del ts0
+eventually "A and B are direct again after F1" 60 direct_to a b
 
 if [ "${HOLD_AFTER_PHASE1:-0}" = 1 ]; then echo "holding after phase 1 (kill the script to continue)"; sleep 3600 & wait $!; fi
 

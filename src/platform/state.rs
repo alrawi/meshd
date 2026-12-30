@@ -73,6 +73,10 @@ pub struct Changes {
     /// (Older releases ignore both fields.)
     pub mac_scoped_if: Option<String>,
     pub mac_scoped_gw: Option<String>,
+    /// Linux: the policy rule that keeps the mesh network in `main`, by its
+    /// network and priority.
+    pub mesh_rule: Option<String>,
+    pub mesh_rule_priority: Option<u32>,
     /// Linux: a veth pair was (about to be) made under this name. It outlives
     /// the process, and `interface` in config.toml may change before the next
     /// start. (Older releases ignore the field.)
@@ -138,6 +142,10 @@ impl Changes {
         if let Some(gw) = &self.mac_scoped_gw {
             gw.parse::<std::net::Ipv4Addr>()
                 .map_err(|_| format!("mac_scoped_gw {gw:?} is not an IPv4 address"))?;
+        }
+        if let Some(net) = &self.mesh_rule {
+            crate::cert::parse_cidr(net)
+                .map_err(|_| format!("mesh_rule {net:?} is not a network"))?;
         }
         for r in &self.mac_routes {
             crate::cert::parse_cidr(r)
@@ -415,6 +423,7 @@ mod tests {
         assert!(bad(&|c| c.src_valid_mark_orig = Some("yes".into())));
         assert!(bad(&|c| c.pf_token = Some("12 -X".into())));
         assert!(bad(&|c| c.mac_routes = vec!["default".into()]));
+        assert!(bad(&|c| c.mesh_rule = Some("main".into())));
         assert!(bad(&|c| c.mac_scoped_if = Some("en0;x".into())));
         assert!(bad(&|c| c.mac_scoped_gw = Some("link#4".into())));
         // and through the file: a bad value is an error, not a default
