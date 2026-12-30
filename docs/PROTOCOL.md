@@ -47,7 +47,8 @@ UDP datagram (or one TCP frame)
           RELAY carries a whole packet, without an obfuscation layer of its own
 ```
 
-The UDP port is one socket for everything. The tunnel MTU is 1300.
+Each program has one UDP socket for IPv4 and, where the machine has IPv6, a
+second one for IPv6. Everything goes over them. The tunnel MTU is 1300.
 
 ## 2. Obfuscated datagram
 
@@ -230,7 +231,7 @@ The first byte of the DATA plaintext is the message type.
 | 29 | REGISTER6 | node → lighthouse |
 | 30 | PEER6 | lighthouse → node |
 | 31 | CAPS | node → node. *To be filled in (M3).* |
-| 32 | SIGNED_LIST | **Reserved for 1.1**: a list signed by the CA, one entry per computer. No 1.0 program sends it |
+| 32 | SIGNED_LIST | **Reserved for 1.1**: a list signed by the CA, one entry per computer. No 1.0 program sends it; 1.0 drops it. Like every message from 29 on, its receiver ignores what follows the fields it knows, and unknown bits ([section 16](#16-compatibility)) |
 | 33–255 | unused | |
 
 An unknown type, or a message that does not have the form below, is dropped. The
@@ -291,8 +292,11 @@ Total 2 + 18n bytes. n = 0 means: no address to report. The lighthouse also note
 the source address if the datagram came over IPv6 UDP. It does **not** move the
 session to that address. A node sends it with every REGISTER, after it.
 
-*To be filled in (M2): the node's side. The lighthouse takes REGISTER6 and sends
-PEER6 as written here; no node sends or reads them yet.*
+A node sends it over IPv6 UDP if it knows an IPv6 address of the lighthouse,
+otherwise the usual way. It sends n = 0 today.
+
+*To be filled in (M2): a node's own addresses in REGISTER6, and what a node does
+with PEER6 (today it ignores it).*
 
 ### 11 PEER
 
@@ -699,7 +703,7 @@ meshd://HOST:PORT/CAKEY/SECRET[/EPOCH][?tcp=T[&web=W] | ?web=W]
 
 | part | form |
 | --- | --- |
-| HOST:PORT | lighthouse, UDP. HOST is letters, digits, `.` and `-` (a name or IPv4); PORT 1–65535 |
+| HOST:PORT | lighthouse, UDP. HOST is a name or IPv4 address (letters, digits, `.`, `-`), or an IPv6 address in brackets without zone (0.8 and 0.9 refuse that); PORT 1–65535 |
 | CAKEY, SECRET | 32 bytes each, base64url without padding |
 | EPOCH | decimal, ≥ 1. Absent = 1 |
 | tcp=T | `PORT` or `HOST:PORT` of the TCP fallback. Absent = port 443 on HOST |
@@ -784,54 +788,79 @@ What one side relies on from the other. "±20 %" is random jitter.
 
 0.8 and 0.9 do not know the messages from 29 up, and drop them.
 
-### What never changes in 1.x
+### What is frozen
 
-- The datagram form, the three key labels, the TCP framing and its two labels.
-- The Noise pattern and the prologue `meshd-v4`. The three Noise payloads: empty,
-  certificate, certificate.
-- The responder's first message on a new session is a PING. A node learns from
-  the first message that the session works; if it cannot read that one, it does
-  not switch to the session as it should.
-- The packet types and the message numbers above, and the meaning of every field.
-- The replay window may grow, not shrink.
-- **The certificate and the revocation list**, byte for byte. Programs check
-  signature, length, version, kind and flags, so any addition makes 0.8 to 1.0
-  refuse them. What more is to be said about a computer goes into the signed list
-  (32).
-- The join string as written above.
+These never get longer and get no new flags or values in 1.x:
 
-### How things are added
+- **messages 0 to 28**;
+- **the handshake**: the Noise pattern, the prologue `meshd-v4`, and the three
+  payloads (empty, certificate, certificate);
+- **the certificate** and **the revocation list**, byte for byte.
 
-1. **A new message number**, or a new packet type. Older programs drop it. This is
-   the only way that works with every older program.
-2. A new message is sent only when it may safely be lost, or after the peer has
-   shown that it takes it (as REGISTER6 before PEER6, REPORT before FLOW_IP).
-3. *To be filled in (M3): CAPS. Unknown bits of its flags are ignored.*
+0.8 and 0.9 drop anything longer, so a softer reader in 1.0 would help nobody.
 
-An existing message **cannot grow** (see the table), and a sender must not add to
-one: the whole message would be dropped by the programs that exist.
+Also unchanged in 1.x: the datagram form, the three key labels, the TCP framing
+and its two labels, the packet types, the meaning of every message number, and
+that the responder's first message on a new session is a PING. (A node learns
+from the first message that the session works; if it cannot read that one, it
+does not switch to the session as it should.) The replay window may grow, not
+shrink.
 
-### What a 1.0 program accepts beyond the form it knows
+### From message 29 on
+
+This holds for REGISTER6 (29), PEER6 (30), CAPS (31), the signed list (32) and
+every later message:
+
+- a receiver **ignores what follows the fields it knows**;
+- a receiver **ignores bits it does not know**.
+
+So such a message may get new fields at its end, and new flags, and can be sent
+to any peer that takes the message at all.
+
+*Not yet true in the code for 29 and 30, which refuse extra bytes. It has to be
+before 1.0 is released.*
+
+### How something new is added
+
+1. A **new message type**. Unknown types are dropped and the session goes on,
+   also in 0.8 and 0.9. Send it only where it may safely be lost, or after the
+   peer has shown that it takes it (as REGISTER6 before PEER6, REPORT before
+   FLOW_IP).
+2. An **entry in the signed list** (32), for what the CA says about a computer.
+
+*To be filled in (M3): CAPS.*
+
+### Strings and files
+
+The join string, `mesh.secrets` and the backup file go on **refusing a part they
+do not know, with a message that says so**: better than half understood. A new
+part needs a new minor version on both ends (where it is used by one end only,
+on that one).
+
+### What a 1.0 program does with more than it knows
 
 | what | more bytes at the end | unknown value or flag |
 | --- | --- | --- |
 | datagram padding | any bytes, ignored | — |
 | packet type | — | dropped |
-| HS1, HS2, HS3 (Noise part) | refused | — |
-| Noise payloads | refused | — |
-| DATA | they would be ciphertext: refused | — |
-| ENROLL_REQUEST, _PENDING, _TAKEN | refused | — |
-| ENROLL_ISSUED | refused (certificate) | — |
 | message type | — | dropped, session unharmed |
-| PING, PONG, REGISTER, REGISTER6, PEER6, PAD_DATA, SECRET, REST, REST_ACK, RING, REST_PROBE, PROBE_RING, PROBE_WAIT, PROBE_DONE | **refused** | PAD_DATA value, epoch 0: refused |
-| PEER | refused (read as part of the certificate) | certificate version, kind, flags: refused |
-| RELAY | taken for padding or inner: a non-zero byte in the padding is refused | — |
+| HS1, HS2, HS3 and their payloads | refused | — |
+| DATA | refused (does not decrypt) | — |
+| ENROLL_REQUEST, _PENDING, _TAKEN | refused | — |
+| ENROLL_ISSUED, certificate | refused | version, kind, flags: refused |
+| revocation list | refused | — |
+| PING, PONG, REGISTER, PAD_DATA, SECRET, REST, REST_ACK, RING, REST_PROBE, PROBE_RING, PROBE_WAIT, PROBE_DONE | refused | PAD_DATA value, epoch 0: refused |
+| PEER | refused (read as part of the certificate) | as for the certificate |
+| RELAY | taken for padding or inner packet: a non-zero byte in the padding is refused | — |
 | CRL | refused | — |
 | WEB, WEB_ACK | read as part of the text, which is then no address: no effect | — |
-| PEER_LIST | read as more addresses; a length not a multiple of 4 is refused | — |
+| PEER_LIST | read as more addresses; a length that is not a multiple of 4 is refused | — |
 | IP, FLOW_IP | part of the packet; meshd cuts an IPv4 packet at its own length | — |
 | REPAIR | read as part of the symbol | kind of set: refused |
 | REPORT | read as part of the bitmap; refused if too long | — |
-| join string | — | unknown query or path part: **refused** |
-| `mesh.secrets` | — | unknown key: **refused** |
-| backup file | refused | version other than 1: refused |
+| REGISTER6, PEER6, CAPS, SIGNED_LIST and later | **ignored** | **ignored** |
+| join string | — | unknown query or path part: refused |
+| `mesh.secrets` | — | unknown key: refused |
+| backup file | refused | version other than 1, unknown file name: refused |
+
+"Refused" means the whole message, packet, string or file.
