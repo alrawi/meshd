@@ -1086,13 +1086,17 @@ get "network unreachable" at once and use IPv4. `meshd status` says
   that is only a global IPv6 address, an incoming SSH session over IPv6.
 - Linux: two `ip -6 rule` entries. A machine that routes IPv6 for others
   refuses it for them too.
-- macOS: one route, `2000::/3 ::1`, reject. Unique local (`fd..`) addresses go
-  on working.
+- macOS: two reject routes to `::1`, `2000::/3` and `64:ff9b::/32` (the
+  addresses by which an IPv6-only network with NAT64 reaches IPv4 sites).
+  Unique local (`fd..`) addresses go on working. On such a network it is not
+  tried whether meshd's own packets still get through the translator: if the
+  mesh goes silent there with an exit node, switch the exit node off.
 - A normal stop removes it. **After a crash or `kill -9` it stays** until meshd
   starts again (the service does that by itself), so IPv6 does not leak in
   between; `meshd-setup --uninstall` removes it too. By hand:
   `sudo ip -6 rule del priority 31902; sudo ip -6 rule del priority 31900`
-  (Linux), `sudo route -n delete -inet6 -net 2000::/3 ::1` (macOS).
+  (Linux), `sudo route -n delete -inet6 -net 2000::/3 ::1;
+  sudo route -n delete -inet6 -net 64:ff9b::/32 ::1` (macOS).
 - `warning: IPv6 could NOT be blocked` in the status: IPv6 traffic is going out
   directly. The log says why (another rule or route is in the way).
 

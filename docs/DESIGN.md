@@ -1317,13 +1317,15 @@ that a restart wakes no resting node.
   IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at
   `rule_priority` and `not fwmark .. unreachable` at `rule_priority + 2`, in the
   IPv6 rules; link-local and specific routes (the LAN) go on, meshd's marked
-  sockets pass. macOS: a reject route for `2000::/3`, deleted only if it looks
-  as meshd adds it, and it stays in while an exit node is in use and there is
-  no IPv4 default route to reach it through (between two networks IPv6 is often
-  back first). That ends when the engine gives the exit node up, about five
-  minutes after the lighthouse last listed it. It is put back at every refresh,
-  removed at stop and by the
-  next start, and `meshd remove-device` (run by the uninstaller) removes it on
+  sockets pass. macOS: reject routes for `2000::/3` and for `64:ff9b::/32`
+  (NAT64, which lies outside it). One that goes to `::1` as a reject route is
+  taken to be meshd's, also with no record of it (a lost state file must not
+  leave IPv6 dead until a reboot); any other is left alone. They stay in while
+  an exit node is in use and there is no IPv4 default route to reach it through
+  (between two networks IPv6 is often back first). That ends when the engine
+  gives the exit node up, about five minutes after the lighthouse last listed
+  it. They are put back at every refresh, removed at stop and by the next
+  start, and `meshd remove-device` (run by the uninstaller) removes it on
   a machine where meshd is not started again. After `kill -9` it stays: closed
   is the safe side.
 - **Another VPN on the same machine.** A VPN client with its exit node on may

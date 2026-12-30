@@ -159,10 +159,10 @@ fn mesh_rule_text((net, p): (Ipv4Addr, u8)) -> String {
     )
 }
 
-/// The IPv6 addresses that macOS refuses while an exit node is in use: global
-/// unicast, so that link-local, ULA and the LAN's own prefix (a more
-/// specific route) go on.
-pub const MAC_BLOCK6: &str = "2000::/3";
+/// What macOS refuses with one reject route each: global IPv6, and the prefix
+/// by which an IPv6-only network with NAT64 reaches IPv4 addresses, which lies
+/// outside it.
+pub const MAC_BLOCK6: [&str; 2] = ["2000::/3", "64:ff9b::/32"];
 
 /// The operating system side. Implementations keep no important state of
 /// their own beyond what they can read back from the machine.
@@ -1196,7 +1196,7 @@ fn route_said_ok(o: &Output) -> bool {
 
 type Probe = Box<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>;
 
-/// What `netstat` shows for [`MAC_BLOCK6`].
+/// What `netstat` shows for one of [`MAC_BLOCK6`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Block6 {
     Absent,
@@ -1207,11 +1207,11 @@ enum Block6 {
     Unknown,
 }
 
-fn macos_block6_of(text: &str) -> Block6 {
+fn macos_block6_of(text: &str, net: &str) -> Block6 {
     let line = text
         .lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>())
-        .find(|f| f.first() == Some(&MAC_BLOCK6));
+        .find(|f| f.first() == Some(&net));
     match line.as_deref() {
         None => Block6::Absent,
         Some([_, "::1", flags, ..]) if flags.contains('R') => Block6::Reject,
@@ -1219,12 +1219,9 @@ fn macos_block6_of(text: &str) -> Block6 {
     }
 }
 
-/// `route -n add|delete -inet6 -net 2000::/3 ::1 [-reject]`.
-pub fn macos_block6_cmd(action: &str) -> Cmd {
-    let mut c = Cmd::new(
-        "route",
-        &["-n", action, "-inet6", "-net", MAC_BLOCK6, "::1"],
-    );
+/// `route -n add|delete -inet6 -net NET ::1 [-reject]`.
+pub fn macos_block6_cmd(action: &str, net: &str) -> Cmd {
+    let mut c = Cmd::new("route", &["-n", action, "-inet6", "-net", net, "::1"]);
     if action == "add" {
         c.args.push("-reject".into());
     }
@@ -1234,7 +1231,7 @@ pub fn macos_block6_cmd(action: &str) -> Cmd {
 /// What meshd has added.
 #[derive(Default)]
 struct Mine {
-    /// The IPv6 reject route is meshd's.
+    /// An IPv6 reject route of meshd's is, or may be, in.
     block6: bool,
     /// Routes through the mesh interface.
     routes: BTreeSet<(Ipv4Addr, u8)>,
@@ -1363,15 +1360,15 @@ impl MacNet {
         recorded && scoped && block6 && mine.routes.is_empty()
     }
 
-    fn read_block6(&self) -> Block6 {
+    fn read_block6(&self) -> [Block6; 2] {
         match self
             .runner
             .run(&Cmd::new("netstat", &["-rn", "-f", "inet6"]))
         {
             Ok(o) if o.ok && o.stdout.lines().any(|l| l.trim() == "Internet6:") => {
-                macos_block6_of(&o.stdout)
+                MAC_BLOCK6.map(|net| macos_block6_of(&o.stdout, net))
             }
-            _ => Block6::Unknown,
+            _ => [Block6::Unknown; 2],
         }
     }
 
@@ -1385,49 +1382,66 @@ impl MacNet {
         }
     }
 
-    /// Refuse global IPv6 exactly while `wanted`, with one reject route.
-    /// Only a route that is meshd's is removed. `false`: wanted, and not in
-    /// place.
+    /// Refuse IPv6 beyond the local networks exactly while `wanted`, with the
+    /// reject routes of [`MAC_BLOCK6`]. Only a route that looks as meshd adds
+    /// it is removed. `false`: wanted, and not all in place.
     fn block_ipv6(&self, mine: &mut Mine, wanted: bool) -> bool {
         if !wanted && !mine.block6 {
             return true;
         }
-        match (wanted, self.read_block6()) {
-            (true, Block6::Reject) => true,
-            (true, Block6::Unknown) => mine.block6,
-            (true, Block6::Other) => false,
-            (true, Block6::Absent) => {
-                // record first: a crash right after the `add` must leave a note
-                if !self.record_block6(true) {
-                    return false;
+        let now = self.read_block6();
+        if !wanted {
+            if now.contains(&Block6::Unknown) {
+                return true;
+            }
+            for (net, was) in MAC_BLOCK6.iter().zip(now) {
+                if was == Block6::Reject {
+                    let _ = self.runner.run(&macos_block6_cmd("delete", net));
                 }
-                let add = macos_block6_cmd("add");
+            }
+            if !now.contains(&Block6::Reject) || !self.read_block6().contains(&Block6::Reject) {
+                mine.block6 = false;
+                self.record_block6(false);
+            }
+            return true;
+        }
+        if now.contains(&Block6::Unknown) {
+            return mine.block6;
+        }
+        if now.contains(&Block6::Absent) {
+            // record first: a crash right after the `add` must leave a note
+            if !self.record_block6(true) {
+                return false;
+            }
+            let mut done = true;
+            for (net, was) in MAC_BLOCK6.iter().zip(now) {
+                if was != Block6::Absent {
+                    done &= was == Block6::Reject;
+                    continue;
+                }
+                let add = macos_block6_cmd("add", net);
                 let out = self.runner.run(&add);
-                mine.block6 = match self.read_block6() {
+                let index = usize::from(*net != MAC_BLOCK6[0]);
+                let added = match self.read_block6()[index] {
                     Block6::Reject => true,
                     Block6::Unknown => out.as_ref().is_ok_and(route_said_ok),
                     Block6::Absent | Block6::Other => false,
                 };
-                if !mine.block6 {
-                    self.record_block6(false);
-                    if let Ok(o) = out {
-                        crate::errln!("meshd: `{add}` failed: {}", failure_text(&o));
-                    }
+                if added {
+                    mine.block6 = true;
+                } else if let Ok(o) = out {
+                    crate::errln!("meshd: `{add}` failed: {}", failure_text(&o));
                 }
-                mine.block6
+                done &= added;
             }
-            (false, Block6::Unknown) => true,
-            (false, now) => {
-                if now == Block6::Reject {
-                    let _ = self.runner.run(&macos_block6_cmd("delete"));
-                }
-                if now != Block6::Reject || self.read_block6() != Block6::Reject {
-                    mine.block6 = false;
-                    self.record_block6(false);
-                }
-                true
+            mine.block6 |= now.contains(&Block6::Reject);
+            if !mine.block6 {
+                self.record_block6(false);
             }
+            return done;
         }
+        mine.block6 |= now.contains(&Block6::Reject);
+        now == [Block6::Reject; 2]
     }
 
     /// [`block_ipv6`](MacNet::block_ipv6), and what to say about it.
@@ -1785,6 +1799,23 @@ impl MacNet {
         found
     }
 
+    /// A reject route for exactly one of [`MAC_BLOCK6`] via `::1` is meshd's,
+    /// whether or not a record says so (the state file can be lost): there is
+    /// no interface to go by. One that cannot be removed now is this run's to
+    /// remove, and in its record.
+    fn remove_stale_block6(&self) -> bool {
+        if !self.read_block6().contains(&Block6::Reject) {
+            return false;
+        }
+        let mut mine = lock_set(&self.mine);
+        mine.block6 = true;
+        self.block_ipv6(&mut mine, false);
+        if mine.block6 {
+            self.record_block6(true);
+        }
+        true
+    }
+
     fn record(&self, mine: &BTreeSet<(Ipv4Addr, u8)>) -> bool {
         let list: Vec<String> = mine.iter().map(|&(n, p)| cidr_text(n, p)).collect();
         match self.state.update(|c| c.mac_routes = list) {
@@ -2026,7 +2057,7 @@ impl RouteNet for MacNet {
 
     fn remove_stale(&self, prev: Option<&Changes>) -> bool {
         let Some(prev) = prev else {
-            return false;
+            return self.remove_stale_block6();
         };
         let routes = self.remove_stale_routes(prev);
         // the scoped default is on the uplink: it outlives the interface
@@ -2049,13 +2080,7 @@ impl RouteNet for MacNet {
                 }
             }
         });
-        // no interface to go by, so by what the route looks like
-        let block6 = prev.mac_block6 && self.read_block6() != Block6::Absent && {
-            let mut mine = lock_set(&self.mine);
-            mine.block6 = true;
-            self.block_ipv6(&mut mine, false);
-            true
-        };
+        let block6 = self.remove_stale_block6();
         routes || scoped || block6
     }
 
@@ -2083,8 +2108,12 @@ impl RouteNet for MacNet {
                     let gone = self.delete_route(r, &self.mesh_if);
                     halves_gone &= gone || !EXIT_HALVES.contains(&r);
                 }
-                if changes.mac_block6 && halves_gone && self.read_block6() == Block6::Reject {
-                    let _ = self.runner.run(&macos_block6_cmd("delete"));
+                if changes.mac_block6 && halves_gone {
+                    for (net, now) in MAC_BLOCK6.iter().zip(self.read_block6()) {
+                        if now == Block6::Reject {
+                            let _ = self.runner.run(&macos_block6_cmd("delete", net));
+                        }
+                    }
                 }
                 if let Some(iface) = changes.mac_scoped_if.filter(|_| halves_gone) {
                     let ip = changes.mac_scoped_gw.and_then(|g| g.parse().ok());
@@ -4134,6 +4163,8 @@ mod tests {
         probe_errors: Arc<Mutex<Vec<i32>>>,
         /// The gateway and flags of the `2000::/3` route, if there is one.
         block6: Arc<Mutex<Option<(String, String)>>>,
+        /// The same for `64:ff9b::/32`.
+        nat64: Arc<Mutex<Option<(String, String)>>>,
     }
 
     fn refusal(what: &str) -> Option<std::io::Result<Output>> {
@@ -4143,6 +4174,13 @@ mod tests {
     }
 
     impl MacKernel {
+        fn reject_route(&self, net: &str) -> &Mutex<Option<(String, String)>> {
+            match MAC_BLOCK6.iter().position(|n| *n == net) {
+                Some(0) => &self.block6,
+                Some(_) => &self.nat64,
+                None => panic!("an IPv6 route for {net}"),
+            }
+        }
         fn set_defaults(&self, d: &[(&str, bool, &str)]) {
             *self.defaults.lock().unwrap() = d
                 .iter()
@@ -4176,8 +4214,10 @@ mod tests {
                     "Routing tables\n\nInternet6:\nDestination Gateway Flags Netif\n\
                      default fe80::1%en0 UGcg en0\n",
                 );
-                if let Some((gw, flags)) = &*self.block6.lock().unwrap() {
-                    out.push_str(&format!("2000::/3 {gw} {flags} lo0\n"));
+                for (net, r) in MAC_BLOCK6.iter().zip([&self.block6, &self.nat64]) {
+                    if let Some((gw, flags)) = &*r.lock().unwrap() {
+                        out.push_str(&format!("{net} {gw} {flags} lo0\n"));
+                    }
                 }
                 return Some(Ok(Output::success(&out)));
             }
@@ -4301,22 +4341,22 @@ mod tests {
                          {ifc}\n      flags: <{flags}>\n"
                     ))))
                 }
-                ["-n", "add", "-inet6", "-net", "2000::/3", "::1", "-reject"] => {
-                    let mut b = self.block6.lock().unwrap();
+                ["-n", "add", "-inet6", "-net", net, "::1", "-reject"] => {
+                    let mut b = self.reject_route(net).lock().unwrap();
                     if b.is_some() {
                         return refusal("File exists");
                     }
                     *b = Some(("::1".into(), "UGRSc".into()));
-                    Some(Ok(Output::success("add net 2000::\n")))
+                    Some(Ok(Output::success("add net\n")))
                 }
-                ["-n", "delete", "-inet6", "-net", "2000::/3", "::1"] => {
+                ["-n", "delete", "-inet6", "-net", net, "::1"] => {
                     if *self.deletes_fail.lock().unwrap() {
                         return refusal("Operation not permitted");
                     }
-                    if self.block6.lock().unwrap().take().is_none() {
+                    if self.reject_route(net).lock().unwrap().take().is_none() {
                         return refusal("not in table");
                     }
-                    Some(Ok(Output::success("delete net 2000::\n")))
+                    Some(Ok(Output::success("delete net\n")))
                 }
                 _ => None,
             }
@@ -5098,13 +5138,17 @@ mod tests {
             "{have:?}"
         );
         assert!(k.block6.lock().unwrap().is_some());
+        assert!(k.nat64.lock().unwrap().is_some(), "NAT64 goes around");
         assert!(recorded(&sp).mac_block6);
-        // somebody removes it: back
-        *k.block6.lock().unwrap() = None;
-        assert!(net.sync(&exit_want()).ipv6_blocked);
-        assert!(k.block6.lock().unwrap().is_some());
+        // somebody removes one: back
+        for r in [&k.block6, &k.nat64] {
+            *r.lock().unwrap() = None;
+            assert!(net.sync(&exit_want()).ipv6_blocked);
+            assert!(r.lock().unwrap().is_some());
+        }
         assert!(!net.sync(&want(&[], false, false)).ipv6_blocked);
-        assert!(k.block6.lock().unwrap().is_none() && !recorded(&sp).mac_block6);
+        assert!(k.block6.lock().unwrap().is_none() && k.nat64.lock().unwrap().is_none());
+        assert!(!recorded(&sp).mac_block6);
         net.sync(&exit_want());
         assert!(net.remove_all() && k.block6.lock().unwrap().is_none());
     }
@@ -5167,7 +5211,11 @@ mod tests {
         assert!(have.ipv6_open && !have.ipv6_blocked, "{have:?}");
         net.remove_all();
         assert!(k.block6.lock().unwrap().is_some());
-        assert!(!runner.lines().iter().any(|l| l.contains("delete -inet6")));
+        assert!(k.nat64.lock().unwrap().is_none(), "meshd's own goes");
+        assert!(!runner
+            .lines()
+            .iter()
+            .any(|l| l.contains("delete -inet6 -net 2000::")));
     }
 
     #[test]
@@ -5184,6 +5232,33 @@ mod tests {
         let (net, _) = mac_on(&k, state);
         assert!(net.remove_stale(Some(&prev)));
         assert!(k.block6.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn macos_takes_over_a_reject_route_of_its_own_that_no_record_names() {
+        let k = mac_kernel();
+        let dead = Some(("::1".to_owned(), "UGRSc".to_owned()));
+        let foreign = Some(("utun7".to_owned(), "USc".to_owned()));
+        for prev in [None, Some(Changes::default())] {
+            *k.block6.lock().unwrap() = dead.clone();
+            *k.nat64.lock().unwrap() = foreign.clone();
+            let (state, _) = mac_state();
+            let (net, _) = mac_on(&k, state);
+            assert!(net.remove_stale(prev.as_ref()));
+            assert!(k.block6.lock().unwrap().is_none());
+            assert_eq!(*k.nat64.lock().unwrap(), foreign);
+        }
+        // one that cannot be removed now is written down, and removed later
+        *k.block6.lock().unwrap() = dead;
+        *k.deletes_fail.lock().unwrap() = true;
+        let (state, sp) = mac_state();
+        let (net, _) = mac_on(&k, state);
+        assert!(net.remove_stale(None));
+        assert!(recorded(&sp).mac_block6);
+        assert!(!net.remove_all());
+        *k.deletes_fail.lock().unwrap() = false;
+        assert!(net.remove_all() && k.block6.lock().unwrap().is_none());
+        assert!(!recorded(&sp).mac_block6);
     }
 
     fn recorded(sp: &std::path::Path) -> Changes {
