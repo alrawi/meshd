@@ -111,10 +111,51 @@ jobs:
         run: |
           sudo apt-get install -y caddy
           sudo -E env "PATH=$PATH" tests/e2e/https.sh
-      # A real utun interface on a real macOS: `meshd up`, routes, pf, SIGTERM.
+
+  # A real utun interface on a real macOS: `meshd up`, routes, pf, SIGTERM,
+  # and round trips with played computers. A job of its own: with `cargo test`
+  # it would take too long.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build meshd and the played computers
+        run: cargo build --locked && cargo build --locked --example player
+      - name: End-to-end, macOS round trips
+        # the exit node parts take the runner's own route away for a while
+        timeout-minutes: 15
+        run: sudo tests/e2e/macos-peers.sh
+      - name: End-to-end, macOS certificate renewal
+        if: success() || failure()
+        timeout-minutes: 5
+        run: |
+          brew install libfaketime
+          sudo env "PATH=$PATH" tests/e2e/macos-renew.sh
+      - name: End-to-end, macOS installer and launchd, a moved lighthouse
+        if: success() || failure()
+        timeout-minutes: 8
+        run: sudo tests/e2e/macos-launchd.sh
+      # (a step that timed out takes its script's cleanup with it)
+      - name: Remove what the launchd test may have left
+        if: always()
+        run: |
+          sudo launchctl bootout system/com.meshd 2>/dev/null || true
+          sudo rm -rf /Library/LaunchDaemons/com.meshd.plist /etc/meshd /var/run/meshd
+          sudo rm -f /usr/local/bin/meshd /Library/meshd/bin/meshd /opt/meshd/bin/meshd
+          sudo sed -i '' '/# meshd-peers$/d' /etc/hosts
       - name: End-to-end, macOS smoke test
-        if: runner.os == 'macOS'
-        # the exit node cases take the runner's own route away for a while
+        if: success() || failure()
         timeout-minutes: 10
         run: sudo tests/e2e/macos-smoke.sh
 
