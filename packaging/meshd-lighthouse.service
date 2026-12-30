@@ -24,9 +24,6 @@ ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.
 #ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd --listen 0.0.0.0:443 --listen-tcp 0.0.0.0:443
 Restart=on-failure
 RestartSec=5
-# 78: the state directory is marked as a newer release's (its `format` file).
-# Restarting would not change that.
-RestartPreventExitStatus=78
 KillSignal=SIGTERM
 TimeoutStopSec=15
 

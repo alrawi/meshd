@@ -33,8 +33,8 @@ pub enum Error {
     /// the service file does not restart).
     NoDevice(String),
     /// The `format` file of a lighthouse directory says that this program
-    /// must not use it (`meshd` exits with [`EXIT_NO_DEVICE`], so that the
-    /// service is not started again and again).
+    /// must not use it (`meshd` exits with [`EXIT_NO_DEVICE`], so that a
+    /// service file can stop restarts at it).
     DirFormat(String),
     Io(std::io::Error),
 }

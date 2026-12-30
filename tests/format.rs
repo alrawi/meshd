@@ -202,7 +202,7 @@ fn the_running_lighthouse_gives_up_a_directory_that_is_marked_under_it() {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    // (78: the service file does not start it again)
+    // (78: a service file can stop restarts at it)
     assert_eq!(status.code(), Some(78));
     let said = fs::read_to_string(&err).unwrap().split_off(logged);
     assert_eq!(said, format!("meshd: error: {NEWER}\n"));

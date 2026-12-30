@@ -958,15 +958,16 @@ the directory; absent means 1. 1.0 reads it and writes none. If the number is
 higher than the program knows, every command that opens the directory stops and a
 running lighthouse ends, and both say that a newer meshd wrote it. If the file
 holds no number (white space around it aside), they stop too, and say that it
-cannot be read. The exit status is then 78, which the service file does not
-restart. The one command that goes through is `lighthouse migrate` with nothing
+cannot be read. The exit status is then 78. The one command that goes through is `lighthouse migrate` with nothing
 to move, which does and says nothing: the service runs it before the daemon. A
 backup holds the file like any other, and `restore` refuses it in the same way.
 
 **The number is raised only when an older program would do harm** in the
 directory, such as handing out a number twice or accepting what was revoked,
-and then by the release that first writes such a directory. 0.8 and 0.9 do not
-read the file.
+and then by the release that first writes such a directory, and its service file
+must stop restarts at status 78 (that file stays installed when somebody goes
+back). 1.0's does not, so there the daemon is started again every 5 seconds and
+logs one line each time. 0.8 and 0.9 do not read the file.
 
 A computer's directory has no such mark.
 
