@@ -121,6 +121,11 @@ Padding is the sender's choice and the receiver accepts any amount. meshd sends:
 
 `pad_data` = N or mtu does not apply to handshake datagrams.
 
+A link of 1500 bytes carries 1452 bytes in one datagram over IPv6. Random padding
+(control messages, `pad_data` = 0) stops there, on any path. *Padding to a
+multiple of N, `mtu` and the padding of a RELAY still reach 1472 over IPv6; this
+is being changed.*
+
 ## 3. Packets
 
 The first byte of the packet is its type.
@@ -178,7 +183,10 @@ Order of events:
    for a session it has not heard on, it sends another PING.
 
 The initiator sends nothing but HS3 on the session before it has heard on it. The
-responder may send at once.
+responder may send at once, though nothing from type 29 on before a packet of the
+initiator has arrived ([section 16](#16-compatibility)). Whatever packet arrives
+first on a session, also with a message of a type the receiver does not know,
+takes the session into use.
 
 A message that fails in Noise itself (forged, cut, stale) changes nothing: the
 handshake stays open for the real one. A genuine message with a bad certificate
@@ -212,8 +220,12 @@ Which session is used:
 - A session ends with the certificate: when the newest certificate an end holds
   for the other is past its `not_after`, judged as in a handshake, or its serial
   is on a newly taken revocation list, the end drops all sessions with it at
-  once. *The first half is not yet true in the code. It has to be before 1.0 is
-  released.*
+  once. A newer certificate taken in time cuts nothing. A node drops the
+  lighthouse's session in the same way. It goes on knowing a peer whose
+  certificate has ended, without sessions or routes; only the routes of the exit
+  node in use stay, so that nothing goes out directly. The lighthouse forgets
+  such a node and closes its TCP connections. 0.8 and 0.9 look at `not_after` in
+  the handshake only.
 - The initiator of the newest session starts a new one after 1 hour. The
   responder does so about 15 minutes later if that session is still its newest.
 - A node drops all sessions of a peer it has heard nothing from for 60 s, and a
@@ -350,7 +362,9 @@ reported. n = 0 is valid. The receiver verifies the certificate itself.
 
 Total 6 + 18n bytes. Sent only to a node that has sent REGISTER6: after each PEER
 it belongs to (with n = 0 if there is no address), and once for every peer that
-has some, when the first REGISTER6 arrives.
+has some, when the first REGISTER6 arrives. The lighthouse sends it only on a
+session on which a packet of the node has arrived: on the one before the newest
+if the newest has carried none yet, and not at all without such a session.
 
 A node takes it from the lighthouse session only. The listed addresses replace
 the IPv6 addresses it holds for the peer with that mesh IP, and leave the IPv4
@@ -670,6 +684,10 @@ frame = masked_len[2] || datagram[len]
 - At most 2^32 frames in one direction.
 - Only the lighthouse session, enrollment, and RELAY use it. There is no TCP
   between nodes.
+- The lighthouse listens over IPv6 too, on the same port at the address it has
+  UDP on over IPv6 (for a `--listen-tcp` address that is for all addresses or is
+  the one of its UDP). A node that knows both addresses of the lighthouse and
+  gets nowhere at one tries the other, and back. 0.8 and 0.9 use IPv4 only.
 
 Times and caps: a connection must authenticate within 10 to 15 s; an
 authenticated connection that sends nothing for 90 s is closed (resting ones
@@ -693,8 +711,9 @@ then: the stream above, raw. No WebSocket frames.
 DOMAIN is a name of two or more labels, not an IP address. PATH is 22 to 64
 characters of `A-Z a-z 0-9 _ -`. More headers are allowed. A web server in front
 passes the connection to the lighthouse on the loopback and must add
-`X-Forwarded-For` with the client's IPv4 address. The head is at most 8192 bytes.
-Anything else gets 404.
+`X-Forwarded-For` with the client's address, IPv4 or IPv6, without brackets, zone
+or port; the last entry counts. (0.8 and 0.9 take an IPv4 address, or one written
+as IPv4-mapped IPv6.) The head is at most 8192 bytes. Anything else gets 404.
 
 ## 11. Enrollment and renewal
 
@@ -761,8 +780,9 @@ both included. The CA sets `not_before` 300 s in the past.
 | 12 | 8·c | serials, strictly ascending |
 | 12+8c | 64 | Ed25519 signature over `"meshd-crl-v1" \|\| all bytes before` |
 
-The length must be exactly 76 + 8c. The CA makes c ≤ 166, so that the list fits
-one message. A node takes a list only if the signature verifies and its version
+The length must be exactly 76 + 8c. The CA makes c ≤ 163, so that the list fits
+one datagram over IPv6 too. 0.8 and 0.9 allow 166, which fits IPv4 and TCP: such
+a list is read and sent as it is. A node takes a list only if the signature verifies and its version
 is higher than the one it has.
 
 A node that takes a list keeps it on disk, so that it still counts after a

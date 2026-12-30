@@ -945,6 +945,11 @@ fn build() -> String {
     let request = upgrade_from_the_web_server();
     o.text("path", &format!("/{}", "A".repeat(24)));
     o.text("request", &request);
+    // the same from a visitor on IPv6
+    o.text(
+        "request_ipv6",
+        &request.replace("198.51.100.7", "2001:db8::7"),
+    );
     o.text(
         "response",
         &meshd::web::switching_protocols("dGhlIHNhbXBsZSBub25jZQ=="),
@@ -1179,6 +1184,10 @@ fn the_code_reads_the_vectors() {
     let request = text("https", "request");
     let head = meshd::web::parse_request(request.as_bytes(), &[text("https", "path")]).unwrap();
     meshd::webtls::check_upgrade(text("https", "response").as_bytes(), &head.key).unwrap();
+    assert_eq!(head.client.to_string(), "198.51.100.7");
+    let request = text("https", "request_ipv6");
+    let head = meshd::web::parse_request(request.as_bytes(), &[text("https", "path")]).unwrap();
+    assert_eq!(head.client.to_string(), "2001:db8::7");
 
     // join strings
     for (name, address, epoch) in [

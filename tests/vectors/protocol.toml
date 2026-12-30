@@ -264,6 +264,7 @@ server_stream = "626262626262626262626262626262626262626262626262fd7170707070707
 [https]
 path = "/AAAAAAAAAAAAAAAAAAAAAAAA"
 request = "GET /AAAAAAAAAAAAAAAAAAAAAAAA HTTP/1.1\r\nHost: mesh.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Forwarded-For: 198.51.100.7\r\n\r\n"
+request_ipv6 = "GET /AAAAAAAAAAAAAAAAAAAAAAAA HTTP/1.1\r\nHost: mesh.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Forwarded-For: 2001:db8::7\r\n\r\n"
 response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
 
 [join_strings]

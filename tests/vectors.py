@@ -820,6 +820,13 @@ def verify(v):
     check(s["request"].endswith("\r\n\r\n") and len(s["request"]) <= 8192, "request head")
     headers = dict(line.split(": ", 1) for line in lines[1:] if line)
     same((headers["Upgrade"], headers["Sec-WebSocket-Version"]), ("websocket", "13"), "upgrade")
+    want = s["request"].replace("198.51.100.7", "2001:db8::7")
+    same(s["request_ipv6"], want, "the request of a visitor on IPv6")
+    for request, family, address in ((s["request"], socket.AF_INET, "198.51.100.7"),
+                                     (s["request_ipv6"], socket.AF_INET6, "2001:db8::7")):
+        named = [x for x in request.split("\r\n") if x.startswith("X-Forwarded-For: ")]
+        same(socket.inet_pton(family, named[-1].split(",")[-1].split(": ")[-1]),
+             socket.inet_pton(family, address), "X-Forwarded-For")
     accept = base64.b64encode(hashlib.sha1(
         (headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
     same(s["response"].split("\r\n"),
