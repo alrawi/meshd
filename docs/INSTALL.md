@@ -1534,6 +1534,25 @@ port for every destination) and no firewall dropping the probes. Things to try:
 - To compare, `relay_only = true` in `config.toml` (or `meshd up --relay-only`)
   forces the relay path.
 
+### Another VPN on the same machine
+
+Another VPN client, with its own exit node on, may claim the networks of all
+other interfaces, the mesh network among them. meshd keeps its own network out
+of that (two more specific routes on macOS, a policy rule on Linux) and
+`meshd status` says so in one line:
+
+- `mesh route: 10.77.0.0/24 leads through utun7 (another VPN?); meshd reaches
+  the mesh by its two halves ...`: nothing to do, the mesh works.
+- `warning: ... the mesh is NOT reachable from this computer`: the other client
+  claims more than meshd can keep out. Turn its exit node off while you need the
+  mesh, and please report it, with `netstat -rn -f inet` (macOS) or `ip rule;
+  ip route show table all` (Linux).
+
+The other client's "allow local network access" setting does not cure this.
+
+If the line names a real network interface (`en0`, `eth0`), your local network
+uses the same addresses as the mesh: choose another mesh network.
+
 ### Subnet or exit traffic does not flow
 
 1. On the router/exit node, check that forwarding and NAT are in place:

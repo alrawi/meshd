@@ -28,6 +28,7 @@ pub mod marks;
 pub mod nat;
 pub mod net;
 pub mod routes;
+pub mod routewatch;
 pub mod signals;
 pub mod state;
 pub mod sys;

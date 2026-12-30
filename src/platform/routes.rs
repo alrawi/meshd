@@ -89,6 +89,65 @@ pub struct Installed {
     /// Exit routes that should be gone and could not be removed (macOS):
     /// whatever else is said, that traffic is not going out directly.
     pub stuck: bool,
+    /// Another interface holds the mesh network's route (another VPN's), and
+    /// what that means, in one line for the status and the log.
+    pub mesh_route: Option<String>,
+}
+
+/// The two halves of a network.
+fn halves((net, p): (Ipv4Addr, u8)) -> Option<[(Ipv4Addr, u8); 2]> {
+    (p < 31).then(|| {
+        let upper = u32::from(net) | 1 << (31 - p);
+        [(net, p + 1), (Ipv4Addr::from(upper), p + 1)]
+    })
+}
+
+/// A tunnel of some VPN, by its macOS name; anything else is a real network.
+fn is_tunnel(iface: &str) -> bool {
+    ["utun", "ipsec", "ppp", "tun", "tap", "feth"]
+        .iter()
+        .any(|p| iface.starts_with(p))
+}
+
+/// The priority of the Linux rule for the mesh network: ahead of the rules
+/// that other VPNs put before `main` (Tailscale's start at 5210). 5100 with
+/// the default `rule_priority`; another instance has another.
+pub fn mesh_rule_priority(rule_priority: u32) -> u32 {
+    match rule_priority.checked_sub(26800) {
+        Some(p) if p > 0 => p,
+        _ => rule_priority.saturating_sub(2).max(1),
+    }
+}
+
+/// `ip -4 rule add|del priority P to NET table main suppress_prefixlength 0`:
+/// what goes to the mesh network is looked up in `main`, where the mesh
+/// interface's own route is, whatever a later rule of somebody else says.
+pub fn linux_mesh_rule_cmd(action: &str, net: (Ipv4Addr, u8), prio: u32) -> Cmd {
+    Cmd::with_args(
+        "ip",
+        [
+            "-4",
+            "rule",
+            action,
+            "priority",
+            &prio.to_string(),
+            "to",
+            &cidr_text(net.0, net.1),
+            "table",
+            "main",
+            "suppress_prefixlength",
+            "0",
+        ]
+        .map(String::from)
+        .to_vec(),
+    )
+}
+
+fn mesh_rule_text((net, p): (Ipv4Addr, u8)) -> String {
+    format!(
+        "from all to {} lookup main suppress_prefixlength 0",
+        cidr_text(net, p)
+    )
 }
 
 /// The operating system side. Implementations keep no important state of
@@ -367,6 +426,8 @@ pub struct LinuxNet {
     marks: Marks,
     /// Things already said, so that a refresh does not say them again.
     said: Mutex<BTreeSet<String>>,
+    /// The mesh network.
+    base: Mutex<Option<(Ipv4Addr, u8)>>,
 }
 
 impl LinuxNet {
@@ -388,6 +449,7 @@ impl LinuxNet {
             state,
             proc_root: PathBuf::from("/proc"),
             said: Mutex::new(BTreeSet::new()),
+            base: Mutex::new(None),
         }
     }
 
@@ -525,6 +587,52 @@ impl LinuxNet {
             .is_some()
     }
 
+    /// Keep the rule for the mesh network in. `Some`: traffic for it leads
+    /// somewhere else all the same.
+    fn keep_mesh_rule(&self, rules: &[(u32, String)]) -> Option<String> {
+        let net = (*lock_set(&self.base))?;
+        let prio = mesh_rule_priority(self.rule_priority);
+        let text = mesh_rule_text(net);
+        if !rules.iter().any(|(p, t)| *p == prio && *t == text) {
+            let recorded = self.state.update(|c| {
+                c.mesh_rule = Some(cidr_text(net.0, net.1));
+                c.mesh_rule_priority = Some(prio);
+            });
+            let add = linux_mesh_rule_cmd("add", net, prio);
+            if recorded.is_err() || self.quiet(&add).is_none() {
+                self.say_once("mesh-rule", || {
+                    format!(
+                        "warning: cannot install the policy rule for the mesh network (`{add}`); \
+                         another VPN may take its traffic"
+                    )
+                });
+            }
+        }
+        // the last host address: hardly ever our own
+        let last = Ipv4Addr::from(u32::from(net.0) | ((u32::MAX >> net.1) & !1));
+        let get = Cmd::new("ip", &["-4", "route", "get", &last.to_string()]);
+        let out = self.quiet(&get)?.stdout;
+        let mut words = out.split_whitespace();
+        if words.clone().next() == Some("local") {
+            return None;
+        }
+        words.find(|w| *w == "dev")?;
+        let dev = words.next()?;
+        (dev != self.mesh_if).then(|| {
+            format!(
+                "warning: {} leads through {dev}, not through {} (another VPN?): the mesh is \
+                 NOT reachable from this computer",
+                cidr_text(net.0, net.1),
+                self.mesh_if
+            )
+        })
+    }
+
+    /// Delete the rule for `net`, naming all of it. `true`: it was there.
+    fn delete_mesh_rule(&self, net: (Ipv4Addr, u8), prio: u32) -> bool {
+        self.quiet(&linux_mesh_rule_cmd("del", net, prio)).is_some()
+    }
+
     fn uplink(&self) -> Option<String> {
         self.default_gateway().ok().flatten().map(|g| g.iface)
     }
@@ -577,6 +685,10 @@ impl RouteNet for LinuxNet {
         };
         nonempty(&["-6", "route", "show", "default"])
             || nonempty(&["-6", "addr", "show", "scope", "global"])
+    }
+
+    fn set_base_route(&self, net: (Ipv4Addr, u8)) {
+        *lock_set(&self.base) = Some(net);
     }
 
     fn set_socket_port(&self, port: u16) {
@@ -647,6 +759,7 @@ impl RouteNet for LinuxNet {
         let Some(rules) = self.rules() else {
             return have;
         };
+        have.mesh_route = self.keep_mesh_rule(&rules);
         let mut ok = [false; 4];
         for (i, kind) in RuleKind::ALL.into_iter().enumerate() {
             let wanted = match kind {
@@ -720,6 +833,13 @@ impl RouteNet for LinuxNet {
                 }
             }
         }
+        if let Some(c) = prev {
+            if let (Some(net), Some(prio)) = (&c.mesh_rule, c.mesh_rule_priority) {
+                if let Ok(net) = crate::cert::parse_cidr(net) {
+                    found |= self.delete_mesh_rule(net, prio);
+                }
+            }
+        }
         // rules: ours by table and mark, at whatever priority; nobody
         // else's, even at one of our priorities
         if let Some(rules) = self.rules() {
@@ -767,6 +887,10 @@ impl RouteNet for LinuxNet {
 
     fn remove_all(&self) -> bool {
         let mut clean = true;
+        let base = *lock_set(&self.base);
+        if let Some(net) = base {
+            self.delete_mesh_rule(net, mesh_rule_priority(self.rule_priority));
+        }
         match self.rules() {
             Some(rules) => {
                 let (_, failed) = self.delete_own_rules(&rules, self.fwmark, self.table);
@@ -936,6 +1060,8 @@ struct Mine {
     unreadable: bool,
     /// The same for the probe.
     unprobed: bool,
+    /// The last line about the mesh network's route.
+    mesh_route: Option<String>,
     /// Halves that should be gone were still in at the last look.
     stuck: bool,
 }
@@ -1290,10 +1416,13 @@ impl MacNet {
                 why
             }
         });
+        let split = base.and_then(halves);
         Installed {
+            mesh_route: mine.mesh_route.clone(),
             subnets: mine
                 .routes
                 .iter()
+                .filter(|r| !split.is_some_and(|h| h.contains(r)))
                 .filter(|r| !EXIT_HALVES.contains(r) && Some(**r) != base)
                 .copied()
                 .collect(),
@@ -1461,6 +1590,18 @@ impl RouteNet for MacNet {
         }
         let base = *lock_set(&self.base);
         wanted.extend(base);
+        // and its two halves, always: more specific, so another VPN that
+        // takes the whole network's route (or removes it) does not take the
+        // mesh along. Not beside a real network that has the same range.
+        let held_by = base
+            .and_then(|b| table.holder(b))
+            .filter(|i| *i != self.mesh_if)
+            .map(str::to_owned);
+        let split: Vec<(Ipv4Addr, u8)> = base.and_then(halves).into_iter().flatten().collect();
+        if held_by.as_deref().is_none_or(is_tunnel) {
+            wanted.extend(&split);
+        }
+        let mesh: Vec<(Ipv4Addr, u8)> = base.into_iter().chain(split.clone()).collect();
         let mine = &mut all.routes;
         let mut foreign = lock_set(&self.foreign);
         // what we put in may have been taken out, or taken over
@@ -1469,6 +1610,8 @@ impl RouteNet for MacNet {
                 continue;
             }
             match table.holder(r) {
+                // said in one line, below
+                Some(_) if mesh.contains(&r) => {}
                 None => crate::errln!(
                     "meshd: the route {} is gone; adding it again",
                     cidr_text(r.0, r.1)
@@ -1491,7 +1634,7 @@ impl RouteNet for MacNet {
         let note =
             |foreign: &mut BTreeMap<(Ipv4Addr, u8), String>, r: (Ipv4Addr, u8), ifc: &str| {
                 // the mesh network's own route is not worth a warning
-                if Some(r) != base && foreign.insert(r, ifc.to_owned()).is_none() {
+                if !mesh.contains(&r) && foreign.insert(r, ifc.to_owned()).is_none() {
                     crate::errln!(
                         "meshd: warning: skipping the route {}: one already exists through {ifc} \
                      and is not meshd's",
@@ -1582,6 +1725,21 @@ impl RouteNet for MacNet {
                     )
                 }),
         );
+        all.mesh_route = base.zip(held_by).map(|((n, p), other)| {
+            let net = cidr_text(n, p);
+            if !split.is_empty() && split.iter().all(|h| all.routes.contains(h)) {
+                format!(
+                    "mesh route: {net} leads through {other} (another VPN?); meshd reaches the \
+                     mesh by its two halves through {}",
+                    self.mesh_if
+                )
+            } else {
+                format!(
+                    "warning: {net} leads through {other} (another VPN, or a local network with \
+                     the same range): the mesh is NOT reachable from this computer"
+                )
+            }
+        });
         self.installed(&mut all, want.exit, refused, skipped)
     }
 
@@ -1926,7 +2084,14 @@ impl Inner {
             exit: self.exit.is_some() && can_exit,
             blackhole: strict && can_exit,
         };
+        let before = std::mem::take(&mut self.have.mesh_route);
         self.have = self.net.sync(&want);
+        if self.have.mesh_route != before {
+            match &self.have.mesh_route {
+                Some(line) => crate::errln!("meshd: {line}"),
+                None => crate::errln!("meshd: the mesh network's route is meshd's own again"),
+            }
+        }
         self.note_exit_transition();
         self.publish(board);
     }
@@ -2012,6 +2177,7 @@ impl Inner {
                 "exit: NOT ACTIVE (traffic is going out directly)".to_owned()
             });
         }
+        lines.extend(self.have.mesh_route.clone());
         for (n, p, why) in &self.refused {
             lines.push(format!("skipped route {}: {why}", cidr_text(*n, *p)));
         }
@@ -2242,6 +2408,8 @@ mod tests {
     struct Kernel {
         rules: Arc<Mutex<Vec<(u32, String)>>>,
         tables: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+        /// Where mesh addresses lead, if not into the mesh.
+        taken_by: Arc<Mutex<Option<String>>>,
         /// The connmark nft table, as `nft list table` would show it.
         nft_marks: Arc<Mutex<Option<String>>>,
         /// nft and iptables refuse to install the connmark rules.
@@ -2320,7 +2488,32 @@ mod tests {
                         }
                     )
                 };
+                if let ["-4", "rule", action @ ("add" | "del"), "priority", p, "to", net, "table", "main", "suppress_prefixlength", "0"] =
+                    a.as_slice()
+                {
+                    let rule = (
+                        p.parse::<u32>().unwrap(),
+                        format!("from all to {net} lookup main suppress_prefixlength 0"),
+                    );
+                    let mut g = k.rules.lock().unwrap();
+                    if *action == "add" {
+                        g.push(rule);
+                        return ok("");
+                    }
+                    return match g.iter().position(|r| *r == rule) {
+                        Some(i) => {
+                            g.remove(i);
+                            ok("")
+                        }
+                        None => err("RTNETLINK answers: No such file or directory"),
+                    };
+                }
                 match a.as_slice() {
+                    ["-4", "route", "get", addr] => match &*k.taken_by.lock().unwrap() {
+                        // somebody's rule is consulted before ours
+                        Some(dev) => ok(&format!("{addr} dev {dev} table 52 src 10.0.0.1\n")),
+                        None => ok(&format!("{addr} dev mesh0 src 10.77.0.2\n")),
+                    },
                     ["-4", "rule", "show"] => {
                         let mut out = String::from("0:\tfrom all lookup local\n");
                         for (p, t) in k.rules() {
@@ -2879,6 +3072,48 @@ mod tests {
         assert!(k.rules().is_empty() && k.table("51900").is_empty());
     }
 
+    const MESH_RULE: &str = "from all to 10.77.0.0/24 lookup main suppress_prefixlength 0";
+
+    #[test]
+    fn linux_keeps_a_rule_for_the_mesh_network_ahead_of_other_vpns() {
+        assert_eq!(mesh_rule_priority(31900), 5100);
+        assert_eq!(mesh_rule_priority(31800), 5000);
+        assert_eq!(mesh_rule_priority(1000), 998);
+        let (net, k, _) = linux();
+        net.set_base_route(cidr("10.77.0.0/24"));
+        let have = net.sync(&want(&[], false, false));
+        assert_eq!(k.rules(), vec![(5100, MESH_RULE.to_owned())]);
+        assert_eq!(have.mesh_route, None);
+        // once only; and back when removed
+        net.sync(&want(&[], false, false));
+        assert_eq!(k.rules().len(), 1);
+        k.rules.lock().unwrap().clear();
+        net.sync(&want(&[], false, false));
+        assert_eq!(k.rules().len(), 1);
+        // a rule ahead of ours still takes it: said
+        *k.taken_by.lock().unwrap() = Some("tailscale0".into());
+        let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
+        assert!(
+            line.contains("10.77.0.0/24 leads through tailscale0"),
+            "{line}"
+        );
+        assert!(net.remove_all());
+        assert!(k.rules().is_empty());
+    }
+
+    #[test]
+    fn linux_removes_the_mesh_rule_of_a_dead_run() {
+        let (net, k, _) = linux();
+        k.rules.lock().unwrap().push((5100, MESH_RULE.to_owned()));
+        let prev = Changes {
+            mesh_rule: Some("10.77.0.0/24".into()),
+            mesh_rule_priority: Some(5100),
+            ..Changes::default()
+        };
+        assert!(net.remove_stale(Some(&prev)));
+        assert!(k.rules().is_empty());
+    }
+
     #[test]
     fn linux_ipv6_detection() {
         let (net, _, runner) = linux();
@@ -3059,6 +3294,7 @@ mod tests {
                 skipped: Vec::new(),
                 refused: refuse.filter(|_| refused),
                 stuck: false,
+                mesh_route: None,
             }
         }
         fn remove_stale(&self, _: Option<&Changes>) -> bool {
@@ -4218,6 +4454,102 @@ mod tests {
         assert!(have.subnets.is_empty());
         assert_eq!(have.skipped.len(), 2, "{have:?}");
         assert!(!runner.lines().iter().any(|l| l.contains("0.0.0.0/")));
+    }
+
+    const MESH: &str = "10.77.0.0/24";
+    const HALF_A: &str = "10.77.0.0/25";
+    const HALF_B: &str = "10.77.0.128/25";
+
+    /// A `MacNet` that knows its mesh network.
+    fn mac_mesh(k: &MacKernel) -> (MacNet, Arc<FakeRunner>, PathBuf) {
+        let (state, sp) = mac_state();
+        let (net, runner) = mac_on(k, state);
+        net.set_base_route((ip("10.77.0.0"), 24));
+        (net, runner, sp)
+    }
+
+    fn mesh_routes(k: &MacKernel) -> [Option<String>; 3] {
+        [MESH, HALF_A, HALF_B].map(|r| k.holder(r))
+    }
+
+    #[test]
+    fn macos_keeps_the_halves_of_the_mesh_route_beside_it() {
+        let k = mac_kernel();
+        let (net, _, sp) = mac_mesh(&k);
+        let have = net.sync(&want(&[], false, false));
+        assert_eq!(mesh_routes(&k), ["utun4"; 3].map(|i| Some(i.to_owned())));
+        assert!(have.mesh_route.is_none() && have.subnets.is_empty() && have.skipped.is_empty());
+        assert_eq!(recorded(&sp).mac_routes, vec![MESH, HALF_A, HALF_B]);
+        assert!(net.remove_all());
+        assert_eq!(mesh_routes(&k), [None, None, None]);
+    }
+
+    #[test]
+    fn macos_another_vpn_takes_the_mesh_route() {
+        let k = mac_kernel();
+        let (net, runner, _) = mac_mesh(&k);
+        net.sync(&want(&[], false, false));
+        k.hold(MESH, "utun7");
+        let have = net.sync(&want(&[], false, false));
+        let line = have.mesh_route.unwrap();
+        assert!(
+            line.starts_with("mesh route: 10.77.0.0/24 leads through utun7"),
+            "{line}"
+        );
+        assert_eq!(k.holder(HALF_A).as_deref(), Some("utun4"));
+        assert_eq!(k.holder(HALF_B).as_deref(), Some("utun4"));
+        assert!(have.skipped.is_empty());
+        // theirs is left alone, also at stop
+        net.remove_all();
+        assert_eq!(mesh_routes(&k), [Some("utun7".to_owned()), None, None]);
+        assert!(!runner.lines().iter().any(|l| l.contains("change")));
+    }
+
+    #[test]
+    fn macos_the_other_vpn_was_first() {
+        let k = mac_kernel();
+        k.hold(MESH, "utun7");
+        let (net, _, _) = mac_mesh(&k);
+        assert!(net.sync(&want(&[], false, false)).mesh_route.is_some());
+        assert_eq!(k.holder(HALF_B).as_deref(), Some("utun4"));
+        // and it goes: the whole route is meshd's again
+        k.routes.lock().unwrap().remove(MESH);
+        assert_eq!(net.sync(&want(&[], false, false)).mesh_route, None);
+        assert_eq!(k.holder(MESH).as_deref(), Some("utun4"));
+    }
+
+    #[test]
+    fn macos_puts_back_mesh_routes_that_vanished() {
+        let k = mac_kernel();
+        let (net, _, _) = mac_mesh(&k);
+        net.sync(&want(&[], false, false));
+        k.routes.lock().unwrap().clear();
+        net.sync(&want(&[], false, false));
+        assert_eq!(mesh_routes(&k), ["utun4"; 3].map(|i| Some(i.to_owned())));
+    }
+
+    #[test]
+    fn macos_does_not_fight_a_vpn_that_takes_the_halves_too() {
+        let k = mac_kernel();
+        let (net, runner, _) = mac_mesh(&k);
+        for r in [MESH, HALF_A, HALF_B] {
+            k.hold(r, "utun7");
+        }
+        for _ in 0..3 {
+            let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
+            assert!(line.contains("NOT reachable"), "{line}");
+        }
+        assert!(!runner.lines().iter().any(|l| l.contains("add -net 10.77")));
+    }
+
+    #[test]
+    fn macos_adds_no_halves_over_a_local_network_of_the_same_range() {
+        let k = mac_kernel();
+        k.hold(MESH, "en0");
+        let (net, runner, _) = mac_mesh(&k);
+        let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
+        assert!(line.contains("leads through en0"), "{line}");
+        assert!(!runner.lines().iter().any(|l| l.contains("add -net 10.77")));
     }
 
     fn recorded(sp: &std::path::Path) -> Changes {
