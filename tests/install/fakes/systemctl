@@ -6,6 +6,8 @@ unitfile() { echo "$MESHD_UNIT_DIR/$1.service"; }
 start_unit() {
   u="$1"; touch "$FAKE_STATE/active.$u"; rm -f "$FAKE_STATE/seen.$u"
   [ -f "$FAKE_STATE/fail-start" ] && rm -f "$FAKE_STATE/active.$u"
+  # "fail-start-once": this one start does not stay up
+  [ ! -f "$FAKE_STATE/fail-start-once" ] || rm -f "$FAKE_STATE/fail-start-once" "$FAKE_STATE/active.$u"
   f=$(unitfile "$u")
   port=$(sed -n 's/.*--listen 0.0.0.0:\([0-9]*\).*/\1/p' "$f" 2>/dev/null | head -n 1)
   if [ -n "$port" ] && [ ! -f "$FAKE_STATE/fail-bind" ] && [ -f "$FAKE_STATE/active.$u" ]; then

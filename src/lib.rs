@@ -8,6 +8,7 @@
 //! `unsafe` is allowed.
 #![deny(unsafe_code)]
 
+pub mod backup;
 pub mod ca;
 pub mod cert;
 pub mod codec;
@@ -26,6 +27,7 @@ pub mod node;
 pub mod obfs;
 pub mod out;
 pub mod pad;
+pub mod peers;
 pub mod platform;
 pub mod probe;
 pub mod repair;

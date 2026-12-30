@@ -26,6 +26,15 @@ pub const MAX_CRL_SERIALS: usize = 166;
 /// the signature (a test builds one and checks).
 pub const MAX_CERT_LEN: usize =
     1 + 1 + 8 + 1 + MAX_NAME_LEN + 4 + 1 + 32 + 1 + 8 + 8 + 1 + 5 * MAX_ROUTES + 64;
+/// `not_before` is set this far in the past to tolerate clock skew.
+pub(crate) const BACKDATE_SECS: u64 = 300;
+/// A certificate is renewed when less than this is left of it...
+const RENEW_BEFORE_SECS: u64 = 90 * 86_400;
+/// ...or, if it was issued for less than this, less than a third of its life.
+const SHORT_LIFE_SECS: u64 = 270 * 86_400;
+/// A certificate with less than this left that has not been renewed is
+/// warned about.
+const WARN_BEFORE_SECS: u64 = 30 * 86_400;
 const CERT_DOMAIN: &[u8] = b"meshd-cert-v1";
 const CRL_DOMAIN: &[u8] = b"meshd-crl-v1";
 const FLAG_EXIT: u8 = 0x01;
@@ -109,6 +118,56 @@ pub(crate) fn check_pubkey(key: &[u8; 32]) -> Result<()> {
 }
 
 impl Cert {
+    /// How long the certificate was issued for, the backdating left out.
+    pub fn life(&self) -> u64 {
+        self.not_after
+            .saturating_sub(self.not_before)
+            .saturating_sub(BACKDATE_SECS)
+    }
+
+    fn renewal_window(&self) -> u64 {
+        if self.life() < SHORT_LIFE_SECS {
+            self.life() / 3
+        } else {
+            RENEW_BEFORE_SECS
+        }
+    }
+
+    /// From when on it is [`Cert::renewal_due`].
+    pub fn due_since(&self) -> u64 {
+        self.not_after.saturating_sub(self.renewal_window())
+    }
+
+    /// Is it time to renew: still valid, with less than 90 days left (a third
+    /// of its life for one issued for less than 270 days)?
+    pub fn renewal_due(&self, now: u64) -> bool {
+        now <= self.not_after && self.not_after - now < self.renewal_window()
+    }
+
+    /// Should the operator be told: less than 30 days left (less for a short
+    /// certificate: half of the renewal window), or expired?
+    pub fn expiry_warning(&self, now: u64) -> bool {
+        self.not_after.saturating_sub(now) < WARN_BEFORE_SECS.min(self.renewal_window() / 2)
+            || now > self.not_after
+    }
+
+    /// `valid until DATE, renews by itself`, or what is wrong: the line of
+    /// `meshd status` and `meshd list`.
+    pub fn validity(&self, now: u64) -> String {
+        let date = format_date(self.not_after);
+        if now > self.not_after {
+            format!("EXPIRED on {date}: join again")
+        } else if self.expiry_warning(now) {
+            let days = (self.not_after - now) / 86_400;
+            format!(
+                "expires {date} (in {days} days) and has NOT been renewed: see `meshd-renew.timer` \
+                 on the lighthouse"
+            )
+        } else {
+            format!("valid until {date}, renews by itself")
+        }
+    }
+
     /// Check structural limits (the same ones `decode` enforces).
     pub fn validate(&self) -> Result<()> {
         if self.version != CERT_VERSION {

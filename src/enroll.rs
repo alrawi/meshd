@@ -657,58 +657,27 @@ pub fn rekey_offline(
     ))
 }
 
-/// Install the mesh secret **the lighthouse gives**, on a machine that is
-/// already enrolled, without touching its key, certificate or settings: the
-/// way back for a node that was offline for the whole grace period of a
-/// rotation, or whose `mesh.secrets` is wrong in any way (an epoch above the
-/// lighthouse's included).
-///
-/// The join string only has to be one the lighthouse still accepts (the
-/// current one, or the previous one during its grace) and for this machine's
-/// CA. With the node's own key and certificate this contacts the lighthouse
-/// under the string's secret (an ephemeral port, nothing reported about
-/// endpoints), checks that its certificate is the lighthouse's, signed by the
-/// CA this machine is configured with (as `up` does), REGISTERs with epoch 0
-/// and installs exactly the epoch and secret of the SECRET it answers with.
-/// So the epoch and the secret both come from the lighthouse; neither is
-/// taken from the string. The file is replaced whatever epoch it holds (the
-/// authenticated lighthouse is the authority), under the node lock.
-///
-/// Gives up after `timeout` with an error that says what to check.
-pub fn rekey_online(
+/// Contact the lighthouse that `cfg` names with this machine's own key and
+/// certificate, REGISTER with epoch 0 and wait for the SECRET it answers
+/// with: the answer, if one came, and whether the lighthouse was heard at
+/// all. Nothing is written.
+fn ask_lighthouse(
     dir: &std::path::Path,
-    join_string: &str,
+    cfg: Config,
+    held: SecretSet,
     timeout: Duration,
-    transport: Option<TransportMode>,
-) -> Result<(RekeyOutcome, Option<String>)> {
+) -> Result<(Option<SecretSet>, bool)> {
     use crate::device::NullDevice;
     use crate::node::{bind_socket, Node, NodeMode, NodeOpts, SocketOpts};
 
-    let (info, mut cfg, note) = prepare_rekey(dir, join_string)?;
-    config::migrate_secrets(dir)?;
     let cert = config::load_node_cert(dir)?;
     let key = config::load_node_key(dir)?;
-    let SocketAddr::V4(lighthouse) = resolve_v4(&info.endpoint)? else {
+    let SocketAddr::V4(lighthouse) = resolve_v4(&cfg.lighthouse)? else {
         return Err(Error::state(format!(
             "{} has no IPv4 address",
-            info.endpoint
+            cfg.lighthouse
         )));
     };
-    // the string's address is the freshest, and whichever it is, the
-    // lighthouse must prove a certificate from our CA
-    // The TCP endpoint of the string is the freshest too; a string without
-    // one, for another lighthouse address, leaves the default (port 443).
-    if info.tcp.is_some() {
-        cfg.lighthouse_tcp = info.tcp.as_ref().map(|_| tcp_endpoint_of(&info));
-    } else if cfg.lighthouse != info.endpoint {
-        cfg.lighthouse_tcp = None;
-    }
-    cfg.lighthouse_web = info.web.clone();
-    cfg.lighthouse = info.endpoint.clone();
-    if let Some(t) = transport {
-        cfg.transport = t;
-    }
-    let held = SecretSet::from_parts(info.epoch, info.secret, None)?;
     // Linux: marked like the daemon's own sockets (the UDP one and the TCP
     // connection), so that an exit node's policy rules do not send them into
     // the tunnel (needs privilege; the node directory is private to root
@@ -755,6 +724,96 @@ pub fn rekey_online(
     };
     let heard = node.lighthouse_connected();
     node.shutdown();
+    Ok((got, heard))
+}
+
+/// Point an enrolled machine at another address of its lighthouse, after the
+/// lighthouse has answered there; whether `config.toml` changed. Without an
+/// answer nothing is changed. UDP is what is tried (TCP for a machine set to
+/// TCP only): an answer over TCP would say nothing about the port given.
+pub fn move_lighthouse(
+    dir: &std::path::Path,
+    endpoint: &str,
+    timeout: Duration,
+    transport: Option<TransportMode>,
+) -> Result<bool> {
+    crate::ca::validate_endpoint(endpoint)?;
+    let mut cfg = Config::load(&config::config_path(dir))?;
+    if cfg.lighthouse == endpoint {
+        return Ok(false);
+    }
+    config::migrate_secrets(dir)?;
+    let held = config::load_secrets_any(dir)?;
+    cfg.lighthouse_tcp = config::moved_tcp(&cfg, endpoint);
+    cfg.lighthouse = endpoint.to_owned();
+    // the website is another way to the lighthouse, whatever its address: it
+    // must not answer for the one that is being tried
+    cfg.lighthouse_web = None;
+    cfg.transport = transport.unwrap_or(match cfg.transport {
+        TransportMode::Tcp => TransportMode::Tcp,
+        _ => TransportMode::Udp,
+    });
+    let udp = cfg.transport != TransportMode::Tcp;
+    if ask_lighthouse(dir, cfg, held, timeout)?.0.is_none() {
+        return Err(Error::state(format!(
+            "no answer from the lighthouse at {endpoint} within {}s; the address was not \
+             changed. Check that it runs there, that its firewall lets the port in and that \
+             this machine's certificate and mesh secret are current (a secret that was \
+             rotated while this machine was away: run `meshd rekey` with a new join string \
+             first){}",
+            timeout.as_secs(),
+            if udp {
+                ". On a network that blocks UDP, add `--transport tcp`"
+            } else {
+                ""
+            }
+        )));
+    }
+    config::set_lighthouse(dir, endpoint)
+}
+
+/// Install the mesh secret **the lighthouse gives**, on a machine that is
+/// already enrolled, without touching its key, certificate or settings: the
+/// way back for a node that was offline for the whole grace period of a
+/// rotation, or whose `mesh.secrets` is wrong in any way (an epoch above the
+/// lighthouse's included).
+///
+/// The join string only has to be one the lighthouse still accepts (the
+/// current one, or the previous one during its grace) and for this machine's
+/// CA. With the node's own key and certificate this contacts the lighthouse
+/// under the string's secret (an ephemeral port, nothing reported about
+/// endpoints), checks that its certificate is the lighthouse's, signed by the
+/// CA this machine is configured with (as `up` does), REGISTERs with epoch 0
+/// and installs exactly the epoch and secret of the SECRET it answers with.
+/// So the epoch and the secret both come from the lighthouse; neither is
+/// taken from the string. The file is replaced whatever epoch it holds (the
+/// authenticated lighthouse is the authority), under the node lock.
+///
+/// Gives up after `timeout` with an error that says what to check.
+pub fn rekey_online(
+    dir: &std::path::Path,
+    join_string: &str,
+    timeout: Duration,
+    transport: Option<TransportMode>,
+) -> Result<(RekeyOutcome, Option<String>)> {
+    let (info, mut cfg, note) = prepare_rekey(dir, join_string)?;
+    config::migrate_secrets(dir)?;
+    // the string's address is the freshest, and whichever it is, the
+    // lighthouse must prove a certificate from our CA
+    // The TCP endpoint of the string is the freshest too; a string without
+    // one, for another lighthouse address, leaves the default (port 443).
+    if info.tcp.is_some() {
+        cfg.lighthouse_tcp = info.tcp.as_ref().map(|_| tcp_endpoint_of(&info));
+    } else if cfg.lighthouse != info.endpoint {
+        cfg.lighthouse_tcp = None;
+    }
+    cfg.lighthouse_web = info.web.clone();
+    cfg.lighthouse = info.endpoint.clone();
+    if let Some(t) = transport {
+        cfg.transport = t;
+    }
+    let held = SecretSet::from_parts(info.epoch, info.secret, None)?;
+    let (got, heard) = ask_lighthouse(dir, cfg, held, timeout)?;
     let Some(new) = got else {
         return Err(Error::state(if heard {
             format!(

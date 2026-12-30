@@ -131,6 +131,8 @@ struct Downloaded {
     sent: u64,
     held_off: u64,
     changes: u64,
+    /// Times a receiver started its flows over, the sender having held off.
+    restarts: u64,
     lost: u64,
 }
 
@@ -141,9 +143,10 @@ impl Downloaded {
     /// under way when the session changes: so much may be missing as was
     /// lost of those, and few of the rest, as a repair can be lost too.
     /// Without repairing, most of the datagrams lost would be packets missing
-    /// here. A change may also make one packet come late: the receiver takes
-    /// the first it sees of a flow for its start, and that may not be the
-    /// first that was sent.
+    /// here. A change, or a sender that goes on repairing after it held off,
+    /// may also make one packet come late: the receiver takes the first it
+    /// sees of a flow for its start, and that may not be the first that was
+    /// sent.
     fn check(&self) {
         // about a round trip of sending
         const UNDER_WAY: u64 = 20;
@@ -153,16 +156,28 @@ impl Downloaded {
         let allowed = self.lost * unrepaired / self.sent + self.lost / 8;
         let said = format!(
             "{missing} missing, {allowed} allowed, {late} late: {} datagrams lost, {} of {} \
-             packets held off, {} changes of session",
-            self.lost, self.held_off, self.sent, self.changes
+             packets held off, {} changes of session, {} restarts",
+            self.lost, self.held_off, self.sent, self.changes, self.restarts
         );
         println!("{said}");
         for (lost, late) in &self.got {
             println!("missing: {lost:?}, late: {late}");
         }
         assert!(missing as u64 <= allowed, "{said}");
-        assert!(late as u64 <= 2 + self.changes, "{said}");
+        assert!(late as u64 <= 2 + self.changes + self.restarts, "{said}");
     }
+}
+
+/// A mesh for nodes that renew their sessions every second or two, those with
+/// the lighthouse as well. It keeps four for each node: what was not heard
+/// lately goes first, so that the one a node still sends on until the new one
+/// answers stays. Lately is a minute, far longer than a session here lives,
+/// and relayed packets would be lost at every renewal.
+fn renewing_mesh() -> Mesh {
+    Mesh::with_lighthouse_timing(meshd::lighthouse::Timing {
+        peer_fresh: SEC / 2,
+        ..fast_lh_timing()
+    })
 }
 
 /// Both ends send at once, over the relay, through links that together lose
@@ -177,7 +192,7 @@ fn download(rekey_after: Duration, at_once: bool) -> Downloaded {
     // sees of a flow for its start
     const WARM: u32 = 20;
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let mesh = Mesh::new();
+    let mesh = renewing_mesh();
     let delay = Duration::from_millis(40);
     let links = [
         Link::start(mesh.lh_addr, delay, 1),
@@ -211,19 +226,19 @@ fn download(rekey_after: Duration, at_once: bool) -> Downloaded {
     std::thread::sleep(SEC / 2);
     let _ = (a.os.drain(), b.os.drain());
 
-    // held off, changes of session, lost: both ways together
+    // held off, changes of session, lost, restarts: both ways together
     let counts = || {
         [(&a, b.ip()), (&b, a.ip())]
             .map(|(n, peer)| {
                 let peers = n.status().peers;
                 let p = peers.iter().find(|p| p.ip == peer).unwrap();
                 let (tx, rx) = p.repair_counts.unwrap_or_default();
-                [tx.held_off, tx.sessions, rx.lost]
+                [tx.held_off, tx.sessions, rx.lost, rx.restarts]
             })
             .iter()
-            .fold([0; 3], |sum, c| std::array::from_fn(|i| sum[i] + c[i]))
+            .fold([0; 4], |sum, c| std::array::from_fn(|i| sum[i] + c[i]))
     };
-    let mut before = [0; 3];
+    let mut before = [0; 4];
     let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
     let start = Instant::now();
     let mut sent = 0;
@@ -271,7 +286,7 @@ fn download(rekey_after: Duration, at_once: bool) -> Downloaded {
         println!("{}", line.unwrap_or_default());
     }
     let after = counts();
-    let [held_off, changes, lost] = std::array::from_fn(|i| after[i] - before[i]);
+    let [held_off, changes, lost, restarts] = std::array::from_fn(|i| after[i] - before[i]);
     let got = [at_a, at_b].map(|mut got| {
         let late = got.windows(2).filter(|w| w[1] < w[0]).count();
         got.sort_unstable();
@@ -284,6 +299,7 @@ fn download(rekey_after: Duration, at_once: bool) -> Downloaded {
         sent: u64::from(sent - WARM) * 2,
         held_off,
         changes,
+        restarts,
         lost,
     }
 }
@@ -303,6 +319,85 @@ fn two_nodes_that_call_at_once_are_repaired_both_ways() {
 #[test]
 fn a_new_session_in_the_middle_of_a_download_costs_only_what_was_under_way() {
     download(2 * SEC, true).check();
+}
+
+/// Two nodes that call each other at the same moment each send on the session
+/// the other started, so neither is the initiator of its newest one. Their
+/// sessions are renewed all the same, and nothing is lost in doing so.
+#[test]
+fn two_nodes_that_call_at_once_still_renew_their_sessions() {
+    const PACKETS: u32 = 600;
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mesh = renewing_mesh();
+    let delay = Duration::from_millis(40);
+    let links = [
+        Link::start(mesh.lh_addr, delay, 1),
+        Link::start(mesh.lh_addr, delay, 2),
+    ];
+    let node = |name: &str, link: &Link| {
+        mesh.node(
+            name,
+            NodeCfg {
+                // for its count of changes of session
+                repair: RepairMode::On,
+                relay_only: true,
+                lighthouse_host: Some(link.addr.to_string()),
+                timing: Some(meshd::node::Timing {
+                    rekey_after: SEC,
+                    ..fast_timing()
+                }),
+                ..NodeCfg::default()
+            },
+        )
+    };
+    let a = node("a", &links[0]);
+    let b = node("b", &links[1]);
+    mesh.wait_peers(&[&a, &b]);
+    a.os.inject(&packet(a.ip(), b.ip(), 0));
+    b.os.inject(&packet(b.ip(), a.ip(), 0));
+    deliver_eventually(&a.os, &b.os, &packet(a.ip(), b.ip(), 1), WAIT);
+    deliver_eventually(&b.os, &a.os, &packet(b.ip(), a.ip(), 2), WAIT);
+    std::thread::sleep(SEC / 2);
+    let _ = (a.os.drain(), b.os.drain());
+
+    let changes = || {
+        [(&a, b.ip()), (&b, a.ip())].map(|(n, peer)| {
+            let peers = n.status().peers;
+            let p = peers.iter().find(|p| p.ip == peer).unwrap();
+            p.repair_counts.unwrap_or_default().0.sessions
+        })
+    };
+    let before = changes();
+    let start = Instant::now();
+    let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
+    // about 6 s of traffic, or more on a busy machine
+    for i in 0..PACKETS {
+        a.os.inject(&segment(a.ip(), b.ip(), i));
+        b.os.inject(&segment(b.ip(), a.ip(), i));
+        std::thread::sleep(Duration::from_millis(10));
+        take(&a.os, b.ip(), a.ip(), &mut at_a);
+        take(&b.os, a.ip(), b.ip(), &mut at_b);
+    }
+    // one change for every second and a half at the least (the other end
+    // waits a quarter of an interval, a handshake here takes a fifth)
+    let least = (start.elapsed().as_millis() / 2000) as u64;
+    let after = changes();
+    let end = Instant::now() + WAIT;
+    while at_a.len().min(at_b.len()) < PACKETS as usize && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+        take(&a.os, b.ip(), a.ip(), &mut at_a);
+        take(&b.os, a.ip(), b.ip(), &mut at_b);
+    }
+    let said = format!(
+        "{before:?} then {after:?} changes of session, {least} at least; {} and {} arrived",
+        at_a.len(),
+        at_b.len()
+    );
+    println!("{said}");
+    for (now, then) in after.iter().zip(before) {
+        assert!(now - then >= least, "{said}");
+    }
+    assert_eq!([at_a.len(), at_b.len()], [PACKETS as usize; 2], "{said}");
 }
 
 /// A peer driven by hand, which answers PINGs and nothing else: what a node

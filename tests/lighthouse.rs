@@ -31,20 +31,24 @@ fn setup() -> Setup {
 }
 
 fn setup_with(allow_loopback: bool) -> Setup {
-    setup_full(allow_loopback, None)
+    setup_full(allow_loopback, None, fast_lh_timing())
 }
 
 /// A lighthouse running with `--pad-data pad`.
 fn setup_padded(pad: PadData) -> Setup {
-    setup_full(true, Some(pad))
+    setup_full(true, Some(pad), fast_lh_timing())
 }
 
-fn setup_full(allow_loopback: bool, pad: Option<PadData>) -> Setup {
+fn setup_full(
+    allow_loopback: bool,
+    pad: Option<PadData>,
+    timing: meshd::lighthouse::Timing,
+) -> Setup {
     let tmp = TempDir::new();
     let ca_dir = tmp.join("lh");
     let ca_pub = init_ca(&ca_dir);
     let secret = secret_of(&ca_dir);
-    let lh = start_lighthouse_padded(&ca_dir, 0, fast_lh_timing(), allow_loopback, pad);
+    let lh = start_lighthouse_padded(&ca_dir, 0, timing, allow_loopback, pad);
     Setup {
         tmp,
         ca_dir,
@@ -1245,4 +1249,38 @@ fn a_burst_of_handshakes_with_one_identity_does_not_evict_the_session_in_use() {
         daemon.recv_all(SHORT).contains(&Message::Pong(2)),
         "the daemon's session was dropped"
     );
+}
+
+/// A node that was away long enough to be taken for offline is news when it
+/// comes back, at the same address too: a computer that started meanwhile has
+/// not been told of it.
+#[test]
+fn a_node_that_returns_to_its_address_is_told_to_the_others() {
+    let s = setup_full(
+        true,
+        None,
+        meshd::lighthouse::Timing {
+            peer_fresh: Duration::from_millis(500),
+            ..fast_lh_timing()
+        },
+    );
+    let (mut x, cx) = s.client("x");
+    let (mut y, _) = s.client("y");
+    let register = Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    };
+    let of_x =
+        |m: &Message| matches!(m, Message::Peer { cert, .. } if Cert::decode(cert).unwrap() == cx);
+    x.send(&register);
+    y.send(&register);
+    assert!(y.recv_all(SHORT).iter().any(of_x));
+    // x is silent, y is not
+    for nonce in 0..8 {
+        y.send(&Message::Ping(nonce));
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(!y.recv_all(Duration::from_millis(100)).iter().any(of_x));
+    x.send(&register);
+    assert!(y.recv_all(SHORT).iter().any(of_x), "y is not told");
 }

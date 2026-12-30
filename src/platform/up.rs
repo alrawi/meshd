@@ -12,9 +12,10 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
-use crate::node::{bind_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
+use crate::node::{bind_node_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
 use crate::platform::cmd::{Runner, SystemRunner};
 use crate::platform::devsel;
+use crate::platform::hosts;
 use crate::platform::iface::{configure_interface, mesh_mtu};
 use crate::platform::ifaddrs::list_interfaces;
 use crate::platform::loopback::SelfLoop;
@@ -83,9 +84,6 @@ fn old_names<'a>(config: &'a config::Config, prev: Option<&'a Changes>) -> Vec<&
 /// Nothing is touched while a meshd runs with this node's runtime directory.
 pub fn remove_leftovers(dir: &Path) -> Result<()> {
     let os = Os::current();
-    if os != Os::Linux {
-        return Ok(());
-    }
     let runner = SystemRunner;
     #[cfg(target_os = "linux")]
     crate::platform::veth::remove_dead_probes(&runner);
@@ -100,6 +98,12 @@ pub fn remove_leftovers(dir: &Path) -> Result<()> {
     } else {
         None
     };
+    // the .mesh names of a meshd that was killed
+    let tag = hosts_tag(&config, os);
+    drop(hosts::Keeper::new(Path::new(hosts::HOSTS), &tag, true));
+    if os != Os::Linux {
+        return Ok(());
+    }
     // an unusable state file only means that there are no older names
     let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
     #[cfg(target_os = "linux")]
@@ -108,6 +112,16 @@ pub fn remove_leftovers(dir: &Path) -> Result<()> {
     let owner = String::new();
     devsel::remove_stale(&runner, os, &owner, &old_names(&config, prev.as_ref()));
     Ok(())
+}
+
+/// What tells the block of this meshd in `/etc/hosts` from another's: the
+/// interface name, which each has its own of on Linux; macOS names the
+/// interface as it likes, so there the runtime directory.
+fn hosts_tag(config: &config::Config, os: Os) -> String {
+    match os {
+        Os::MacOs => config.runtime_dir.display().to_string(),
+        _ => config.interface.clone(),
+    }
 }
 
 /// Take the instance lock of this runtime directory, or say who has it. The
@@ -488,7 +502,7 @@ fn run_node(
         fwmark: (os == Os::Linux).then_some(config.fwmark),
         bound_if,
     };
-    let sock = bind_socket(config.listen_port, socket_opts)
+    let sock = bind_node_socket(dir, config.listen_port, socket_opts)
         .map_err(|e| Error::state(format!("cannot bind the UDP socket: {e}")))?;
     let port = sock.local_addr()?.port();
     net.set_socket_port(port);
@@ -535,6 +549,12 @@ fn run_node(
     board.set("device", opened.status_lines());
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
+    // `NAME.mesh` in /etc/hosts; a block left by a killed meshd is replaced
+    let mut names = handle.names();
+    let tag = hosts_tag(&config, os);
+    let mut names_file = hosts::Keeper::new(Path::new(hosts::HOSTS), &tag, config.hosts);
+    names_file.keep(&names);
+    let mut names_looked = Instant::now();
     crate::errln!(
         "meshd: {} is up as {}/{} on {} (lighthouse {}, listening on UDP port {}){}",
         cert.name,
@@ -594,6 +614,16 @@ fn run_node(
             Err(e) if due => crate::errln!("meshd: cannot list network interfaces: {e}"),
             Err(_) => {}
         }
+        // a name learned (or revoked) goes in at once; the file itself is
+        // looked at with every refresh, as other programs rewrite it
+        if due || names_looked.elapsed() >= Duration::from_secs(1) {
+            names_looked = Instant::now();
+            let now = handle.names();
+            if due || now != names {
+                names = now;
+                names_file.keep(&names);
+            }
+        }
         if !due {
             continue;
         }
@@ -628,6 +658,7 @@ fn run_node(
     }
 
     crate::errln!("meshd: shutting down");
+    drop(names_file);
     // engine first (so no hook can run again), then (in this order) NAT and
     // forwarding, the routes and rules, and the state file; the interface
     // itself goes last
@@ -763,5 +794,15 @@ mod tests {
         // `forward = true` does not bypass the engine's certificate checks;
         // here it only turns the OS side on
         assert!(should_forward(&plain, Some(true)));
+    }
+
+    #[test]
+    fn two_meshd_on_one_computer_keep_a_block_each() {
+        let mut one = config::Config::new("h:1", &[1; 32]);
+        let mut two = one.clone();
+        two.runtime_dir = "/var/run/meshd2".into();
+        assert_ne!(hosts_tag(&one, Os::MacOs), hosts_tag(&two, Os::MacOs));
+        one.interface = "mesh1".into();
+        assert_ne!(hosts_tag(&one, Os::Linux), hosts_tag(&two, Os::Linux));
     }
 }

@@ -19,8 +19,6 @@ Targets: macOS (arm64, x86_64) and Ubuntu Linux (x86_64, arm64). Language: Rust.
 
 - IPv6, in the overlay or the underlay.
 - Windows.
-- Automatic certificate renewal (after a certificate expires, re-run `join` and
-  `approve` again; no `revoke` is needed, see Enrollment).
 - DNS management.
 
 ## Anti-goals
@@ -123,12 +121,88 @@ key gets "pending" rather than "name taken", and `approve` accepts it. On
 approval the expired certificate moves to `expired/<name>.<serial>.cert`; it is
 not added to the revocation list because it can no longer validate. Serials are
 never reused: the next one exceeds every serial in `issued/`, `revoked/`,
-`expired/`, the lighthouse certificate and the CRL.
+`expired/`, `superseded/`, the lighthouse certificate and the CRL.
 
-All CA mutations (`init`, enrollment writes, `deny`, `approve`, `revoke`) hold an
+**Renewal (0.9).** A certificate is due when less than 90 days remain, or a
+third of its life if that is shorter than 270 days. Three parties take part,
+and the CA key stays with root:
+
+1. The lighthouse daemon, on an authenticated session of a node whose
+   certificate is due, creates `pending/<name>.renew`. An enrollment request
+   proves no key and causes nothing.
+2. `meshd lighthouse renew` (root, `meshd-renew.timer`, daily, no network)
+   trusts only the name in the marker. Under `ca.lock` it reads
+   `issued/<name>.cert`, checks it against the CA and the revocation list, and
+   if it is due signs the same name, key, address, routes and exit flag with a
+   new serial and the same length of life. A copy of the old certificate is
+   written to `superseded/<name>.<serial>.cert` before the new one replaces it
+   (a copy, not a hard link: `revoke` moves both files). The
+   lighthouse's own certificate is renewed by the same command; the daemon
+   reads the new file without a restart.
+3. A node with a due certificate sends its ordinary enrollment request (same
+   key, same name) 10 minutes after start and daily; `0x12` carries the issued
+   certificate. It takes it only if the CA signed it for the same key, name and
+   address, with a later end and a higher serial, writes it, and starts a new
+   handshake with the lighthouse; peers learn it from `PEER`. A resting node
+   (stealth) asks over the connection of its check-in.
+
+`renew` notes in `renew.ran` when it last finished. If that is more than two
+days ago and a marker or a due certificate is older than that, `list`,
+`approve` and the daemon's log say that renewal is not running (the timer is
+missing after `meshd-setup --upgrade` from 0.8).
+
+No wire message is new. `revoke` covers every unexpired serial of a name,
+superseded ones included, and serial and address allocation count them. A
+compromised daemon can at most have a due certificate renewed that would
+otherwise have run out; `revoke` stops that. A node before 0.9 never asks; its
+old certificate stays valid to its end.
+
+All CA mutations (`init`, enrollment writes, `deny`, `approve`, `revoke`, `renew`) hold an
 exclusive lock on `ca.lock` in the state directory, so concurrent commands
 cannot issue the same serial or address or overwrite each other's CRL. Files and
 their parent directories are fsynced after every write or rename.
+
+## Backup, restore and a moved lighthouse
+
+`lighthouse backup FILE` writes every file of the state directory (not the
+locks, `pending/` or `renew.ran`) under `ca.lock` into one new file of mode 0600
+and reads it back. The file is a header (`meshdbak`, version, the scrypt
+parameters, salt, nonce) and the AES-256-GCM encryption of the files with the
+header as associated data; the key is scrypt (N = 2^17, r = 8, p = 1) of a
+password of at least 12 characters, asked on the terminal or read from a file,
+never taken from the command line. Both primitives are BoringSSL's.
+
+`restore` takes only an empty state directory, and checks and decrypts
+everything before it writes; it builds the directory beside the target and
+renames it into place. It also writes `restored.floor` (the time of the restore,
+or above the floor of an earlier one): new serials and revocation list versions
+go on above it, so that a number given after the backup was made is not given
+again. The restored list itself keeps its old version, which computers that hold
+a newer one ignore; their revocations stand until the next list is published
+above theirs, by `revoke` or by the re-revocation below. That list has only what
+this lighthouse knows.
+
+A certificate signed after the backup is accepted by its signature, and is not
+on record. When a computer connects to a restored lighthouse with one, the
+daemon leaves it in `pending/NAME.SERIAL.found` (it can write nowhere else);
+`list`, `approve` and `revoke` verify it against the CA and file it. The daily
+renewal does not: it runs with nobody there, and filing can publish a list. Of two certificates for one name, the one with the higher serial goes to
+`issued/`, the other to `superseded/`. If their keys differ and the newer serial
+is from before the restore, the name had been revoked and given again, and the
+older key's certificates go on the revocation list, and the command says that
+whatever else was revoked since the backup must be revoked again now. A lost
+revocation cannot be found this way, and unknown certificates are not refused. A
+restored lighthouse gives addresses from the top of the network down, since
+those given after the backup came from the bottom and are not known before
+their computers connect.
+
+`lighthouse endpoint HOST:PORT` changes what join strings give.
+`lighthouse-address HOST:PORT` on a node contacts the lighthouse there with the
+node's own key and certificate (as `rekey` does; the website of the HTTPS
+fallback left out, and UDP unless the node is set to TCP only) and writes
+`config.toml` only after an authenticated answer. `meshd-setup --lighthouse`
+asks again over TCP when UDP gets no answer and `config.toml` sets no
+`transport`. No wire message is new.
 
 ## Wire protocol (UDP)
 
@@ -192,7 +266,11 @@ is the packet type.
   packet arrives. Each resend is a new datagram (fresh nonce, `ts` and padding).
   Responder caches HS2 per HS1 to answer duplicates and caps
   half-open handshakes at 256 for 10 s.
-- Rekey: the initiator starts a fresh handshake after 1 hour.
+- Rekey: the initiator of a node's newest session with a peer starts a fresh
+  handshake after 1 hour. The other end does so too, about 15 minutes later, if
+  that session is still its newest then: two nodes that call each other at the
+  same moment each hold the other's session as the newest, and neither is its
+  initiator.
 - "5 tries" means five HS1 transmissions in total (the first plus four resends,
   1 s apart); HS3 is resent every second, at most ten times, until the first
   authenticated packet from the responder.
@@ -1136,16 +1214,15 @@ power it lacked.
   gone while the two ends reach each other directly.
   Without this the sender goes on into the old session until it gives up on
   it, 60 s later. A PING counts here, as it cannot be told from data. Data
-  that arrives directly for an unknown session does nothing: its source
-  address can be forged, and a restarted node has proven no address anyway.
-  With the rule above, a peer in use reaches a restarted node within seconds.
-  A peer that was still direct when the session went (it had a PONG just
-  before) finds out once that lapses, up to about 20 s. A restarted hub's
+  that arrives directly for an unknown session starts the same handshake if
+  it comes from an address listed for a peer (or last proven direct,
+  `peers.cache`), and nothing otherwise; a node at rest ignores it. A source
+  address can be forged, but that buys no more than the one handshake in 3 s,
+  which goes through the lighthouse, or to the peer's own addresses without it.
+  So a restarted node that has its old address is found at once. A restarted hub's
   relay-only handshakes all draw on the lighthouse's budget for the handshake
   packets it has relayed (32, then 8 per second), so with 60 to 100 peers in use the last
   one is heard after about 13 to 26 s.
-  A node with a fixed `listen_port` comes back on the same address, so its
-  peer stays direct, and finds it only when the 15 s are over.
 - `relay_only = true` in the config disables direct paths: nothing is sent
   to a peer's endpoints, and HS1/HS2/HS3 or DATA arriving directly from a peer
   are ignored.
@@ -1163,6 +1240,29 @@ power it lacked.
 - Packets for a peer with no usable session are queued (16 per peer, extra
   ones dropped) while a handshake runs; if the handshake fails the queue is
   discarded. Packets for a mesh address with no known peer are dropped.
+
+**Remembered computers (0.9).** `peers.cache` in the node directory (0600,
+text) holds the node's own UDP port and, per peer, the certificate, the listed
+endpoints and the last proven direct address. It is written when its content
+changed, first 10 s after the start, then at most every 5 minutes, and at a
+clean stop. A file that does not parse is ignored whole. A certificate in it
+counts only if it verifies against the CA and the saved revocation list, and a
+newer list removes entries.
+
+With no lighthouse session for 5 s, the remembered peers are put in the peer
+table with those addresses; handshakes and PINGs then go to them as to any
+peer. They add no route and are no exit until they have a session, so no
+traffic calls a remembered exit node or router: one without a session is called
+every 30 s meanwhile. When a lighthouse session comes up, those without a
+session are removed, and `PEER` brings back what is listed. A `relay_only` node
+does not use them.
+
+With `listen_port = 0` the node binds the port in the file if it is free.
+Without that, two restarted computers would have no address for each other.
+It also means a restarted node is reached on the address its peers still use
+for the old session, which it has lost: what they send there starts a handshake
+(above). A node that sends nothing of its own calls nobody when it starts, so
+that a restart wakes no resting node.
 
 ## Routing
 
@@ -1211,6 +1311,26 @@ power it lacked.
   route is up. An exit node that resolves but is offline is fail-closed
   by construction: the route is in and the packets have no session to go to.
   IPv6 is never tunnelled; see the warning in INSTALL.md.
+
+**Names (0.9).** While `meshd up` runs, `/etc/hosts` holds a block between
+`# meshd <interface> begin` and `# meshd <interface> end` (on macOS, where the
+system chooses the interface's name, the runtime directory takes its place)
+with `NAME.mesh` for this node and every node it knows: the peers and
+`peers.cache`, so only from certificates that verified and are not revoked; per
+name, and per address, the newest serial.
+The file is written in place (it can be a bind mount), from the first byte that
+differs, without truncating first, under a lock on the file (two instances). A
+block that changes goes to the end of the file, so that the lines before it are
+never written; a disk that fills up leaves no half block. Where lines of the
+user follow the block, they move once: what is to be written is put behind the
+end of the file first, so that each of them is whole in one place whatever cuts
+the write off (the next look then finds some twice). No copy is kept beside the
+file. Lines outside the block are not changed; a name they define is left
+out. A change of names is written within a second, and the file is looked at
+again every `refresh_secs`. The block is removed at a clean stop and by
+`remove-device` (uninstall), and replaced at the next start. `hosts = false`
+turns it off and removes it. The same on macOS. There is no resolver and no
+listening service.
 
 ## Platform layer
 
@@ -1632,7 +1752,8 @@ directory is migrated by `up`, `join` and `rekey` the same way, under the node l
 same directory (two writers of the secrets file) does not start.
 
 `meshd approve` and `revoke`, which need the key, are run by hand outside the
-service. There is no separate `meshd` user and no group-ownership scheme:
+service, and `meshd lighthouse renew` by `meshd-renew.service` (no network,
+no capabilities, only the state directory writable). There is no separate `meshd` user and no group-ownership scheme:
 the key is hidden from the daemon by systemd instead of by file modes, so a
 bug in the daemon cannot leak it.
 
@@ -1643,13 +1764,18 @@ meshd lighthouse init|run      meshd pending|approve|deny|revoke|list   (VPS)
 meshd join | up | status                                                 (nodes)
 meshd lighthouse join-string                       (print the join string again)
 meshd lighthouse tcp [PORT|off]                    (show or change the TCP fallback)
+meshd lighthouse renew [--dry-run]                 (run daily by meshd-renew.timer)
+meshd lighthouse backup|restore FILE               (the state directory, encrypted)
+meshd lighthouse endpoint HOST:PORT                (the address in join strings)
+meshd lighthouse-address HOST:PORT                 (node: the lighthouse moved)
 meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 ```
 
 - VPS state dir (default `/var/lib/meshd`): `ca.key` (0600), `ca.pub`,
   `lighthouse.key` (0600), `lighthouse.cert`, `secrets/mesh.secrets` (0600, in
   a 0700 directory), `mesh.toml`, `pending/`, `issued/`,
-  `revoked/`, `expired/`, `crl`, `crl.version`, `ca.lock`. Loading `ca.key`,
+  `revoked/`, `expired/`, `superseded/`, `crl`, `crl.version`, `ca.lock`,
+  `renew.ran`, after a restore `restored.floor`. Loading `ca.key`,
   `lighthouse.key` or `secrets/mesh.secrets` fails if the file has any group or
   other permission bit set.
 - Node dir (default `/etc/meshd`): `node.key` (0600), `secrets/mesh.secrets`
@@ -1671,14 +1797,14 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   0644 and only used while the setting is unchanged. When the name cannot be
   resolved, handshakes go on with that address and the resolver keeps trying in
   the background, so a node whose resolver is only reachable through its exit
-  node still finds the lighthouse), `ca_pubkey` (base64), `listen_port` (default 0, ephemeral),
+  node still finds the lighthouse), `ca_pubkey` (base64), `listen_port` (default 0: the port of the last run if it is free, else any),
   `relay_only` (false), `accept_routes` (true), `exit_node` (none), `forward`
   (unset: on iff the certificate grants routes or exit), `runtime_dir`
   (`/var/run/meshd`), `interface` (`mesh0`; Linux only), `route_table`
   (51900), `fwmark` (51900), `pad_data` (unset, which follows the lighthouse's
   default and then means off; `0`, a number from 2 to 1472, or `"mtu"`; see
   "Padding and overhead"), `rule_priority` (31900, 2 to 32763; the rules use
-  P-1 to P+2) (Linux only), `refresh_secs` (30), `exit_strict` (false).
+  P-1 to P+2) (Linux only), `refresh_secs` (30), `exit_strict` (false), `hosts` (true).
   Unknown keys are an error. A re-join replaces
   `lighthouse` and `ca_pubkey` and keeps everything else.
 - `meshd status` prints the status file `<runtime_dir>/status`, which the

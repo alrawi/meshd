@@ -18,7 +18,7 @@
 //! lock is held, and nothing panics on network input: every decoder returns
 //! a `Result`, and every table an unauthenticated sender can touch is bounded.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
@@ -43,6 +43,7 @@ use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
 use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
+use crate::peers;
 use crate::platform::sys;
 use crate::probe::{self, Dialer};
 use crate::repair::{Rx, RxStats, Tx, TxStats, REPAIR_BURST};
@@ -88,6 +89,16 @@ const MAX_TRACKED_SOURCES: usize = 4096;
 /// All timers. The defaults are DESIGN.md's values; tests shorten them.
 #[derive(Clone, Debug)]
 pub struct Timing {
+    /// A node whose certificate is due for renewal asks for the new one this
+    /// long after its start, and then this often.
+    pub renew_after_start: Duration,
+    pub renew_every: Duration,
+    /// Without a lighthouse session for this long, the remembered computers
+    /// are called directly. `peers.cache` is first written `cache_first`
+    /// after the start, and then at most every `cache_every`.
+    pub remember_after: Duration,
+    pub cache_first: Duration,
+    pub cache_every: Duration,
     /// REGISTER interval.
     pub register_interval: Duration,
     /// Re-handshake with the lighthouse after this long without hearing it.
@@ -164,6 +175,11 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Timing {
+            renew_after_start: Duration::from_secs(600),
+            renew_every: Duration::from_secs(86_400),
+            remember_after: Duration::from_secs(5),
+            cache_first: Duration::from_secs(10),
+            cache_every: Duration::from_secs(300),
             register_interval: Duration::from_secs(10),
             lighthouse_dead_after: Duration::from_secs(35),
             handshake_retry: Duration::from_secs(1),
@@ -316,6 +332,31 @@ pub fn bind_socket(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
     bind_udp(port, opts)
 }
 
+/// `peers.cache`, or nothing.
+fn read_cache(dir: &Path) -> String {
+    use std::io::Read as _;
+    let mut text = String::new();
+    let read = std::fs::File::open(config::peers_path(dir))
+        .and_then(|f| f.take(peers::MAX_BYTES).read_to_string(&mut text));
+    if read.is_err() {
+        text.clear();
+    }
+    text
+}
+
+/// The node's socket. With no `listen_port` set, the port of the last run if
+/// it is free: the others find the node there while the lighthouse is away.
+pub fn bind_node_socket(dir: &Path, listen_port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
+    if listen_port == 0 {
+        if let Some(port) = peers::parse(&read_cache(dir)).and_then(|c| c.port) {
+            if let Ok(s) = bind_udp(port, opts) {
+                return Ok(s);
+            }
+        }
+    }
+    bind_udp(listen_port, opts)
+}
+
 fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -335,6 +376,9 @@ fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
     sys::enlarge_udp_buffers(&sock);
     Ok(sock)
 }
+
+/// Without the lighthouse, how often a silent exit node or router is called.
+const RECALL_EVERY: Duration = Duration::from_secs(30);
 
 /// Print a message at most once per `every`, counting what was held back.
 struct LogLimit {
@@ -457,6 +501,8 @@ pub struct PeerStatus {
     pub routes: Vec<(Ipv4Addr, u8)>,
     /// Is this our chosen exit node?
     pub exit: bool,
+    /// Known from `peers.cache`, not from the lighthouse.
+    pub remembered: bool,
     /// Live sessions with this peer (two while simultaneous handshakes or a
     /// rekey overlap).
     pub sessions: usize,
@@ -515,6 +561,8 @@ pub struct Counters {
 
 #[derive(Clone, Debug)]
 pub struct Status {
+    /// Our certificate (renewed without a restart).
+    pub cert: Cert,
     pub name: String,
     pub ip: Ipv4Addr,
     pub prefix: u8,
@@ -594,6 +642,7 @@ impl Status {
             .lighthouse_heard_secs
             .map_or_else(String::new, |h| format!(", heard {h}s ago"));
         let _ = writeln!(s, "lighthouse: {addr} {lh}{heard}");
+        let _ = writeln!(s, "certificate: {}", self.cert.validity(self.updated));
         if let Some(st) = &self.stealth {
             let _ = writeln!(s, "stealth: {st}");
         }
@@ -650,8 +699,13 @@ impl Status {
             };
             let _ = writeln!(
                 s,
-                "  {:<20} {:<15} {:<8} {:<21} seen {:<10} routes {routes}",
-                p.name, p.ip, p.path, endpoint, seen
+                "  {:<20} {:<15} {:<8} {:<21} seen {:<10} routes {routes}{}",
+                p.name,
+                p.ip,
+                p.path,
+                endpoint,
+                seen,
+                if p.remembered { "  (remembered)" } else { "" }
             );
             if let Some(repair) = &p.repair {
                 let _ = writeln!(s, "    repair: {repair}");
@@ -730,6 +784,10 @@ struct Out {
     /// A newer CRL to save (version, encoded). The engine never does I/O; the
     /// caller writes it once the lock is released.
     persist_crl: Option<(u64, Vec<u8>)>,
+    /// The new content of `peers.cache`.
+    persist_peers: Option<String>,
+    /// A renewed certificate to write to `node.cert`.
+    persist_cert: Option<Cert>,
     /// A new HTTPS address to write to `config.toml` (`None` inside: remove
     /// it).
     persist_web: Option<Option<WebAddr>>,
@@ -829,6 +887,8 @@ fn opens_connection(pkt: &[u8]) -> bool {
 
 /// An admitted HS1 waiting for its HS2 to be computed.
 struct Hs1Job {
+    /// The key and certificate to answer with.
+    creds: Arc<Creds>,
     path: NetPath,
     init_idx: u32,
     msg: Vec<u8>,
@@ -873,6 +933,11 @@ struct Sess {
     target: Target,
     initiator: bool,
     created: Instant,
+    /// When this end starts over, if this is still its newest session: the
+    /// initiator first, the other end later, in case the first does not. After
+    /// two calls at the same moment each end's newest session is the one the
+    /// other started. (A peer that is no longer heard has no session left.)
+    renew: Instant,
     last_rx: Instant,
     /// Has an authenticated packet arrived on this session?
     heard: bool,
@@ -962,6 +1027,8 @@ struct Peer {
     pings: VecDeque<SentPing>,
     /// Local indexes of this peer's sessions, oldest first.
     sessions: Vec<u32>,
+    /// From `peers.cache`; the lighthouse has not listed it.
+    remembered: bool,
 }
 
 /// A PING sent straight to one address (not through the relay): a PONG proves
@@ -997,6 +1064,7 @@ impl Peer {
             last_triggered_ping: None,
             pings: VecDeque::new(),
             sessions: Vec::new(),
+            remembered: false,
         }
     }
 
@@ -1083,13 +1151,28 @@ struct Engine {
     /// Unix time this engine was created.
     started: u64,
     creds: Arc<Creds>,
+    /// Our certificate (the one in `creds`).
+    cert: Cert,
+    /// The one in `node.cert`: `cert`, unless a renewed one could not be saved.
+    /// What the status shows, and what decides when to ask.
+    saved_cert: Cert,
+    /// When to ask for a new certificate next, while ours is due.
+    next_renew: Instant,
+    /// When a new certificate was taken up.
+    cert_since: Option<Instant>,
+    /// What goes into `peers.cache`, by mesh address.
+    cache: BTreeMap<Ipv4Addr, peers::Entry>,
+    /// The file as last read or written, and when to look again.
+    cache_text: String,
+    cache_next: Instant,
+    /// When remembered exit nodes and routers are called next.
+    recall_next: Instant,
     ca_pub: [u8; 32],
     /// Our listening port, for the endpoints we report.
     port: u16,
     timing: Timing,
     relay_only: bool,
     policy: Policy,
-    own_serial: u64,
     local_endpoints: Vec<SocketAddrV4>,
     crl: Option<Crl>,
     lh: LhState,
@@ -1185,6 +1268,8 @@ struct EngineParams<'a> {
     mode: NodeMode,
     /// What `stealth` measured before (`stealth.toml`).
     profiles: Profiles,
+    /// `peers.cache` as it was on disk.
+    cached: String,
     now: Instant,
 }
 
@@ -1233,6 +1318,7 @@ impl Engine {
             secrets,
             mode,
             profiles,
+            cached,
             now,
         } = p;
         let stealth = config
@@ -1252,18 +1338,40 @@ impl Engine {
             .iter()
             .map(|ip| SocketAddrV4::new(*ip, port))
             .collect();
+        let mut cache = BTreeMap::new();
+        if let Some(c) = peers::parse(&cached).filter(|_| mode == NodeMode::Normal) {
+            for e in c.peers.into_iter().take(MAX_PEERS) {
+                // (the signature and the revocation list, as for one the
+                // lighthouse sends)
+                if e.cert.kind == Kind::Node
+                    && e.cert.ip != cert.ip
+                    && net_contains(cert.ip, cert.prefix, e.cert.ip)
+                    && e.cert.serial != cert.serial
+                    && e.cert.verify(&ca_pub, now_unix(), crl.as_ref()).is_ok()
+                {
+                    cache.insert(e.cert.ip, e);
+                }
+            }
+        }
         Ok(Engine {
+            cache,
+            cache_text: cached,
+            cache_next: now + timing.cache_first,
+            recall_next: now,
             name: cert.name.clone(),
             started: now_unix(),
             creds: Arc::new(Creds {
                 key,
                 cert: cert.encode()?,
             }),
+            cert: cert.clone(),
+            saved_cert: cert.clone(),
+            next_renew: now + timing.renew_after_start,
+            cert_since: None,
             ca_pub,
             port,
             relay_only: config.relay_only,
             policy: Policy::new(cert, config, local_subnets),
-            own_serial: cert.serial,
             local_endpoints,
             crl,
             lh: LhState {
@@ -1625,6 +1733,7 @@ impl Engine {
                 counter,
                 ciphertext,
             }) => self.on_data(now, NetPath::LhTcp, receiver_idx, counter, &ciphertext, out),
+            Ok(Packet::EnrollIssued { cert }) => self.on_renewed(&cert, now, out),
             _ => {}
         }
     }
@@ -1788,8 +1897,93 @@ impl Engine {
                 counter,
                 ciphertext,
             } => self.on_data(now, path, receiver_idx, counter, &ciphertext, out),
-            // enrollment packets are for the join client and the lighthouse
+            Packet::EnrollIssued { cert } => {
+                let from_lighthouse = match path {
+                    NetPath::Direct(a) => Some(a) == self.lh.addr,
+                    NetPath::LhTcp => true,
+                    NetPath::Relay(_) => false,
+                };
+                if from_lighthouse {
+                    self.on_renewed(&cert, now, out);
+                }
+            }
+            // the other enrollment packets are for the join client and the
+            // lighthouse
             _ => {}
+        }
+    }
+
+    // ----- certificate renewal -----
+
+    /// With our certificate due, ask the lighthouse for the new one: the
+    /// enrollment request again, with our own key and name. Not before there
+    /// is a session, which is what has the lighthouse sign one.
+    fn ask_renewal(&mut self, now: Instant, out: &mut Out) {
+        if self.mode != NodeMode::Normal
+            || now < self.next_renew
+            || !self.lh_usable()
+            || !self.saved_cert.renewal_due(now_unix())
+        {
+            return;
+        }
+        let request = Packet::EnrollRequest {
+            pubkey: self.cert.pubkey,
+            name: self.name.clone(),
+        };
+        let Ok(wire) = request.encode() else { return };
+        self.push_lh(wire, PacketKind::Handshake, false, out);
+        self.next_renew = now + self.jit(self.timing.renew_every);
+    }
+
+    /// The answer to [`Engine::ask_renewal`]: take the certificate if it is
+    /// ours, signed by the CA, and ends later than the one we have. (A
+    /// lighthouse that has not renewed it, or an older one, sends what we
+    /// have: nothing happens.)
+    fn on_renewed(&mut self, bytes: &[u8], now: Instant, out: &mut Out) {
+        // the doorbell carried more than a check-in
+        self.news = true;
+        if self.mode != NodeMode::Normal {
+            return;
+        }
+        let Ok(cert) = Cert::decode(bytes) else {
+            return;
+        };
+        let old = &self.saved_cert;
+        if cert.kind != Kind::Node
+            || cert.pubkey != old.pubkey
+            || cert.name != old.name
+            || (cert.ip, cert.prefix) != (old.ip, old.prefix)
+            || cert.not_after <= old.not_after
+            || cert.serial <= old.serial
+            || cert
+                .verify(&self.ca_pub, now_unix(), self.crl.as_ref())
+                .is_err()
+        {
+            return;
+        }
+        // in use already: only saving it failed
+        if cert == self.cert {
+            out.persist_cert = Some(cert);
+            return;
+        }
+        crate::errln!(
+            "meshd: the certificate has been renewed: valid until {}",
+            crate::cert::format_date(cert.not_after)
+        );
+        self.creds = Arc::new(Creds {
+            key: self.creds.key,
+            cert: bytes.to_vec(),
+        });
+        self.cert = cert.clone();
+        self.cert_since = Some(now);
+        out.persist_cert = Some(cert);
+        // the lighthouse first: it tells the others. A resting node does that
+        // at its next check-in.
+        if !self.quiet() {
+            if let Some(old) = self.lh.init.take() {
+                self.inits.remove(&old);
+            }
+            self.start_handshake(Target::Lighthouse, now, out);
         }
     }
 
@@ -1849,6 +2043,7 @@ impl Engine {
             return;
         }
         out.jobs.push(Hs1Job {
+            creds: self.creds.clone(),
             path,
             init_idx,
             msg: msg.to_vec(),
@@ -1901,7 +2096,7 @@ impl Engine {
     #[allow(dead_code)]
     fn run_jobs(&mut self, now: Instant, out: &mut Out) {
         for job in std::mem::take(&mut out.jobs) {
-            let computed = compute_hs2(&self.creds.clone(), &job.msg);
+            let computed = compute_hs2(&job.creds, &job.msg);
             self.complete_hs1(now, job, computed, out);
         }
     }
@@ -1985,6 +2180,9 @@ impl Engine {
             return;
         }
         self.ctr.handshakes_completed += 1;
+        // later than the initiator, by about a quarter of the interval
+        let after = self.timing.rekey_after;
+        let renew = now + after + self.jit(after / 4);
         self.sessions.insert(
             resp_idx,
             Sess {
@@ -1993,6 +2191,7 @@ impl Engine {
                 target: Target::Peer(ip),
                 initiator: false,
                 created: now,
+                renew,
                 last_rx: now,
                 heard: false,
                 hs3: None,
@@ -2002,6 +2201,7 @@ impl Engine {
             },
         );
         if let Some(p) = self.peers.get_mut(&ip) {
+            self.dirty |= p.remembered;
             p.sessions.push(resp_idx);
             p.last_rx = Some(now);
             if let (NetPath::Direct(a), true) = (path, learn_ok) {
@@ -2329,6 +2529,7 @@ impl Engine {
                 target,
                 initiator: true,
                 created: now,
+                renew: now + self.timing.rekey_after,
                 last_rx: now,
                 heard: false,
                 hs3: Some(Hs3 {
@@ -2350,6 +2551,7 @@ impl Engine {
                 if let Some(p) = self.peers.get_mut(&ip) {
                     p.hs = None;
                     p.sessions.push(init_idx);
+                    self.dirty |= p.remembered;
                     p.last_rx = Some(now);
                     if let (NetPath::Direct(a), true) = (path, learn_ok) {
                         extra = Some(a);
@@ -2380,7 +2582,21 @@ impl Engine {
     ) {
         let relay_only = self.relay_only;
         let Some(s) = self.sessions.get_mut(&idx) else {
-            if let NetPath::Relay(ip) = path {
+            let from = match path {
+                NetPath::Relay(ip) => Some(ip),
+                // (this node is back on its old port; at rest, the sender's
+                // PINGs are not to wake it)
+                NetPath::Direct(a) if !relay_only && !self.quiet() => self
+                    .peers
+                    .iter()
+                    .find(|(ip, p)| {
+                        p.endpoints.contains(&a)
+                            || self.cache.get(ip).is_some_and(|e| e.direct == Some(a))
+                    })
+                    .map(|(ip, _)| *ip),
+                _ => None,
+            };
+            if let Some(ip) = from {
                 self.on_unknown_session(ip, now, out);
             }
             return;
@@ -2447,7 +2663,8 @@ impl Engine {
             return;
         }
         self.stealth_traffic(now, out);
-        if self.ensure_handshake_by(ip, true, now, out) {
+        // (through the relay only; without the lighthouse there is none)
+        if self.ensure_handshake_by(ip, self.lh_usable(), now, out) {
             if let Some(p) = self.peers.get_mut(&ip) {
                 p.unknown_at = Some(now);
             }
@@ -2506,6 +2723,7 @@ impl Engine {
             let first_up = self.lh.sess.is_none();
             self.lh.sess = Some(idx);
             if first_up {
+                self.forget_remembered();
                 crate::errln!("meshd: connected to lighthouse");
             }
             // register right away
@@ -3055,7 +3273,7 @@ impl Engine {
         let ok = cert.kind == Kind::Node
             && cert.ip != self.policy.ip
             && net_contains(self.policy.ip, self.policy.prefix, cert.ip)
-            && cert.serial != self.own_serial
+            && cert.serial != self.cert.serial
             && (known
                 || cert
                     .verify(&self.ca_pub, now_unix(), self.crl.as_ref())
@@ -3085,6 +3303,8 @@ impl Engine {
         let every = self.timing.ping_interval;
         if let Some(p) = self.peers.get_mut(&ip) {
             p.listed_at = now;
+            self.dirty |= p.remembered;
+            p.remembered = false;
             if p.endpoints != eps {
                 // The direct address was one the lighthouse listed and is no
                 // longer: the peer has moved (or restarted). Relay until it
@@ -3131,7 +3351,7 @@ impl Engine {
         // up in memory, and the writer refuses to go backwards, so a late
         // write cannot undo a newer one.
         out.persist_crl = Some((crl.version, bytes.to_vec()));
-        if crl.contains(self.own_serial) {
+        if crl.contains(self.cert.serial) {
             crate::errln!("meshd: this node's certificate has been revoked");
         }
         let revoked: Vec<Ipv4Addr> = self
@@ -3140,6 +3360,7 @@ impl Engine {
             .filter(|(_, p)| crl.contains(p.cert.serial))
             .map(|(ip, _)| *ip)
             .collect();
+        self.cache.retain(|_, e| !crl.contains(e.cert.serial));
         self.crl = Some(crl);
         for ip in revoked {
             self.remove_peer(ip);
@@ -3156,6 +3377,7 @@ impl Engine {
             Target::Peer(ip) => {
                 if let Some(p) = self.peers.get_mut(&ip) {
                     p.sessions.retain(|i| *i != idx);
+                    self.dirty |= p.remembered;
                 }
             }
             Target::Lighthouse => {
@@ -3293,8 +3515,175 @@ impl Engine {
         self.tick_hs3(now, out);
         self.tick_lighthouse(now, out);
         self.tick_stealth(now, out);
+        self.tick_remembered(now, out);
         self.tick_peers(now, out);
         self.coding_tick(now);
+    }
+
+    // ----- remembered computers -----
+
+    /// Without the lighthouse, know the remembered computers; keep the file.
+    fn tick_remembered(&mut self, now: Instant, out: &mut Out) {
+        if self.mode != NodeMode::Normal {
+            return;
+        }
+        if !self.relay_only
+            && self.lh.sess.is_none()
+            && now.saturating_duration_since(self.lh.waiting_since) >= self.timing.remember_after
+        {
+            self.recall(now);
+            // (no route leads to a remembered exit node or router until it
+            // has answered, so no traffic calls it: this does)
+            if now >= self.recall_next {
+                self.recall_next = now + RECALL_EVERY;
+                let quiet: Vec<Ipv4Addr> = self
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| p.remembered && p.sessions.is_empty())
+                    .filter(|(_, p)| p.cert.exit || !p.cert.routes.is_empty())
+                    .map(|(ip, _)| *ip)
+                    .collect();
+                for ip in quiet {
+                    self.ensure_handshake(ip, now, out);
+                }
+            }
+        }
+        if now >= self.cache_next {
+            out.persist_peers = self.cache_changed(now);
+            let wait = if out.persist_peers.is_some() {
+                self.timing.cache_every
+            } else {
+                self.timing.cache_first
+            };
+            self.cache_next = now + wait;
+        }
+    }
+
+    fn recall(&mut self, now: Instant) {
+        let anchor = self.anchor();
+        let missing: Vec<peers::Entry> = self
+            .cache
+            .values()
+            .filter(|e| !self.peers.contains_key(&e.cert.ip))
+            // (it may have run out since it was read)
+            .filter(|e| e.cert.verify(anchor.ca_pub, anchor.now, anchor.crl).is_ok())
+            .cloned()
+            .collect();
+        for e in missing {
+            if self.peers.len() >= MAX_PEERS {
+                return;
+            }
+            let mut to = Vec::new();
+            for a in e.direct.iter().chain(&e.endpoints) {
+                if self.endpoint_ok(a) && !to.contains(a) {
+                    to.push(*a);
+                }
+            }
+            to.truncate(MAX_ENDPOINTS);
+            let ip = e.cert.ip;
+            let mut p = Peer::new(e.cert, now);
+            p.endpoints = to;
+            p.remembered = true;
+            self.peers.insert(ip, p);
+            self.dirty = true;
+        }
+    }
+
+    /// The lighthouse is there: its list alone counts. A remembered computer
+    /// with no session goes, and comes back if it is listed.
+    fn forget_remembered(&mut self) {
+        let idle: Vec<Ipv4Addr> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.remembered && p.sessions.is_empty())
+            .map(|(ip, _)| *ip)
+            .collect();
+        for ip in idle {
+            self.remove_peer(ip);
+        }
+    }
+
+    /// Take what is known of this peer into `cache`.
+    fn keep(&mut self, ip: Ipv4Addr, now: Instant) {
+        let Some(p) = self.peers.get(&ip) else {
+            return;
+        };
+        let old = self
+            .cache
+            .get(&ip)
+            .filter(|e| e.cert.pubkey == p.cert.pubkey);
+        // (a remembered one's list holds what was recalled, not what the
+        // lighthouse said)
+        let endpoints = match old {
+            Some(e) if p.remembered || p.endpoints.is_empty() => e.endpoints.clone(),
+            _ => p.endpoints.clone(),
+        };
+        let e = peers::Entry {
+            cert: p.cert.clone(),
+            endpoints,
+            direct: self
+                .direct_endpoint(ip, now)
+                .or_else(|| old.and_then(|e| e.direct)),
+        };
+        // the same computer under another address was enrolled again
+        self.cache.retain(|ip, o| {
+            *ip == e.cert.ip || o.cert.name != e.cert.name || o.cert.serial > e.cert.serial
+        });
+        if self.cache.len() < MAX_PEERS || self.cache.contains_key(&e.cert.ip) {
+            self.cache.insert(e.cert.ip, e);
+        }
+    }
+
+    /// The computers of the mesh by name, this one included, from
+    /// certificates that verified.
+    fn names(&self) -> Vec<(Ipv4Addr, String)> {
+        let unix = now_unix();
+        // by name: the newest certificate speaks for it
+        let mut by_name: BTreeMap<&str, &Cert> = BTreeMap::new();
+        let known = self.cache.values().map(|e| &e.cert);
+        for c in known
+            .chain(self.peers.values().map(|p| &p.cert))
+            .chain([&self.cert])
+        {
+            if c.not_after < unix || self.crl.as_ref().is_some_and(|r| r.contains(c.serial)) {
+                continue;
+            }
+            let slot = by_name.entry(&c.name).or_insert(c);
+            if c.serial > slot.serial {
+                *slot = c;
+            }
+        }
+        // and by address, which may have been given to another computer since
+        let mut by_ip: BTreeMap<Ipv4Addr, &Cert> = BTreeMap::new();
+        for c in by_name.into_values() {
+            let slot = by_ip.entry(c.ip).or_insert(c);
+            if c.serial > slot.serial {
+                *slot = c;
+            }
+        }
+        let mut v: Vec<(Ipv4Addr, String)> = by_ip
+            .into_values()
+            .map(|c| (c.ip, c.name.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The new content of `peers.cache`, if it differs from the last.
+    fn cache_changed(&mut self, now: Instant) -> Option<String> {
+        let unix = now_unix();
+        let ips: Vec<Ipv4Addr> = self.peers.keys().copied().collect();
+        for ip in ips {
+            self.keep(ip, now);
+        }
+        self.cache.retain(|_, e| e.cert.not_after >= unix);
+        let all: Vec<&peers::Entry> = self.cache.values().collect();
+        let text = peers::render(self.port, &all);
+        if text == self.cache_text {
+            return None;
+        }
+        self.cache_text.clone_from(&text);
+        Some(text)
     }
 
     fn tick_inits(&mut self, now: Instant, out: &mut Out) {
@@ -3429,6 +3818,10 @@ impl Engine {
         if self.lh_usable() && self.lh.next_register.is_none_or(|t| now >= t) {
             self.send_register(now, out);
         }
+        // (a resting node asks when it is rung)
+        if !self.quiet() {
+            self.ask_renewal(now, out);
+        }
         // older lighthouse sessions (after a rekey) idle out
         let dead_after = self.timing.peer_dead_after;
         let current = self.lh.sess;
@@ -3508,13 +3901,9 @@ impl Engine {
             {
                 self.ensure_handshake(ip, now, out);
             }
-            // rekey: the initiator of the newest session starts over
+            // rekey (`Sess::renew`)
             if let Some(idx) = self.best_session(ip).filter(|_| !self.quiet()) {
-                let due = self.sessions.get(&idx).is_some_and(|s| {
-                    s.initiator
-                        && now.saturating_duration_since(s.created) >= self.timing.rekey_after
-                });
-                if due {
+                if self.sessions.get(&idx).is_some_and(|s| now >= s.renew) {
                     self.ensure_handshake(ip, now, out);
                 }
                 let ping_due = self
@@ -3530,12 +3919,15 @@ impl Engine {
             let prune = self.peers.get(&ip).is_some_and(|p| {
                 // (a resting node is not told who is still there)
                 !quiet
+                    && !(p.remembered && self.lh.sess.is_none())
                     && p.sessions.is_empty()
                     && p.hs.is_none()
                     && p.queue.is_empty()
                     && now.saturating_duration_since(p.listed_at) >= self.timing.peer_prune_after
             });
             if prune {
+                // (its name stays)
+                self.keep(ip, now);
                 self.remove_peer(ip);
             }
         }
@@ -3823,11 +4215,15 @@ impl Engine {
     }
 
     fn on_ring(&mut self, now: Instant, idx: u32, nonce: u64, out: &mut Out) {
-        // a session a day old is renewed
-        let renew = self
-            .sessions
-            .get(&idx)
-            .is_some_and(|s| now.saturating_duration_since(s.created) >= SESSION_MAX_AGE);
+        // a session a day old is renewed, and one made before the certificate
+        // was
+        let renew = self.sessions.get(&idx).is_some_and(|s| {
+            now.saturating_duration_since(s.created) >= SESSION_MAX_AGE
+                || self.cert_since.is_some_and(|t| s.created < t)
+        });
+        if self.stealth.is_some() {
+            self.ask_renewal(now, out);
+        }
         let Some(st) = self.stealth.as_mut() else {
             return;
         };
@@ -3969,7 +4365,14 @@ impl Engine {
         }
         self.dirty = false;
         let table = {
-            let certs: Vec<&Cert> = self.peers.values().map(|p| &p.cert).collect();
+            // (a remembered computer that does not answer must not take
+            // traffic: neither its routes nor the exit)
+            let certs: Vec<&Cert> = self
+                .peers
+                .iter()
+                .filter(|(ip, p)| !p.remembered || self.best_session(**ip).is_some())
+                .map(|(_, p)| &p.cert)
+                .collect();
             routing::build_table(&self.policy, &certs)
         };
         for s in &table.skipped {
@@ -4027,6 +4430,7 @@ impl Engine {
                     PathState::Relayed
                 };
                 PeerStatus {
+                    remembered: p.remembered,
                     name: p.cert.name.clone(),
                     ip: p.cert.ip,
                     path,
@@ -4064,6 +4468,7 @@ impl Engine {
             line
         });
         Status {
+            cert: self.saved_cert.clone(),
             stealth,
             repair: self.coding.mode(),
             web: self
@@ -4133,10 +4538,11 @@ struct Shared {
     state: Mutex<Engine>,
     /// Wakes the thread of `repair`'s millisecond deadlines.
     repair_wake: Condvar,
-    creds: Arc<Creds>,
     /// Node directory (the CRL is saved there) and the version last saved.
     dir: PathBuf,
     crl_saved: Mutex<u64>,
+    /// `peers.cache` could not be saved and that has been said.
+    peers_unsaved: AtomicBool,
     /// `mesh.secrets` as last seen on disk (written by us or read), and when
     /// to look again: `meshd rekey` replaces the file under a running node.
     secrets_key: Mutex<Option<FileKey>>,
@@ -4195,7 +4601,7 @@ impl Shared {
         // The Diffie-Hellman work for admitted HS1s runs here, with the lock
         // released, so a burst of handshakes never stalls data or timers.
         for job in jobs {
-            let computed = compute_hs2(&self.creds, &job.msg);
+            let computed = compute_hs2(&job.creds, &job.msg);
             self.locked(|e, now, out| e.complete_hs1(now, job, computed, out));
         }
         r
@@ -4326,6 +4732,17 @@ impl Shared {
         if let Some((version, bytes)) = out.persist_crl.take() {
             if !self.ephemeral {
                 self.save_crl(version, &bytes);
+            }
+        }
+        if let Some(text) = out.persist_peers.take() {
+            if !self.ephemeral && !self.save_peers(&text) {
+                // (not what is on disk: written again at the next look)
+                lock(&self.state).cache_text.clear();
+            }
+        }
+        if let Some(cert) = out.persist_cert.take() {
+            if self.ephemeral || self.save_cert(&cert) {
+                lock(&self.state).saved_cert = cert;
             }
         }
         for (cmd, dialer) in std::mem::take(&mut out.probes) {
@@ -4515,6 +4932,34 @@ impl Shared {
             Ok(()) => *saved = version,
             Err(e) => crate::errln!("meshd: cannot save {}: {e}", path.display()),
         }
+    }
+
+    fn save_peers(&self, text: &str) -> bool {
+        let path = config::peers_path(&self.dir);
+        let saved = atomic_write(&path, text.as_bytes(), MODE_PRIVATE);
+        // (tried again at every look: said once, until it works again)
+        let said = self.peers_unsaved.swap(saved.is_err(), Ordering::Relaxed);
+        if let (Err(e), false) = (&saved, said) {
+            crate::errln!("meshd: cannot save {}: {e}", path.display());
+        }
+        saved.is_ok()
+    }
+
+    /// Keep a renewed certificate, unless `node.cert` is for another key or
+    /// no older any more (`meshd join` ran meanwhile).
+    /// Whether it is kept; if not, it is asked for again the next day.
+    fn save_cert(&self, cert: &Cert) -> bool {
+        let saved = config::lock_node(&self.dir).and_then(|_lock| {
+            let old = config::load_node_cert(&self.dir)?;
+            if old.pubkey != cert.pubkey || old.not_after >= cert.not_after {
+                return Ok(());
+            }
+            config::write_node_cert(&self.dir, cert)
+        });
+        if let Err(e) = &saved {
+            crate::errln!("meshd: cannot save the renewed certificate: {e}");
+        }
+        saved.is_ok()
     }
 
     fn stopping(&self) -> bool {
@@ -4983,7 +5428,7 @@ impl Node {
 
         let sock = match bound_socket {
             Some(s) => s,
-            None => bind_udp(config.listen_port, socket_opts)?,
+            None => bind_node_socket(&engine_dir, config.listen_port, socket_opts)?,
         };
         sock.set_read_timeout(Some(timing.tick))?;
         let addr = sock.local_addr()?;
@@ -5019,6 +5464,7 @@ impl Node {
             drops: drops.clone(),
             secrets: secrets.clone(),
             mode,
+            cached: read_cache(&engine_dir),
             profiles: std::fs::read_to_string(config::stealth_path(&engine_dir))
                 .map(|t| Profiles::parse(&t))
                 .unwrap_or_default(),
@@ -5059,9 +5505,9 @@ impl Node {
                 bound_if: AtomicU32::new(socket_opts.bound_if.unwrap_or(0)),
                 probes: Mutex::new(HashMap::new()),
                 me: weak.clone(),
-                creds: engine.creds.clone(),
                 dir: engine_dir,
                 crl_saved: Mutex::new(crl_version),
+                peers_unsaved: AtomicBool::new(false),
                 secrets_key: Mutex::new(secrets_key),
                 web_disk: Mutex::new(web_disk),
                 resolve_tx,
@@ -5151,6 +5597,12 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
+    /// The computers of the mesh that are known, this one included, by mesh
+    /// address and name.
+    pub fn names(&self) -> Vec<(Ipv4Addr, String)> {
+        lock(&self.shared.state).names()
+    }
+
     /// A snapshot of the node's state.
     pub fn status(&self) -> Status {
         self.shared.status()
@@ -5287,6 +5739,17 @@ impl NodeHandle {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        if !self.shared.ephemeral {
+            let text = {
+                let mut e = lock(&self.shared.state);
+                (e.mode == NodeMode::Normal)
+                    .then(|| e.cache_changed(Instant::now()))
+                    .flatten()
+            };
+            if let Some(text) = text {
+                self.shared.save_peers(&text);
+            }
+        }
         // dropping the sender ends the hook thread after it drains
         lock(&self.shared.state).events = None;
         if let Some(t) = self.hook_thread.take() {
@@ -5341,6 +5804,20 @@ mod tests {
             web_error: None,
             web_proven: false,
             on_https: false,
+            cert: crate::cert::Cert {
+                version: 1,
+                kind: crate::cert::Kind::Node,
+                serial: 2,
+                name: "n".into(),
+                ip: Ipv4Addr::new(10, 77, 0, 2),
+                prefix: 24,
+                pubkey: [0; 32],
+                exit: false,
+                not_before: 0,
+                not_after: 0,
+                routes: Vec::new(),
+                signature: [0; 64],
+            },
             name: "n".into(),
             ip: Ipv4Addr::new(10, 77, 0, 2),
             prefix: 24,
@@ -5515,6 +5992,17 @@ mod tests {
         edit_cfg: impl FnOnce(&mut Config),
         edit_timing: impl FnOnce(&mut Timing),
     ) -> Fixture {
+        engine_cached(w, me, String::new(), edit_cfg, edit_timing)
+    }
+
+    /// [`engine_with`], started with `cached` in `peers.cache`.
+    fn engine_cached(
+        w: &World,
+        me: &Party,
+        cached: String,
+        edit_cfg: impl FnOnce(&mut Config),
+        edit_timing: impl FnOnce(&mut Timing),
+    ) -> Fixture {
         let mut cfg = Config::new("lighthouse.example:51820", &w.ca_pub);
         edit_cfg(&mut cfg);
         // no jitter unless a test asks for it: the engine tests pin timers
@@ -5541,6 +6029,7 @@ mod tests {
             secrets: SecretSet::initial([7u8; 32]),
             mode: NodeMode::Normal,
             profiles: Profiles::default(),
+            cached,
             now: w.t0,
         })
         .unwrap();
@@ -6223,6 +6712,59 @@ mod tests {
         }
     }
 
+    // ----- rekey -----
+
+    /// The HS1 packets for a peer in `out`.
+    fn starts(out: &Out) -> usize {
+        sent(out, None)
+            .iter()
+            .filter(|x| matches!(x, Sent::Direct(_, Packet::Hs1 { .. })))
+            .count()
+    }
+
+    /// The end that did not start its newest session starts over as well, but
+    /// later than the other would: two nodes that called each other at the
+    /// same moment each send on the session of the other, and neither was due.
+    #[test]
+    fn the_other_end_of_the_newest_session_renews_it_later() {
+        let (w, mut f, _, x) = direct_net(|_| {});
+        let hour = Timing::default().rekey_after;
+        let mut rx = Remote::new(clone_party(&x), 100);
+        let out = feed(&mut f.e, w.at(0), direct(X_ADDR), &rx.hs1());
+        let (hs3, mut xs) = rx.hs3(&w, hs2_of(&sent(&out, None)).unwrap());
+        feed(&mut f.e, w.at(0), direct(X_ADDR), &hs3);
+        // X is like meshd 0.8: it says it is there and never renews
+        let mut step = |f: &mut Fixture, secs: u64| {
+            let ping = xs.seal(&Message::Ping(secs));
+            feed(&mut f.e, w.at(secs * 1000), direct(X_ADDR), &ping);
+            starts(&tick(&mut f.e, w.at(secs * 1000)))
+        };
+        // not when the end that started it would
+        for secs in (10..=hour.as_secs() + 60).step_by(10) {
+            assert_eq!(step(&mut f, secs), 0, "at {secs} s");
+        }
+        // but by half an interval later
+        let mut got = 0;
+        for secs in (hour.as_secs() + 70..=hour.as_secs() * 3 / 2).step_by(10) {
+            got += step(&mut f, secs);
+        }
+        assert!(got > 0, "never renewed");
+    }
+
+    /// A peer that fell silent (it rests) is not called to renew a session.
+    #[test]
+    fn a_silent_peer_is_not_called_to_renew() {
+        let (w, mut f, _, x) = direct_net(|_| {});
+        let hour = Timing::default().rekey_after.as_secs();
+        let mut rx = Remote::new(clone_party(&x), 100);
+        let out = feed(&mut f.e, w.at(0), direct(X_ADDR), &rx.hs1());
+        let (hs3, _) = rx.hs3(&w, hs2_of(&sent(&out, None)).unwrap());
+        feed(&mut f.e, w.at(0), direct(X_ADDR), &hs3);
+        for secs in [hour * 3 / 2, hour * 2, hour * 3] {
+            assert_eq!(starts(&tick(&mut f.e, w.at(secs * 1000))), 0, "at {secs} s");
+        }
+    }
+
     // ----- paths: `direct` moves only on a directly-arrived PONG -----
 
     /// The nonces of the PINGs an engine sent to `to` in `out`, read with the
@@ -6779,17 +7321,109 @@ mod tests {
         assert!(matches!(straight[..], [Packet::Hs3 { .. }]), "{straight:?}");
     }
 
-    /// A source address is anyone's to write: nothing comes of data for an
-    /// unknown session that did not come through the lighthouse.
+    /// No route leads to a remembered exit node or router before it has
+    /// answered, so no traffic calls it: it is called again while the
+    /// lighthouse is away. Another computer is not.
     #[test]
-    fn data_for_an_unknown_session_from_an_address_is_ignored() {
+    fn a_remembered_exit_node_that_is_not_up_yet_is_called_again() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let x = w.party_kind("x", 3, Kind::Node, |c| c.exit = true);
+        let y = w.party("y", 4);
+        let entry = |p: &Party, a: &str| crate::peers::Entry {
+            cert: p.cert.clone(),
+            endpoints: vec![sa(a)],
+            direct: None,
+        };
+        let entries = [
+            entry(&x, "198.51.100.3:4000"),
+            entry(&y, "198.51.100.4:4000"),
+        ];
+        let text = crate::peers::render(4000, &entries.iter().collect::<Vec<_>>());
+        let mut f = engine_cached(&w, &me, text, |_| {}, |_| {});
+        let mut out = Out::default();
+        f.e.lh_resolved(w.t0, Some(LH_ADDR), &mut out);
+        let mut calls = [Vec::new(), Vec::new()];
+        for ms in (0..200_000).step_by(100) {
+            let out = tick(&mut f.e, w.at(ms));
+            for (calls, to) in calls
+                .iter_mut()
+                .zip(["198.51.100.3:4000", "198.51.100.4:4000"])
+            {
+                let hs1 =
+                    |x: &Sent| matches!(x, Sent::Direct(a, Packet::Hs1 { .. }) if *a == sa(to));
+                if sent(&out, None).iter().any(hs1) {
+                    calls.push(ms);
+                }
+            }
+        }
+        let [exit, other] = calls;
+        assert!(exit.iter().any(|ms| *ms > 180_000), "{exit:?}");
+        assert!(other.is_empty(), "{other:?}");
+    }
+
+    /// An address that now belongs to another computer keeps one name, though
+    /// the old certificate is still in `peers.cache`.
+    #[test]
+    fn an_address_given_to_another_computer_has_its_new_name_only() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let old = w.party_kind("old", 3, Kind::Node, |c| c.serial = 3);
+        let new = w.party_kind("new", 3, Kind::Node, |c| c.serial = 30);
+        let entry = crate::peers::Entry {
+            cert: old.cert.clone(),
+            endpoints: Vec::new(),
+            direct: None,
+        };
+        let text = crate::peers::render(4000, &[&entry]);
+        let mut f = engine_cached(&w, &me, text, |_| {}, |_| {});
+        assert!(f.e.names().iter().any(|(_, n)| n == "old"));
+        let cert = new.cert.encode().unwrap();
+        f.e.on_peer_msg(w.at(10), Vec::new(), &cert);
+        let there: Vec<String> =
+            f.e.names()
+                .into_iter()
+                .filter(|(ip, _)| *ip == old.ip())
+                .map(|(_, n)| n)
+                .collect();
+        assert_eq!(there, ["new"]);
+    }
+
+    /// A source address is anyone's to write: nothing comes of data for an
+    /// unknown session from one that no peer is listed with.
+    #[test]
+    fn data_for_an_unknown_session_from_an_unlisted_address_is_ignored() {
         let mut n = net();
         let now = n.w.at(10);
         let cert = n.x.cert.encode().unwrap();
         n.f.e.on_peer_msg(now, vec![sa(X_ADDR)], &cert);
-        let out = feed(&mut n.f.e, now, direct(X_ADDR), &stray_data());
+        let out = feed(&mut n.f.e, now, direct("198.51.100.66:4000"), &stray_data());
         assert!(out.udp.is_empty() && out.tcp.is_empty());
         assert!(n.f.e.peers[&n.x.ip()].hs.is_none());
+    }
+
+    /// From a peer's own address it may be that this node restarted and lost
+    /// the session: a handshake, through the relay alone, and no more than one
+    /// every 3 s.
+    #[test]
+    fn data_for_an_unknown_session_from_a_listed_address_starts_a_handshake() {
+        let mut n = net();
+        let cert = n.x.cert.encode().unwrap();
+        n.f.e.on_peer_msg(n.w.at(10), vec![sa(X_ADDR)], &cert);
+        let mut calls = Vec::new();
+        for ms in (10..8_000).step_by(100) {
+            let now = n.w.at(ms);
+            let out = feed(&mut n.f.e, now, direct(X_ADDR), &stray_data());
+            // (nothing goes to the address itself)
+            assert!(out.udp.iter().all(|(to, ..)| *to == LH_ADDR), "{ms} ms");
+            if !out.udp.is_empty() {
+                calls.push(ms);
+            }
+            // the handshake fails, so that another may follow
+            n.f.e.peers.get_mut(&n.x.ip()).unwrap().hs = None;
+        }
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls.windows(2).all(|w| w[1] - w[0] >= 3_000), "{calls:?}");
     }
 
     #[test]

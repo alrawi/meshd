@@ -1400,6 +1400,10 @@ pub struct RxStats {
     pub lost: u64,
     /// Packets restored.
     pub restored: u64,
+    /// How often the order of the flows was forgotten as an `Ip` said the
+    /// sender had stopped repairing: what arrives first of a flow after that
+    /// is taken for its start, and one sent before it may still come.
+    pub restarts: u64,
     /// Bytes of packets and of repairs that arrived as `FlowIp` and `Repair`.
     pub packet_bytes: u64,
     pub repair_bytes: u64,
@@ -1722,6 +1726,7 @@ impl Rx {
             Message::Ip(packet) => {
                 // one older than what is coded was only late
                 if self.coded.is_none_or(|c| counter > c) {
+                    self.stats.restarts += u64::from(!b.flows.is_empty());
                     b.flush(counter + 1, out);
                     self.flushed = self.flushed.max(Some(counter));
                     self.fast = false;

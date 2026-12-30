@@ -3,7 +3,7 @@
 #
 #     cargo build && sudo -E env "PATH=$PATH" tests/e2e/netns.sh
 #
-# Needs: iproute2, nftables, iputils-ping, curl, python3, tcpdump (and iptables
+# Needs: iproute2, nftables, iputils-ping, curl, python3, tcpdump, conntrack (and iptables
 # for the fallback phase, which is skipped without it). Builds this topology, every
 # box a network namespace, every line a veth pair:
 #
@@ -76,7 +76,7 @@ TABLE=51900                # meshd's routing table and fwmark (the defaults)
 
 if [ "$(id -u)" != 0 ]; then echo "run as root" >&2; exit 2; fi
 if [ ! -x "$MESHD" ]; then echo "no meshd binary at $MESHD (cargo build first, or set MESHD)" >&2; exit 2; fi
-for t in ip nft ping curl python3 awk tcpdump; do
+for t in ip nft ping curl python3 awk tcpdump conntrack; do
   command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }
 done
 HAVE_IPT=0; command -v iptables >/dev/null && HAVE_IPT=1
@@ -158,8 +158,7 @@ cleanup() {
   if [ -f "$WORK/hang.pids" ]; then
     while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$WORK/hang.pids"
   fi
-  for ns in inet nat1 nat2 a b c lan e nat3; do ip netns del "$P-$ns" 2>/dev/null; done
-  rm -rf "/etc/netns/$P-a"
+  for ns in inet nat1 nat2 a b c lan e nat3; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
   [ "$NETNS_ETC_NEW" = 1 ] && rmdir /etc/netns 2>/dev/null
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
@@ -176,10 +175,16 @@ for ns in $(ip netns list 2>/dev/null | awk -v p="$P-" 'index($1, p) == 1 { prin
   ip netns del "$ns" 2>/dev/null
 done
 rm -rf "/etc/netns/$P-a"
-for d in /tmp/meshd-e2e.*; do [ -d "$d" ] && [ "$d" != "$WORK" ] && rm -rf "$d"; done
+echo $$ >"$WORK/owner"
+for d in /tmp/meshd-e2e.*; do
+  # (not one of a run that is still going)
+  [ -d "$d" ] && [ "$d" != "$WORK" ] && ! kill -0 "$(cat "$d/owner" 2>/dev/null)" 2>/dev/null && rm -rf "$d"
+done
 for ns in inet nat1 nat2 a b c lan; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
+  # (meshd writes the .mesh names into /etc/hosts: each namespace has its own)
+  mkdir -p "/etc/netns/$P-$ns" && cp /etc/hosts "/etc/netns/$P-$ns/hosts"
   ip -n "$P-$ns" link set lo up
   nsx "$ns" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
   # loose reverse-path filtering, as on Ubuntu (and the CI runner): a new
@@ -1065,7 +1070,7 @@ stop_node a
 stop_node b
 nsx nat2 nft flush table ip nat
 nsx nat2 nft add rule ip nat postrouting oifname n2-i masquerade fully-random
-nsx nat2 conntrack -F >/dev/null 2>&1
+ok "NAT2 forgets its old connections" nsx nat2 conntrack -F
 start_node a
 start_node b
 eventually "a is connected (hard NAT)" 30 lh_up a
@@ -1079,7 +1084,7 @@ stop_node a
 stop_node b
 nsx nat2 nft flush table ip nat
 nsx nat2 nft add rule ip nat postrouting oifname n2-i masquerade
-nsx nat2 conntrack -F >/dev/null 2>&1
+ok "NAT2 forgets its old connections" nsx nat2 conntrack -F
 start_node a
 start_node b
 eventually "a is connected again" 30 lh_up a
@@ -1204,6 +1209,8 @@ info "phase 5d: TCP fallback: E behind a router that drops all UDP"
 for ns in nat3 e; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespace $ns" >&2; exit 2; }
+  # (meshd writes the .mesh names into /etc/hosts: each namespace has its own)
+  mkdir -p "/etc/netns/$P-$ns" && cp /etc/hosts "/etc/netns/$P-$ns/hosts"
   ip -n "$P-$ns" link set lo up
   nsx "$ns" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward; echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter'
 done

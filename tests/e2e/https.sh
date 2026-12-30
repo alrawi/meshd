@@ -65,7 +65,7 @@ cleanup() {
     for n in "$LOG"/*.log; do echo "----- $n"; tail -n 40 "$n"; done
     for n in e d c; do echo "----- status of $n"; cat "$WORK/run/$n/status" 2>/dev/null; done
   fi
-  for n in inet rt e d c; do ip netns del "$P-$n" 2>/dev/null; done
+  for n in inet rt e d c; do ip netns del "$P-$n" 2>/dev/null; rm -rf "/etc/netns/$P-$n"; done
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
 }
@@ -75,6 +75,8 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM HUP
 for ns in inet rt e d c; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
+  # (meshd writes the .mesh names into /etc/hosts: each namespace has its own)
+  mkdir -p "/etc/netns/$P-$ns" && cp /etc/hosts "/etc/netns/$P-$ns/hosts"
   ip -n "$P-$ns" link set lo up
   nsx "$ns" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward; echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter'
 done

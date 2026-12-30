@@ -1,0 +1,32 @@
+[Unit]
+Description=meshd: renew the certificates that are due
+# a clock that is not set yet would date certificates wrongly
+After=time-sync.target
+Wants=time-sync.target
+Documentation=https://github.com/alrawi/meshd/blob/main/docs/INSTALL.md
+
+[Service]
+Type=oneshot
+# (a run that waits for ca.lock forever would stop every later one)
+TimeoutStartSec=10min
+# Signs again, with the CA key, the certificates of the computers that asked
+# (the lighthouse daemon leaves pending/NAME.renew when a computer with a due
+# certificate connects to it) and the lighthouse's own when it is due. The
+# daemon, which the network reaches, cannot do this: it cannot read ca.key.
+# This runs for a moment, started by meshd-renew.timer, with no network and
+# nothing but the state directory to write to.
+ExecStart=/usr/local/bin/meshd lighthouse renew --dir /var/lib/meshd
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/meshd
+CapabilityBoundingSet=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes

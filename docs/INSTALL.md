@@ -19,8 +19,10 @@ Everything from "Install from a prebuilt binary" on is the manual procedure
 - [Approving a machine](#approving-a-machine)
 - [A subnet router](#a-subnet-router)
 - [An exit node](#an-exit-node)
+- [While the lighthouse is away](#while-the-lighthouse-is-away)
+- [Names](#names)
 - [Revoking a machine](#revoking-a-machine)
-- [Renewing an expired certificate](#renewing-an-expired-certificate)
+- [Certificates and their renewal](#certificates-and-their-renewal)
 - [Upgrading](#upgrading)
 - [Troubleshooting](#troubleshooting)
 
@@ -401,6 +403,15 @@ repaired for a peer reached through the lighthouse over TCP. With
 `pad_data = "mtu"` it is off, as a repair is a little larger than the constant
 size.
 
+**Turn it on only where it helps.** It is for lines that lose packets by
+themselves: mobile, satellite, weak Wi-Fi. On a line that loses nothing by
+itself, but whose router can hold back very little data (less than about 10 ms),
+it makes downloads slower: in our tests to between half and 85 % at 20 Mbit/s,
+and to about a third at 8 Mbit/s. The line does not show which kind it is, so
+measure: load a large file through the mesh for at least 30 seconds, three times
+with `on` and three times with `off`, taking turns, and compare the middle
+values. Keep `on` only if it is clearly faster.
+
 The setting is the line `repair = "on"` or `repair = "off"` in `config.toml`
 (`auto` is no line); `meshd repair on|off|auto` writes it, then restart meshd.
 Before going back to an older release run `meshd-setup --repair auto`: an older
@@ -453,6 +464,9 @@ pass options after `sh -s --`.
 | `--open-firewall yes\|no` | lighthouse: open the port in an active `ufw`/`firewalld` (default: ask; `no` when not asking) |
 | `--yes` | never ask; take every default; a missing required answer is an error that names the flag |
 | `--uninstall` | stop and remove the services and the program; keep the state |
+| `--backup FILE`, `--restore FILE` | lighthouse: [back it up, or set up a new one](#backup-and-restore) from that file |
+| `--password-file FILE` | the password for those two, from its first line (not given: asked) |
+| `--lighthouse HOST:PORT` | [the lighthouse has moved](#moving-the-lighthouse) |
 | `--version vX.Y.Z` | release to install (default: the latest) |
 | `--dir DIR` | where to put the binary (default `/usr/local/bin`; see [Where the program is](#where-the-program-is)) |
 | `--keep` | keep the unpacked archive in `./meshd-<tag>-<target>` |
@@ -709,15 +723,10 @@ web server. (Only there: the packets themselves are not QUIC.)
   lighthouse service file`. If you start `meshd lighthouse run` yourself
   without `--listen`, add `--listen 0.0.0.0:OLDPORT`, because the default has
   changed; the same if you copy the shipped unit over yours.
-- **To move an existing mesh to 443:** change `--listen` in the lighthouse's
-  service file and `endpoint` in `/var/lib/meshd/mesh.toml` (what
-  `lighthouse init --endpoint` wrote), and make sure the unit has
-  `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`. Open UDP 443 in the server's
-  and the provider's firewall, then `sudo systemctl daemon-reload` and
-  `sudo systemctl restart meshd-lighthouse`. On each computer that already
-  joined, change `lighthouse = "HOST:PORT"` in `/etc/meshd/config.toml` and
-  restart meshd. Computers that join later need the new join string
-  (`sudo meshd lighthouse join-string`).
+- **To move an existing mesh to 443:** open UDP 443 in the provider's
+  firewall and run `sudo meshd-setup --lighthouse HOST:443` on the lighthouse,
+  then on each computer ([Moving the lighthouse](#moving-the-lighthouse), which
+  also says what to do first about computers you only reach through the mesh).
 
 ## Enroll a machine on Ubuntu
 
@@ -1070,6 +1079,51 @@ To stop the leak, turn IPv6 off on the machine while you use the exit
 (`sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1` on Linux,
 `networksetup -setv6off Wi-Fi` on macOS), or block it with your firewall.
 
+## While the lighthouse is away
+
+Each computer keeps what it knows of the others in `peers.cache` in its
+directory (`/etc/meshd`, readable by root only): their certificates, the
+addresses the lighthouse listed and the last address that worked directly. When
+there has been no lighthouse for 5 seconds, after a restart or at any later
+time, the computer takes the others from that file, and `meshd status` marks
+them `(remembered)`. It does not call them all by itself: it calls one when
+something is sent to it, and exit nodes and subnet routers every 30 seconds.
+A node also comes back on the UDP port it had, if it
+is free, so that the others find it. (A router that still holds the mapping of
+the old run can then go on using it for a couple of minutes.) A port that stays
+also lets whoever watches several networks recognise a laptop by it; there is no
+setting against that, but removing `peers.cache` while meshd is stopped gives
+the next start a new one.
+
+This works only between computers that can reach each other directly: on the
+same network, or where one of them has a port that is open from outside. There
+is no relay and no hole punching help without the lighthouse, and a computer
+that moved to another network is not found until the lighthouse is back. New
+computers cannot join, and revocations do not spread; one that a computer had
+already received holds. As soon as the lighthouse is back, its list alone
+counts. A remembered computer's subnet routes and exit node are used only once
+it has answered. To forget everything, stop meshd and delete the file.
+
+## Names
+
+While `meshd up` runs, every computer of the mesh that this one knows has the
+name `NAME.mesh`, this one included: `ssh studio.mesh`. meshd keeps the names in
+a block in `/etc/hosts` between `# meshd mesh0 begin` and `# meshd mesh0 end`
+(`/var/run/meshd` in place of `mesh0` on macOS);
+the rest of the file is left as it is. The names come from the computers'
+certificates, so they cannot be made up by anyone without the CA key. A computer
+that has not been online since this one joined is not known yet; after that its
+name stays (from `peers.cache`) until it is revoked or its certificate runs out.
+The lighthouse has no name.
+
+A name that a line of your own in `/etc/hosts` already defines is left to that
+line (meshd logs it once). The block is put back if something rewrites the file
+(checked every `refresh_secs`), removed when meshd stops and by uninstalling.
+To turn the names off, put `hosts = false` in
+`config.toml` and restart meshd (a release before 0.9 does not start with that
+line: remove it before going back). Containers and programs with their own name
+resolution may not look at `/etc/hosts`.
+
 ## Revoking a machine
 
 ```sh
@@ -1086,21 +1140,168 @@ trusts the old certificate.
 To let a machine back in under the same name, run `meshd join` on it again and
 approve the new request; it gets a new certificate and a new address.
 
-## Renewing an expired certificate
+## Certificates and their renewal
 
-Certificates last 730 days unless `approve --days` said otherwise. There is
-no automatic renewal. When one expires, `meshd up` stops with a message that
-the certificate is not usable. On the machine:
+A computer's certificate lasts 730 days unless `approve --days` said
+otherwise, the lighthouse's own 3650 days, and they renew by themselves.
+Nobody has to join again, and nothing is restarted. (One issued for less than 7
+days is due too short a time to be renewed; `approve` says so.)
+
+- With less than 90 days left (a third of its life, for a certificate issued
+  for less than 270 days), a computer that is connected gets noted on the
+  lighthouse.
+- Once a day `meshd-renew.timer` runs `meshd lighthouse renew` as root, which
+  signs those certificates again: the same name, key, address, routes, exit
+  flag and length of life, with a new serial number. The CA key stays out of
+  reach of the running lighthouse. The lighthouse's own certificate is renewed
+  the same way.
+- The computer asks for its new certificate once a day and takes it into use.
+
+So a certificate is renewed within about two days of becoming due, and only for
+a computer that still connects: one that has been gone for the whole 90 days
+runs out. `meshd status` on a computer and `meshd list` on the lighthouse show
+each certificate's end; from 30 days before it they warn if it has not been
+renewed. The installer sets up the timer with a lighthouse and on `--upgrade`.
+If certificates are due and no renewal has run for two days, `meshd list`,
+`meshd approve` and the lighthouse's log say so, with the command that repairs
+it. After a renewal `list` also shows when the earlier certificate ends: a
+computer on 0.8 or older goes on using that one.
+If you installed by hand, copy `packaging/meshd-renew.service` and
+`meshd-renew.timer` to `/etc/systemd/system`, then
+`sudo systemctl enable --now meshd-renew.timer`. To look at what a run would do:
+
+```sh
+sudo meshd lighthouse renew --dry-run
+```
+
+`revoke` is what stops a certificate from being renewed. It also covers the
+earlier certificates of that name that have not yet run out (kept in
+`superseded/`).
+
+A certificate that has run out is not renewed: `meshd up` stops with a message
+that the certificate is not usable. On that machine:
 
 ```sh
 sudo meshd join - --name studio    # paste the join string, then Ctrl-D
 ```
 
 It keeps its private key and settings, prints a verification code and waits;
-approve it on the VPS exactly as the first time (no `revoke` is needed, and
-the old address is free again). Then `sudo systemctl restart meshd` (or
-restart the launchd job). To renew early, `revoke` first, as an unexpired
-certificate is returned to the machine unchanged by `join`.
+approve it on the lighthouse as the first time (no `revoke` is needed, and the
+old address is free again). Then `sudo systemctl restart meshd` (or restart the
+launchd job).
+
+## Backup and restore
+
+The lighthouse's state directory is the mesh: the CA key, the lighthouse's own
+keys, the mesh secret, and what has been approved and revoked. Back it up to one
+file, encrypted with a password of at least 12 characters, and copy it off the
+server:
+
+```sh
+sudo meshd-setup --backup mesh.backup        # on the server
+scp USER@vps.example.com:mesh.backup .       # on your computer
+```
+
+It asks for the password twice (or takes `--password-file FILE`), reads the file
+back, and never overwrites one. With `sudo`, the file belongs to you, mode 0600.
+Take a new one after you approve or revoke a computer or change the mesh secret.
+
+The server's own membership of the mesh (`/etc/meshd`: it is a computer too, if
+you joined it, for instance as an exit) is not in the backup. On a new server,
+`sudo meshd revoke NAME` and join it again.
+
+**Give your lighthouse a name today**, with the port it has now (`sudo
+meshd-setup --lighthouse vps.example.com:PORT`, and the same on each computer);
+then a move needs nothing on the computers.
+
+### A new server, in six steps
+
+1. If the old server still runs, back it up, copy the file off and switch the
+   old lighthouse off. If it is gone, take the backup you have.
+
+   ```sh
+   sudo meshd-setup --backup mesh.backup                    # on the old server
+   scp USER@OLDSERVER:mesh.backup .                         # on your computer
+   sudo systemctl disable --now meshd-lighthouse            # on the old server
+   ```
+
+2. Point the lighthouse's name at the new server, and open the port in the
+   provider's firewall (UDP 443, or 51820 in a mesh set up before 0.8; step 4
+   tells you which).
+3. On your computer:
+
+   ```sh
+   scp mesh.backup USER@NEWSERVER:
+   ```
+
+4. On the new server:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --restore mesh.backup
+   ```
+
+5. Only where the computers know the lighthouse by an IP address and not a
+   name: run on each the command that the restore prints.
+
+   ```sh
+   sudo meshd-setup --lighthouse HOST:PORT
+   ```
+
+6. On the new server, look at what is there, and revoke what should not be:
+
+   ```sh
+   sudo meshd list
+   ```
+
+**The old lighthouse must stay off:** two lighthouses of one mesh would give out
+the same addresses, and what is revoked on one is still let in by the other.
+
+The restore needs a server without a lighthouse; where one was set up there by
+mistake, `sudo sh -c 'systemctl stop meshd-lighthouse; mv /var/lib/meshd
+/var/lib/meshd.old'` puts it aside. Where the backup names an IP address that is
+not the new server's, the restore asks for the new one (with `--yes` it takes
+this server's address if that is a public one; `--endpoint HOST[:PORT]` says
+which).
+
+What happened after the backup was made is not in it:
+
+- A computer you revoked since is let in at once: `sudo meshd revoke NAME`
+  again. (Not where the name was given to another computer since: that is seen
+  once the new one connects, and the earlier one is revoked again for you.)
+- A computer approved or renewed since is recorded when it first connects;
+  `sudo meshd list` then shows it, and it can be revoked by name. Look there
+  after the computers have come back. If one of them was revoked and you do not
+  see it connect, its certificate still works until it expires: when in doubt,
+  start a new mesh.
+- If the mesh secret was rotated since, each computer needs `meshd rekey` with a
+  new join string. If the address changed too, `rekey` first.
+- The HTTPS fallback needs your web server set up again (`meshd-setup --web`).
+
+## Moving the lighthouse
+
+To a name or to another port, run on the lighthouse:
+
+```sh
+sudo meshd-setup --lighthouse vps.example.com:443
+```
+
+New join strings give that address, and if the port differs, the service listens
+on the new one (open it in the provider's firewall). It first checks that the
+port is free, and if the lighthouse does not stay running there, puts the old
+port and address back. **A computer you can only reach through the mesh may be
+out of reach once the old port is gone:** have another way in before you move.
+
+A computer that has joined keeps the address it has. Where that is a name that
+points at the server, with the same port, there is nothing to do. Elsewhere run
+the same command on the computer:
+
+```sh
+sudo meshd-setup --lighthouse vps.example.com:443
+```
+
+It tries the new address first (over UDP, then TCP) and keeps the old one if the
+lighthouse does not answer there. So move the lighthouse first, then the
+computers; one that cannot be reached meanwhile can be done later.
 
 ## Upgrading
 
@@ -1108,7 +1309,23 @@ certificate is returned to the machine unchanged by `join`.
 installs the latest release on this machine, restarts what runs, and does
 nothing else.
 
-**0.5 to 0.8 work together** (the wire format is the same), so upgrade
+**From 0.8 or earlier, use that command**, not `meshd-setup --upgrade`: the
+`meshd-setup` of 0.8 brings the new program but not the daily renewal timer of
+0.9. (If that happened, running the command above puts it right.) From 0.9 on,
+`sudo meshd-setup --upgrade` runs the script of the release it installs.
+
+**0.9** renews certificates by itself. Upgrade the lighthouse first. A computer
+still on an earlier release keeps working and keeps its old certificate until that runs out; its
+certificate is renewed on the lighthouse, so it gets the new one when it is
+upgraded before then (or with `meshd join`, without a new approval).
+
+**Going back to 0.8** on the lighthouse: 0.8 knows nothing of the certificates
+that a renewal replaced, so its `revoke` leaves them valid. Before going back,
+`revoke` on 0.9 every computer that is to stay out. If you revoked a computer
+on 0.8 after its certificate had been renewed, run `sudo meshd revoke NAME`
+again once the lighthouse is on 0.9.
+
+**0.5 to 0.9 work together** (the wire format is the same), so upgrade
 the lighthouse and the computers in any order. What 0.8.0 adds (stealth, repair of
 lost packets, a restarted computer reached again within seconds) works between
 machines that both run it. 0.7.0 fixes exit nodes on macOS:
@@ -1459,7 +1676,7 @@ restart meshd): that is the point of the option.
 - `cannot create interface mesh0 ... already exists`: another meshd is running
   (or a previous one is stuck); `systemctl status meshd`.
 - `this node's certificate is not usable`: expired, revoked or issued to
-  another key; [renew it](#renewing-an-expired-certificate).
+  another key; [see renewal](#certificates-and-their-renewal).
 - `config: ... unknown field`: `config.toml` rejects keys it does not know, so a
   typo cannot silently leave a setting at its default.
 - `join` or `up` never connects, though the lighthouse is up: the mesh secret

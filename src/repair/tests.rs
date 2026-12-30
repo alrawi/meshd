@@ -464,6 +464,25 @@ fn ip_hands_over_all_that_is_held() {
     assert_eq!(out, [vec![0x45]]);
 }
 
+/// After the sender went without repairing, the receiver starts a flow with
+/// what it sees first: if that was not sent first, the earlier one comes late.
+#[test]
+fn what_comes_first_after_an_ip_starts_the_flow_anew() {
+    let mut p = Pair::new(0.0);
+    let (_, mut out) = ten(&mut p, &[]);
+    let c = p.seal();
+    let ip = Message::Ip(tcp_packet(1, 200, 10, 0));
+    p.rx.receive(p.now, S, c, ip, &mut out);
+    assert_eq!(p.rx.stats().restarts, 1);
+    let first = p.send(tcp_packet(1, 200, 11, 0));
+    let second = p.send(tcp_packet(1, 200, 12, 0));
+    out.clear();
+    p.arrive(&second[0], &mut out);
+    p.arrive(&first[0], &mut out);
+    assert!(out.iter().map(|o| seq_of(o)).eq([12, 11]));
+    assert_eq!(p.rx.stats().restarts, 1);
+}
+
 #[test]
 fn a_new_session_hands_over_and_stragglers_do_not_go_back() {
     let mut p = Pair::new(0.0);

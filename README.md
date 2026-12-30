@@ -6,6 +6,12 @@ private mesh IP and talks to the others over UDP using meshd's own protocol
 "lighthouse"). Direct paths are preferred; the lighthouse relays ciphertext
 when NAT gets in the way. On networks that drop UDP a node falls back to a TCP
 connection to the lighthouse (port 443 by default) and is relayed from there. Targets macOS and Ubuntu Linux.
+Computers are reached by name (`studio.mesh`, kept in `/etc/hosts`).
+Certificates renew by themselves, and computers that can reach each other
+directly keep doing so while the lighthouse is away.
+
+**New here? [docs/QUICKSTART.md](docs/QUICKSTART.md)**: a server and two
+computers in ten minutes, one command at a time.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design and
 [docs/INSTALL.md](docs/INSTALL.md) for installing and running it.
@@ -40,7 +46,7 @@ a subnet router and an exit node, in network namespaces) and a macOS smoke test
 (`tests/e2e/macos-smoke.sh`) run in CI. The Linux path has been exercised end to
 end; on macOS the single-node smoke test is what has run so far, so expect rough
 edges with peers and exit nodes there. Not supported: IPv6, Windows, DNS
-management, automatic certificate renewal.
+management.
 
 **IPv6 is not tunnelled.** An exit node carries IPv4 only: on a machine with
 IPv6 connectivity, IPv6 traffic keeps going out directly, with the machine's
@@ -158,6 +164,11 @@ yours with Caddy, `... | sh -s -- --web your.domain` lets your computers reach i
 by HTTPS to that website
 ([how](docs/INSTALL.md#the-https-fallback-through-your-website)).
 
+**Backup, and moving.** `sudo meshd-setup --backup FILE` on the lighthouse
+writes everything it holds to one encrypted file, `--restore FILE` sets up a new
+server from it, and `--lighthouse HOST:PORT` tells the mesh where it went
+([how](docs/INSTALL.md#backup-and-restore)).
+
 `sudo meshd-setup --help` lists every option; the full reference, what the wizard
 changes on the machine, and the manual steps it automates are in
 [docs/INSTALL.md](docs/INSTALL.md#the-quick-way-the-wizard).
@@ -193,7 +204,7 @@ machine, and the macOS note for downloads made in a browser, are in
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
 **Run the same release on the lighthouse and every node** unless the upgrade
-notes say that two work together (0.5 to 0.8 do). The wire format changes
+notes say that two work together (0.5 to 0.9 do). The wire format changes
 between some releases (0.2.0 changed it), and machines whose releases differ in
 it refuse each other's datagrams. To upgrade, replace the binary on
 every machine and restart, lighthouse first; keys, certificates and the join
@@ -281,10 +292,11 @@ A computer whose line loses packets (a phone, a satellite link) can be told so
 (`meshd-setup --repair on`): what is lost between it and the others is then
 repaired, so that downloads keep their speed, at the price of about a tenth
 more data while the line loses. The other computer (0.8 or later) follows by
-itself. It is not for every line: on a clean line whose router queues less than
-about 10 ms, switching it on can cost up to half the speed; then leave it at
-`auto`. It works over UDP only, and not with `pad_data = "mtu"`. `meshd status`
-says what it does for each peer. See DESIGN.md, "Adaptive repair".
+itself. It is not for every line: on one that loses nothing by itself, but whose
+router queues less than about 10 ms, it can cost half the speed or more; then
+leave it at `auto` (INSTALL.md says how to find out). It works over UDP only,
+and not with `pad_data = "mtu"`. `meshd status` says what it does for each peer.
+See DESIGN.md, "Adaptive repair".
 
 A computer that should stay quiet while idle can be set to stealth mode
 (`meshd-setup --stealth on`): a few hundred packets a day instead of about
@@ -367,3 +379,8 @@ price of about N/2 bytes per datagram; `"mtu"` hides them entirely, costs nothin
 transfers of full-size packets, but 8 to 15 times the traffic for small
 packets and about 47 MB a day per idle peer. `meshd status` shows the value in
 use and where it came from. See DESIGN.md, "Padding and overhead".
+
+## License
+
+MIT, see [LICENSE](LICENSE). The software that is linked into the program, and
+its licences, is listed in [THIRD_PARTY.md](THIRD_PARTY.md).

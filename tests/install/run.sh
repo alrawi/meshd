@@ -744,19 +744,19 @@ upgraded_checks 0.5.0
 old_stop
 
 new_test "--upgrade: one command installs the latest release and restarts, without the menu"
-old_install; make_real_release v0.8.0 "$MESHD_NEW"; echo v0.8.0 > "$T/srv/latest"
+old_install; make_real_release v0.9.0 "$MESHD_NEW"; echo v0.9.0 > "$T/srv/latest"
 printf '\n\n' > "$T/ans"   # (Enter, should the service file differ)
 RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
 a_rc 0 "exit 0"
-upgraded_checks 0.8.0
+upgraded_checks 0.9.0
 a_noout "What next?" "no menu"
 a_noout "Upgrade this machine now" "no question about upgrading"
 old_stop
 
 new_test "--web on a machine with an older meshd upgrades it without asking"
-old_install; make_real_release v0.8.0 "$MESHD_NEW"; echo v0.8.0 > "$T/srv/latest"
+old_install; make_real_release v0.9.0 "$MESHD_NEW"; echo v0.9.0 > "$T/srv/latest"
 run_dl --web mesh.example.org --yes
-a_out "upgraded meshd 0.5.0 -> 0.8.0" "upgraded"
+a_out "upgraded meshd 0.5.0 -> 0.9.0" "upgraded"
 a_out "needs a newer one" "and says why"
 # (this machine has no Caddy: it stops there)
 a_rc 1 "exit 1"
@@ -777,11 +777,11 @@ a_log "meshd join - --name one" "and passed to meshd"
 unset FAKE_JOIN
 
 new_test "safe: upgrading a 0.5.0 layout moves it"
-old_install; make_real_release v0.8.0 "$MESHD_NEW"
-run_dl --role lighthouse --version v0.8.0 --yes
+old_install; make_real_release v0.9.0 "$MESHD_NEW"
+run_dl --role lighthouse --version v0.9.0 --yes
 a_rc 0 "exit 0"
-upgraded_checks 0.8.0
-a_out "upgraded meshd 0.5.0 -> 0.8.0" "upgraded"
+upgraded_checks 0.9.0
+a_out "upgraded meshd 0.5.0 -> 0.9.0" "upgraded"
 a_out "is running the new version" "verified"
 old_stop
 
@@ -2001,6 +2001,327 @@ new_test "repair: with no computer set up, --repair changes nothing"
 run_installer --repair on --yes
 a_rc 1 "exit 1"
 a_out "this one is not" "says so"
+REAL_MESHD="$REAL_BEFORE"
+fi
+
+# ---------------------------------------------------------------- renewal
+if want renew; then
+REAL_BEFORE="$REAL_MESHD"
+MESHD_NEW="${MESHD_NEW:-$ROOT/target/debug/meshd}"
+[ -x "$MESHD_NEW" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+REAL_MESHD="$MESHD_NEW"; export REAL_MESHD
+timer() { echo "$T/units/meshd-renew.timer"; }
+
+new_test "renew: a lighthouse gets the daily timer, the status shows it, uninstall removes it"
+FAKE_RUN=1; export FAKE_RUN
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "exit 0"
+a_file "$(timer)" "timer installed"
+a_grep "^ExecStart=$T/bin/meshd lighthouse renew --dir $T/lh\$" "$T/units/meshd-renew.service" "it runs this program on this directory"
+a_grep "^ReadWritePaths=$T/lh\$" "$T/units/meshd-renew.service" "and may write only there"
+a_log "systemctl enable --now meshd-renew.timer" "enabled"
+# what the service runs does run
+cmd=$(sed -n 's/^ExecStart=//p' "$T/units/meshd-renew.service"); $cmd >"$T/renew.out" 2>&1 && pass "its command succeeds" || fail "renew failed" "$(cat "$T/renew.out")"
+: > "$FAKE_LOG"
+echo 2 > "$T/ans"
+run_answers "$T/ans"
+a_out "certificates are renewed once a day (meshd-renew.timer)" "status names the timer"
+rm -f "$T/fake/active.meshd-renew.timer"
+run_answers "$T/ans"
+a_out "meshd-renew.timer is not running" "a stopped timer is said"
+a_out "needs attention" "and the verdict is not healthy"
+run_installer --role lighthouse --yes
+a_file "$T/fake/active.meshd-renew.timer" "a further run starts it again"
+run_installer --uninstall
+a_rc 0 "uninstall: exit 0"
+a_nofile "$(timer)" "timer gone"
+a_nofile "$T/units/meshd-renew.service" "its service gone"
+a_log "systemctl disable --now meshd-renew.timer" "disabled"
+
+new_test "renew: no timer for a computer, and none for a release that cannot renew"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_nofile "$(timer)" "no timer on a computer"
+stop_bg "$LH_PID"
+REAL_MESHD="$REAL_BEFORE"
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "an older meshd: exit 0"
+a_nofile "$(timer)" "no timer with an older meshd"
+REAL_MESHD="$MESHD_NEW"
+
+new_test "renew: --upgrade brings the timer to an existing lighthouse"
+: "${MESHD_OLD:?set MESHD_OLD to the v0.5.0 release binary}"
+start_release_server; make_real_release v0.5.0 "$MESHD_OLD"; serve_raw main "$SCRIPT"
+echo v0.5.0 > "$T/srv/latest"; FAKE_RUN=1; export FAKE_RUN
+run_dl --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "set up with v0.5.0"
+a_nofile "$(timer)" "which has no timer"
+make_real_release v0.9.0 "$MESHD_NEW"; echo v0.9.0 > "$T/srv/latest"
+printf '\n\n' > "$T/ans"
+RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
+a_rc 0 "upgrade: exit 0"
+a_file "$(timer)" "timer installed by the upgrade"
+a_log "systemctl enable --now meshd-renew.timer" "and enabled"
+rm -f "$T/fake/active.meshd-renew.timer"
+RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" sh "$SCRIPT" --dir "$T/bin" --upgrade --yes
+a_rc 0 "--upgrade with nothing newer: exit 0"
+a_file "$T/fake/active.meshd-renew.timer" "starts a stopped timer again"
+stop_bg "$(cat "$T/fake/pid.meshd-lighthouse" 2>/dev/null || echo 0)"
+REAL_MESHD="$REAL_BEFORE"
+fi
+
+if want handover; then
+# a release archive with a script of its own in it
+add_script() { # TAG
+  n="meshd-$1-x86_64-unknown-linux-musl"
+  sed 's/^  SETUP_STARTED=1$/  SETUP_STARTED=1; say "this is the script of '"$1"'"/' "$SCRIPT" > "$T/build/$n/install.sh"
+  (cd "$T/build" && tar -czf "$T/srv/dl/$1/$n.tar.gz" "$n")
+  (cd "$T/srv/dl/$1" && sha256sum "$n.tar.gz" 2>/dev/null || shasum -a 256 "$n.tar.gz") > "$T/srv/dl/$1/$n.tar.gz.sha256"
+}
+setup_helper() { # a computer set up with v0.3.0 by the wizard
+  start_release_server; make_release v0.3.0; make_release v0.3.1; serve_raw main "$SCRIPT"
+  echo v0.3.0 > "$T/srv/latest"
+  run_dl --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  a_rc 0 "set up with v0.3.0"
+  a_file "$T/bin/meshd-setup" "meshd-setup is there"
+}
+upgrade_by_helper() {
+  RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" sh "$T/bin/meshd-setup" --upgrade --yes
+}
+
+new_test "handover: meshd-setup --upgrade runs the new release's script"
+setup_helper; add_script v0.3.1; echo v0.3.1 > "$T/srv/latest"
+upgrade_by_helper
+a_rc 0 "upgrade: exit 0"
+a_out "this is the script of v0.3.1" "the new script ran"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "upgraded"
+a_grep "this is the script of v0.3.1" "$T/bin/meshd-setup" "and it is meshd-setup now"
+a_log "systemctl restart meshd-lighthouse" "the service is restarted"
+
+new_test "handover: a release without a script is installed by the old one"
+setup_helper; echo v0.3.1 > "$T/srv/latest"
+upgrade_by_helper
+a_rc 0 "upgrade: exit 0"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "upgraded"
+
+new_test "handover: an archive that fails its checksum runs nothing"
+setup_helper; add_script v0.3.1; echo v0.3.1 > "$T/srv/latest"
+echo "0000000000000000000000000000000000000000000000000000000000000000  x" \
+  > "$T/srv/dl/v0.3.1/meshd-v0.3.1-x86_64-unknown-linux-musl.tar.gz.sha256"
+upgrade_by_helper
+a_rc 1 "fails"
+a_noout "this is the script of" "nothing of it ran"
+fi
+
+if want backup; then
+REAL_BEFORE="$REAL_MESHD"
+MESHD_NEW="${MESHD_NEW:-$ROOT/target/debug/meshd}"
+[ -x "$MESHD_NEW" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+REAL_MESHD="$MESHD_NEW"; export REAL_MESHD
+pwfile() { printf 'correct horse battery\n' > "$T/pw"; chmod 600 "$T/pw"; }
+stop_fake_lh() { [ ! -f "$T/fake/pid.meshd-lighthouse" ] || stop_bg "$(cat "$T/fake/pid.meshd-lighthouse")"; }
+listens_on() { a_grep "^ExecStart=.* --listen 0.0.0.0:$1\$" "$T/units/meshd-lighthouse.service" "$2"; }
+
+new_test "backup: --backup writes one private file, --restore sets the lighthouse up from it"
+FAKE_RUN=1; export FAKE_RUN; pwfile
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "a lighthouse"
+a_out "meshd-setup --backup" "and it says how to back it up"
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 0 "--backup: exit 0"
+a_file "$T/mesh.backup" "the file is there"
+[ "$(mode_of "$T/mesh.backup")" = 600 ] && pass "mode 600" || fail "mode $(mode_of "$T/mesh.backup")"
+a_nolog "systemctl restart" "nothing restarted"
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 1 "an existing file is not overwritten"
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 1 "--restore on a lighthouse: refused"
+a_out "is a lighthouse already" "says why"
+cp "$T/lh/ca.pub" "$T/ca.pub.before"
+run_installer --uninstall
+mv "$T/lh" "$T/lh.gone"; rm -f "$T/fake"/active.* "$T/fake"/pid.*; : > "$FAKE_LOG"
+printf 'wrong horse battery\n' > "$T/bad"
+run_installer --restore "$T/mesh.backup" --password-file "$T/bad" --yes
+a_rc 1 "a wrong password"
+a_out "meshd-setup --restore $T/mesh.backup" "the next step restores, not the menu"
+a_nofile "$T/units/meshd-lighthouse.service" "nothing set up"
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 0 "--restore: exit 0"
+cmp -s "$T/lh/ca.pub" "$T/ca.pub.before" && pass "the same CA" || fail "another CA"
+listens_on "$P" "the service listens where it did"
+a_log "systemctl enable --now meshd-lighthouse" "started"
+a_file "$T/units/meshd-renew.timer" "with the renewal timer"
+a_out "must stay off" "and the old one is to stay off"
+a_noout "choose 'node'" "nothing about joining new computers"
+a_noout "Show the join string" "nor the join string"
+a_out "On each of the others run:" "the next step is in the box"
+a_out "would give out the same addresses" "with the reason"
+run_installer --backup "$T/none" --password-file "$T/pw" --role node
+a_rc 1 "--backup goes with no other work"
+stop_fake_lh
+
+new_test "backup: the file is the caller's, whom sudo ran it for; a second restore says how to make room"
+FAKE_RUN=1; export FAKE_RUN; pwfile
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+: > "$FAKE_LOG"
+SUDO_UID=1234 SUDO_GID=1235 FAKE_UID=0; export SUDO_UID SUDO_GID FAKE_UID
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 0 "--backup as root through sudo: exit 0"
+a_log "chown -h 1234:1235 $T/mesh.backup" "given to the one sudo ran it for"
+# run by an ordinary user, who is asked for sudo on the way: theirs
+FAKE_UID=1000; : > "$FAKE_LOG"
+run_installer --backup "$T/second.backup" --password-file "$T/pw"
+unset SUDO_UID SUDO_GID FAKE_UID
+a_rc 0 "--backup as an ordinary user: exit 0"
+a_log "chown -h 1000:$(id -g) $T/second.backup" "given to them"
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_out "mv $T/lh $T/lh.old" "the command that moves the lighthouse aside"
+stop_fake_lh
+
+new_test "backup: --restore moves aside a service file that has another port"
+FAKE_RUN=; export FAKE_RUN; pwfile
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 0 "--backup"
+# a lighthouse set up on the new server by mistake, on another port, and put aside
+mv "$T/lh" "$T/lh.old"; rm -f "$T/fake"/active.* "$T/fake/bound"
+sed -i.tmp "s/--listen 0.0.0.0:$P\$/--listen 0.0.0.0:$((P + 1))/" "$T/units/meshd-lighthouse.service"; rm -f "$T/units"/*.tmp
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 0 "--restore: exit 0"
+listens_on "$P" "the port of the backup"
+a_out "A service file was there already. It is now $T/units/meshd-lighthouse.service.bak-" "and it says where the old one went"
+
+new_test "backup: --restore on another server replaces an address that was the old server's"
+FAKE_RUN=; export FAKE_RUN; pwfile
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+run_installer --backup "$T/mesh.backup" --password-file "$T/pw"
+a_rc 0 "--backup"
+new_server() { mv "$T/lh" "$T/lh.gone.$1"; rm -f "$T/units"/* "$T/fake"/active.* "$T/fake/bound"; }
+new_server a
+FAKE_SRC=198.51.100.20; export FAKE_SRC
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 0 "--restore: exit 0"
+a_grep "^endpoint = \"198.51.100.20:$P\"" "$T/lh/mesh.toml" "this server's address"
+a_out "taking 198.51.100.20" "and it says so"
+a_out "sudo meshd-setup --lighthouse 198.51.100.20:$P" "the line for the computers has the new one"
+new_server b
+printf '2: eth0    inet 203.0.113.5/24 brd 203.0.113.255 scope global eth0\n' > "$T/fake/ifaddrs"
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_grep "^endpoint = \"203.0.113.5:$P\"" "$T/lh/mesh.toml" "the address moved with the server: kept"
+new_server c; rm -f "$T/fake/ifaddrs"
+FAKE_SRC=10.0.0.5
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
+a_rc 0 "behind a NAT: exit 0"
+a_grep "^endpoint = \"203.0.113.5:$P\"" "$T/lh/mesh.toml" "no public address to be found: kept"
+a_out "no public address of this server found" "and it says so"
+new_server d
+run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --endpoint vps.example.com --yes
+a_grep "^endpoint = \"vps.example.com:$P\"" "$T/lh/mesh.toml" "--endpoint wins"
+unset FAKE_SRC
+
+new_test "backup: a move to a taken port changes nothing; one that does not run is undone"
+FAKE_RUN=; export FAKE_RUN
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_rc 0 "a lighthouse"
+tree_sum "$T/lh/mesh.toml" "$T/units" > "$T/sum1"
+P2=$((P + 2000))
+echo "UNCONN 0 0 0.0.0.0:$P2 0.0.0.0:*" > "$T/fake/bound"
+: > "$FAKE_LOG"
+run_installer --lighthouse "203.0.113.5:$P2" --yes
+a_rc 1 "taken: refused"
+a_out "already in use" "says why"
+tree_sum "$T/lh/mesh.toml" "$T/units" > "$T/sum2"
+cmp -s "$T/sum1" "$T/sum2" && pass "nothing changed" || fail "changed"
+a_nolog "systemctl restart" "nothing restarted"
+rm -f "$T/fake/bound"; touch "$T/fake/fail-start-once"
+run_installer --lighthouse "203.0.113.5:$P2" --yes
+a_rc 1 "does not stay running: exit 1"
+a_out "the move was undone" "says so"
+a_grep "^endpoint = \"203.0.113.5:$P\"" "$T/lh/mesh.toml" "the old address"
+listens_on "$P" "the old service file"
+[ -f "$T/fake/active.meshd-lighthouse" ] && pass "running again" || fail "not running"
+a_grep '^CapabilityBoundingSet=$' "$T/units/meshd-lighthouse.service" "no capability yet"
+run_installer --lighthouse "203.0.113.5:443" --yes
+a_rc 0 "to 443: exit 0"
+listens_on 443 "listens on 443"
+a_grep '^CapabilityBoundingSet=CAP_NET_BIND_SERVICE$' "$T/units/meshd-lighthouse.service" "may bind it"
+
+new_test "backup: --lighthouse on a computer tries TCP when UDP gets no answer"
+node_setup
+stop_bg "$LH_PID"
+PT=$((P + 3000))
+"$REAL_MESHD" lighthouse run --dir "$T/lhd" --listen "127.0.0.1:$P" --listen-tcp "127.0.0.1:$PT" >"$T/lh.log" 2>&1 &
+BGPIDS="$BGPIDS $!"; LH_PID=$!
+sleep 1
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 0 "joined"
+"$REAL_MESHD" lighthouse-tcp "$PT" --dir "$T/node" >/dev/null 2>&1
+: > "$FAKE_LOG"
+run_installer --lighthouse "localhost:9" --yes
+a_rc 0 "over TCP: exit 0"
+a_out "trying TCP" "says so"
+a_out "answered over TCP only: UDP port 9 is closed" "and that UDP does not get there"
+a_grep '^lighthouse = "localhost:9"' "$T/node/config.toml" "changed"
+a_log "systemctl restart meshd" "restarted"
+stop_bg "$LH_PID"
+
+new_test "backup: a password typed wrong is asked again, three times in all"
+"$REAL_MESHD" lighthouse init --network 10.77.0.0/24 --endpoint "127.0.0.1:$P" --dir "$T/lh" >/dev/null
+typed() { RC=0; python3 -I "$HERE/pty_run.py" "$T/out" "$T/script" -- "$@" || RC=$?; }
+printf '%s\t%s\n' 'Password of the backup: ' short 'at least' %WAIT% \
+  'Password of the backup: ' 'correct horse battery' 'The same again: ' 'correct horse batterx' 'differ' %WAIT% \
+  'Password of the backup: ' 'correct horse battery' 'The same again: ' 'correct horse battery' 'read it back' %WAIT% > "$T/script"
+typed "$REAL_MESHD" lighthouse backup "$T/mesh.backup" --dir "$T/lh"
+a_rc 0 "backup: the third time"
+a_file "$T/mesh.backup" "written"
+printf '%s\t%s\n' 'Password of the backup: ' 'wrong horse battery' 'wrong password' %WAIT% \
+  'Password of the backup: ' 'correct horse battery' 'Restored the backup' %WAIT% > "$T/script"
+typed "$REAL_MESHD" lighthouse restore "$T/mesh.backup" --dir "$T/again"
+a_rc 0 "restore: the second time"
+a_file "$T/again/ca.key" "restored"
+printf '%s\t%s\n' 'Password of the backup: ' 'wrong one' 'Password of the backup: ' 'wrong two' \
+  'Password of the backup: ' 'wrong three' 'wrong password' %WAIT% > "$T/script"
+typed "$REAL_MESHD" lighthouse restore "$T/mesh.backup" --dir "$T/third"
+a_rc 1 "three wrong ones: given up"
+a_nofile "$T/third" "nothing restored"
+
+new_test "backup: --lighthouse on the lighthouse changes the join string's address and the port"
+FAKE_RUN=1; export FAKE_RUN
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "a lighthouse"
+: > "$FAKE_LOG"
+P2=$((P + 2000))
+run_installer --lighthouse "127.0.0.1:$P2" --yes
+a_rc 0 "--lighthouse: exit 0"
+a_grep "^endpoint = \"127.0.0.1:$P2\"" "$T/lh/mesh.toml" "new join strings give it"
+listens_on "$P2" "it listens on the new port"
+a_log "systemctl restart meshd-lighthouse" "restarted"
+: > "$FAKE_LOG"
+run_installer --lighthouse "vps.example.com:$P2" --yes
+a_rc 0 "a name: exit 0"
+listens_on "$P2" "the port stays"
+a_nolog "systemctl restart" "nothing to restart"
+run_installer --lighthouse "nonsense" --yes
+a_rc 1 "not an address"
+stop_fake_lh
+
+new_test "backup: --lighthouse on a computer keeps the old address unless the new one answers"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --yes
+a_rc 0 "joined"
+: > "$FAKE_LOG"
+cp "$T/node/config.toml" "$T/config.before"
+run_installer --lighthouse "127.0.0.1:9" --yes
+a_rc 1 "nothing answers there: exit 1"
+a_out "meshd rekey" "names rekey"
+a_noout "add --transport" "no option that meshd-setup does not have"
+cmp -s "$T/node/config.toml" "$T/config.before" && pass "config.toml unchanged" || fail "config changed"
+a_nolog "systemctl restart" "nothing restarted"
+run_installer --lighthouse "localhost:$P" --yes
+a_rc 0 "the same lighthouse by name: exit 0"
+a_grep "^lighthouse = \"localhost:$P\"" "$T/node/config.toml" "changed"
+a_log "systemctl restart meshd" "and the service restarted"
+stop_bg "$LH_PID"
 REAL_MESHD="$REAL_BEFORE"
 fi
 

@@ -213,6 +213,7 @@ a_rc 1 "exit 1"
 a_untouched
 a_site
 a_out "did not reach meshd" "says which check failed"
+a_out "did not reach meshd: got " "and what came back"
 
 both "stopped half way (a dropped SSH session): put back"
 touch "$T/fake/slow-reload"

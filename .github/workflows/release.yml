@@ -150,10 +150,12 @@ jobs:
         run: |
           name="meshd-$VERSION-$TARGET"
           mkdir -p "dist/$name/docs"
-          cp "target/$TARGET/release/meshd" README.md "dist/$name/"
-          cp docs/INSTALL.md "dist/$name/docs/"
+          cp "target/$TARGET/release/meshd" README.md LICENSE THIRD_PARTY.md "dist/$name/"
+          cp docs/INSTALL.md docs/QUICKSTART.md "dist/$name/docs/"
           python3 .github/notices.py "$TARGET" > "dist/$name/THIRD-PARTY-NOTICES.txt"
           cp -R packaging "dist/$name/packaging"
+          # (`meshd-setup --upgrade` runs the new release's script)
+          cp install.sh "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
           if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -214,6 +216,10 @@ jobs:
           | \`meshd-$TAG-x86_64-apple-darwin.tar.gz\` | Mac, Intel |
 
           \`SHA256SUMS\` lists the checksum of every archive.
+
+          **Upgrading a lighthouse from 0.8 or earlier:** use
+          \`curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --upgrade\`,
+          not \`meshd-setup --upgrade\`, which would not set up the certificate renewal of 0.9.
 
           Install and set up with the wizard (detects the machine, verifies the checksum,
           then asks what the machine is and sets it up; run it on the server first, then on each computer):

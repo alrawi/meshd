@@ -36,6 +36,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 fn default_runtime_dir() -> PathBuf {
     PathBuf::from(DEFAULT_RUNTIME_DIR)
 }
@@ -224,6 +228,10 @@ pub struct Config {
     /// Seconds without user traffic before the node rests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stealth_quiet_after: Option<u64>,
+    /// Keep `NAME.mesh` for the computers of the mesh in `/etc/hosts`. A
+    /// meshd older than 0.9 does not start with this line.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub hosts: bool,
     /// Repairing packets lost on the way, at the price of some extra data.
     /// `"on"`: this computer's line may lose packets; repair with every peer
     /// that can. `"auto"` (the default): only with a peer that has it `"on"`.
@@ -311,6 +319,7 @@ impl Config {
             stealth_ladder: None,
             stealth_min_gap: None,
             stealth_quiet_after: None,
+            hosts: true,
             repair: RepairMode::Auto,
         }
     }
@@ -463,6 +472,50 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
     Ok(true)
 }
 
+/// Set the lighthouse's address in the `config.toml` of `dir`. A
+/// `lighthouse_tcp` on the same host moves along, with its port. Everything
+/// else stays; whether the file changed.
+pub fn set_lighthouse(dir: &Path, endpoint: &str) -> Result<bool> {
+    crate::ca::validate_endpoint(endpoint)?;
+    let path = config_path(dir);
+    // before the lock: that would create node.lock in any directory named here
+    fs::metadata(&path).map_err(|e| io_ctx(&path, e))?;
+    let _lock = lock_node(dir)?;
+    let old = Config::load(&path)?;
+    if old.lighthouse == endpoint {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| io_ctx(&path, e))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    doc["lighthouse"] = toml_edit::value(endpoint);
+    match moved_tcp(&old, endpoint) {
+        None => {
+            doc.remove("lighthouse_tcp");
+        }
+        Some(tcp) => doc["lighthouse_tcp"] = toml_edit::value(tcp),
+    }
+    let new_text = doc.to_string();
+    // never write a file meshd could not start from
+    let new: Config =
+        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    new.validate()?;
+    atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
+    Ok(true)
+}
+
+/// `lighthouse_tcp` once the lighthouse is at `endpoint`.
+pub(crate) fn moved_tcp(old: &Config, endpoint: &str) -> Option<String> {
+    let host_of = |s: &str| s.rsplit_once(':').map_or(s, |(h, _)| h).to_owned();
+    let tcp = old.lighthouse_tcp.as_deref()?;
+    if host_of(tcp) != host_of(&old.lighthouse) {
+        return Some(tcp.to_owned());
+    }
+    let port = tcp.rsplit_once(':').map_or("", |(_, p)| p);
+    Some(format!("{}:{port}", host_of(endpoint)))
+}
+
 /// Turn `stealth` on or off in `config.toml`; whether that changed it.
 pub fn set_stealth(dir: &Path, on: bool) -> Result<bool> {
     let value = on.then(|| toml_edit::value(true));
@@ -591,6 +644,11 @@ pub fn stealth_path(dir: &Path) -> PathBuf {
 
 pub fn crl_path(dir: &Path) -> PathBuf {
     dir.join("crl")
+}
+
+/// The other computers this node remembers (see [`crate::peers`]).
+pub fn peers_path(dir: &Path) -> PathBuf {
+    dir.join("peers.cache")
 }
 
 /// The last address the lighthouse name resolved to.
