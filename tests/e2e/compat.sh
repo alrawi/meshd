@@ -398,6 +398,18 @@ all_up() { # lh a b c
   for n in a b c; do eventually "$n ($(label "${VER[$n]}")) is connected to the lighthouse ($(label "${VER[lh]}"))" 40 lh_up "$n"; done
 }
 
+# The .mesh names came with 0.9.0: a computer on 0.8.0 writes none. The
+# computer that asks is the one that matters. On a failure the hosts file it
+# looked in goes into the output.
+names() { # node(asking) node(asked for)
+  if [ "${VER[$1]}" = old ] && [ "$OLD" = 0.8.0 ]; then
+    echo "SKIP: names: $1 asks for $2.mesh: $1 runs $OLD, which has no names"
+    return
+  fi
+  eventually "names: $1 ($(label "${VER[$1]}")) pings $2.mesh" 20 ping_ip "$1" "$2.mesh" ||
+    { echo "--- the hosts file of $1:"; nsx "$1" cat /etc/hosts; }
+}
+
 battery() { # lh a b c
   local lv=$1 av=$2 bv=$3 cv=$4 m
   m="lighthouse $(label "$lv"), a $(label "$av"), b $(label "$bv"), c $(label "$cv")"
@@ -408,8 +420,8 @@ battery() { # lh a b c
   eventually "b reaches a" 30 reach b a
   eventually "a shows b direct" 40 direct a b
   eventually "b shows a direct" 40 direct b a
-  eventually "names: a pings b.mesh" 20 ping_ip a b.mesh
-  eventually "names: b pings c.mesh" 20 ping_ip b c.mesh
+  names a b
+  names b c
   eventually "subnet route: a reaches the LAN host through c" 30 ping_ip a "$LAN_HOST"
   no_loss "a -> b direct ($m)" a "${IP[b]}"
   no_loss "b -> the LAN host through c ($m)" b "$LAN_HOST"
@@ -786,7 +798,7 @@ for OLD in "${OLDS[@]}"; do
   all_up new old old old
   eventually "a reaches b" 40 reach a b
   eventually "a shows b direct" 40 direct a b
-  eventually "names: a pings c.mesh" 20 ping_ip a c.mesh
+  names a c
   stop a b c lh
 
   if [ "$RENEWAL" = 1 ]; then
