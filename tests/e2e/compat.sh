@@ -479,6 +479,9 @@ EXPECTED=(
   # after a rotation of the mesh secret
   'the previous mesh secret has expired and is no longer accepted'
   'the previous one is still accepted until'
+  # where the machine has IPv6: this build refuses it beside an exit node
+  'IPv6 beyond the local networks is refused while the exit node is in use'
+  'ipv6: refused while the exit node is in use'
   # status: counters (the script restarts computers and rotates the secret,
   # which drops packets). Replayed or refused datagrams would be a fault.
   'revocation list: version'
