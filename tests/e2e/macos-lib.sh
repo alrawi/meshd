@@ -18,6 +18,8 @@ ECHOPORT=$((PORT + 2))
 OS=$(uname -s)
 
 if [ "$(id -u)" != 0 ]; then echo "run as root (sudo)" >&2; exit 2; fi
+# shellcheck source=tests/e2e/macos-refuse.sh
+. "$HERE/macos-refuse.sh"
 if [ ! -x "$MESHD" ] || [ ! -x "$PLAYER" ]; then
   echo "need $MESHD and $PLAYER (cargo build && cargo build --example player)" >&2; exit 2
 fi
@@ -50,6 +52,7 @@ LHIP=${LHIP:-198.18.77.1}
 if [ "$OS" = Darwin ]; then
   PF_TEST=com.apple/meshd-test
   PF_TOKEN=""
+  PIPE=""
   pf_load() { # rules
     echo "$1" | pfctl -a "$PF_TEST" -f - >/dev/null 2>&1 || return 1
     [ -n "$PF_TOKEN" ] || PF_TOKEN=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p')
@@ -58,7 +61,8 @@ if [ "$OS" = Darwin ]; then
     pfctl -a "$PF_TEST" -F all >/dev/null 2>&1
     [ -n "$PF_TOKEN" ] && pfctl -X "$PF_TOKEN" >/dev/null 2>&1
     PF_TOKEN=""
-    dnctl -q flush 2>/dev/null
+    [ -z "$PIPE" ] || dnctl -q pipe 1 delete 2>/dev/null
+    PIPE=""
   }
   # no UDP to or from this port
   block_udp_port() {
@@ -66,6 +70,7 @@ if [ "$OS" = Darwin ]; then
   }
   # this share (0.05) of the datagrams to and from this port is lost
   lose_udp_port() { # port share
+    PIPE=1
     dnctl pipe 1 config plr "$2" &&
       pf_load "dummynet in quick proto udp from any to any port = $1 pipe 1"
   }
@@ -91,7 +96,9 @@ VPN_PID=""
 NET2=""
 REAL_GW=""
 if [ "$OS" = Darwin ]; then
-  REAL_GW=$(route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }')
+  default_gw() { route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }'; }
+  set_default() { route -n delete default >/dev/null 2>&1; route -n add default "$1" >/dev/null 2>&1; }
+  ping_uplink() { ping -b "$DEFAULT_IF" -c1 -t1 "$1"; }
   route_snapshot() {
     netstat -rn -f inet | awk '$1 == "default" || $1 ~ /^(0|128\.0|128)\/1$/ || $1 ~ /^10\.(77|99)/ || $4 ~ /^utun/ { print $1, $2, $3, $4 }' | sort
   }
@@ -127,7 +134,9 @@ if [ "$OS" = Darwin ]; then
   vpn_takes_default() { route -n delete default >/dev/null && route -n add default -interface "$VPN_IF" >/dev/null; }
   vpn_gives_default() { route -n delete default >/dev/null 2>&1; route -n add default "$REAL_GW" >/dev/null; }
 else
-  REAL_GW=$(ip -4 route show default | awk '{ print $3; exit }')
+  default_gw() { ip -4 route show default | awk '{ print $3; exit }'; }
+  set_default() { ip route replace default via "$1" dev "$DEFAULT_IF"; }
+  ping_uplink() { ping -I "$DEFAULT_IF" -c1 -W1 "$1"; }
   route_snapshot() { ip -4 route show table main | sed 's/ *$//' | sort; }
   other_network() {
     ip link add meshd-net2 type veth peer name meshd-net2p && ip link set meshd-net2p up && ip addr add 10.200.0.1/24 dev meshd-net2 &&
@@ -142,6 +151,13 @@ else
     NET2=""
   }
 fi
+# the default route as it was when the script began, whatever took it since
+restore_default() {
+  local gw
+  gw=$(cat "$WORK/default-route" 2>/dev/null)
+  [ -n "$gw" ] && [ "$(default_gw)" != "$gw" ] || return 0
+  set_default "$gw"
+}
 vpn_down() {
   [ -n "$VPN_PID" ] || return 0
   kill "$VPN_PID" 2>/dev/null; wait "$VPN_PID" 2>/dev/null
@@ -149,8 +165,12 @@ vpn_down() {
 }
 
 WORK=$(mktemp -d /tmp/meshd-peers.XXXXXX)
+if [ -z "$(default_gw)" ]; then echo "no default gateway to put back afterwards" >&2; rm -rf "$WORK"; exit 2; fi
+default_gw >"$WORK/default-route"
 PASSES=0
 FAILS=0
+UPS=0
+JOIN_PID=""
 LH_PID=""
 UP_PID=""
 ECHO_PID=""
@@ -162,7 +182,11 @@ BASE_ROUTES=""
 PREV_FWD=""
 
 pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
-fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
+# (with what meshd said and logged at that moment, shown at the end)
+fail() {
+  echo "FAIL: $*"; FAILS=$((FAILS + 1))
+  { echo "at: $*"; cat "$WORK/run/status"; echo "-- log"; tail -n 15 "$WORK/up.log"; } >"$WORK/at-fail-$FAILS" 2>&1
+}
 ok() { local d=$1; shift; if "$@" >/dev/null 2>&1; then pass "$d"; else fail "$d"; fi; }
 info() { echo "---- $*"; }
 eventually() { # desc seconds cmd...
@@ -174,6 +198,11 @@ eventually() { # desc seconds cmd...
   done
   fail "$d (gave up after ${t}s)"; return 1
 }
+# something the rest depends on: without it the script ends here
+setup() { # desc seconds cmd...
+  local d=$1; shift
+  eventually "(setup) $d" "$@" || { echo "setup failed: nothing after this was checked"; finish; }
+}
 stop_after() { [ "${STOP_AFTER:-}" != "$1" ] || { echo "stopping after $1"; finish; }; }
 
 dump() {
@@ -182,6 +211,7 @@ dump() {
   local f
   for f in "$WORK"/*.log; do [ -f "$f" ] && { echo "----- $f"; tail -n 40 "$f"; }; done
   echo "----- status"; cat "$WORK/run/status" 2>&1
+  for f in "$WORK"/at-fail-*; do [ -f "$f" ] && { echo "----- $f"; cat "$f"; }; done
   if [ "$OS" = Darwin ]; then
     echo "----- routes"; netstat -rn -f inet 2>&1 | head -40
     echo "----- pf"; pfctl -a com.apple/meshd -s nat 2>&1; pfctl -a com.apple/meshd -s rules 2>&1
@@ -198,32 +228,57 @@ finish() {
   exit 1
 }
 
+# ask a process to end, and end it if it does not within `seconds`
+end_process() { # pid seconds
+  [ -n "$1" ] || return 0
+  kill -TERM "$1" 2>/dev/null
+  for _ in $(seq 1 "$2"); do kill -0 "$1" 2>/dev/null || return 0; sleep 1; done
+  kill -KILL "$1" 2>/dev/null
+}
 cleanup() {
   local rc=$?
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' HUP INT TERM USR1 # a second Ctrl-C must not stop the clean-up
+  exec 1>&7 2>&8
+  pkill -P "$TIMER" 2>/dev/null; kill "$TIMER" 2>/dev/null
+  # first what the computer must not be left without
+  first_network
+  restore_default
+  # (a script's own, such as the uninstall)
+  if declare -F at_exit >/dev/null; then at_exit; fi
   [ -n "$UP_PID" ] && kill -TERM "$UP_PID" 2>/dev/null
-  [ -n "$LH_PID" ] && kill -TERM "$LH_PID" 2>/dev/null
+  [ -n "$JOIN_PID" ] && kill "$JOIN_PID" 2>/dev/null
   [ -n "$ECHO_PID" ] && kill "$ECHO_PID" 2>/dev/null
   [ ${#PLAYER_PIDS[@]} -gt 0 ] && kill "${PLAYER_PIDS[@]}" 2>/dev/null
   [ -n "$CAPTURES" ] && kill $CAPTURES 2>/dev/null
   disarm_watchdog
-  first_network
   vpn_down
-  [ -s "$WORK/hung/pid" ] && kill "$(cat "$WORK/hung/pid")" 2>/dev/null
-  if [ -n "$UP_PID" ]; then
-    for _ in $(seq 1 30); do kill -0 "$UP_PID" 2>/dev/null || break; sleep 1; done
-    kill -KILL "$UP_PID" 2>/dev/null
-  fi
+  restore_default
+  end_process "$UP_PID" 30
+  # (the lighthouse before its address goes: without it, it cannot end)
+  end_process "$LH_PID" 10
   if grep -q '# meshd-peers$' /etc/hosts; then
     cp /etc/hosts "$WORK/hosts.now"
     grep -v '# meshd-peers$' "$WORK/hosts.now" >/etc/hosts
   fi
+  [ -s "$WORK/hung/pid" ] && kill "$(cat "$WORK/hung/pid")" 2>/dev/null
   del_address "$LHIP" 2>/dev/null
   unfilter
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
 }
-trap cleanup EXIT INT TERM
+exec 7>&1 8>&2
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# A limit of its own, below the CI step's: a step that is cut off leaves no
+# summary, no diagnostics and no clean-up.
+DEADLINE=${DEADLINE:-600}
+# (a trap runs with the redirections of what it interrupts: back to the real ones)
+trap 'exec 1>&7 2>&8; fail "the script is over its own limit of ${DEADLINE}s"; finish' USR1
+( sleep "$DEADLINE" && kill -USR1 $$ ) >/dev/null 2>&1 &
+TIMER=$!
 
 # while an exit node is on, this machine is cut off from the internet
 arm_watchdog() { # seconds
@@ -233,10 +288,8 @@ arm_watchdog() { # seconds
     if [ "$OS" = Darwin ]; then
       route -n delete -net 0.0.0.0/1; route -n delete -net 128.0.0.0/1
       route -n delete -ifscope "$DEFAULT_IF" -net default
-      route -n delete default; route -n add default "$REAL_GW"
-    else
-      ip route replace default via "$REAL_GW" dev "$DEFAULT_IF"
-    fi ) >/dev/null 2>&1 &
+    fi
+    restore_default ) >/dev/null 2>&1 &
   WATCHDOG=$!
 }
 disarm_watchdog() {
@@ -257,24 +310,32 @@ init_mesh() { # [endpoint] [command-prefix...]
 }
 
 start_lighthouse() {
+  local before
+  before=$(grep -c "listening on" "$WORK/lighthouse.log" 2>/dev/null)
   "$MESHD" lighthouse run --dir "$WORK/lh" --listen "$LHIP:$PORT" --listen-tcp "$LHIP:$TCPPORT" >>"$WORK/lighthouse.log" 2>&1 &
   LH_PID=$!
-  eventually "the lighthouse is listening" 10 grep -q "listening on" "$WORK/lighthouse.log"
+  listening() { [ "$(grep -c "listening on" "$WORK/lighthouse.log")" -gt "${before:-0}" ] && kill -0 "$LH_PID"; }
+  setup "the lighthouse is listening" 10 listening
 }
 
 ADDR=""
 mesh_ip() { "$MESHD" list --dir "$WORK/lh" | awk -v n="$1" '$1 == n' | grep -o '10\.77\.0\.[0-9]*' | head -1; }
 enroll() { # name approve-args...
   local name=$1; shift
-  "$MESHD" join "$JOIN" --name "$name" --dir "$WORK/nodes/$name" --poll-ms 300 >"$WORK/join-$name.log" 2>&1 &
-  local pid=$! code=""
+  "$MESHD" join "$JOIN" --name "$name" --dir "$WORK/nodes/$name" --poll-ms 300 --timeout-secs 30 >"$WORK/join-$name.log" 2>&1 &
+  JOIN_PID=$!
+  local code=""
   for _ in $(seq 1 100); do
     code=$("$MESHD" pending --dir "$WORK/lh" | awk -v n="$name" '$1 == n { print $3 }')
     [ -n "$code" ] && break
     sleep 0.2
   done
-  ${APPROVE_AS:-} "$MESHD" approve "$name" --code "$code" --dir "$WORK/lh" "$@" >"$WORK/approve-$name.log" 2>&1
-  if ! wait "$pid"; then cat "$WORK/join-$name.log" "$WORK/approve-$name.log"; fail "$name enrolled"; finish; fi
+  if ! ${APPROVE_AS:-} "$MESHD" approve "$name" --code "$code" --dir "$WORK/lh" "$@" >"$WORK/approve-$name.log" 2>&1 ||
+    ! wait "$JOIN_PID"; then
+    cat "$WORK/join-$name.log" "$WORK/approve-$name.log"
+    fail "(setup) $name enrolled"; finish
+  fi
+  JOIN_PID=""
 }
 configure() { # name line...: put settings at the top of a config.toml
   local f="$WORK/nodes/$1/config.toml" line; shift
@@ -312,6 +373,8 @@ heard() { grep -q -- "$2" "$WORK/player-$1.log"; }
 
 start_up() { # [args...]
   rm -f "$WORK/run/status"
+  # (one log per start: the earlier ones are shown if something fails)
+  if [ -f "$WORK/up.log" ]; then UPS=$((UPS + 1)); mv "$WORK/up.log" "$WORK/up-$UPS.log"; fi
   : >"$WORK/up.log"
   "$MESHD" up --dir "$WORK/nodes/mac" "$@" >>"$WORK/up.log" 2>&1 &
   UP_PID=$!
@@ -343,7 +406,43 @@ iface_with_ip() {
   done
   return 1
 }
-lighthouse_away() { ! status | grep -q '^lighthouse: .* up'; }
+# meshd runs and its status says something else than "up" (no status, or one
+# without the line, is not that)
+lighthouse_away() {
+  local s
+  s=$(status) && kill -0 "$UP_PID" && echo "$s" | grep -q '^lighthouse: ' &&
+    ! echo "$s" | grep -q '^lighthouse: .* up'
+}
+# (macOS) how often meshd has moved its socket to another interface
+bindings() { grep -c "now sending through interface index" "$WORK/up.log"; }
+moved_since() { [ "$(bindings)" -gt "$1" ]; }
+
+# A capture on the uplink that is to stay empty counts only if it was alive:
+# at its end one ping is sent into the captured network, bound to the uplink,
+# and must be in it.
+CONTROL=203.0.113.250
+capture_start() { # file
+  tcpdump -l -nn -i "$DEFAULT_IF" "net ${CONTROL%.*}.0/24" >"$WORK/$1" 2>"$WORK/$1.err" &
+  CAPTURES=$!
+  for _ in $(seq 1 50); do grep -q "listening on" "$WORK/$1.err" && break; sleep 0.2; done
+}
+capture_stop() {
+  ping_uplink "$CONTROL" >/dev/null 2>&1
+  sleep 1
+  kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
+}
+no_leak() { # description file
+  local other
+  other=$(grep ' IP ' "$WORK/$2" | grep -v "$CONTROL")
+  if ! grep -q "> $CONTROL: ICMP echo request" "$WORK/$2"; then
+    fail "(setup) the capture did not see its control packet: not checked: $1"
+    cat "$WORK/$2.err"
+  elif [ -n "$other" ]; then
+    fail "$1"; echo "$other" | head -5
+  else
+    pass "$1"
+  fi
+}
 
 # TCP to ADDR PORT: one line out, the echo back (the player says who it is and
 # which source it saw)

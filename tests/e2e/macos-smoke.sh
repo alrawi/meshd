@@ -51,6 +51,8 @@ OFF_HOST=${OFF_HOST:-1.1.1.1}
 if [ "$(uname -s)" != Darwin ]; then echo "this script is for macOS (Linux: netns.sh)" >&2; exit 2; fi
 if [ "$(id -u)" != 0 ]; then echo "run as root (sudo)" >&2; exit 2; fi
 if [ ! -x "$MESHD" ]; then echo "no meshd binary at $MESHD (cargo build first, or set MESHD)" >&2; exit 2; fi
+# shellcheck source=tests/e2e/macos-refuse.sh
+. "$HERE/macos-refuse.sh"
 
 WORK=$(mktemp -d /tmp/meshd-smoke.XXXXXX)
 PASSES=0

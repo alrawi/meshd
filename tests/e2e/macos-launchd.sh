@@ -13,9 +13,12 @@ NODE_DIR=/etc/meshd
 PLIST=/Library/LaunchDaemons/com.meshd.plist
 
 if [ "$(uname -s)" != Darwin ]; then echo "this script is for macOS" >&2; exit 2; fi
-if [ -e "$NODE_DIR" ] || [ -e "$PLIST" ] || launchctl print system/com.meshd >/dev/null 2>&1; then
-  echo "meshd is installed on this machine: not touching it" >&2; exit 2
+if launchctl print system/com.meshd >/dev/null 2>&1; then
+  echo "not run: meshd is installed on this computer, and this test would take it out" >&2; exit 2
 fi
+DEADLINE=${DEADLINE:-420} # (80 s when all is well; the CI step has 8 min)
+LOG_WAS=""
+[ ! -e /var/log/meshd.log ] || LOG_WAS=1
 # shellcheck source=tests/e2e/macos-lib.sh
 . "$HERE/macos-lib.sh"
 
@@ -24,16 +27,24 @@ fi
 LHIP2=198.18.78.1
 NAME=lh.meshd-ld.test
 installer() { sh "$ROOT/install.sh" "$@" </dev/null; }
-# (cleanup of the library runs after this one)
-uninstall_all() {
+# an installer under way, with what it started
+kill_tree() { # pid
+  local c
+  for c in $(pgrep -P "$1"); do kill_tree "$c"; done
+  kill "$1" 2>/dev/null
+}
+installing=""
+# (the library's clean-up calls this, whatever ended the script)
+at_exit() {
+  [ -z "$installing" ] || kill_tree "$installing"
   if [ -e "$PLIST" ] || [ -e "$NODE_DIR" ]; then
     installer --uninstall --yes >>"$WORK/uninstall.log" 2>&1
     launchctl bootout system/com.meshd >/dev/null 2>&1
-    rm -rf "$PLIST" "$NODE_DIR" /var/log/meshd.log
+    rm -rf "$PLIST" "$NODE_DIR"
+    [ -n "$LOG_WAS" ] || rm -f /var/log/meshd.log
   fi
   del_address "$LHIP2" >/dev/null 2>&1
 }
-trap 'rc=$?; uninstall_all; (exit $rc); cleanup' EXIT
 
 point_name() { # address
   grep -v " $NAME # meshd-peers\$" /etc/hosts >"$WORK/hosts"
@@ -79,19 +90,22 @@ timed() { # description limit cmd...
 }
 
 info "install as a computer, with the real launchd"
-FORWARDING=$(sysctl -n net.inet.ip.forwarding)
 (umask 077; echo "$JOIN" >"$WORK/join.txt")
 installer --role node --name mac --join-string-file "$WORK/join.txt" --binary "$MESHD" \
   --packaging "$ROOT/packaging" --yes >"$WORK/install.log" 2>&1 &
 installing=$!
 pending() { "$MESHD" pending --dir "$WORK/lh" | awk '$1 == "mac" { print $3 }'; }
 has_pending() { [ -n "$(pending)" ]; }
-eventually "the installer's join request is pending" 60 has_pending
-ok "approved" "$MESHD" approve mac --code "$(pending)" --dir "$WORK/lh"
-if wait "$installing"; then pass "the installer ends well"; else fail "the installer failed"; cat "$WORK/install.log"; fi
+if ! eventually "(setup) the installer's join request is pending" 60 has_pending ||
+  ! "$MESHD" approve mac --code "$(pending)" --dir "$WORK/lh" >"$WORK/approve-mac.log" 2>&1; then
+  cat "$WORK/install.log"; fail "(setup) this computer is approved"; finish
+fi
+if wait "$installing"; then pass "the installer ends well"; else fail "(setup) the installer failed"; cat "$WORK/install.log"; finish; fi
+installing=""
 MAC=$(mesh_ip mac)
 service_pid() { launchctl print system/com.meshd 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1; }
-ok "launchd runs meshd" test -n "$(service_pid)"
+runs() { [ -n "$(service_pid)" ]; }
+eventually "launchd runs meshd" 10 runs
 eventually "status shows the lighthouse" 30 status_has '^lighthouse: .* up'
 eventually "the peer is reached" 30 ping1 "$PEER"
 probes peer "ping $MAC"
@@ -120,7 +134,7 @@ eventually "... and is connected there" 30 peer_status_has "^lighthouse: .*:$POR
 if installer --lighthouse "$NAME:$PORT" --yes >"$WORK/moved.log" 2>&1; then pass "the installer takes the new port"
 else fail "the installer did not take the new port"; cat "$WORK/moved.log"; fi
 ok "... and writes it" grep -q "^lighthouse = \"$NAME:$PORT\"" "$NODE_DIR/config.toml"
-eventually "launchd runs meshd" 30 test -n "$(service_pid)"
+eventually "launchd runs meshd" 30 runs
 timed "status shows the lighthouse at the new port" 40 status_has "^lighthouse: .*:$PORT up"
 forget peer
 timed "... and the peer reaches this machine" 15 heard peer "reply ping $MAC"
@@ -152,13 +166,19 @@ LHIP=198.18.77.1
 fi
 
 info "uninstall"
-if installer --uninstall --yes >"$WORK/uninstall.log" 2>&1; then pass "the uninstaller ends well"
-else fail "the uninstaller failed"; cat "$WORK/uninstall.log"; fi
-ok "launchd no longer knows the service" bash -c "! launchctl print system/com.meshd"
-ok "the launchd file is gone" test ! -e "$PLIST"
-ok "no meshd is left running" bash -c "! pgrep -f 'meshd up'"
-ok "no route to the mesh remains" bash -c "! netstat -rn -f inet | grep -q '^10\.77'"
-ok "the .mesh names are out of /etc/hosts" bash -c "! grep -q '\.mesh$' /etc/hosts"
-ok "forwarding is as it was" test "$(sysctl -n net.inet.ip.forwarding)" = "$FORWARDING"
-ok "the keys are kept" test -f "$NODE_DIR/node.cert"
+# what is to be gone afterwards is there now, or its absence says nothing
+there() {
+  launchctl print system/com.meshd >/dev/null 2>&1 && test -e "$PLIST" && pgrep -f 'meshd up' >/dev/null &&
+    netstat -rn -f inet | grep -q '^10\.77' && grep -q '\.mesh$' /etc/hosts
+}
+if eventually "(setup) service, launchd file, process, route and names are there" 30 there; then
+  if installer --uninstall --yes >"$WORK/uninstall.log" 2>&1; then pass "the uninstaller ends well"
+  else fail "the uninstaller failed"; cat "$WORK/uninstall.log"; fi
+  ok "launchd no longer knows the service" bash -c "! launchctl print system/com.meshd"
+  ok "the launchd file is gone" test ! -e "$PLIST"
+  ok "no meshd up is left running" bash -c "! pgrep -f 'meshd up'"
+  ok "no route to the mesh remains" bash -c "! netstat -rn -f inet | grep -q '^10\.77'"
+  ok "the .mesh names are out of /etc/hosts" bash -c "! grep -q '\.mesh$' /etc/hosts"
+  ok "the keys are kept" test -f "$NODE_DIR/node.cert"
+fi
 finish

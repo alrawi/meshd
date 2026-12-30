@@ -11,6 +11,7 @@
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PORT=${PORT:-41850}
+DEADLINE=${DEADLINE:-200} # (15 s when all is well; the CI step has 5 min with brew)
 # shellcheck source=tests/e2e/macos-lib.sh
 . "$HERE/macos-lib.sh"
 

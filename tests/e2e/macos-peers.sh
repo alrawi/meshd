@@ -61,7 +61,7 @@ for n in peer far gw router client; do start_player "$n"; done
 info "a peer round trip: ping and TCP, direct and relayed"
 start_up
 eventually "meshd up is up" 20 is_up
-eventually "the lighthouse session is up, the socket bound to $DEFAULT_IF" 30 lighthouse_up
+eventually "the lighthouse session is up" 30 lighthouse_up
 IF=$(route_iface "$PEER")
 echo "mesh interface: $IF"
 ok "the peer is routed into the tunnel" test "$IF" != "$DEFAULT_IF"
@@ -114,7 +114,11 @@ all_answered() { # player kind address port
   local sent got
   forget "$1"
   probes "$1" "$2 $3 $4"
-  sleep 5
+  # (one is sent every 0.6 s on the runner: 8 take 5 s, more when it is slow)
+  for _ in $(seq 1 40); do
+    [ "$(grep -c "^sent $2 $3 " "$WORK/player-$1.log")" -ge 8 ] && break
+    sleep 0.5
+  done
   probes "$1"
   sleep 3
   sent=$(grep -c "^sent $2 $3 " "$WORK/player-$1.log")
@@ -150,17 +154,33 @@ unwatch_dns client
 
 info "meshd's rules and routes are removed behind its back"
 if [ "$OS" = Darwin ]; then
-  pfctl -a com.apple/meshd -F all >/dev/null 2>&1
-  route -n delete -net 10.99.0.0/24 >/dev/null 2>&1
+  nat_there() { pfctl -a com.apple/meshd -s nat 2>/dev/null | grep -q '^nat '; }
+  remove_them() {
+    pfctl -a com.apple/meshd -F all >/dev/null 2>&1
+    route -n delete -net 10.99.0.0/24 >/dev/null 2>&1
+    ! nat_there && [ "$(route_iface 10.99.0.7)" != "$IF" ]
+  }
 else
-  nft delete table ip meshd-mesh0
+  nat_there() { nft list table ip meshd-mesh0; }
+  remove_them() { nft delete table ip meshd-mesh0 && ! nat_there; }
 fi
-# (looked for every refresh_secs: 30 unless set)
-probes client "dns 8.8.8.8"
-forget client
-eventually "the NAT rule is put back: the client's query is answered again" 45 heard client "reply dns 8.8.8.8"
-eventually "the subnet route is put back" 45 ping1 10.99.0.7
-probes client
+ok "(control) the NAT rule is there" nat_there
+gone=""
+# (meshd may be quicker than the look: a few tries)
+for _ in 1 2 3 4 5; do remove_them >/dev/null 2>&1 && { gone=1; break; }; sleep 1; done
+if [ -n "$gone" ]; then
+  pass "(setup) they are gone"
+  forget client
+  probes client "dns 8.8.8.8"
+  # (looked for every refresh_secs: 30 unless set)
+  eventually "the NAT rule is put back" 45 nat_there
+  forget client
+  eventually "... and the client's query is answered again" 15 heard client "reply dns 8.8.8.8"
+  eventually "the subnet route is put back" 45 ping1 10.99.0.7
+  probes client
+else
+  fail "(setup) meshd's NAT rule and route could not be removed: not checked that they are put back"
+fi
 
 # (that a route which covers a lighthouse elsewhere is refused cannot be shown
 # here: the lighthouse is this machine)
@@ -177,15 +197,12 @@ stop_after forward
 # ---- a played exit node, there and back -------------------------------------
 info "a played exit node"
 exit_on() { status_has '^exit: ACTIVE'; }
-arm_watchdog 120
+arm_watchdog 300 # (the look past 60 s takes its time)
 start_up --exit-node gw
 if eventually "the exit becomes active" 45 exit_on; then
   IF=$(route_iface 203.0.113.9)
   ok "an address out there leads into the tunnel" test "$IF" != "$DEFAULT_IF"
-  CAPTURES=""
-  tcpdump -l -nn -i "$DEFAULT_IF" "net 203.0.113.0/24" >"$WORK/cap-exit" 2>"$WORK/cap-exit.err" &
-  CAPTURES=$!
-  sleep 1
+  capture_start cap-exit
   eventually "ping through the exit node is answered" 20 ping1 203.0.113.9
   ok "TCP through the exit node and the answer back" echo_from 203.0.113.9 80 gw "$MAC"
   ok "DNS through the exit node and the answer back" dns_to 203.0.113.53
@@ -193,36 +210,45 @@ if eventually "the exit becomes active" 45 exit_on; then
   ok "the exit node saw this machine's mesh address" heard gw "served ping from $MAC to 203.0.113.9"
   eventually "peers are still reached with the exit on" 20 ping1 "$PEER"
   ok "... and the relayed one" ping1 "$FAR"
-  sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
-  ok "nothing of it left through $DEFAULT_IF" bash -c "! grep -q ' IP ' '$WORK/cap-exit'"
+  capture_stop
+  no_leak "nothing of it left through $DEFAULT_IF" cap-exit
 
   if [ "$OS" = Darwin ]; then
     info "the two halves of the exit route are deleted behind meshd's back"
     halves_back() { [ "$(route_iface 203.0.113.9)" = "$IF" ] && [ "$(route_iface 1.0.0.1)" = "$IF" ]; }
-    route -n delete -net 0.0.0.0/1 >/dev/null 2>&1
-    route -n delete -net 128.0.0.0/1 >/dev/null 2>&1
-    ok "(control) they are gone" test "$(route_iface 203.0.113.9)" != "$IF"
-    # (Linux looks every refresh_secs; macOS is told of the change)
-    eventually "they are put back within 4 s" 4 halves_back
-    CAPTURES=""
-    tcpdump -l -nn -i "$DEFAULT_IF" "net 203.0.113.0/24" >"$WORK/cap-back" 2>"$WORK/cap-back.err" &
-    CAPTURES=$!
-    sleep 1
-    ok "the traffic goes through the exit node again" ping1 203.0.113.9
-    sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
-    ok "... and not through $DEFAULT_IF" bash -c "! grep -q ' IP ' '$WORK/cap-back'"
+    halves_gone() {
+      route -n delete -net 0.0.0.0/1 >/dev/null 2>&1
+      route -n delete -net 128.0.0.0/1 >/dev/null 2>&1
+      [ "$(route_iface 203.0.113.9)" != "$IF" ]
+    }
+    gone=""
+    # (meshd may be quicker than the look: a few tries)
+    for _ in 1 2 3 4 5; do halves_gone && { gone=1; break; }; sleep 1; done
+    if [ -n "$gone" ]; then
+      pass "(setup) they are gone"
+      # (Linux looks every refresh_secs, 30 s; macOS is told of the change)
+      eventually "they are put back within 4 s" 4 halves_back
+      capture_start cap-back
+      ok "the traffic goes through the exit node again" ping1 203.0.113.9
+      capture_stop
+      no_leak "... and not through $DEFAULT_IF" cap-back
+    else
+      fail "(setup) the exit route could not be deleted: not checked that it is put back"
+    fi
   fi
 
   info "the exit node goes away and comes back"
   stop_player gw
-  CAPTURES=""
-  tcpdump -l -nn -i "$DEFAULT_IF" "net 203.0.113.0/24" >"$WORK/cap-gone" 2>"$WORK/cap-gone.err" &
-  CAPTURES=$!
-  sleep 1
+  capture_start cap-gone
   gone() { ! ping1 203.0.113.9; }
-  ok "with the exit node gone nothing is answered" gone
-  sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
-  ok "... and nothing leaves through $DEFAULT_IF instead" bash -c "! grep -q ' IP ' '$WORK/cap-gone'"
+  ok "(control) the exit node no longer answers" gone
+  # the session to a silent peer is given up after 60 s: traffic past that
+  # (what happens after 5 minutes is a test of the engine)
+  end=$((SECONDS + 75))
+  while ((SECONDS < end)); do ping1 203.0.113.9 >/dev/null 2>&1; sleep 3; done
+  capture_stop
+  no_leak "nothing leaves through $DEFAULT_IF instead, 75 s long" cap-gone
+  ok "... and the exit route is still in" test "$(route_iface 203.0.113.9)" = "$IF"
   start_player gw
   eventually "the exit node is back: the traffic goes on" 90 ping1 203.0.113.9
 
@@ -234,6 +260,7 @@ if eventually "the exit becomes active" 45 exit_on; then
   start_up --exit-node gw
   eventually "after kill -9 and a start the exit works again" 45 echo_from 203.0.113.9 80 gw "$MAC"
   eventually "... and meshd says ACTIVE" 20 exit_on
+  ok "(control) before the stop an address out there is in the tunnel" test "$(route_iface 203.0.113.9)" != "$DEFAULT_IF"
 fi
 stop_up
 disarm_watchdog
@@ -261,7 +288,11 @@ SH
   export PATH="$WORK/hangbin:$PATH"
   start_up --exit-node gw
   export PATH=$OLD_PATH
-  eventually "the exit is active" 45 status_has '^exit: ACTIVE'
+  all_there() {
+    status_has '^exit: ACTIVE' && pfctl -a com.apple/meshd -s nat 2>/dev/null | grep -q '^nat ' &&
+      grep -q '\.mesh$' /etc/hosts && [ "$(route_snapshot)" != "$ROUTES_BEFORE" ]
+  }
+  setup "the exit is active; pf rule, names and routes are there" 45 all_there
   touch "$WORK/hang"
   kill -TERM "$UP_PID"
   sleep 2
@@ -295,11 +326,12 @@ probes peer "ping $MAC"
 eventually "the peer's pings are answered" 20 heard peer "reply ping $MAC"
 for how in "a restart" "kill -9"; do
   if [ "$how" = "kill -9" ]; then kill_up; else stop_up; fi
-  start_up
-  eventually "meshd up is up after $how" 20 is_up
   forget peer
-  eventually "a peer that was sending reaches this machine within 10 s of $how" 10 heard peer "reply ping $MAC"
+  start_up
+  # (both measured from the start; 1 to 2 s on the runner)
+  eventually "a peer that was sending reaches this machine within 10 s of the start after $how" 10 heard peer "reply ping $MAC"
   eventually "... and this machine reaches it" 10 ping1 "$PEER"
+  ok "meshd up says it is up" is_up
 done
 probes peer
 
@@ -318,6 +350,7 @@ eventually "both restarted with the lighthouse gone: they find each other again"
 start_lighthouse
 eventually "the relayed peer is reached again" 60 ping1 "$FAR"
 
+ok "(control) before the stop the subnet leads into the tunnel" test "$(route_iface 10.99.0.7)" != "$DEFAULT_IF"
 stop_up
 ok "no leftover route to the subnet" test "$(route_iface 10.99.0.7)" = "$DEFAULT_IF"
 stop_after restart
@@ -379,28 +412,34 @@ if eventually "this machine goes to rest" 120 resting; then
   probes peer "ping $MAC"
   forget peer
   eventually "a peer reaches the resting machine" 40 heard peer "reply ping $MAC"
-  probes peer
-  eventually "it rests again" 120 resting
-  eventually "and what it sends itself wakes it" 30 ping1 "$PEER"
+  # (the status is written every few seconds: see it awake, then resting
+  # again, or the last two checks read what was there before)
+  awake() { status_has '^stealth: ' && ! resting; }
+  if eventually "status says it is awake while the peer goes on" 20 awake; then
+    probes peer
+    eventually "it rests again" 120 resting &&
+      eventually "and what it sends itself wakes it" 30 ping1 "$PEER"
+  fi
 fi
 stop_up
 cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
 stop_after stealth
 
 # ---- rotation and revocation ------------------------------------------------
-info "the mesh secret is rotated while a peer sends"
+info "the mesh secret is rotated"
 start_up
 eventually "a peer is reached" 30 ping1 "$PEER"
 eventually "... and the relayed one" 30 ping1 "$FAR"
 probes peer "ping $MAC"
 ok "rotate-secret" "$MESHD" lighthouse rotate-secret --grace 15s --force --dir "$WORK/lh"
 eventually "this machine has the new secret" 30 status_has '^mesh secret: epoch 2'
+SECRETS="$WORK/nodes/mac/secrets/mesh.secrets"
+ok "(control) during the grace its file holds the old one too" grep -q '^previous' "$SECRETS"
 sleep 17
 forget peer
 eventually "after the grace the peer still reaches this machine" 15 heard peer "reply ping $MAC"
 ok "... and this machine the peer" ping1 "$PEER"
 ok "... and the relayed one" ping1 "$FAR"
-SECRETS="$WORK/nodes/mac/secrets/mesh.secrets"
 ok "the old secret is gone from this machine's file" bash -c "grep -q '^current' '$SECRETS' && ! grep -q '^previous' '$SECRETS'"
 stop_up
 start_up
@@ -444,6 +483,7 @@ stop_up
 info "revoke and rotate together, and a computer that missed two rotations"
 start_up
 eventually "a peer is reached" 30 ping1 "$PEER"
+setup "the router's host is reached before the router is revoked" 30 ping1 10.99.0.7
 ok "revoke --rotate-secret" "$MESHD" revoke router --rotate-secret --grace 10s --force --dir "$WORK/lh"
 router_gone() { ! ping1 10.99.0.7; }
 eventually "the revoked router is cut off during the grace" 15 router_gone
@@ -478,21 +518,30 @@ info "the network changes and comes back"
 start_up
 eventually "a peer is reached" 30 ping1 "$PEER"
 probes peer "ping $MAC"
-if other_network; then
+n=$(bindings)
+if eventually "(setup) the lighthouse session is up before" 20 lighthouse_up && other_network; then
   arm_watchdog 90
   # macOS: the socket follows the default route to the other network, where the
-  # lighthouse is out of reach, and that is asserted. In a Linux trial the
+  # lighthouse is out of reach, and both are asserted. In a Linux trial the
   # lighthouse is a local address, reached whatever the default route: there is
   # nothing to wait for, so just stay as long as a session needs to die (35 s).
-  if [ "$OS" = Darwin ]; then eventually "meshd loses the lighthouse on the other network" 60 lighthouse_away; else sleep 40; fi
+  if [ "$OS" = Darwin ]; then
+    eventually "meshd sends through the other interface" 10 moved_since "$n"
+    eventually "... and loses the lighthouse there" 60 lighthouse_away
+  else
+    sleep 40
+  fi
+  n=$(bindings)
   first_network
   disarm_watchdog
+  [ "$OS" != Darwin ] || eventually "back: meshd sends through $DEFAULT_IF again" 10 moved_since "$n"
   forget peer
-  eventually "back again: the peer reaches this machine within 15 s" 15 heard peer "reply ping $MAC"
+  eventually "... the peer reaches this machine within 15 s" 15 heard peer "reply ping $MAC"
   eventually "... and this machine the peer" 15 ping1 "$PEER"
   eventually "... and the lighthouse session is up" 30 status_has '^lighthouse: .* up'
 else
-  fail "no second network can be made here"
+  fail "(setup) no other network, or no session to lose: the change of network is not checked"
+  first_network
 fi
 probes peer
 stop_up
@@ -545,18 +594,19 @@ eventually "meshd status says who holds the route" 5 holds
 status | grep 'mesh route:'
 # all three gone, as when that client tears its tunnel down and takes them
 for n in 10.77.0.0/24 10.77.0.0/25 10.77.0.128/25; do route -n delete -net "$n" >/dev/null 2>&1; done
-eventually "all three routes deleted: the peer is reached again within 4 s" 4 ping1 "$PEER"
+# (3 s measured; a ping that fails takes 2.5 s, so 4 s allowed two tries)
+eventually "all three routes deleted: the peer is reached again within 8 s" 8 ping1 "$PEER"
 ok "... the halves are back" halves_on_us
 eventually "... and status no longer names the other one" 10 not_held
-vpn_takes_default_and_back() {
-  arm_watchdog 60
-  vpn_takes_default
-  sleep 8
-  vpn_gives_default
-  disarm_watchdog
-}
-vpn_takes_default_and_back
-eventually "the default route went to it and back, no address changed: followed within 5 s" 5 ping1 "$PEER"
+arm_watchdog 60
+n=$(bindings)
+vpn_takes_default
+eventually "the default route goes to it: meshd follows within 5 s, no address changed" 5 moved_since "$n"
+n=$(bindings)
+vpn_gives_default
+disarm_watchdog
+eventually "... and follows it back within 5 s" 5 moved_since "$n"
+eventually "... the peer is reached" 10 ping1 "$PEER"
 eventually "... and the lighthouse session is up" 30 status_has '^lighthouse: .* up'
 stop_up
 ok "after the stop none of meshd's routes is left" no_halves_of_mesh
