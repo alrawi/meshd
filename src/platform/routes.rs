@@ -667,24 +667,46 @@ impl LinuxNet {
                 });
             }
         }
-        // the last host address: hardly ever our own
-        let last = Ipv4Addr::from(u32::from(net.0) | ((u32::MAX >> net.1) & !1));
-        let get = Cmd::new("ip", &["-4", "route", "get", &last.to_string()]);
-        let out = self.quiet(&get)?.stdout;
-        let mut words = out.split_whitespace();
-        if words.clone().next() == Some("local") {
-            return None;
+        // one address in each half: a VPN may hold only a part of the network
+        let parts = halves(net).map_or_else(|| vec![net], |h| h.to_vec());
+        let taken: Vec<((Ipv4Addr, u8), String)> = parts
+            .iter()
+            .filter_map(|&part| Some((part, self.led_elsewhere(part)?)))
+            .collect();
+        let (first, dev) = taken.first()?;
+        let whole = taken.len() == parts.len() && taken.iter().all(|t| t.1 == *dev);
+        let (what, who) = if whole {
+            (net, "the mesh is")
+        } else {
+            (*first, "the computers with those addresses are")
+        };
+        Some(format!(
+            "warning: {} leads through {dev}, not through {} (another VPN?): {who} NOT reachable \
+             from this computer",
+            cidr_text(what.0, what.1),
+            self.mesh_if
+        ))
+    }
+
+    /// The other interface that an address of `net` leads through, if one
+    /// does. Asked for the last host address, or the one below it if that is
+    /// this computer's own.
+    fn led_elsewhere(&self, (net, p): (Ipv4Addr, u8)) -> Option<String> {
+        let last = u32::from(net) | ((u32::MAX >> p) & !1);
+        for addr in [last, last - 1] {
+            let addr = Ipv4Addr::from(addr).to_string();
+            let out = self
+                .quiet(&Cmd::new("ip", &["-4", "route", "get", &addr]))?
+                .stdout;
+            let mut words = out.split_whitespace();
+            if words.clone().next() == Some("local") {
+                continue;
+            }
+            words.find(|w| *w == "dev")?;
+            let dev = words.next()?;
+            return (dev != self.mesh_if).then(|| dev.to_owned());
         }
-        words.find(|w| *w == "dev")?;
-        let dev = words.next()?;
-        (dev != self.mesh_if).then(|| {
-            format!(
-                "warning: {} leads through {dev}, not through {} (another VPN?): the mesh is \
-                 NOT reachable from this computer",
-                cidr_text(net.0, net.1),
-                self.mesh_if
-            )
-        })
+        None
     }
 
     /// Delete the rule for `net`, naming all of it. `true`: it was there.
@@ -2105,21 +2127,37 @@ impl RouteNet for MacNet {
                     )
                 }),
         );
-        all.mesh_route = base.zip(held_by).map(|((n, p), other)| {
-            let net = cidr_text(n, p);
-            if !split.is_empty() && split.iter().all(|h| all.routes.contains(h)) {
-                format!(
-                    "mesh route: {net} leads through {other} (another VPN?); meshd reaches the \
-                     mesh by its two halves through {}",
-                    self.mesh_if
-                )
-            } else {
-                format!(
-                    "warning: {net} leads through {other} (another VPN, or a local network with \
-                     the same range): the mesh is NOT reachable from this computer"
+        // a half is the more specific route: whoever holds one has that part
+        // of the mesh, whatever holds the whole
+        let half_taken = split.iter().find_map(|&(n, p)| {
+            let other = table.holder((n, p)).filter(|i| *i != self.mesh_if)?;
+            Some((cidr_text(n, p), other.to_owned()))
+        });
+        all.mesh_route = match (half_taken, base.zip(held_by)) {
+            (Some((half, other)), _) => Some(format!(
+                "warning: {half} leads through {other} (another VPN?): the computers with those \
+                 addresses are NOT reachable from this computer"
+            )),
+            (None, Some(((n, p), other))) => {
+                let net = cidr_text(n, p);
+                Some(
+                    if !split.is_empty() && split.iter().all(|h| all.routes.contains(h)) {
+                        format!(
+                            "mesh route: {net} leads through {other} (another VPN?); meshd \
+                             reaches the mesh by its two halves through {}",
+                            self.mesh_if
+                        )
+                    } else {
+                        format!(
+                            "warning: {net} leads through {other} (another VPN, or a local \
+                             network with the same range): the mesh is NOT reachable from this \
+                             computer"
+                        )
+                    },
                 )
             }
-        });
+            (None, None) => None,
+        };
         let mut have = self.installed(&mut all, want.exit, refused, skipped);
         let waiting = want.exit_chosen
             && (!want.exit || macos_primary(&table.defaults, &self.mesh_if).is_none());
@@ -2879,6 +2917,8 @@ mod tests {
         tables: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
         /// Where mesh addresses lead, if not into the mesh.
         taken_by: Arc<Mutex<Option<String>>>,
+        /// Somebody else's route for one address, and its interface.
+        taken_addr: Arc<Mutex<Option<(String, String)>>>,
         /// The connmark nft table, as `nft list table` would show it.
         nft_marks: Arc<Mutex<Option<String>>>,
         /// nft and iptables refuse to install the connmark rules.
@@ -3024,6 +3064,16 @@ mod tests {
                     };
                 }
                 match a.as_slice() {
+                    ["-4", "route", "get", addr]
+                        if k.taken_addr
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|t| t.0 == *addr) =>
+                    {
+                        let dev = k.taken_addr.lock().unwrap().clone().unwrap().1;
+                        ok(&format!("{addr} dev {dev} src 10.0.0.1\n"))
+                    }
                     ["-4", "route", "get", addr] => match &*k.taken_by.lock().unwrap() {
                         // somebody's rule is consulted before ours
                         Some(dev) => ok(&format!("{addr} dev {dev} table 52 src 10.0.0.1\n")),
@@ -3619,6 +3669,25 @@ mod tests {
         );
         assert!(net.remove_all());
         assert!(k.rules().is_empty());
+    }
+
+    #[test]
+    fn linux_says_when_only_a_part_of_the_mesh_network_is_taken() {
+        let (net, k, _) = linux();
+        net.set_base_route(cidr("10.77.0.0/24"));
+        for (addr, part) in [
+            ("10.77.0.126", "10.77.0.0/25"),
+            ("10.77.0.254", "10.77.0.128/25"),
+        ] {
+            *k.taken_addr.lock().unwrap() = Some((addr.into(), "wg9".into()));
+            let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
+            assert!(
+                line.contains(&format!("{part} leads through wg9")),
+                "{line}"
+            );
+        }
+        *k.taken_addr.lock().unwrap() = None;
+        assert_eq!(net.sync(&want(&[], false, false)).mesh_route, None);
     }
 
     #[test]
@@ -5296,6 +5365,25 @@ mod tests {
             assert!(line.contains("NOT reachable"), "{line}");
         }
         assert!(!runner.lines().iter().any(|l| l.contains("add -net 10.77")));
+    }
+
+    #[test]
+    fn macos_says_when_another_holds_a_half_of_the_mesh_network() {
+        // beside a whole route that is meshd's, taken before and while running
+        for later in [false, true] {
+            let k = mac_kernel();
+            let (net, _, _) = mac_mesh(&k);
+            if later {
+                net.sync(&want(&[], false, false));
+            }
+            k.hold(HALF_B, "utun7");
+            let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
+            assert!(
+                line.contains(&format!("{HALF_B} leads through utun7")) && line.contains("NOT"),
+                "{line}"
+            );
+            assert_eq!(k.holder(MESH).as_deref(), Some("utun4"));
+        }
     }
 
     #[test]
