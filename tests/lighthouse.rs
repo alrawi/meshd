@@ -1299,3 +1299,223 @@ fn a_node_that_returns_to_its_address_is_told_to_the_others() {
     x.send(&register);
     assert!(y.recv_all(SHORT).iter().any(of_x), "y is not told");
 }
+
+// ---- IPv6 -----------------------------------------------------------
+
+fn eps6(list: &[&str]) -> Vec<std::net::SocketAddrV6> {
+    list.iter().map(|s| s.parse().unwrap()).collect()
+}
+
+/// The next PEER6 about `about`; other messages are passed over.
+fn next_peer6(c: &mut Raw, about: Ipv4Addr) -> Vec<std::net::SocketAddrV6> {
+    loop {
+        match c.recv(WAIT).expect("a PEER6") {
+            Message::Peer6 { ip, endpoints } if ip == about => return endpoints,
+            _ => {}
+        }
+    }
+}
+
+/// The PONG to `nonce`: everything sent before the PING has been dealt with.
+fn settle(c: &mut Raw, nonce: u64) -> Vec<Message> {
+    c.send(&Message::Ping(nonce));
+    let mut seen = Vec::new();
+    loop {
+        match c.recv(WAIT).expect("a PONG") {
+            Message::Pong(n) if n == nonce => return seen,
+            m => seen.push(m),
+        }
+    }
+}
+
+#[test]
+fn ipv6_endpoints_go_to_those_who_sent_their_own() {
+    let s = setup();
+    let (mut x, cx) = s.client("x");
+    let (mut y, _) = s.client("y");
+    let (mut old, _) = s.client("old");
+
+    // Over IPv4, so that this runs on a machine without IPv6 too.
+    x.send(&Message::Register6(eps6(&[
+        "[2001:db8::5]:4000",
+        "[fd00::5]:4000",
+        "[fe80::5]:4000",
+        "[::ffff:192.0.2.1]:4000",
+        "[ff02::1]:4000",
+        "[2001:db8::5]:0",
+    ])));
+    let want = eps6(&["[2001:db8::5]:4000", "[fd00::5]:4000"]);
+    // Y's own comes after that change was pushed: it is told all the same.
+    y.recv_all(Duration::from_millis(1500));
+    y.send(&Message::Register6(Vec::new()));
+    assert_eq!(next_peer6(&mut y, cx.ip), want);
+
+    // a node that never sent one is told nothing new, in replies and pushes
+    old.send(&Message::Register {
+        epoch: 1,
+        endpoints: eps(&["192.168.1.5:4000"]),
+    });
+    let mut seen = old.recv_all(Duration::from_millis(1500));
+    seen.extend(settle(&mut old, 1));
+    assert!(seen
+        .iter()
+        .any(|m| matches!(m, Message::Peer { cert, .. } if Cert::decode(cert).unwrap() == cx)));
+    assert!(
+        !seen.iter().any(|m| matches!(m, Message::Peer6 { .. })),
+        "{seen:?}"
+    );
+
+    // and the addresses of one that has none left go too
+    x.send(&Message::Register6(Vec::new()));
+    loop {
+        if next_peer6(&mut y, cx.ip).is_empty() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn register6_does_not_move_where_a_node_is_answered() {
+    let s = setup();
+    let (mut x, _) = s.client("x");
+    let (mut y, cy) = s.client("y");
+
+    // the same session, from another socket
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    other.set_read_timeout(Some(SHORT)).unwrap();
+    let own = std::mem::replace(&mut x.sock, other);
+    x.send(&Message::Register6(Vec::new()));
+    let other = std::mem::replace(&mut x.sock, own);
+
+    y.send(&Message::Register6(eps6(&["[2001:db8::7]:4000"])));
+    assert_eq!(next_peer6(&mut x, cy.ip), eps6(&["[2001:db8::7]:4000"]));
+    let mut buf = [0u8; 2048];
+    assert!(other.recv_from(&mut buf).is_err(), "answered elsewhere");
+}
+
+/// What a REGISTER6 said stays through REGISTERs, which are IPv4's (they come
+/// without it over TCP, and first when a node wakes), until enough have come
+/// with no REGISTER6 among them. A REGISTER6 alone says nothing about IPv4.
+#[test]
+fn each_family_stays_known_while_only_the_other_speaks() {
+    let timing = meshd::lighthouse::Timing {
+        register_per_session: Limit {
+            burst: 64.0,
+            per_sec: 32.0,
+        },
+        ..fast_lh_timing()
+    };
+    let s = setup_full(true, None, timing);
+    let (mut x, cx) = s.client("x");
+    let (mut y, _) = s.client("y");
+    let six = eps6(&["[2001:db8::5]:4000"]);
+    let register = |c: &mut Raw, at: &str| {
+        c.send(&Message::Register {
+            epoch: 1,
+            endpoints: eps(&[at]),
+        });
+    };
+    let peer6_of_x = |m: &Message| match m {
+        Message::Peer6 { ip, endpoints } if *ip == cx.ip => Some(endpoints.clone()),
+        _ => None,
+    };
+
+    y.send(&Message::Register6(Vec::new()));
+    register(&mut y, "192.168.1.6:4000");
+    register(&mut x, "192.168.1.5:4000");
+    x.send(&Message::Register6(six.clone()));
+    y.recv_all(Duration::from_millis(1500));
+
+    // IPv4 speaks alone: IPv6 stays
+    for _ in 0..3 {
+        register(&mut x, "192.168.1.5:4000");
+    }
+    settle(&mut x, 1);
+    register(&mut y, "192.168.1.6:4000");
+    let told: Vec<_> = settle(&mut y, 2).iter().filter_map(peer6_of_x).collect();
+    assert_eq!(told, std::slice::from_ref(&six));
+
+    // IPv6 speaks alone: nothing is pushed about IPv4, not even when the
+    // node's address there looks different by now (seen from another socket)
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let own = std::mem::replace(&mut x.sock, other);
+    x.send(&Message::Ping(3));
+    assert!(x.recv(WAIT).is_some());
+    let other = std::mem::replace(&mut x.sock, own);
+    y.recv_all(Duration::from_millis(1500));
+    let before = s.lh.stats().peer_pushes;
+    x.send(&Message::Register6(six.clone()));
+    assert_eq!(y.recv_all(Duration::from_millis(1500)), []);
+    assert_eq!(s.lh.stats().peer_pushes, before);
+    drop(other);
+
+    // and IPv6 that stays away while the node goes on registering is dropped
+    for _ in 0..6 {
+        register(&mut x, "192.168.1.5:4000");
+    }
+    loop {
+        if next_peer6(&mut y, cx.ip).is_empty() {
+            break;
+        }
+    }
+}
+
+/// Over IPv6 itself; not run where the machine has none.
+#[test]
+fn a_node_reaches_the_lighthouse_over_ipv6() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    }
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
+    let mut o = meshd::lighthouse::LighthouseOpts::new(
+        ca_dir.clone(),
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    );
+    o.timing = fast_lh_timing();
+    o.allow_loopback_endpoints = true;
+    o.listen6 = Some("[::1]:0".parse().unwrap());
+    let lh = meshd::lighthouse::start(o).unwrap();
+    let connect = |name: &str, at: std::net::SocketAddr| {
+        let (cert, key) = issue(&ca_dir, name, &[], false);
+        let mut raw = Raw::connect(at, &secret, &cert, &key, &ca_pub, Kind::Lighthouse)
+            .expect("handshake with the lighthouse");
+        assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
+        (raw, cert)
+    };
+    let (mut six, c6) = connect("six", lh.local_addr6().unwrap());
+    let (mut four, c4) = connect("four", lh.local_addr());
+
+    six.send(&Message::Register6(Vec::new()));
+    four.send(&Message::Register6(Vec::new()));
+    let seen_at = six.sock.local_addr().unwrap();
+    let std::net::SocketAddr::V6(seen_at) = seen_at else {
+        panic!("{seen_at}")
+    };
+    loop {
+        // the address it was seen at, and nothing else
+        if next_peer6(&mut four, c6.ip) == [seen_at] {
+            break;
+        }
+    }
+
+    // relayed between the families, both ways
+    for (from, to, who) in [(0, 1, c6.ip), (1, 0, c4.ip)] {
+        let ends = [&mut six, &mut four];
+        let other = if to == 1 { c4.ip } else { c6.ip };
+        ends[from].send(&Message::Relay {
+            ip: other,
+            inner: vec![0x01, 1, 2, 3],
+            pad: 0,
+        });
+        loop {
+            if let Message::Relay { ip, .. } = ends[to].recv(WAIT).expect("relayed") {
+                assert_eq!(ip, who);
+                break;
+            }
+        }
+    }
+}

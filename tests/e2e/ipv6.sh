@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# IPv6 between the daemons, in network namespaces: a lighthouse and two nodes
+# on one link with both families.
+#
+#     cargo build && sudo -E env "PATH=$PATH" tests/e2e/ipv6.sh
+#
+# 1 the nodes find a direct path over IPv6 when IPv4 between them is filtered;
+# 2 an IPv6 address that changes is learned; 3 a node with no IPv4 at all
+# joins the mesh through the lighthouse's IPv6 address. Skipped on a machine
+# without IPv6.
+set -u
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+MESHD=${MESHD:-$HERE/../../target/debug/meshd}
+P=m6
+
+if [ "$(id -u)" != 0 ]; then echo "run as root" >&2; exit 2; fi
+if [ ! -x "$MESHD" ]; then echo "no meshd binary at $MESHD (cargo build first, or set MESHD)" >&2; exit 2; fi
+if [ ! -e /proc/net/if_inet6 ]; then echo "skipped: no IPv6 on this machine"; exit 0; fi
+for t in ip nft ping; do command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }; done
+
+WORK=$(mktemp -d /tmp/meshd-v6.XXXXXX)
+NETNS_ETC_NEW=0; [ -e /etc/netns ] || NETNS_ETC_NEW=1
+declare -A PID
+PASSES=0
+FAILS=0
+
+pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
+fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
+nsx() { local ns=$1; shift; ip netns exec "$P-$ns" "$@"; }
+
+eventually() { # desc seconds cmd...     passes once the command succeeds
+  local d=$1 t=$2; shift 2
+  local end=$((SECONDS + t))
+  while ((SECONDS < end)); do
+    if "$@" >/dev/null 2>&1; then pass "$d"; return 0; fi
+    sleep 1
+  done
+  fail "$d (gave up after ${t}s)"; return 1
+}
+
+cleanup() {
+  local rc=$? n
+  trap '' INT TERM HUP; trap - EXIT
+  for n in "${!PID[@]}"; do kill -TERM "${PID[$n]}" 2>/dev/null; done
+  sleep 3
+  for n in "${!PID[@]}"; do kill -KILL "${PID[$n]}" 2>/dev/null; done
+  if ((rc != 0 || FAILS != 0)); then
+    for n in "$WORK"/*.log; do echo "----- $n"; tail -n 60 "$n"; done
+    for n in a b; do echo "----- status of $n"; status_of "$n"; done
+  fi
+  for n in br lh a b; do ip netns del "$P-$n" 2>/dev/null; rm -rf "/etc/netns/$P-$n"; done
+  [ "$NETNS_ETC_NEW" = 1 ] && rmdir /etc/netns 2>/dev/null
+  rm -rf "$WORK"
+  exit "$rc"
+}
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM HUP
+
+# one link: lh, a and b on a bridge
+i=0
+for n in br lh a b; do
+  ip netns del "$P-$n" 2>/dev/null
+  ip netns add "$P-$n" || { echo "cannot create namespaces" >&2; exit 2; }
+  ip -n "$P-$n" link set lo up
+  mkdir -p "/etc/netns/$P-$n"
+  printf '127.0.0.1 localhost\n::1 localhost\n203.0.113.1 lh.meshd.test\n2001:db8:1::1 lh.meshd.test\n' >"/etc/netns/$P-$n/hosts"
+done
+ip -n "$P-br" link add br0 type bridge; ip -n "$P-br" link set br0 up
+for n in lh a b; do
+  i=$((i + 1))
+  ip link add "$n-br" netns "$P-br" type veth peer name eth0 netns "$P-$n"
+  ip -n "$P-br" link set "$n-br" master br0 up
+  ip -n "$P-$n" addr add "203.0.113.$i/24" dev eth0
+  ip -n "$P-$n" addr add "2001:db8:1::$i/64" dev eth0 nodad
+  ip -n "$P-$n" link set eth0 up
+done
+
+"$MESHD" lighthouse init --dir "$WORK/lh" --network 10.77.0.0/24 --endpoint lh.meshd.test:443 >"$WORK/init.out" 2>&1
+JOIN=$(grep -o 'meshd://[^ ]*' "$WORK/init.out" | head -1)
+ip netns exec "$P-lh" "$MESHD" lighthouse run --dir "$WORK/lh" >"$WORK/lighthouse.log" 2>&1 &
+PID[lh]=$!
+
+start_node() {
+  ip netns exec "$P-$1" "$MESHD" up --dir "$WORK/$1" >>"$WORK/$1.log" 2>&1 &
+  PID[$1]=$!
+}
+stop_node() { kill -TERM "${PID[$1]}"; wait "${PID[$1]}" 2>/dev/null; unset "PID[$1]"; }
+status_of() { nsx "$1" "$MESHD" status --dir "$WORK/$1" 2>/dev/null; }
+join_code() { grep -o 'Verification code: [0-9A-F-]*' "$WORK/join-$1.log" | awk '{print $3}'; }
+mesh_ip() { grep -o '10\.77\.0\.[0-9]*' "$WORK/join-$1.log" | head -1; }
+
+for n in a b; do
+  ip netns exec "$P-$n" timeout 60 "$MESHD" join "$JOIN" --name "$n" --dir "$WORK/$n" --poll-ms 500 >"$WORK/join-$n.log" 2>&1 &
+  joining=$!
+  eventually "request from $n is pending" 30 bash -c "grep -q 'Verification code' '$WORK/join-$n.log'"
+  sleep 2
+  "$MESHD" approve "$n" --code "$(join_code "$n")" --dir "$WORK/lh" >"$WORK/approve-$n.log" 2>&1
+  if wait "$joining"; then pass "$n joined"; else fail "$n joined"; exit 1; fi
+  sed -i "s|^runtime_dir.*|runtime_dir = \"$WORK/run-$n\"|" "$WORK/$n/config.toml"
+done
+
+A=$(mesh_ip a); B=$(mesh_ip b)
+# the two cannot reach each other over IPv4
+nsx a nft -f - <<'NFT'
+table ip m6test {
+  chain in { type filter hook input priority 0; ip saddr 203.0.113.3 drop; }
+  chain out { type filter hook output priority 0; ip daddr 203.0.113.3 drop; }
+}
+NFT
+start_node a
+start_node b
+
+# the line of peer $2 in the status of $1 is a direct one to an address in $3
+direct_at() {
+  nsx "$1" ping -c1 -W1 "$4" >/dev/null 2>&1
+  status_of "$1" | grep -E "^  $2 " | grep -w direct | grep -qF "[$3]:"
+}
+eventually "A reaches B directly over IPv6" 60 direct_at a b 2001:db8:1::3 "$B"
+eventually "B reaches A directly over IPv6" 30 direct_at b a 2001:db8:1::2 "$A"
+eventually "A pings B" 10 nsx a ping -c3 -W1 "$B"
+
+ip -n "$P-b" addr add 2001:db8:1::33/64 dev eth0 nodad
+ip -n "$P-b" addr del 2001:db8:1::3/64 dev eth0
+eventually "B's new IPv6 address is learned, and the path is direct to it" 90 direct_at a b 2001:db8:1::33 "$B"
+
+stop_node a
+ip -n "$P-a" addr del 203.0.113.2/24 dev eth0
+start_node a
+eventually "A, with no IPv4 at all, is in the mesh: it pings B" 60 nsx a ping -c1 -W1 "$B"
+eventually "... directly, over IPv6" 30 direct_at a b 2001:db8:1::33 "$B"
+eventually "... and B pings A" 30 nsx b ping -c1 -W1 "$A"
+
+echo
+echo "$PASSES passed, $FAILS failed"
+[ "$FAILS" = 0 ]

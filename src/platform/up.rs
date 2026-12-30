@@ -17,7 +17,7 @@ use crate::platform::cmd::{self, Phase, Runner, SystemRunner};
 use crate::platform::devsel;
 use crate::platform::hosts;
 use crate::platform::iface::{configure_interface, mesh_mtu};
-use crate::platform::ifaddrs::list_interfaces;
+use crate::platform::ifaddrs::{list_interfaces, list_ipv6};
 use crate::platform::loopback::SelfLoop;
 use crate::platform::marks;
 use crate::platform::nat::{
@@ -607,6 +607,9 @@ fn run_node(
     }
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
+    // (without them the lighthouse still has the address it sees)
+    let mut local6 = list_ipv6(&ifname).unwrap_or_default();
+    opts.local_ips6 = local6.clone();
     opts.local_subnets = local.subnets.clone();
     let network_of_route = |local: &LocalNets| {
         let gateway = net.default_gateway().ok().flatten()?;
@@ -708,6 +711,14 @@ fn run_node(
             // said at the refresh pace only, not on every tick
             Err(e) if due => crate::errln!("meshd: cannot list network interfaces: {e}"),
             Err(_) => {}
+        }
+        // IPv6 addresses are only for the others to try: no route or rule
+        // here depends on them
+        if let Ok(now) = list_ipv6(&ifname) {
+            if now != local6 {
+                handle.set_local6(&now);
+                local6 = now;
+            }
         }
         // a name learned (or revoked) goes in at once; the file itself is
         // looked at with every refresh, as other programs rewrite it

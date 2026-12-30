@@ -19,7 +19,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -30,7 +32,7 @@ use std::time::{Duration, Instant};
 use crate::ca::{self, EnrollStatus};
 use crate::cert::{net_contains, now_unix, Cert, Crl, Kind};
 use crate::config::public_from_private;
-use crate::endpoint::endpoint_allowed;
+use crate::endpoint::{endpoint6_allowed, endpoint_allowed};
 use crate::error::{Error, Result};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF_OPEN_PER_SOURCE};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
@@ -70,20 +72,26 @@ const MAX_PROBES_PER_NODE: usize = 12;
 /// nodes as an endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PathId {
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     conn: u64,
 }
 
 impl PathId {
-    fn udp(addr: SocketAddrV4) -> PathId {
-        PathId { addr, conn: 0 }
+    fn udp(addr: impl Into<SocketAddr>) -> PathId {
+        PathId {
+            addr: addr.into(),
+            conn: 0,
+        }
     }
 
-    fn tcp(addr: SocketAddrV4, conn: u64) -> PathId {
-        PathId { addr, conn }
+    fn tcp(addr: impl Into<SocketAddr>, conn: u64) -> PathId {
+        PathId {
+            addr: addr.into(),
+            conn,
+        }
     }
 
-    fn ip(&self) -> &Ipv4Addr {
+    fn ip(&self) -> IpAddr {
         self.addr.ip()
     }
 
@@ -236,6 +244,10 @@ pub struct LighthouseOpts {
     /// State directory created by `meshd lighthouse init`.
     pub dir: PathBuf,
     pub listen: SocketAddrV4,
+    /// The IPv6 UDP address. `None`: every IPv6 address at the port of
+    /// `listen`, if that one is every IPv4 address; without IPv6 on the
+    /// machine there is none.
+    pub listen6: Option<SocketAddrV6>,
     /// TCP addresses to listen on for the TCP fallback (`--listen-tcp`,
     /// `listen_tcp` in `mesh.toml`). Empty: no TCP.
     pub listen_tcp: Vec<SocketAddrV4>,
@@ -283,6 +295,7 @@ impl LighthouseOpts {
         LighthouseOpts {
             dir,
             listen,
+            listen6: None,
             listen_tcp: Vec::new(),
             web: None,
             tcp: TcpLimits::default(),
@@ -724,6 +737,7 @@ struct TcpSide {
 
 pub struct LighthouseHandle {
     addr: SocketAddr,
+    addr6: Option<SocketAddr>,
     tcp: Arc<TcpSide>,
     hub: HubCell,
     pad: PadData,
@@ -736,6 +750,11 @@ pub struct LighthouseHandle {
 impl LighthouseHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The IPv6 UDP address, if there is one.
+    pub fn local_addr6(&self) -> Option<SocketAddr> {
+        self.addr6
     }
 
     /// The TCP addresses the lighthouse listens on (empty: no TCP).
@@ -981,6 +1000,7 @@ struct LhSess {
     last_dup_ping: Option<Instant>,
     /// REGISTER budget of this session.
     reg: TokenBucket,
+    reg6: TokenBucket,
     /// The same budget for what a `Rest` has us work out and send.
     catch_up: TokenBucket,
     /// Where the node's authenticated HS3 came from: the only path a
@@ -1033,6 +1053,10 @@ const ROUTE_NEWS_GAP: Duration = Duration::from_secs(60);
 /// long, TCP first is not news that it has no address.
 const WAKE_SETTLE: Duration = Duration::from_secs(5);
 
+/// REGISTERs without a REGISTER6 after which what the last one said is
+/// dropped. A node sends one with each, so this many were lost in a row.
+const V6_MISSED: u8 = 5;
+
 /// A probe connection: one silence to try.
 struct Probe {
     ip: Ipv4Addr,
@@ -1049,14 +1073,27 @@ struct SecretPush {
     ip: Ipv4Addr,
 }
 
+/// What a node's latest REGISTER6 said.
+struct Register6 {
+    /// REGISTERs taken since this came. An age would run out while a node
+    /// rests; a node that goes on registering and no longer speaks over IPv6
+    /// is found by this instead.
+    missed: u8,
+    /// The source address, when it came over IPv6 UDP.
+    observed: Option<SocketAddrV6>,
+    reported: Vec<SocketAddrV6>,
+}
+
 struct NodeRec {
     cert: Cert,
     cert_bytes: Vec<u8>,
     /// Session used to send to this node.
     route: Route,
     reported: Vec<SocketAddrV4>,
-    /// Endpoint list last pushed to the other nodes (`None`: never pushed).
-    advertised: Option<Vec<SocketAddrV4>>,
+    /// Set by REGISTER6: this node takes PEER6, and these are its addresses.
+    v6: Option<Register6>,
+    /// Endpoint lists last pushed to the other nodes (`None`: never pushed).
+    advertised: Option<(Vec<SocketAddrV4>, Vec<SocketAddrV6>)>,
     /// The node's endpoints changed since the last push.
     push_pending: bool,
     pushed_at: Option<Instant>,
@@ -1146,6 +1183,7 @@ struct Core {
     cert_key: Option<FileKey>,
     next_renewal_check: Instant,
     sock: Arc<UdpSocket>,
+    sock6: Option<Arc<UdpSocket>>,
     /// The TCP side, if any listens: how to send on, and close, connections.
     tcp: HubCell,
     /// Which node each TCP connection belongs to (set when a packet of the
@@ -1255,6 +1293,17 @@ fn own_addresses(dir: &Path, listen: &SocketAddrV4, allow_loopback: bool) -> Vec
 
 /// The lighthouse cannot work without its UDP socket: say what to do about the
 /// two usual reasons why it cannot have one.
+/// The second socket: IPv6 only, so that IPv4 stays with the first.
+fn bind_v6(addr: SocketAddrV6) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_only_v6(true)?;
+    s.bind(&SocketAddr::V6(addr).into())?;
+    let s: UdpSocket = s.into();
+    sys::enlarge_udp_buffers(&s);
+    Ok(s)
+}
+
 fn udp_bind_error(addr: SocketAddrV4, e: &io::Error) -> Error {
     let port = addr.port();
     let hint = match e.kind() {
@@ -1321,6 +1370,24 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     sock.set_read_timeout(Some(opts.timing.tick))?;
     let addr = sock.local_addr()?;
     let sock = Arc::new(sock);
+    let listen6 = opts.listen6.or_else(|| {
+        let all = opts.listen.ip().is_unspecified();
+        all.then(|| SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, addr.port(), 0, 0))
+    });
+    let sock6 = match listen6.map(bind_v6) {
+        Some(Ok(s)) => {
+            s.set_read_timeout(Some(opts.timing.tick))?;
+            Some(Arc::new(s))
+        }
+        // (a machine without IPv6 is as before; one that was asked for says so)
+        Some(Err(e)) => {
+            if opts.listen6.is_some() || sys::has_ipv6() {
+                crate::errln!("meshd: lighthouse: no IPv6: {e}");
+            }
+            None
+        }
+        None => None,
+    };
     let ctr = Arc::new(Counters::default());
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = sync_channel::<EnrollJob>(64);
@@ -1463,6 +1530,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         send_epoch: None,
         secrets,
         sock: sock.clone(),
+        sock6: sock6.clone(),
         obfs: obfs.clone(),
         drops: drops.clone(),
         key,
@@ -1498,22 +1566,31 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let mut core = core;
     core.check_web();
     let worker_sock = sock.try_clone()?;
+    let worker_sock6 = sock6.as_ref().map(|s| s.try_clone()).transpose()?;
     let worker_ctr = ctr.clone();
     let worker_obfs = obfs.clone();
     let worker_tcp = hub.clone();
     let worker = thread::Builder::new()
         .name("meshd-enroll".into())
-        .spawn(move || enroll_worker(rx, worker_sock, worker_tcp, worker_obfs, dir, worker_ctr))?;
+        .spawn(move || {
+            let socks = (worker_sock, worker_sock6);
+            enroll_worker(rx, socks, worker_tcp, worker_obfs, dir, worker_ctr)
+        })?;
     let stop2 = stop.clone();
     let pause = opts.pause_for_test.clone();
     let main = thread::Builder::new()
         .name("meshd-lighthouse".into())
         .spawn(move || run(core, ev_rx, stop2, tcp_queued, pause))?;
-    let (reader_obfs, reader_drops, reader_stop, reader_ctr) =
-        (obfs.clone(), drops.clone(), stop.clone(), ctr.clone());
-    let reader = thread::Builder::new()
-        .name("meshd-udp-in".into())
-        .spawn(move || {
+    let mut threads = vec![main, worker];
+    for (name, sock) in [
+        ("meshd-udp-in", Some(sock)),
+        ("meshd-udp6-in", sock6.clone()),
+    ] {
+        let Some(sock) = sock else { continue };
+        let (reader_obfs, reader_drops, reader_stop, reader_ctr) =
+            (obfs.clone(), drops.clone(), stop.clone(), ctr.clone());
+        let ev_tx = ev_tx.clone();
+        let reader = thread::Builder::new().name(name.into()).spawn(move || {
             udp_reader(
                 &sock,
                 &reader_obfs,
@@ -1523,6 +1600,8 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
                 &reader_ctr,
             );
         })?;
+        threads.push(reader);
+    }
     Ok(LighthouseHandle {
         addr,
         tcp: tcp_side,
@@ -1531,7 +1610,8 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         counters: ctr,
         drops,
         stop,
-        threads: vec![main, worker, reader],
+        addr6: sock6.and_then(|s| s.local_addr().ok()),
+        threads,
     })
 }
 
@@ -1560,7 +1640,7 @@ fn udp_reader(
     let mut buf = vec![0u8; 4096];
     while !stop.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
-            Ok((n, SocketAddr::V4(src))) => match obfs.open_at(&buf[..n], now_unix()) {
+            Ok((n, src)) => match obfs.open_at(&buf[..n], now_unix()) {
                 Ok(o) => {
                     if o.previous {
                         drops.count_previous_key();
@@ -1576,12 +1656,11 @@ fn udp_reader(
                     }
                 }
                 Err(r) => {
-                    if let Some(line) = drops.reject(r, *src.ip(), "lighthouse") {
+                    if let Some(line) = drops.reject(r, src.ip(), "lighthouse") {
                         crate::errln!("{line}");
                     }
                 }
             },
-            Ok(_) => {}
             Err(e) => match e.kind() {
                 io::ErrorKind::WouldBlock
                 | io::ErrorKind::TimedOut
@@ -1637,7 +1716,7 @@ fn run(
 
 fn enroll_worker(
     rx: Receiver<EnrollJob>,
-    sock: UdpSocket,
+    socks: (UdpSocket, Option<UdpSocket>),
     tcp: HubCell,
     obfs: Arc<Obfs>,
     dir: PathBuf,
@@ -1645,23 +1724,22 @@ fn enroll_worker(
 ) {
     let mut last_log: Option<Instant> = None;
     for job in rx {
-        let reply =
-            match ca::write_pending(&dir, &job.name, &job.pubkey, SocketAddr::V4(job.src.addr)) {
-                Ok(EnrollStatus::Pending) => Packet::EnrollPending,
-                Ok(EnrollStatus::NameTaken) => Packet::EnrollTaken,
-                Ok(EnrollStatus::Issued(cert)) => match cert.encode() {
-                    Ok(cert) => Packet::EnrollIssued { cert },
-                    Err(_) => continue,
-                },
-                Err(e) => {
-                    bump(&ctr.enroll_errors);
-                    if last_log.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
-                        last_log = Some(Instant::now());
-                        crate::errln!("meshd: lighthouse: enrollment from {}: {e}", job.src.addr);
-                    }
-                    continue;
+        let reply = match ca::write_pending(&dir, &job.name, &job.pubkey, job.src.addr) {
+            Ok(EnrollStatus::Pending) => Packet::EnrollPending,
+            Ok(EnrollStatus::NameTaken) => Packet::EnrollTaken,
+            Ok(EnrollStatus::Issued(cert)) => match cert.encode() {
+                Ok(cert) => Packet::EnrollIssued { cert },
+                Err(_) => continue,
+            },
+            Err(e) => {
+                bump(&ctr.enroll_errors);
+                if last_log.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    last_log = Some(Instant::now());
+                    crate::errln!("meshd: lighthouse: enrollment from {}: {e}", job.src.addr);
                 }
-            };
+                continue;
+            }
+        };
         if let Some(datagram) = reply.encode().ok().and_then(|bytes| {
             obfs.seal_under(
                 Some(job.epoch),
@@ -1671,20 +1749,34 @@ fn enroll_worker(
                 now_ts(),
             )
         }) {
-            transmit(&sock, tcp.get().as_ref(), job.src, datagram, false);
+            let socks = (&socks.0, socks.1.as_ref());
+            transmit(socks, tcp.get().as_ref(), job.src, datagram, false);
         }
     }
 }
 
 /// Put a sealed datagram on the path it is for: the UDP socket, or the
 /// bounded queue of a TCP connection (never blocking either way).
-fn transmit(sock: &UdpSocket, tcp: Option<&TcpHub>, to: PathId, datagram: Vec<u8>, data: bool) {
+fn transmit(
+    socks: (&UdpSocket, Option<&UdpSocket>),
+    tcp: Option<&TcpHub>,
+    to: PathId,
+    datagram: Vec<u8>,
+    data: bool,
+) {
     if to.is_tcp() {
         if let Some(h) = tcp {
             h.send(to.conn, datagram, data);
         }
     } else {
-        let _ = sock.send_to(&datagram, to.addr);
+        let sock = if to.addr.is_ipv6() {
+            socks.1
+        } else {
+            Some(socks.0)
+        };
+        if let Some(sock) = sock {
+            let _ = sock.send_to(&datagram, to.addr);
+        }
     }
 }
 
@@ -1699,14 +1791,131 @@ impl Core {
     fn endpoints_of(&self, rec: &NodeRec) -> Vec<SocketAddrV4> {
         let mut v: Vec<SocketAddrV4> = Vec::new();
         // a TCP connection is no endpoint: nobody can send UDP to it
-        let observed = (!rec.route.observed.is_tcp()).then_some(&rec.route.observed.addr);
-        for e in observed.into_iter().chain(&rec.reported) {
+        let observed = match rec.route.observed.addr {
+            SocketAddr::V4(a) if !rec.route.observed.is_tcp() => Some(a),
+            _ => None,
+        };
+        for e in observed.iter().chain(&rec.reported) {
             if self.endpoint_ok(e) && !v.contains(e) {
                 v.push(*e);
             }
         }
         v.truncate(MAX_ENDPOINTS);
         v
+    }
+
+    /// The same for IPv6, from the last REGISTER6 (see [`V6_MISSED`]). A
+    /// REGISTER, over whichever family or over TCP, leaves it be.
+    fn endpoints6_of(&self, rec: &NodeRec) -> Vec<SocketAddrV6> {
+        let Some(said) = rec.v6.as_ref().filter(|r| r.missed < V6_MISSED) else {
+            return Vec::new();
+        };
+        let mut v: Vec<SocketAddrV6> = Vec::new();
+        for e in said.observed.iter().chain(&said.reported) {
+            if endpoint6_allowed(e, &[], self.allow_loopback) && !v.contains(e) {
+                v.push(*e);
+            }
+        }
+        v.truncate(MAX_ENDPOINTS);
+        v
+    }
+
+    fn lists_of(&self, rec: &NodeRec) -> (Vec<SocketAddrV4>, Vec<SocketAddrV6>) {
+        (self.endpoints_of(rec), self.endpoints6_of(rec))
+    }
+
+    /// What node `to` is told about `rec`: PEER, and PEER6 after it if `to`
+    /// has shown that it takes one (also an empty one, so that addresses that
+    /// are gone go there too).
+    fn peer_messages(&self, to: Ipv4Addr, rec: &NodeRec) -> Vec<Message> {
+        let mut v = vec![self.peer_message(rec)];
+        if self.nodes.get(&to).is_some_and(|r| r.v6.is_some()) {
+            v.push(Message::Peer6 {
+                ip: rec.cert.ip,
+                endpoints: self.endpoints6_of(rec),
+            });
+        }
+        v
+    }
+
+    fn on_register6(
+        &mut self,
+        now: Instant,
+        ip: Ipv4Addr,
+        idx: u32,
+        src: PathId,
+        endpoints: Vec<SocketAddrV6>,
+        datagram_len: usize,
+    ) {
+        let limit = self.timing.register_per_session;
+        let allowed = self
+            .sessions
+            .get_mut(&idx)
+            .is_some_and(|s| s.reg6.allow(limit, now));
+        if !allowed {
+            bump(&self.ctr.registers_limited);
+            return;
+        }
+        let observed = match src.addr {
+            SocketAddr::V6(a) if !src.is_tcp() => Some(a),
+            _ => None,
+        };
+        let mut reported = endpoints;
+        reported.truncate(MAX_ENDPOINTS - 1);
+        let Some(rec) = self.nodes.get_mut(&ip) else {
+            return;
+        };
+        if rec.rest.is_some() {
+            return;
+        }
+        let first = rec.v6.is_none();
+        rec.v6 = Some(Register6 {
+            missed: 0,
+            observed,
+            reported,
+        });
+        // Only a change of the IPv6 list is this message's news: it does not
+        // move the node, so what the IPv4 list would be now may be only half
+        // of a waking node's REGISTER (and see `WAKE_SETTLE`).
+        let changed = self.nodes.get(&ip).is_some_and(|rec| {
+            let settling = rec.route.observed.is_tcp()
+                && rec
+                    .woke
+                    .is_some_and(|t| now.saturating_duration_since(t) < WAKE_SETTLE);
+            !settling
+                && rec
+                    .advertised
+                    .as_ref()
+                    .is_none_or(|(_, six)| *six != self.endpoints6_of(rec))
+        });
+        if let Some(rec) = self.nodes.get_mut(&ip) {
+            if changed && !rec.push_pending {
+                rec.push_pending = true;
+                rec.push_trigger = datagram_len;
+            }
+        }
+        // The REGISTER before this one was answered without any PEER6, and a
+        // change pushed meanwhile passed this node by: what the others have
+        // now is told at once.
+        if first {
+            let known: Vec<Message> = self
+                .nodes
+                .iter()
+                .filter(|(other, rec)| **other != ip && self.is_fresh(rec, now))
+                .filter_map(|(other, rec)| {
+                    let endpoints = self.endpoints6_of(rec);
+                    (!endpoints.is_empty()).then_some(Message::Peer6 {
+                        ip: *other,
+                        endpoints,
+                    })
+                })
+                .collect();
+            let outer = std::mem::replace(&mut self.bound, Bound::Reply(datagram_len));
+            for m in &known {
+                self.send_msg(ip, m);
+            }
+            self.bound = outer;
+        }
     }
 
     /// Wrap a packet of class `kind` in the obfuscation layer and send it,
@@ -1735,7 +1944,7 @@ impl Core {
         let epoch = self.send_epoch.or(self.cur_epoch);
         if let Some(datagram) = self.obfs.seal_under(epoch, kind, packet, pad, now_ts()) {
             transmit(
-                &self.sock,
+                (&self.sock, self.sock6.as_deref()),
                 self.tcp.get().as_ref(),
                 to,
                 datagram,
@@ -1976,7 +2185,7 @@ impl Core {
                 l.digest == digest && now.saturating_duration_since(l.at) < LIST_AGAIN
             });
         if send {
-            news.extend(others.iter().map(|r| self.peer_message(r)));
+            news.extend(others.iter().flat_map(|r| self.peer_messages(ip, r)));
             // (a lighthouse that has just started has not heard from all
             // nodes yet: it cannot say who is gone)
             if now.saturating_duration_since(self.started) >= self.timing.peer_fresh
@@ -2271,7 +2480,7 @@ impl Core {
 
     fn on_enroll(&mut self, now: Instant, src: PathId, pubkey: [u8; 32], name: String) {
         let limit = self.timing.enroll_global;
-        if !self.enroll_ip.allow(*src.ip(), now) || !self.enroll_global.allow(limit, now) {
+        if !self.enroll_ip.allow(src.ip(), now) || !self.enroll_global.allow(limit, now) {
             bump(&self.ctr.enroll_limited);
             return;
         }
@@ -2298,7 +2507,7 @@ impl Core {
     // ---------- handshake (responder only) ----------
 
     fn on_hs1(&mut self, now: Instant, src: PathId, init_idx: u32, msg: &[u8]) {
-        if !self.hs_limiter.allow(*src.ip(), now) {
+        if !self.hs_limiter.allow(src.ip(), now) {
             bump(&self.ctr.handshakes_limited);
             return;
         }
@@ -2308,7 +2517,7 @@ impl Core {
             return;
         }
         self.half.purge(now);
-        if !self.half.has_room(*src.ip()) {
+        if !self.half.has_room(src.ip()) {
             return;
         }
         let Ok(mut r) = Responder::new(&self.key, self.cert_bytes.clone()) else {
@@ -2331,7 +2540,7 @@ impl Core {
         };
         if self
             .half
-            .insert(resp_idx, key, *src.ip(), r, wire.clone(), now, src)
+            .insert(resp_idx, key, src.ip(), r, wire.clone(), now, src)
         {
             self.send(src, &wire, PacketKind::Handshake);
         }
@@ -2448,6 +2657,7 @@ impl Core {
                 heard: false,
                 last_dup_ping: None,
                 reg: TokenBucket::new(self.timing.register_per_session, now),
+                reg6: TokenBucket::new(self.timing.register_per_session, now),
                 catch_up: TokenBucket::new(self.timing.register_per_session, now),
                 hs_src: src,
                 rx_epoch: self.cur_epoch,
@@ -2492,6 +2702,7 @@ impl Core {
                             alt: None,
                         },
                         reported: Vec::new(),
+                        v6: None,
                         advertised: None,
                         push_pending: false,
                         pushed_at: None,
@@ -2661,7 +2872,9 @@ impl Core {
         let Some(rec) = self.nodes.get_mut(&ip) else {
             return;
         };
-        if !held {
+        // (REGISTER6 comes over IPv6 whatever the session is on: it says
+        // where the node also is, not where to send)
+        if !held && !matches!(msg, Some(Message::Register6(_))) {
             rec.route.to(src, idx);
         }
         // ... and its session: another process with the same identity (a
@@ -2688,6 +2901,9 @@ impl Core {
             }
             Message::Ping(nonce) => {
                 self.send_on(idx, src, &Message::Pong(nonce));
+            }
+            Message::Register6(endpoints) => {
+                self.on_register6(now, ip, idx, src, endpoints, datagram_len);
             }
             Message::Register { epoch, endpoints } => {
                 self.on_register(now, ip, idx, src, epoch, endpoints, datagram_len);
@@ -2829,6 +3045,9 @@ impl Core {
         if rec.rest.is_none() {
             rec.reported = reported;
             rec.epoch = Some(node_epoch);
+            if let Some(six) = &mut rec.v6 {
+                six.missed = six.missed.saturating_add(1);
+            }
         }
         let name = rec.cert.name.clone();
         if node_epoch > self.secrets.epoch() {
@@ -2842,7 +3061,7 @@ impl Core {
                 && rec
                     .woke
                     .is_some_and(|t| now.saturating_duration_since(t) < WAKE_SETTLE);
-            rec.rest.is_none() && !settling && Some(self.endpoints_of(rec)) != rec.advertised
+            rec.rest.is_none() && !settling && Some(self.lists_of(rec)) != rec.advertised
         });
         let mut came = false;
         if let Some(rec) = self.nodes.get_mut(&ip) {
@@ -2864,7 +3083,7 @@ impl Core {
             .nodes
             .iter()
             .filter(|(other, rec)| **other != ip && self.is_fresh(rec, now))
-            .map(|(_, rec)| self.peer_message(rec))
+            .flat_map(|(_, rec)| self.peer_messages(ip, rec))
             .collect();
         if let Some(crl) = &self.crl_msg {
             replies.push(Message::Crl(crl.clone()));
@@ -3283,9 +3502,8 @@ impl Core {
             let Some(rec) = self.nodes.get(&ip) else {
                 continue;
             };
-            let eps = self.endpoints_of(rec);
+            let eps = self.lists_of(rec);
             let unchanged = rec.advertised.as_ref() == Some(&eps);
-            let msg = self.peer_message(rec);
             let trigger = rec.push_trigger;
             if let Some(rec) = self.nodes.get_mut(&ip) {
                 rec.push_pending = false;
@@ -3308,8 +3526,16 @@ impl Core {
                 // a resting node is not woken for this: its next check-in
                 // says what it has, and gets what differs
                 let rests = self.nodes.get(&o).is_some_and(|r| r.rest.is_some());
-                if !rests && self.send_msg(o, &msg) {
-                    bump(&self.ctr.peer_pushes);
+                if rests {
+                    continue;
+                }
+                let Some(msgs) = self.nodes.get(&ip).map(|r| self.peer_messages(o, r)) else {
+                    continue;
+                };
+                for (i, msg) in msgs.iter().enumerate() {
+                    if self.send_msg(o, msg) && i == 0 {
+                        bump(&self.ctr.peer_pushes);
+                    }
                 }
             }
             self.bound = outer;
@@ -3320,9 +3546,9 @@ impl Core {
     /// router that is back: its route is gone from the resting node's system
     /// meanwhile, so no packet would wake it.
     fn tell_resting(&mut self, now: Instant, ip: Ipv4Addr) {
-        let Some(msg) = self.nodes.get(&ip).map(|r| self.peer_message(r)) else {
+        if !self.nodes.contains_key(&ip) {
             return;
-        };
+        }
         let mut told = Vec::new();
         for (other, rec) in &mut self.nodes {
             let due = rec
@@ -3336,7 +3562,14 @@ impl Core {
         // down a TCP connection: no datagram sets a size to hold to
         let outer = std::mem::replace(&mut self.bound, Bound::Free);
         for other in told {
-            if self.send_msg(other, &msg) {
+            let Some(msgs) = self.nodes.get(&ip).map(|r| self.peer_messages(other, r)) else {
+                break;
+            };
+            let mut sent = false;
+            for msg in &msgs {
+                sent |= self.send_msg(other, msg);
+            }
+            if sent {
                 bump(&self.ctr.peer_pushes);
             }
         }

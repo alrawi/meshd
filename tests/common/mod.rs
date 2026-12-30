@@ -270,8 +270,9 @@ pub struct NodeCfg {
     pub resolver: Option<meshd::node::Resolver>,
     /// The lighthouse address the node already knows at start (resolved
     /// just before, or remembered from an earlier run).
-    pub lighthouse_hint: Option<std::net::SocketAddrV4>,
+    pub lighthouse_hint: Option<SocketAddr>,
     pub local_ips: Vec<Ipv4Addr>,
+    pub local_ips6: Vec<std::net::Ipv6Addr>,
     /// See `NodeOpts::wall_ahead`.
     pub wall_ahead: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// A mesh secret other than the mesh's (a node that cannot talk to it).
@@ -359,6 +360,14 @@ impl TestNode {
 impl Mesh {
     pub fn new() -> Mesh {
         Mesh::with(false)
+    }
+
+    /// A mesh whose lighthouse also listens on `[::1]` (see
+    /// [`LighthouseHandle::local_addr6`]); only where there is IPv6.
+    pub fn with_ipv6() -> Mesh {
+        Mesh::build_opts(false, fast_lh_timing(), None, None, None, |o| {
+            o.listen6 = Some("[::1]:0".parse().unwrap());
+        })
     }
 
     /// A mesh whose lighthouse (and, with `strict_endpoints`, nodes) apply
@@ -619,6 +628,7 @@ impl Mesh {
         opts.local_subnets = cfg.local_subnets;
         opts.wall_ahead = cfg.wall_ahead;
         opts.local_ips = cfg.local_ips;
+        opts.local_ips6 = cfg.local_ips6;
         opts.resolver = cfg.resolver;
         opts.lighthouse_hint = cfg.lighthouse_hint;
         opts.allow_loopback_endpoints = !(cfg.strict_endpoints || self.strict);
@@ -807,7 +817,13 @@ impl Raw {
         ca_pub: &[u8; 32],
         expect_kind: Kind,
     ) -> Result<Raw, ConnectError> {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // loopback of the peer's family
+        let local = if peer.is_ipv6() {
+            "[::1]:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let sock = UdpSocket::bind(local).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let obfs = Obfs::new(secret);
         let mut init = Initiator::new(key, cert.encode().unwrap()).unwrap();

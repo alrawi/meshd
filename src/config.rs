@@ -661,7 +661,7 @@ pub fn last_lighthouse_path(dir: &Path) -> PathBuf {
 /// `addr`, so that a node that cannot resolve the name later (its resolver
 /// is only reachable through the tunnel, and the tunnel needs the
 /// lighthouse) can still reach the lighthouse. Atomic, mode 0644.
-pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::SocketAddrV4) {
+pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::SocketAddr) {
     let path = last_lighthouse_path(dir);
     let text = format!("{lighthouse}\n{addr}\n");
     if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PUBLIC) {
@@ -673,7 +673,7 @@ pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::Socket
 }
 
 /// The saved address, if it was saved for this very `lighthouse` setting.
-pub fn load_last_lighthouse(dir: &Path, lighthouse: &str) -> Option<std::net::SocketAddrV4> {
+pub fn load_last_lighthouse(dir: &Path, lighthouse: &str) -> Option<std::net::SocketAddr> {
     let text = fs::read_to_string(last_lighthouse_path(dir)).ok()?;
     let mut lines = text.lines();
     if lines.next()? != lighthouse {
@@ -914,7 +914,7 @@ mod tests {
     #[test]
     fn the_last_lighthouse_address_is_remembered_for_the_same_setting_only() {
         let d = tmp();
-        let a: std::net::SocketAddrV4 = "203.0.113.1:51820".parse().unwrap();
+        let a: std::net::SocketAddr = "203.0.113.1:51820".parse().unwrap();
         assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), None);
         save_last_lighthouse(&d, "lh.example:51820", a);
         assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), Some(a));
@@ -927,7 +927,7 @@ mod tests {
                 & 0o777,
             0o644
         );
-        let b: std::net::SocketAddrV4 = "198.51.100.9:51820".parse().unwrap();
+        let b: std::net::SocketAddr = "198.51.100.9:51820".parse().unwrap();
         save_last_lighthouse(&d, "lh.example:51820", b);
         assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), Some(b));
         fs::write(

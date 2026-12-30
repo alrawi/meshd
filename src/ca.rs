@@ -207,10 +207,17 @@ pub(crate) fn validate_endpoint(ep: &str) -> Result<()> {
     let (host, port) = ep
         .rsplit_once(':')
         .ok_or_else(|| Error::invalid("endpoint must look like host:port"))?;
-    let host_ok = !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    // a name, an IPv4 address, or an IPv6 address in brackets (no zone)
+    let bracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    let host_ok = match bracketed {
+        Some(ip) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        }
+    };
     if !host_ok {
         return Err(Error::invalid("endpoint host has invalid characters"));
     }
@@ -2136,6 +2143,28 @@ mod tests {
         super::load_crl(d)
             .unwrap()
             .is_some_and(|c| c.contains(cert.serial))
+    }
+
+    #[test]
+    fn an_endpoint_may_be_an_ipv6_address_in_brackets() {
+        for ok in [
+            "example.com:443",
+            "203.0.113.1:1",
+            "[2001:db8::1]:443",
+            "[::1]:9",
+        ] {
+            assert!(validate_endpoint(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "2001:db8::1:443",
+            "[2001:db8::1]",
+            "[fe80::1%eth0]:443",
+            "[example.com]:443",
+            "[]:443",
+            "[2001:db8::1]:0",
+        ] {
+            assert!(validate_endpoint(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

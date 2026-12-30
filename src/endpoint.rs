@@ -7,7 +7,7 @@
 //! for, something that is not that node's real public address is refused on
 //! both sides.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use crate::cert::net_contains;
 
@@ -45,6 +45,25 @@ pub fn endpoint_allowed(
         && !lighthouse.contains(&ip)
 }
 
+/// May `e` be used as a peer's IPv6 endpoint? Global and unique local
+/// addresses (those for the same reason as RFC 1918 above: two computers of
+/// one site). Never: port 0, unspecified, loopback (but for the tests),
+/// multicast, link- and site-local (a zone means nothing to another
+/// computer), an IPv4 address written as IPv6, the lighthouse's own.
+pub fn endpoint6_allowed(e: &SocketAddrV6, lighthouse: &[IpAddr], allow_loopback: bool) -> bool {
+    let ip = *e.ip();
+    let first = ip.segments()[0];
+    e.port() != 0
+        && ((allow_loopback && ip == Ipv6Addr::LOCALHOST)
+            // (::/96 holds the unspecified address and loopback too)
+            || (ip.segments()[..6] != [0; 6]
+                && ip.to_ipv4_mapped().is_none()
+                && !ip.is_multicast()
+                && first & 0xffc0 != 0xfe80
+                && first & 0xffc0 != 0xfec0))
+        && !lighthouse.contains(&IpAddr::V6(ip))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +92,33 @@ mod tests {
         ] {
             assert!(ok(good), "{good}");
         }
+    }
+
+    #[test]
+    fn ipv6_endpoints_are_global_or_unique_local() {
+        let lh: IpAddr = "2001:db8::1".parse().unwrap();
+        let ok = |s: &str| endpoint6_allowed(&s.parse().unwrap(), &[lh], false);
+        for good in [
+            "[2001:db8::2]:4000",
+            "[fd12:3456::1]:1",
+            "[2a00:1450::1]:65535",
+        ] {
+            assert!(ok(good), "{good}");
+        }
+        for bad in [
+            "[::]:4000",
+            "[::1]:4000",
+            "[fe80::1]:4000",
+            "[fec0::1]:4000",
+            "[ff02::1]:4000",
+            "[::ffff:203.0.113.9]:4000",
+            "[::203.0.113.9]:4000",
+            "[2001:db8::2]:0",
+            "[2001:db8::1]:4000",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+        assert!(endpoint6_allowed(&"[::1]:9".parse().unwrap(), &[], true));
     }
 
     #[test]

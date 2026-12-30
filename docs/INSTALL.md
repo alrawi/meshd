@@ -651,6 +651,14 @@ first). Everything below runs as root on the VPS.
    UDP is the primary transport. Nothing needs to be open on the machines
    behind NATs.
 
+   **IPv6.** A lighthouse that listens on every IPv4 address (`0.0.0.0`)
+   also listens on IPv6, on the same UDP port. If the VPS has an IPv6
+   address, give the endpoint's name an AAAA record beside the A record and
+   open the port for IPv6 too (`ufw` and `firewalld` rules cover both). Nodes
+   use IPv4 where they can and IPv6 where they cannot. `--endpoint` also
+   takes an address in brackets, `[2001:db8::1]:443`. The TCP and HTTPS
+   fallbacks use IPv4.
+
    **Optional TCP fallback.** For nodes on networks that block UDP, the
    lighthouse can also listen on a TCP port (443 by default for nodes):
 

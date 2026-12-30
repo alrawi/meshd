@@ -381,6 +381,24 @@ DATA plaintext, first byte is the message type:
   `allow_loopback_endpoints` field of `NodeOpts` / `LighthouseOpts`; it
   defaults to false and cannot be set from `config.toml` or the command line.
 
+## IPv6 outside the tunnel
+
+The lighthouse has a second UDP socket, IPv6 only, on the same port; a node
+has one too (same port if free). The address family of a destination picks the
+socket. A lighthouse name is looked up for A and AAAA; the session goes to the
+IPv4 address unless there is no way there.
+
+A node sends `REGISTER6` after each `REGISTER`, from the IPv6 socket to the
+lighthouse's IPv6 address if it has one. Its source is what the lighthouse
+tells others in `PEER6`, which only a node that has sent `REGISTER6` is sent.
+`REGISTER6` never moves the session. meshd 0.9 and older ignore both types.
+
+`REGISTER6` carries the node's own IPv6 addresses (not link-local ones) with
+the port of its IPv6 socket. A node adds what `PEER6` lists to the addresses
+it tries for a peer; `PEER` replaces the IPv4 ones only and `PEER6` the IPv6
+ones only. Paths are proven and kept as over IPv4. `peers.cache` holds IPv4
+addresses only.
+
 ## Obfuscation
 
 Every datagram meshd puts on its UDP socket (nodes, lighthouse, the `join`
