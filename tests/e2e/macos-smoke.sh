@@ -670,6 +670,20 @@ if exit_up "before kill -9" 90; then
   stop_up
   same_routes "the routing table is as it was after the kill -9 run" "$BEFORE_EXIT" "$IF"
 fi
+echo "---- kill -9, and the state file is lost"
+if exit_up "before losing the state file" 90; then
+  kill -KILL "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
+  sleep 1
+  disarm_watchdog
+  rm -f "$WORK/run/state"
+  ok "lost state: IPv6 is refused after the kill" v6_refused
+  start_up
+  eventually "meshd up reports it is up (lost state)" 20 grep -q " is up as " "$WORK/up.log"
+  ok "lost state: the next start takes the reject routes away all the same" bash -c "! netstat -rn -f inet6 | grep -Eq '^(2000::/3|64:ff9b::/32)'"
+  stop_up
+  # (the scoped default has only the record to go by)
+  route -n delete -ifscope "$DEFAULT_IF" -net default "$REAL_GW" >/dev/null 2>&1
+fi
 stop_gw
 fi
 cp "$WORK/config.toml.plain" "$WORK/node/config.toml"
