@@ -100,17 +100,37 @@ fn every_command_stops_at_the_directory_of_a_newer_release() {
         &["revoke", "alpha"],
         &["list"],
     ];
-    for mark in ["2\n", "two\n", "-1", ""] {
+    let unreadable = |why: &str| {
+        format!(
+            "the file `format` in {} cannot be read: {why}; it should hold a number or not be \
+             there",
+            lh.display()
+        )
+    };
+    let too_big = "99999999999999999999999";
+    for (mark, want) in [
+        ("2\n", NEWER.to_owned()),
+        (
+            too_big,
+            NEWER.replace("format 2", "format 99999999999999999999"),
+        ),
+        ("two\n", unreadable("it holds \"two\"")),
+        ("1.0", unreadable("it holds \"1.0\"")),
+        ("-1", unreadable("it holds \"-1\"")),
+        ("\u{feff}1", unreadable("it holds \"\\u{feff}1\"")),
+        ("", unreadable("it is empty")),
+    ] {
         fs::write(lh.join("format"), mark).unwrap();
         let before = contents(&lh);
         for command in commands {
             let (status, err) = meshd(command, &lh);
+            // (nothing to move: the service goes on to `run`, which says it)
+            if command.contains(&"migrate") {
+                assert_eq!((status, err.as_str()), (Some(true), ""), "{mark:?}");
+                assert_eq!(contents(&lh), before, "{mark:?} {command:?} wrote");
+                continue;
+            }
             assert_eq!(status, Some(false), "{mark:?} {command:?}: {err}");
-            let want = if mark.is_empty() {
-                "the file `format` in this directory is empty".to_owned()
-            } else {
-                NEWER.replace("format 2", &format!("format {}", mark.trim()))
-            };
             assert!(err.contains(&want), "{mark:?} {command:?}: {err}");
             assert_eq!(contents(&lh), before, "{mark:?} {command:?} wrote");
         }
@@ -119,7 +139,7 @@ fn every_command_stops_at_the_directory_of_a_newer_release() {
 
     // the control: with the mark of this release, or none, the same commands
     // get past it
-    for mark in [Some("1\n"), None] {
+    for mark in [Some("1\n"), Some(" 1 \n\n"), None] {
         match mark {
             Some(m) => fs::write(lh.join("format"), m).unwrap(),
             None => fs::remove_file(lh.join("format")).unwrap(),
@@ -132,10 +152,61 @@ fn every_command_stops_at_the_directory_of_a_newer_release() {
             let _ = fs::remove_file(backup);
             let (status, err) = meshd(command, &lh);
             assert!(status.is_some(), "{mark:?} {command:?}");
-            assert!(!err.contains("newer meshd"), "{mark:?} {command:?}: {err}");
+            assert!(
+                !err.contains("newer meshd") && !err.contains("cannot be read"),
+                "{mark:?} {command:?}: {err}"
+            );
         }
     }
     fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn the_running_lighthouse_gives_up_a_directory_that_is_marked_under_it() {
+    let lh = scratch("running").join("lh");
+    let init = [
+        "lighthouse",
+        "init",
+        "--network",
+        "10.77.0.0/24",
+        "--endpoint",
+        "vps.example.com:51820",
+    ];
+    assert_eq!(meshd(&init, &lh).0, Some(true));
+    let err = lh.with_extension("daemon");
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_meshd"))
+        .args(["lighthouse", "run", "--listen", "127.0.0.1:0", "--no-tcp"])
+        .arg("--dir")
+        .arg(&lh)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    // the control: unmarked, it is still there after its next looks at the
+    // directory (every 3 s)
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(daemon.try_wait().unwrap().is_none(), "ended on its own");
+    let logged = fs::read_to_string(&err).unwrap().len();
+
+    fs::write(lh.join("format"), "2\n").unwrap();
+    let marked = Instant::now();
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        if marked.elapsed() > Duration::from_secs(15) {
+            daemon.kill().unwrap();
+            daemon.wait().unwrap();
+            panic!("still running: {}", fs::read_to_string(&err).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // (78: the service file does not start it again)
+    assert_eq!(status.code(), Some(78));
+    let said = fs::read_to_string(&err).unwrap().split_off(logged);
+    assert_eq!(said, format!("meshd: error: {NEWER}\n"));
+    fs::remove_dir_all(lh.parent().unwrap()).unwrap();
 }
 
 #[test]

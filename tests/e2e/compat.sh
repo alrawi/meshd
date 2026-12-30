@@ -34,8 +34,15 @@
 # At the end every log and `meshd status` is searched for lines that would
 # worry a user.
 #
+# The released programs run as root. A network namespace keeps them off the
+# machine's network, not off its files: what stands between them and the machine
+# is that the archive's SHA-256 is checked each time before it is unpacked.
+#
 # Prints PASS/FAIL per assertion; exits non-zero if any failed. KEEP=1 keeps
-# the working directory (state and logs).
+# the working directory (state and logs). What a release cannot do is said
+# (SKIP) and counted; 0.8.0 alone lacks something, and a part left out for any
+# other release fails. On a kernel without IPv6 the IPv6 rules cannot be looked
+# at: that fails too, unless COMPAT_NO_IPV6=1 says that it is so here.
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -99,9 +106,15 @@ declare -A PID VER MARK
 EXTRA_PIDS=()
 PASSES=0
 FAILS=0
+SKIPS=0
 
 pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
+skipped() { echo "SKIP: $*"; SKIPS=$((SKIPS + 1)); }
+# What only some releases can do. Nothing else may be left out.
+skip() {
+  if [ "$OLD" = 0.8.0 ]; then skipped "$@"; else fail "$* (left out, which is right for 0.8.0 only)"; fi
+}
 info() { echo "---- [$SECONDS s] $*"; }
 nsx() { local ns=$1; shift; ip netns exec "$P-$ns" "$@"; }
 
@@ -268,8 +281,21 @@ lighthouse() { # old|new [state-dir]
   stop lh
   VER[lh]=$1
   ip netns exec "$P-inet" "$(bin "$1")" lighthouse run --dir "${2:-$LHDIR}" --listen "$LH_IP:51820" \
-    >>"$LOG/$OLD-lh-$(label "$1").log" 2>&1 &
+    >>"$WORK/lh.out" 2>>"$LOG/$OLD-lh-$(label "$1").log" &
   PID[lh]=$!
+}
+# The TCP connections the lighthouse has accepted since it started, from the
+# statistics it prints on SIGUSR1 (to standard output, which is kept apart from
+# the logs that are searched: the counters' names would worry that search).
+tcp_accepted() {
+  local had
+  had=$(grep -c '^ *tcp: ' "$WORK/lh.out")
+  kill -USR1 "${PID[lh]}"
+  for _ in $(seq 50); do
+    [ "$(grep -c '^ *tcp: ' "$WORK/lh.out")" -gt "$had" ] && break
+    sleep 0.1
+  done
+  sed -n 's/^ *tcp: .*; accepted \([0-9]*\),.*/\1/p' "$WORK/lh.out" | tail -n 1
 }
 up() { # node old|new [args...]
   local n=$1 v=$2; shift 2
@@ -280,7 +306,8 @@ up() { # node old|new [args...]
   ip netns exec "$P-$n" "$(bin "$v")" up --dir "$M/$n" --tcp-fallback-secs 3 "$@" >>"${MARK[$n]}" 2>&1 &
   PID[$n]=$!
 }
-ctl() { local v=$1; shift; "$(bin "$v")" "$@"; }     # old|new command...
+# old|new command...: in the internet's namespace, where its lighthouse is
+ctl() { local v=$1; shift; nsx inet "$(bin "$v")" "$@"; }
 status_of() { nsx "$1" "$(bin "${VER[$1]}")" status --dir "$M/$1" 2>/dev/null; }
 status_has() { status_of "$1" | grep -q -- "$2"; }
 peer_path() { status_of "$1" | awk -v p="$2" '$1 == p { print $3 }'; }
@@ -361,7 +388,7 @@ renew_mesh() { # nr ns lighthouse(old|new) computer(old|new)
   ip netns exec "$P-$ns" "$(bin "$cv")" up --dir "$dir/node" >>"$LOG/$OLD-renew$nr-node.log" 2>&1 &
   PID[renew-node$nr]=$!; VER[renew-node$nr]=$cv
   eventually "renewal mesh $nr: the lighthouse ($(label "$lv")) noted it as due" 30 test -f "$dir/lh/pending/r$nr.renew"
-  ok "renewal mesh $nr: lighthouse renew ($(label "$lv"))" bash -c "'$(bin "$lv")' lighthouse renew --dir '$dir/lh' >>'$LOG/$OLD-cli.log' 2>&1"
+  ok "renewal mesh $nr: lighthouse renew ($(label "$lv"))" bash -c "ip netns exec $P-inet '$(bin "$lv")' lighthouse renew --dir '$dir/lh' >>'$LOG/$OLD-cli.log' 2>&1"
   RENEW_START=$SECONDS
 }
 renew_judge() { # nr computer(old|new)
@@ -403,7 +430,7 @@ all_up() { # lh a b c
 # looked in goes into the output.
 names() { # node(asking) node(asked for)
   if [ "${VER[$1]}" = old ] && [ "$OLD" = 0.8.0 ]; then
-    echo "SKIP: names: $1 asks for $2.mesh: $1 runs $OLD, which has no names"
+    skip "names: $1 asks for $2.mesh: $1 runs $OLD, which has no names"
     return
   fi
   eventually "names: $1 ($(label "${VER[$1]}")) pings $2.mesh" 20 ping_ip "$1" "$2.mesh" ||
@@ -504,7 +531,7 @@ check_logs() {
     case $f in *-d-revoked.log) ;; *) logs+=("$f") ;; esac
   done
   # control: a line that the released program really prints on a fault
-  "$(released "${OLDS[0]}")" status --dir "$WORK/nothing-here" >"$WORK/control.out" 2>&1
+  nsx inet "$(released "${OLDS[0]}")" status --dir "$WORK/nothing-here" >"$WORK/control.out" 2>&1
   ok "logs: control: the check sees a real error message" worrying "$WORK/control.out"
   worrying "${logs[@]}" >"$found"
   if [ -s "$found" ]; then
@@ -527,12 +554,18 @@ join_revoke() { # lighthouse(old|new) d(old|new) a b
   local jstr
   jstr=$(ctl "$lv" lighthouse join-string --dir "$LHDIR" | grep -o 'meshd://[^ ]*' | head -1)
   # first over TCP (no UDP gets through), then, with a new directory, over UDP
+  local t0 t1 t2
+  t0=$(tcp_accepted)
   udp_block_d
   join "$M" "$jstr" "d-tcp-$dv" d "$dv"
-  ok "... it joined over TCP" bash -c "grep -q '^lighthouse_tcp' '$M/d-tcp-$dv/config.toml'"
+  t1=$(tcp_accepted)
+  ok "... it joined over TCP: the lighthouse accepted a connection ($t0 -> $t1)" test "$t1" -gt "$t0"
   udp_unblock_d
   ctl "$lv" revoke "d-tcp-$dv" --dir "$LHDIR" >>"$LOG/$OLD-cli.log" 2>&1
+  t1=$(tcp_accepted)
   join "$M" "$jstr" "d-$dv-at-$lv" d "$dv"
+  t2=$(tcp_accepted)
+  ok "... control: a join over UDP makes none ($t1 -> $t2)" test "$t2" = "$t1"
   victim=d-$dv-at-$lv      # (not local: `gone` reads it inside `eventually`)
   VER[d]=$dv
   ip netns exec "$P-d" "$(bin "$dv")" up --dir "$M/$victim" >>"$LOG/$OLD-d-revoked.log" 2>&1 &
@@ -541,7 +574,7 @@ join_revoke() { # lighthouse(old|new) d(old|new) a b
   eventually "b reaches d" 40 reach b "$victim"
   listed() { ctl "$1" list --dir "$LHDIR" | grep -q "^$victim "; }
   ok "list shows d before it is revoked" listed "$lv"
-  ok "revoke d" bash -c "'$(bin "$lv")' revoke '$victim' --dir '$LHDIR' >>'$LOG/$OLD-cli.log' 2>&1"
+  ok "revoke d" bash -c "ip netns exec $P-inet '$(bin "$lv")' revoke '$victim' --dir '$LHDIR' >>'$LOG/$OLD-cli.log' 2>&1"
   gone() { ! reach "$1" "$victim"; }
   eventually "revocation: a ($(label "$av")) drops d" 40 gone a
   eventually "revocation: b ($(label "$bv")) drops d" 40 gone b
@@ -571,7 +604,7 @@ rotation() { # lighthouse a b c
   EXTRA_PIDS+=("$ping")
   sleep 2
   t=$(now)
-  ok "rotate-secret --grace 8s" bash -c "'$(bin "$lv")' lighthouse rotate-secret --grace 8s --dir '$LHDIR' >>'$LOG/$OLD-cli.log' 2>&1"
+  ok "rotate-secret --grace 8s" bash -c "ip netns exec $P-inet '$(bin "$lv")' lighthouse rotate-secret --grace 8s --dir '$LHDIR' >>'$LOG/$OLD-cli.log' 2>&1"
   for n in a b c; do
     eventually "$n ($(label "${VER[$n]}")) picked up epoch $epoch without a restart" 20 status_has "$n" "^mesh secret: epoch $epoch\$"
   done
@@ -598,7 +631,7 @@ rotation() { # lighthouse a b c
   # a computer that missed two rotations: rekey
   stop a
   ctl "$lv" lighthouse rotate-secret --grace 1h --dir "$LHDIR" >>"$LOG/$OLD-cli.log" 2>&1
-  ok "rotate-secret --grace 0 --force" bash -c "'$(bin "$lv")' lighthouse rotate-secret --grace 0 --force --dir '$LHDIR' >>'$LOG/$OLD-cli.log' 2>&1"
+  ok "rotate-secret --grace 0 --force" bash -c "ip netns exec $P-inet '$(bin "$lv")' lighthouse rotate-secret --grace 0 --force --dir '$LHDIR' >>'$LOG/$OLD-cli.log' 2>&1"
   sleep 10   # (the lighthouse still answers the previous secret for a moment)
   local jstr
   jstr=$(ctl "$lv" lighthouse join-string --dir "$LHDIR" | grep -o 'meshd://[^ ]*' | head -1)
@@ -722,7 +755,7 @@ upgrade() {
   keep_status
 
   # what this build wrote, read by the release
-  ok "upgrade: $OLD lists what the new lighthouse wrote" bash -c "'$(bin old)' list --dir '$LHDIR' | grep -q '^c '"
+  ok "upgrade: $OLD lists what the new lighthouse wrote" bash -c "ip netns exec $P-inet '$(bin old)' list --dir '$LHDIR' | grep -q '^c '"
   ok "upgrade: $OLD gives the same join string" test "$(ctl old lighthouse join-string --dir "$LHDIR" | grep -o 'meshd://[^ ]*')" = "$(ctl new lighthouse join-string --dir "$LHDIR" | grep -o 'meshd://[^ ]*')"
   for n in a b c; do
     eventually "upgrade: $OLD reads the status file of the new $n" 20 bash -c "ip netns exec $P-$n '$(bin old)' status --dir '$M/$n' | grep -q '^lighthouse: .* up'"
@@ -732,6 +765,13 @@ upgrade() {
   kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
   # (new in this build: IPv6 is refused while the exit node is in use, and the
   # refusal stays after a kill until meshd removes it)
+  if [ "$HAVE_V6" = 0 ]; then
+    if [ "${COMPAT_NO_IPV6:-0}" = 1 ]; then
+      skipped "$OLD: IPv6 rules when going back (no IPv6 support here)"
+    else
+      fail "$OLD: IPv6 rules when going back: no IPv6 support here (COMPAT_NO_IPV6=1 accepts that)"
+    fi
+  fi
   [ "$HAVE_V6" = 0 ] || ok "control: the killed new a left its two IPv6 rules" test "$(rules6)" = 2
   up a old --exit-node c
   eventually "kill -9 of the new a, then $OLD: connected" 40 lh_up a
@@ -762,19 +802,20 @@ upgrade() {
 # a's IPv6 policy rules of meshd (none on a kernel without IPv6)
 rules6() { nsx a ip -6 rule show 2>/dev/null | grep -Ec '^319(00|02):'; }
 HAVE_V6=0; [ -e /proc/net/if_inet6 ] && HAVE_V6=1
-[ "$HAVE_V6" = 1 ] || echo "SKIP: IPv6 rules when going back (no IPv6 support here)"
 
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
 for OLD in "${OLDS[@]}"; do
   info "meshd $OLD against $($MESHD --version)"
-  ok "the released program is $OLD" bash -c "[ \"\$('$(released "$OLD")' --version)\" = 'meshd $OLD' ]"
+  ok "the released program is $OLD" bash -c "[ \"\$(ip netns exec $P-inet '$(released "$OLD")' --version)\" = 'meshd $OLD' ]"
   RENEWAL=0
   if [ "$OLD" != 0.8.0 ]; then
     RENEWAL=1
     renew_mesh 1 r1 new old
     renew_mesh 2 r2 old new
+  else
+    skip "$OLD: renewal: it has none"
   fi
 
   new_mesh "$WORK/$OLD" old
@@ -815,5 +856,5 @@ info "the logs"
 check_logs
 
 echo
-echo "$PASSES passed, $FAILS failed"
+echo "$PASSES passed, $FAILS failed, $SKIPS skipped"
 [ "$FAILS" = 0 ]

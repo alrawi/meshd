@@ -633,6 +633,21 @@ def entries(plain):
 # ----- the checks -----
 
 
+def read_hs1(packet):
+    """What a responder takes: the type, an index and an ephemeral key alone."""
+    check(len(packet) == 1 + 4 + 32 and packet[0] == 1, "HS1 with something in it")
+
+
+def must_refuse(why, read):
+    """The reading fails, and for the reason given."""
+    try:
+        read()
+    except AssertionError as e:
+        check(why in str(e), "refused for another reason: %s, not %s" % (e, why))
+        return
+    raise AssertionError("taken, though it must be refused: " + why)
+
+
 def verify(v):
     h = bytes.fromhex
     k = v["keys"]
@@ -715,11 +730,18 @@ def verify(v):
     same(endpoints4(plains[10][6:]), n["endpoints"], "the node's endpoints")
     cert = h(n["cert"])
     same(decode_cert(cert, ca_public)["ip"], n["mesh_ip"], "the node's mesh IP")
-    eps = b"".join(socket.inet_aton(a) + struct.pack(">H", int(p))
-                   for a, p in (x.split(":") for x in n["endpoints"].split(",")))
-    digest = hashlib.sha256(struct.pack(">Q", len(cert)) + cert +
-                            struct.pack(">Q", len(eps) // 6) + eps).digest()[:16]
-    same(digest, h(n["digest"]), "node list digest")
+    second = h(n["second_cert"])
+    same(decode_cert(second, ca_public)["ip"], n["second_mesh_ip"], "the second node's mesh IP")
+    nodes = [(n["mesh_ip"], cert, n["endpoints"]),
+             (n["second_mesh_ip"], second, n["second_endpoints"])]
+    check(socket.inet_aton(nodes[0][0]) > socket.inet_aton(nodes[1][0]),
+          "the file gives the higher mesh IP first, so that the order shows")
+    listed = b""
+    for ip, c_, endpoints in sorted(nodes, key=lambda node: socket.inet_aton(node[0])):
+        eps = b"".join(socket.inet_aton(a) + struct.pack(">H", int(p))
+                       for a, p in (x.split(":") for x in endpoints.split(",")))
+        listed += struct.pack(">Q", len(c_)) + c_ + struct.pack(">Q", len(eps) // 6) + eps
+    same(hashlib.sha256(listed).digest()[:16], h(n["digest"]), "node list digest")
 
     r = v["repair"]
     seed = int(r["seed"])
@@ -739,6 +761,44 @@ def verify(v):
             total[i] ^= gf_mul(coefficient(seed, counter), b)
     same(bytes(total), h(r["symbol"]), "repair symbol")
     same(plains[27][-len(total):], bytes(total), "the symbol in REPAIR")
+
+    r, b = v["repair"], v["repair_bitmap"]
+    plain = h(b["plain"])
+    same(fields(plain), b["fields"], "repair_bitmap")
+    base, span, kind = struct.unpack(">IBB", plain[1:7])
+    same((base, span, kind, plain[11]), (100, 3, 1, 0b101), "REPAIR with a bitmap")
+    same(int(b["sent_at_counter"]), 103, "REPAIR with a bitmap, its counter")
+    same(bytes(coefficient(seed, x) for x in (100, 102)), h(b["coefficients"]), "coefficients")
+    total = bytearray()
+    for fseq, (counter, name) in enumerate(((100, "packet_at_100"), (102, "packet_at_101"))):
+        packet = h(r[name])
+        symbol = struct.pack(">HBH", len(packet), 1, fseq) + packet
+        total.extend(bytes(max(0, len(symbol) - len(total))))
+        for i, x in enumerate(symbol):
+            total[i] ^= gf_mul(coefficient(seed, counter), x)
+    same(plain[12:], bytes(total), "the symbol in REPAIR with a bitmap")
+
+    refused = {name: h(value) for name, value in v["refused"].items()}
+    bad = refused.pop("datagram_tag")
+    open_datagram(secret, bad[:-1] + bytes([bad[-1] ^ 1]))  # the same, put right
+    must_refuse("datagram tag", lambda: open_datagram(secret, bad))
+    bad = refused.pop("hs1_payload")
+    check(bad[:-1] == h(hs["hs1"]), "hs1_payload is HS1 and one byte")
+    must_refuse("HS1", lambda: read_hs1(bad))
+    read_hs1(bad[:-1])
+    bad = refused.pop("certificate_flag")
+    check(ed_verify(ca_public, b"meshd-cert-v1" + bad[:-64], bad[-64:]), "its signature is good")
+    must_refuse("certificate form", lambda: decode_cert(bad, ca_public))
+    bad = refused.pop("revocation_list_order")
+    check(ed_verify(ca_public, b"meshd-crl-v1" + bad[:-64], bad[-64:]), "its signature is good")
+    must_refuse("revocation list order", lambda: decode_crl(bad, ca_public))
+    bad = refused.pop("relay_padding")
+    fields(bad[:-1] + b"\0")
+    must_refuse("RELAY", lambda: fields(bad))
+    bad = refused.pop("report_bitmap")
+    fields(bad[:-1])
+    must_refuse("REPORT", lambda: fields(bad))
+    same(refused, {}, "a refused case that is not checked")
 
     t = v["tcp"]
     k_stream = mac(secret, b"meshd-obfs-v4 k_stream")
@@ -767,7 +827,8 @@ def verify(v):
           "Sec-WebSocket-Accept: " + accept.decode(), "", ""], "the answer to the upgrade")
 
     j = v["join_strings"]
-    want = {"plain": ("mesh.example.com:51820", 1, {}),
+    want = {"ipv6": ("[2001:db8::1]:51820", 1, {}),
+            "plain": ("mesh.example.com:51820", 1, {}),
             "epoch_tcp": ("203.0.113.5:51820", 2, {"tcp": "8443"}),
             "web": ("mesh.example.com:51820", 3,
                     {"tcp": "8443", "web": "mesh.example.com/" + "A" * 24})}

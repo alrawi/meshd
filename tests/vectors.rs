@@ -13,6 +13,7 @@
 
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -230,12 +231,25 @@ fn node_endpoints() -> Vec<SocketAddrV4> {
     vec![v4("198.51.100.7:40000"), v4("192.168.50.20:40000")]
 }
 
+fn alpha_endpoints() -> Vec<SocketAddrV4> {
+    vec![v4("203.0.113.20:51000")]
+}
+
+/// Of two nodes, handed over with the higher mesh IP first: the digest takes
+/// them in rising order.
 fn digest() -> [u8; 16] {
-    list_digest(vec![(
-        beta_cert().ip,
-        beta_cert().encode().unwrap(),
-        node_endpoints(),
-    )])
+    list_digest(vec![
+        (
+            beta_cert().ip,
+            beta_cert().encode().unwrap(),
+            node_endpoints(),
+        ),
+        (
+            alpha_cert().ip,
+            alpha_cert().encode().unwrap(),
+            alpha_endpoints(),
+        ),
+    ])
 }
 
 fn mesh_ip(host: u8) -> Ipv4Addr {
@@ -286,9 +300,27 @@ fn repair_packets() -> [Vec<u8>; 2] {
     [ip_packet(b"first"), ip_packet(b"the second one")]
 }
 
-fn repair_symbol() -> Vec<u8> {
+/// The same two packets, with another datagram (101) between them that the
+/// repair leaves out.
+const BITMAP_OVER: [u64; 2] = [100, 102];
+const BITMAP_AT: u64 = 103;
+
+fn bitmap_repair() -> Message {
+    let mut set = Set::new(3).unwrap();
+    set.insert(0);
+    set.insert(2);
+    Message::Repair {
+        base: BITMAP_OVER[0] as u32,
+        set,
+        seed: REPAIR_SEED,
+        hold_ms: 300,
+        symbol: repair_symbol(BITMAP_OVER),
+    }
+}
+
+fn repair_symbol(over: [u64; 2]) -> Vec<u8> {
     let mut sum = Vec::new();
-    for (fseq, (counter, packet)) in REPAIR_OVER.iter().zip(repair_packets()).enumerate() {
+    for (fseq, (counter, packet)) in over.iter().zip(repair_packets()).enumerate() {
         let mut s = (packet.len() as u16).to_be_bytes().to_vec();
         s.push(1); // flow
         s.extend((fseq as u16).to_be_bytes());
@@ -403,7 +435,7 @@ fn messages() -> Vec<(bool, u64, Message)> {
                 set,
                 seed: REPAIR_SEED,
                 hold_ms: 300,
-                symbol: repair_symbol(),
+                symbol: repair_symbol(REPAIR_OVER),
             },
         ),
         (
@@ -534,7 +566,7 @@ fn fields(m: &Message) -> String {
 
 // ----- files and strings -----
 
-fn joins() -> [(&'static str, String); 3] {
+fn joins() -> [(&'static str, String); 4] {
     [
         (
             "plain",
@@ -556,6 +588,11 @@ fn joins() -> [(&'static str, String); 3] {
                 "{}?tcp=8443&web={WEB}",
                 meshd::ca::make_join_string_at("mesh.example.com:51820", &ca_pub(), &SECRET, 3)
             ),
+        ),
+        // (last: 0.8 and 0.9 refuse it, and formats.sh takes the first)
+        (
+            "ipv6",
+            meshd::ca::make_join_string("[2001:db8::1]:51820", &ca_pub(), &SECRET),
         ),
     ]
 }
@@ -652,6 +689,57 @@ fn upgrade_from_the_web_server() -> String {
          X-Forwarded-For: 198.51.100.7\r\n\r\n",
         "A".repeat(24)
     )
+}
+
+// ----- what must be refused, one for each layer -----
+
+/// A certificate or list with its signature made again over `body`.
+fn signed(domain: &str, mut body: Vec<u8>) -> Vec<u8> {
+    let message = [domain.as_bytes(), &body].concat();
+    body.extend(ed25519_dalek::Signer::sign(&ca(), &message).to_bytes());
+    body
+}
+
+fn refused() -> [(&'static str, Vec<u8>); 6] {
+    // a datagram with the last bit of its tag flipped
+    let hs1 = unhex(&hex(&Packet::Hs1 {
+        init_idx: INIT_IDX,
+        msg: handshake().msg[0].clone(),
+    }
+    .encode()
+    .unwrap()));
+    let mut tag = datagram(&SECRET, [0x51; 24], TS, &hs1, 501 - 38 - hs1.len());
+    *tag.last_mut().unwrap() ^= 1;
+    // an HS1 whose Noise message has a payload of one byte
+    let mut payload = hs1.clone();
+    payload.push(b'x');
+    // alpha's certificate with the flag 2 set, properly signed
+    let mut cert = alpha_cert().encode().unwrap();
+    cert.truncate(cert.len() - 64);
+    cert[11 + "alpha".len() + 37] |= 2;
+    // a signed revocation list: version 2, serials 4 and 3 in that order
+    let mut crl = 2u64.to_be_bytes().to_vec();
+    crl.extend(2u32.to_be_bytes());
+    crl.extend(4u64.to_be_bytes());
+    crl.extend(3u64.to_be_bytes());
+    // RELAY to 10.77.0.3, two bytes of padding, the second not zero
+    let relay = vec![12, 10, 77, 0, 3, 0, 2, 0x04, 0x00, 0x01];
+    // REPORT with highest = 110 and missing = 110, so no bit can follow
+    let mut report = vec![28];
+    for field in [110u64, 110, 0] {
+        report.extend(field.to_be_bytes());
+    }
+    report.extend(0u16.to_be_bytes());
+    report.extend(110u64.to_be_bytes());
+    report.push(1);
+    [
+        ("datagram_tag", tag),
+        ("hs1_payload", payload),
+        ("certificate_flag", signed("meshd-cert-v1", cert)),
+        ("revocation_list_order", signed("meshd-crl-v1", crl)),
+        ("relay_padding", relay),
+        ("report_bitmap", report),
+    ]
 }
 
 // ----- the file -----
@@ -809,14 +897,32 @@ fn build() -> String {
         "coefficients",
         &REPAIR_OVER.map(|c| coefficient(REPAIR_SEED, c)),
     );
-    o.bytes("symbol", &repair_symbol());
+    o.bytes("symbol", &repair_symbol(REPAIR_OVER));
     o.text("sent_at_counter", &REPAIR_AT.to_string());
+
+    o.section("repair_bitmap");
+    let m = bitmap_repair();
+    o.text("fields", &fields(&m));
+    o.bytes("plain", &m.encode().unwrap());
+    o.bytes(
+        "coefficients",
+        &BITMAP_OVER.map(|c| coefficient(REPAIR_SEED, c)),
+    );
+    o.text("sent_at_counter", &BITMAP_AT.to_string());
 
     o.section("node_list");
     o.text("endpoints", &list(&node_endpoints()));
     o.bytes("cert", &beta_cert().encode().unwrap());
     o.text("mesh_ip", &beta_cert().ip.to_string());
+    o.text("second_endpoints", &list(&alpha_endpoints()));
+    o.bytes("second_cert", &alpha_cert().encode().unwrap());
+    o.text("second_mesh_ip", &alpha_cert().ip.to_string());
     o.bytes("digest", &digest());
+
+    o.section("refused");
+    for (name, bytes) in refused() {
+        o.bytes(name, &bytes);
+    }
 
     o.section("tcp");
     let obfs = Obfs::new(&SECRET);
@@ -977,6 +1083,82 @@ fn the_code_reads_the_vectors() {
         ]
     );
 
+    // the REPAIR that names two of three
+    let mut rx = Rx::new();
+    let mut got = Vec::new();
+    for (section, counter) in [("message_26", BITMAP_OVER[0]), ("repair_bitmap", BITMAP_AT)] {
+        let m = Message::decode(&bytes(section, "plain")).unwrap();
+        if section == "repair_bitmap" {
+            assert_eq!(fields(&m), text(section, "fields"));
+        }
+        rx.receive(t, 1, counter, m, &mut got);
+    }
+    assert_eq!(
+        got,
+        [
+            bytes("repair", "packet_at_100"),
+            bytes("repair", "packet_at_101")
+        ]
+    );
+
+    // the node list, whichever way round it is handed over
+    let node = |cert: &str, ip: &str, endpoints: &str| {
+        (
+            text("node_list", ip).parse().unwrap(),
+            bytes("node_list", cert),
+            text("node_list", endpoints).split(',').map(v4).collect(),
+        )
+    };
+    let nodes = vec![
+        node("cert", "mesh_ip", "endpoints"),
+        node("second_cert", "second_mesh_ip", "second_endpoints"),
+    ];
+    let mut reversed = nodes.clone();
+    reversed.reverse();
+    for nodes in [nodes, reversed] {
+        assert_eq!(list_digest(nodes)[..], bytes("node_list", "digest"));
+    }
+
+    // what is refused; each beside the same thing put right
+    let bad = |name: &str| bytes("refused", name);
+    let mut fixed = bad("datagram_tag");
+    // (its own: the datagram put right has been opened above, once is all)
+    let fresh = Obfs::new(&SECRET);
+    assert!(fresh.open_at(&fixed, now).is_err());
+    *fixed.last_mut().unwrap() ^= 1;
+    fresh.open_at(&fixed, now).unwrap();
+
+    let Packet::Hs1 { msg, .. } = Packet::decode(&bad("hs1_payload")).unwrap() else {
+        panic!("not an HS1");
+    };
+    let read = |msg: &[u8]| {
+        Responder::new(&LH_KEY, bytes("certificates", "lighthouse"))
+            .unwrap()
+            .read_msg1(msg)
+            .map_err(|e| e.to_string())
+    };
+    assert!(read(&msg).unwrap_err().contains("no payload"));
+    read(&msg[..msg.len() - 1]).unwrap();
+
+    let flagged = Cert::decode(&bad("certificate_flag"));
+    let err = flagged.map(|_| ()).unwrap_err().to_string();
+    assert!(err.contains("flag"), "{err}");
+
+    let err = Crl::decode(&bad("revocation_list_order"))
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.to_string().contains("ascending"), "{err}");
+
+    let mut fixed = bad("relay_padding");
+    assert!(Message::decode(&fixed).is_err());
+    *fixed.last_mut().unwrap() = 0;
+    Message::decode(&fixed).unwrap();
+
+    let mut fixed = bad("report_bitmap");
+    assert!(Message::decode(&fixed).is_err());
+    fixed.pop();
+    Message::decode(&fixed).unwrap();
+
     // the TCP stream
     for (name, dir) in [
         ("client", Dir::ClientToServer),
@@ -999,9 +1181,17 @@ fn the_code_reads_the_vectors() {
     meshd::webtls::check_upgrade(text("https", "response").as_bytes(), &head.key).unwrap();
 
     // join strings
-    for (name, epoch) in [("plain", 1), ("epoch_tcp", 2), ("web", 3)] {
+    for (name, address, epoch) in [
+        ("ipv6", "[2001:db8::1]:51820", 1),
+        ("plain", "mesh.example.com:51820", 1),
+        ("epoch_tcp", "203.0.113.5:51820", 2),
+        ("web", "mesh.example.com:51820", 3),
+    ] {
         let j = meshd::ca::parse_join_string(&text("join_strings", name)).unwrap();
-        assert_eq!((j.ca_pub, j.secret, j.epoch), (ca_pub, SECRET, epoch));
+        assert_eq!(
+            (j.endpoint.to_string(), j.ca_pub, j.secret, j.epoch),
+            (address.to_owned(), ca_pub, SECRET, epoch)
+        );
     }
 
     // mesh.secrets
@@ -1015,7 +1205,9 @@ fn the_code_reads_the_vectors() {
     fs::write(&file, bytes("backup", "file")).unwrap();
     let restored = meshd::backup::restore(&dir.join("lh"), &file, PASSWORD).unwrap();
     assert_eq!(restored.created, now);
-    for (name, _, data) in lighthouse_files() {
+    for (name, mode, data) in lighthouse_files() {
+        let got = fs::metadata(dir.join("lh").join(name)).unwrap();
+        assert_eq!(got.permissions().mode() & 0o777, u32::from(mode), "{name}");
         // (the list's floor is raised by a restore)
         if !name.ends_with('/') && name != "crl.version" {
             assert_eq!(fs::read(dir.join("lh").join(name)).unwrap(), data, "{name}");

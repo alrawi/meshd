@@ -173,37 +173,44 @@ const DIR_FORMAT: u64 = 1;
 pub(crate) const FORMAT_FILE: &str = "format";
 
 /// What the [`FORMAT_FILE`] holds, if this program may use such a directory.
-pub(crate) fn check_format_text(text: &[u8]) -> Result<()> {
+/// `place` is where the file was found, for the message.
+pub(crate) fn check_format_text(text: &[u8], place: &str) -> Result<()> {
     let text = String::from_utf8_lossy(text);
     let text = text.trim();
-    if text.parse::<u64>().is_ok_and(|n| n <= DIR_FORMAT) {
-        return Ok(());
-    }
-    if text.is_empty() {
-        return Err(Error::state(format!(
-            "the file `{FORMAT_FILE}` in this directory is empty, so which layout the directory \
-             has is not known; a newer meshd may have written it. Use that release or a newer \
-             one, or restore the directory from a backup"
+    let why = if text.is_empty() {
+        "it is empty".to_owned()
+    } else if text.bytes().all(|b| b.is_ascii_digit()) {
+        if text.parse::<u64>().is_ok_and(|n| n <= DIR_FORMAT) {
+            return Ok(());
+        }
+        let shown: String = text.chars().take(20).collect();
+        return Err(Error::DirFormat(format!(
+            "this directory was written by a newer meshd (format {shown}); use that release or \
+             a newer one"
         )));
-    }
-    // (whatever the file holds goes to a terminal)
-    let shown: String = text
-        .chars()
-        .take(20)
-        .flat_map(char::escape_default)
-        .collect();
-    Err(Error::state(format!(
-        "this directory was written by a newer meshd (format {shown}); use that release or \
-         a newer one"
+    } else {
+        // (whatever the file holds goes to a terminal)
+        let shown: String = text
+            .chars()
+            .take(20)
+            .flat_map(char::escape_default)
+            .collect();
+        format!("it holds \"{shown}\"")
+    };
+    Err(Error::DirFormat(format!(
+        "the file `{FORMAT_FILE}` in {place} cannot be read: {why}; it should hold a number or \
+         not be there"
     )))
 }
 
 /// Refuse a lighthouse directory that a newer program has marked as its own.
-/// Everything that opens the directory comes through here, before it writes.
-fn check_format(dir: &Path) -> Result<()> {
+/// Everything that opens the directory comes through here before it writes,
+/// whoever takes the lock comes through again once it has it, and the running
+/// lighthouse looks again and again.
+pub(crate) fn check_format(dir: &Path) -> Result<()> {
     let path = p(dir, FORMAT_FILE);
     match fs::read(&path) {
-        Ok(text) => check_format_text(&text),
+        Ok(text) => check_format_text(&text, &dir.display().to_string()),
         Err(e) if is_missing(&e) => Ok(()),
         Err(e) => Err(io_ctx(&path, e)),
     }
@@ -702,7 +709,10 @@ pub(crate) fn lock_ca(dir: &Path) -> Result<FileLock> {
     // (first: the lock file is a write)
     check_format(dir)?;
     let path = p(dir, "ca.lock");
-    lock_exclusive(&path).map_err(|e| io_ctx(&path, e))
+    let lock = lock_exclusive(&path).map_err(|e| io_ctx(&path, e))?;
+    // (again: the holder we waited for may have been a newer release)
+    check_format(dir)?;
+    Ok(lock)
 }
 
 // ---------- key files ----------
@@ -769,6 +779,12 @@ pub fn load_secrets(dir: &Path) -> Result<SecretSet> {
 /// which run unconfined: the lighthouse daemon never does this. Returns
 /// whether anything was moved.
 pub fn migrate_secrets(dir: &Path) -> Result<bool> {
+    // Nothing to move: nothing is written, not even the lock, and the
+    // directory's format is for the command that follows to judge. The
+    // service runs this before the daemon, which must be the one to say it.
+    if !secrets::has_legacy(dir) {
+        return Ok(false);
+    }
     let _lock = lock_ca(dir)?;
     secrets::migrate(dir)
 }
@@ -3775,5 +3791,24 @@ mod tests {
         let crl = revoke(&d, "studio").unwrap();
         assert!(list_superseded(&d).unwrap().is_empty());
         assert!(!crl.contains(old.serial), "{:?}", crl.serials);
+    }
+
+    #[test]
+    fn the_format_mark_is_looked_at_again_once_the_lock_is_held() {
+        let d = std::env::temp_dir().join(format!("meshd-ca-mark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let held = lock_ca(&d).unwrap();
+        let waiting = {
+            let d = d.clone();
+            std::thread::spawn(move || lock_ca(&d).map(drop).map_err(|e| e.to_string()))
+        };
+        // (it has looked at the directory and now waits for the lock)
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        fs::write(p(&d, FORMAT_FILE), "2\n").unwrap();
+        drop(held);
+        let err = waiting.join().unwrap().unwrap_err();
+        assert!(err.contains("format 2"), "{err}");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

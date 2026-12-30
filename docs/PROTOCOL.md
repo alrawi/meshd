@@ -16,9 +16,12 @@ Conventions:
 **Test vectors.** [`tests/vectors/protocol.toml`](../tests/vectors/protocol.toml)
 holds keys, secrets, nonces and times, and the exact bytes that follow from them:
 a datagram, the handshake, enrollment, one of every message in its DATA packet,
-29 and 30 with bytes after their fields, a repair symbol, the node list digest, both directions of the TCP stream, the HTTPS
-upgrade, certificates, revocation list, join strings, `mesh.secrets` and a backup
-file. It is made from the code (`tests/vectors.rs`), and
+29 and 30 with bytes after their fields, a repair of a whole span and one with a
+bitmap, the digest of a list of two nodes, both directions of the TCP stream, the
+HTTPS upgrade, certificates, revocation list, join strings (one with an IPv6
+address), `mesh.secrets`, a backup file, and a section `refused` with a byte
+string for each of several layers that a program must not take. It is made from
+the code (`tests/vectors.rs`), and
 [`tests/vectors.py`](../tests/vectors.py) reads it with Python's standard library
 alone, so it can start a second implementation. `tests/e2e/formats.sh` passes the
 files and strings between the released programs and this one.
@@ -97,8 +100,12 @@ The receiver does, in this order:
    before. Accepted nonces are remembered for 245 s, at most 65 536 of them;
    when the cache is full, new HS1s and requests are dropped.
 
-An answer is sealed with the same secret as the datagram it answers. Everything
-else is sealed with the newest secret the sender has.
+An answer is sealed with the same secret as the datagram it answers. A
+lighthouse seals everything it sends to a node on a session, asked for or not,
+with the secret of the latest authenticated datagram of that session, for as long
+as it accepts that secret: a node that has not heard of a new secret must be able
+to read the SECRET that brings it. Everything else is sealed with the newest
+secret the sender has.
 
 ### Padding
 
@@ -106,7 +113,7 @@ Padding is the sender's choice and the receiver accepts any amount. meshd sends:
 
 | datagram carries | padding |
 | --- | --- |
-| HS1, HS2, HS3, enrollment | to a random total length of 501 to 756 bytes (no padding if already longer) |
+| HS1, HS2, HS3, enrollment | to at least 501 bytes, plus 0 to 255 random bytes |
 | control message, `pad_data` = 0 | 0 to 63 random-length bytes |
 | IP packet, `pad_data` = 0 | none |
 | anything in DATA, `pad_data` = N | up to the next multiple of N, at most 1472 |
@@ -199,8 +206,14 @@ Which session is used:
 - Either side may start a handshake, and two at once give two sessions. A side
   **receives on all** of its sessions with a peer and **sends on the newest
   usable** one.
-- Sessions per peer: a node keeps 8, the lighthouse 4 per node. The oldest goes
-  first.
+- Sessions per peer: a node keeps 8, the oldest going first. The lighthouse
+  keeps 4 per node: besides the newest and the one it sends on, what goes first
+  is the one that has been in use for the shortest time.
+- A session ends with the certificate: when the newest certificate an end holds
+  for the other is past its `not_after`, judged as in a handshake, or its serial
+  is on a newly taken revocation list, the end drops all sessions with it at
+  once. *The first half is not yet true in the code. It has to be before 1.0 is
+  released.*
 - The initiator of the newest session starts a new one after 1 hour. The
   responder does so about 15 minutes later if that session is still its newest.
 - A node drops all sessions of a peer it has heard nothing from for 60 s, and a
@@ -241,7 +254,7 @@ The first byte of the DATA plaintext is the message type.
 | 29 | REGISTER6 | node → lighthouse |
 | 30 | PEER6 | lighthouse → node |
 | 31 | CAPS | node → node. *To be filled in (M3).* |
-| 32 | SIGNED_LIST | **Reserved for 1.1**: a list signed by the CA, one entry per computer. No 1.0 program sends it; 1.0 drops it. Like every message from 29 on, its receiver ignores what follows the fields it knows, and unknown bits ([section 16](#16-compatibility)) |
+| 32 | SIGNED_LIST | **Reserved for 1.1**: what the CA says about computers, signed by the CA. No 1.0 program sends it; 1.0 drops it. How it is divided over messages is not said here |
 | 33–255 | unused | |
 
 An unknown type, or a message that does not have the form below, is dropped. The
@@ -323,8 +336,9 @@ it. Over which family, or TCP, a REGISTER comes makes no difference.
 | 2 | 6·n | endpoints: IPv4[4], port u16 |
 | 2+6n | the rest | the peer's certificate |
 
-The first endpoint is the one the lighthouse saw, then those the node reported.
-n = 0 is valid. The receiver verifies the certificate itself.
+First comes the address the lighthouse saw, if the node speaks to it over IPv4
+UDP (not for one on TCP or with its session over IPv6), then those the node
+reported. n = 0 is valid. The receiver verifies the certificate itself.
 
 ### 30 PEER6
 
@@ -479,6 +493,13 @@ all of them.
 Refused unless: highest < 2^64-1; received, silent and missing are each at most
 highest+1; and the bitmap is at most ⌈(highest − missing)/8⌉ bytes.
 
+`missing` is the lowest counter the receiver still waits for (highest + 1 if
+none). One that a REPAIR restored counts as received. One it has given up on does
+not count: it gives up after the hold time, after an IP, and on what is more than
+1024 below `highest`, where the bitmap could not reach the newest. `silent`
+counts the counters lost while nothing arrived for more than 80 ms, if 8 or more
+were lost in that gap.
+
 A REPORT is about the session it is sealed in.
 
 ## 7. Lighthouse, relay and paths
@@ -502,23 +523,29 @@ lighthouse for 35 s starts a new handshake with it.
 
 **Where the lighthouse sends.** To the session and address of the node's latest
 authenticated packet. A packet of an older session within 250 ms of data on a
-newer one does not move it. REGISTER6 never moves it.
+newer one does not move it. REGISTER6 never moves it. The source address of a
+datagram is not authenticated: a copy that arrives first moves the node's path
+until its next packet.
 
 **Relaying.** A node sends RELAY with the destination's mesh IP. The lighthouse
 drops it if the destination is the sender, is not online (60 s), or inner is over
 1398 bytes. It sends RELAY on with the sender's mesh IP taken from the sender's
 session, never from the message. Inner packets whose first byte is not 0x04 are
 handshakes: 32 in a burst, then 8 a second per sender. A node handles the inner
-packet like a datagram from that peer. There is one hop only.
+packet like a datagram from that peer. There is one hop only. A RELAY in a late
+packet of an older session is carried all the same.
 
 **Endpoints.** Lighthouse and node both drop an endpoint with port 0, or an
 address in 0.0.0.0/8, loopback, 169.254/16, multicast, 240/4, the mesh network,
-or (seen by a node) the lighthouse's own address.
+or the lighthouse's own address. For the lighthouse those are the address it
+listens on, if it is a specific one, and what the endpoint in `mesh.toml` names.
 
 **Direct paths.** A node PINGs a peer's endpoints every 5 s (±20 %). The peer is
 direct only after a PONG arrives **directly**, from an address a PING was sent
 to, with that PING's nonce, within 5 s, on the session the data uses. That lasts
-15 s after each such PONG. Otherwise traffic goes through RELAY. A node must
+15 s after each such PONG. Otherwise traffic goes through RELAY, and each round
+also sends one PING that way: without it an idle relayed pair would lose its
+sessions after 60 s. A node must
 therefore answer every PING promptly, on the session and path it came by.
 
 **Handshake to a peer** goes to its endpoints and through the lighthouse.
@@ -541,7 +568,9 @@ order; the receiver holds what follows a gap for a limited time, then goes on.
 sender's choice.
 
 IP says: nothing before this will be repaired. The receiver hands over all it
-holds.
+holds. An IP whose counter is below that of the newest FLOW_IP or REPAIR was only
+late and says nothing. A restored packet passes the same address checks as one
+that arrived.
 
 **The code.** Symbols over GF(2^8), polynomial 0x11d. The symbol of an IP packet
 sent as FLOW_IP in the datagram with counter c is
@@ -561,6 +590,8 @@ coefficient(seed, c):                      all arithmetic modulo 2^32
     x = x XOR (x >> 13)
     return (x mod 255) + 1
 ```
+
+`hold_ms` is how long the receiver is to hold what follows a gap, at most 2500.
 
 `base` is read against the counter r of the REPAIR's own datagram: with
 `back = (low 32 bits of r) − base` (modulo 2^32), the first counter is r − back.
@@ -583,15 +614,25 @@ ignored.
    out in the lighthouse's first 60 s and when there are more than 300 nodes; a
    list that did not change the node's digest is not sent again for an hour.
 4. The lighthouse counts a resting node as online until 30 s after the ring was
-   due, keeps its session and connection, and closes both if nothing came.
-5. A resting node is not sent address changes. It is sent relayed packets,
-   revocations and secrets at once.
-6. A REGISTER (epoch not 0) or RELAY sent after the REST ends the rest.
+   due and keeps its session and connection. If nothing came by then it closes
+   the connection; the session goes 120 s later.
+5. A resting node is not sent address changes, except that a subnet router which
+   comes back is told at once (at most once a minute to each resting node). It is
+   sent relayed packets, revocations and secrets at once.
+6. After the REST, a REGISTER (epoch not 0) or RELAY ends the rest, and so does
+   anything that arrives on the resting session by another path than the resting
+   connection.
+
+A resting node drops the peers that PEER_LIST does not name (but its chosen exit
+node).
 
 A node may open extra connections, each with its own session, to measure how long
 a silent connection lives: it sends REST_PROBE and nothing else. The lighthouse
 sends PROBE_RING after `ring_in` seconds, or PROBE_WAIT at once if it is another
-node's turn. PROBE_DONE ends a node's turn. At most 12 such connections a node.
+node's turn. The lighthouse closes a probe connection 5 s after its ring.
+PROBE_DONE ends a node's turn and counts only on the node's ordinary session,
+not on a probe connection. A node that was told to wait loses its place 3 minutes
+after the time given. At most 12 such connections a node.
 
 A node that stops sending for a long time must reckon with peers dropping its
 sessions after 60 s: meshd stops sending on peer sessions after 50 s of rest and
@@ -614,6 +655,10 @@ frame = masked_len[2] || datagram[len]
   BLAKE2s-MAC(k_stream, `"meshd-stream s2c"`) for the other way. Two bytes per
   frame, in order.
 - len is 38 to 1472.
+- Both directions use the secret with which the node's first length was masked,
+  to the end of the connection; the datagrams inside follow section 2. After a
+  rotation the node makes a new connection, and the lighthouse closes those of a
+  secret it no longer accepts.
 - The node's first frame is an HS1 or an ENROLL_REQUEST. It is checked like a
   datagram (tag, `ts`, nonce cache). The lighthouse tries the current secret and
   the previous one.
@@ -645,10 +690,11 @@ HTTP/1.1 101 Switching Protocols     with Sec-WebSocket-Accept as RFC 6455
 then: the stream above, raw. No WebSocket frames.
 ```
 
-PATH is 22 to 64 characters of `A-Z a-z 0-9 _ -`. More headers are allowed. A web
-server in front passes the connection to the lighthouse on the loopback and must
-add `X-Forwarded-For` with the client's IPv4 address. The head is at most 8192
-bytes. Anything else gets 404.
+DOMAIN is a name of two or more labels, not an IP address. PATH is 22 to 64
+characters of `A-Z a-z 0-9 _ -`. More headers are allowed. A web server in front
+passes the connection to the lighthouse on the loopback and must add
+`X-Forwarded-For` with the client's IPv4 address. The head is at most 8192 bytes.
+Anything else gets 404.
 
 ## 11. Enrollment and renewal
 
@@ -661,9 +707,9 @@ meshd join                               lighthouse
 ```
 
 - `name` matches `[a-z0-9-]{1,32}`. A request with any other name, or with bytes
-  after the name, is dropped.
+  after the name, is dropped. The name `lighthouse` is reserved: no answer.
 - Each request is a new datagram. The node gives up after 1 hour, and on
-  ENROLL_TAKEN after 3 of them.
+  3 polls in a row that brought ENROLL_TAKEN and no ENROLL_PENDING.
 - Both ends show a code: the first 8 bytes of SHA-256(name || pubkey), in
   upper-case hex as `XXXX-XXXX-XXXX-XXXX`. The operator compares it.
 - The node takes a certificate only if the CA signed it, it is a node
@@ -719,6 +765,17 @@ The length must be exactly 76 + 8c. The CA makes c ≤ 166, so that the list fit
 one message. A node takes a list only if the signature verifies and its version
 is higher than the one it has.
 
+A node that takes a list keeps it on disk, so that it still counts after a
+restart, and at once drops every peer whose certificate is on it, with all
+sessions. A lighthouse drops sessions, node and TCP connections and sends the
+list to all others.
+
+**Which certificate counts.** Serials order certificates. Of two valid
+certificates for one mesh address the one with the higher serial counts: an end
+refuses one with a lower serial and another key, also in a handshake, and when
+the key changes it drops the sessions made with the old one. Serials are never
+used twice.
+
 ## 13. Mesh secret, join string, rotation
 
 **Join string**
@@ -742,6 +799,11 @@ Both ends keep the current one and, until a given time, the previous one. The
 grace time is 7 days by default, 90 at most, and may be 0. The epoch never goes
 on the wire in the clear. A receiver finds the key by trying.
 
+A lighthouse sends SECRET only to a node whose certificate is valid at that
+moment and not on its newest list, and reads that list again before it sends a
+new secret to anybody. `meshd rekey`, which says epoch 0, takes whatever epoch
+the lighthouse sends.
+
 A node takes a SECRET only if its epoch is higher than its own and the secret
 differs from those it has. It keeps the old one as previous only if the epoch is
 one higher and the time given is in the future (cut to 90 days from now).
@@ -755,7 +817,8 @@ previous = "<base64>"            # optional
 previous_not_after = 1800000000  # optional, Unix seconds
 ```
 
-Other keys are refused. A `mesh.secret` file of one base64 line, from 0.2, is
+Other keys are refused. `previous` and `previous_not_after` come together or not
+at all, and not with epoch 1. A `mesh.secret` file of one base64 line, from 0.2, is
 read as epoch 1.
 
 ## 14. Backup file
@@ -778,12 +841,20 @@ entry = name_len u8 || name || mode u16 || data_len u32 || data
 `name` is a file or directory of the state directory, at most one level down
 (`issued/studio.cert`), a directory ending in `/`. At most 16 MiB in all.
 
+A name of more than one level below the directory, or with a part that begins
+with a dot, is refused. A file that `restore` does not know is put back as it is,
+and named; `format` ([section 16](#16-compatibility)) says when that is not
+enough.
+
 ## 15. Limits and timings
 
-What one side relies on from the other. "±20 %" is random jitter.
+What one side relies on from the other. "±20 %" is random jitter. "Per source
+address" means per /64 for IPv6, everywhere.
 
 | what | value |
 | --- | --- |
+| longest IP packet | 1368 |
+| peers a node knows at most | 1024 |
 | HS1 retransmission | every 1 s ±20 %, 5 in all |
 | HS3 retransmission | every 1 s, at most 10 |
 | responder keeps a half-open handshake | 10 s |
@@ -826,7 +897,7 @@ These never get longer and get no new flags or values in 1.x:
 0.8 and 0.9 drop anything longer, so a softer reader in 1.0 would help nobody.
 
 Also unchanged in 1.x: the datagram form, the three key labels, the TCP framing
-and its two labels, the packet types, the meaning of every message number, and
+and its two labels, the existing packet types, the meaning of every message number, and
 that the responder's first message on a new session is a PING. (A node learns
 from the first message that the session works; if it cannot read that one, it
 does not switch to the session as it should.) The replay window may grow, not
@@ -843,31 +914,54 @@ every later message:
 So such a message may get new fields at its end, and new flags, and can be sent
 to any peer that takes the message at all.
 
+- What the CA signs is an exception: the signature covers every byte of the
+  signed part, also those a receiver does not know, begins with a label of its
+  own (as `meshd-cert-v1` and `meshd-crl-v1` do), carries a version that only
+  goes up, and is checked before anything in it is used.
+- An ignored field or bit may only add something. What takes a right away, or
+  turns a protection on, must not be sent in a form that an older program may
+  ignore. The absence of CAPS or of any other new message must never turn a
+  protection off: anybody on the way can make a datagram get lost.
+
 ### How something new is added
 
 1. A **new message type**. Unknown types are dropped and the session goes on,
    also in 0.8 and 0.9. Send it only where it may safely be lost, or after the
    peer has shown that it takes it (as REGISTER6 before PEER6, REPORT before
-   FLOW_IP).
+   FLOW_IP). Never send a message from 29 on over a session before a packet of
+   the other side has arrived on that session: the PING that goes first can be
+   lost or overtaken, and 0.8 and 0.9 do not take a session into use properly if
+   the first message to arrive is one they do not know.
 2. An **entry in the signed list** (32), for what the CA says about a computer.
+3. A **new packet type**, for a new handshake only. Unknown packet types are
+   dropped; a lighthouse relays them like handshakes (32, then 8 a second).
+   Whatever handshake made a session, its data goes as 0x04 with the receiver's
+   index: 1.0 relays no other type at speed. Over TCP the first frame stays an
+   HS1 or ENROLL_REQUEST. A program must not go back to an older handshake with a
+   computer that is known to have the newer one because of silence alone.
 
 *To be filled in (M3): CAPS.*
 
 ### Strings and files
 
-The join string, `mesh.secrets` and the backup file go on **refusing a part they
-do not know, with a message that says so**: better than half understood. A new
-part needs a new minor version on both ends (where it is used by one end only,
-on that one). The message for an unknown key in `config.toml` or `mesh.secrets`
+The join string and `mesh.secrets` go on **refusing a part they do not know,
+with a message that says so**: better than half understood. A new part needs a
+new minor version on both ends (where it is used by one end only, on that one).
+So that every 1.x still talks to every 1.x, a lighthouse can always give a join
+string without the new part (as `--no-web` does). The message for an unknown key in `config.toml` or `mesh.secrets`
 adds that a newer meshd may have written it.
 
 ### The state directories
 
 The lighthouse directory may hold a file `format`: one integer, the layout of
 the directory; absent means 1. 1.0 reads it and writes none. If the number is
-higher than the program knows, or the file holds no number, every command that
-opens the directory stops and says that a newer meshd wrote it. A backup holds
-the file like any other, and `restore` refuses it in the same way.
+higher than the program knows, every command that opens the directory stops and a
+running lighthouse ends, and both say that a newer meshd wrote it. If the file
+holds no number (white space around it aside), they stop too, and say that it
+cannot be read. The exit status is then 78, which the service file does not
+restart. The one command that goes through is `lighthouse migrate` with nothing
+to move, which does and says nothing: the service runs it before the daemon. A
+backup holds the file like any other, and `restore` refuses it in the same way.
 
 **The number is raised only when an older program would do harm** in the
 directory, such as handing out a number twice or accepting what was revoked,
@@ -897,10 +991,10 @@ A computer's directory has no such mark.
 | IP, FLOW_IP | part of the packet; meshd cuts an IPv4 packet at its own length | — |
 | REPAIR | read as part of the symbol | kind of set: refused |
 | REPORT | read as part of the bitmap; refused if too long | — |
-| REGISTER6, PEER6, CAPS, SIGNED_LIST and later | **ignored** | **ignored** |
+| REGISTER6, PEER6, CAPS, SIGNED_LIST and later | **ignored** (but n over 32 in REGISTER6 or PEER6: refused) | **ignored** |
 | join string | — | unknown query or path part: refused |
 | `mesh.secrets` | — | unknown key: refused |
-| backup file | refused | version other than 1, unknown file name: refused |
-| `format` in the lighthouse directory | — | above 1, or no number: refused |
+| backup file | refused | version other than 1, a name that leads elsewhere: refused. An unknown file is put back |
+| `format` in the lighthouse directory | white space: ignored | above 1, or no number: refused |
 
 "Refused" means the whole message, packet, string or file.

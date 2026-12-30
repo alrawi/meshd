@@ -16,7 +16,8 @@
 # What a computer keeps in its own directory is tried by compat.sh, which
 # upgrades computers in place and goes back.
 #
-# Prints PASS/FAIL per assertion; exits non-zero if any failed.
+# Prints PASS/FAIL per assertion; exits non-zero if any failed. What a release
+# cannot do is said (SKIP) and counted; 0.8.0 alone lacks something.
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -34,6 +35,8 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/meshd-formats.XXXXXX")
 LH_PID=""
 PASSES=0
 FAILS=0
+SKIPS=0
+skip() { echo "SKIP: $*"; SKIPS=$((SKIPS + 1)); }
 pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
 ok() { # desc cmd...
@@ -65,8 +68,9 @@ join_string_in() { grep -o 'meshd://[^ ]*' | head -1; }
 # name, mesh IP and serial of every computer of `meshd list` (the releases word
 # the rest of the line differently)
 computers() { "$1" list --dir "$2" 2>>"$WORK/log" | awk '{ print $1, $2, $3, $4 }'; }
-# (backup and restore came with 0.9.0)
-has_backup() { "$1" lighthouse restore --help >/dev/null 2>&1; }
+# Backup and restore came with 0.9.0. Told by the number and not by asking the
+# program: a build that lost the command must fail, not be left out.
+has_backup() { [ "$1" != 0.8.0 ]; }
 
 enroll() { # lighthouse-program joining-program approving-program dir join-string name
   local lh=$1 joiner=$2 approver=$3 dir=$4 string=$5 name=$6 j code=""
@@ -114,8 +118,8 @@ takeover() { # label maker reader
   same "$t: and the maker reads the reader's list" \
     "$(computers "$reader" "$dir/lh")" "$(computers "$maker" "$dir/lh")"
 
-  if ! has_backup "$maker" || ! has_backup "$reader"; then
-    echo "SKIP: $t: backup and restore: the release has neither"
+  if ! has_backup "$v"; then
+    skip "$t: backup and restore: $v has neither"
     return
   fi
   printf 'formats test password\n' >"$dir/password"
@@ -138,12 +142,12 @@ for v in "${OLDS[@]}"; do
     prog=${who#*:}
     t="vectors read by $name"
     dir=$WORK/vectors-$v-$name
-    if has_backup "$prog"; then
+    if [ "$name" = new ] || has_backup "$v"; then
       ok "$t: the backup is restored" "$prog" lighthouse restore "$WORK/vectors/backup" \
         --password-file "$WORK/vectors/password" --dir "$dir"
     else
       # this build unpacks it, the release reads the directory
-      echo "SKIP: $t: the backup file: the release cannot restore; it reads the directory"
+      skip "$t: the backup file: $v cannot restore; it reads the directory"
       ok "$t: the directory is laid out" "$MESHD" lighthouse restore "$WORK/vectors/backup" \
         --password-file "$WORK/vectors/password" --dir "$dir"
     fi
@@ -163,5 +167,5 @@ case $(same control a b) in
   *) fail "control: a difference is noticed" ;;
 esac
 
-echo "formats: $PASSES passed, $FAILS failed"
+echo "formats: $PASSES passed, $FAILS failed, $SKIPS skipped"
 [ "$FAILS" = 0 ]
