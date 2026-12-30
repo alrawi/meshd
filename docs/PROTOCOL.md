@@ -13,6 +13,16 @@ Conventions:
   output**. Where 8 bytes are wanted, the output is cut. (A BLAKE2s made for an
   8-byte output gives different bytes.)
 
+**Test vectors.** [`tests/vectors/protocol.toml`](../tests/vectors/protocol.toml)
+holds keys, secrets, nonces and times, and the exact bytes that follow from them:
+a datagram, the handshake, enrollment, one of every message in its DATA packet, a
+repair symbol, the node list digest, both directions of the TCP stream, the HTTPS
+upgrade, certificates, revocation list, join strings, `mesh.secrets` and a backup
+file. It is made from the code (`tests/vectors.rs`), and
+[`tests/vectors.py`](../tests/vectors.py) reads it with Python's standard library
+alone, so it can start a second implementation. `tests/e2e/formats.sh` passes the
+files and strings between the released programs and this one.
+
 Contents:
 
 1. [Parts and layers](#1-parts-and-layers)

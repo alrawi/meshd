@@ -60,6 +60,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # The test vectors of docs/PROTOCOL.md, read by a program that shares no
+      # code with meshd (`cargo test` has just made them from the code).
+      - name: Test vectors, read with Python alone
+        run: python3 tests/vectors.py
       - name: THIRD_PARTY.md is current
         run: python3 packaging/third_party.py | diff THIRD_PARTY.md -
       - name: pcap_check.py rejects un-obfuscated traffic (self-test)
@@ -143,6 +147,10 @@ jobs:
           key: meshd-released-${{ matrix.release }}
       - name: Download the released program
         run: COMPAT_CACHE="$HOME/.cache/meshd-released" tests/e2e/compat.sh fetch ${{ matrix.release }}
+      # certificates, revocation list, join string, backup: made by one program
+      # and read by the other, both ways
+      - name: Files and strings, released meshd and this build
+        run: COMPAT_CACHE="$HOME/.cache/meshd-released" tests/e2e/formats.sh ${{ matrix.release }}
       - name: End-to-end, released meshd against this build
         run: |
           sudo apt-get update
