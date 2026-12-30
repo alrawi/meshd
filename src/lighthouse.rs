@@ -2642,6 +2642,17 @@ impl Core {
             });
         if straggler {
             self.bind_conn(ip, src);
+            // What it carries for another node is as good as ever: after a
+            // renewal the last packets on the old session and the first on
+            // the new one can change places.
+            if let Some(Message::Relay {
+                ip: dst,
+                inner,
+                pad,
+            }) = msg
+            {
+                self.on_relay(now, ip, dst, inner, pad);
+            }
             return;
         }
         let held = self.rest_holds(now, ip, src, idx, counter, msg.as_ref());

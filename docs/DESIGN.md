@@ -362,7 +362,9 @@ DATA plaintext, first byte is the message type:
   authenticated packet's (the latest speaker wins; a second process with the
   same identity, an earlier run that was killed). A packet of an *older*
   session within 250 ms of the node's newer session's data is taken for a
-  reordered straggler and does not move it back. When the TCP connection a
+  reordered straggler and does not move it back; a RELAY in it is carried all
+  the same (at a renewal the last packets of the old session can arrive after
+  the first of the new one). When the TCP connection a
   node is on closes, the node goes back at once to the path it was on before
   if that is still usable (another open connection, or UDP carrying packets
   in the last 10 s); otherwise it waits for the node's next packet.

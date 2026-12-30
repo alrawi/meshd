@@ -754,6 +754,9 @@ if [ "$HAVE_V6" = 1 ]; then
   # the rest of the run is about IPv4
   ip -n "$P-a" -6 addr flush dev a-n1 scope global
   start_node a --exit-node c
+  # (the phases that follow expect it so, and one begins by stopping it: not
+  # before it has started)
+  eventually "IPv6: a has its exit again" 60 status_has a '^exit: ACTIVE'
 fi
 
 [ "${STOP_AFTER:-}" = 2 ] && { echo "stopping after phase 2 (STOP_AFTER=2)"; exit 0; }   # for development
