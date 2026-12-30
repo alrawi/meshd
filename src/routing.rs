@@ -147,6 +147,7 @@ pub struct RouteTable {
 /// Compute the accepted routes and the exit node from peer certificates.
 pub fn build_table(policy: &Policy, peers: &[&Cert]) -> RouteTable {
     let mut t = RouteTable::default();
+    let mut exit_serial = 0;
     for peer in peers.iter().filter(|c| c.kind == Kind::Node) {
         if policy.accept_routes {
             for &(net, prefix) in &peer.routes {
@@ -166,7 +167,10 @@ pub fn build_table(policy: &Policy, peers: &[&Cert]) -> RouteTable {
                 }
             }
         }
-        if policy.is_exit(peer) && t.exit.is_none() {
+        // Two certificates with the exit node's name: an expired one that is
+        // still held, and its successor, which has the higher serial.
+        if policy.is_exit(peer) && (t.exit.is_none() || peer.serial > exit_serial) {
+            exit_serial = peer.serial;
             t.exit = Some(ExitInfo {
                 name: peer.name.clone(),
                 ip: peer.ip,
@@ -530,6 +534,17 @@ mod tests {
             .map(|r| (r.net, r.prefix))
             .collect();
         assert_eq!(kept, vec![(ip(192, 168, 50, 0), 24)]);
+    }
+
+    #[test]
+    fn a_name_issued_again_means_the_newer_exit_node() {
+        let me = cert("me", 2, &[], false);
+        let (old, new) = (cert("gw", 3, &[], true), cert("gw", 4, &[], true));
+        let pol = policy(&me, |c| c.exit_node = Some("gw".into()), &[]);
+        for peers in [[&old, &new], [&new, &old]] {
+            let t = build_table(&pol, &peers);
+            assert_eq!(t.exit.map(|e| e.ip), Some(new.ip));
+        }
     }
 
     #[test]

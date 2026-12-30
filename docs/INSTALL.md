@@ -905,9 +905,9 @@ sudo meshd up --exit-node gateway
 or permanently with `exit_node = "gateway"` in `/etc/meshd/config.toml`.
 `meshd status` shows `exit node: gateway (10.77.0.4)` and marks the peer.
 
-**An exit node sends only IPv4 through the tunnel. IPv6 is not tunnelled**:
-on a machine with IPv6 connectivity, IPv6 traffic keeps leaving directly, with
-the machine's real address (see [IPv6 leak](#ipv6-leak)).
+**An exit node sends only IPv4 through the tunnel.** IPv6 to the internet is
+refused on this machine while the exit is in use, so that programs use IPv4
+(see [IPv6 and exit nodes](#ipv6-and-exit-nodes)).
 
 What meshd changes on the machine using the exit node (Linux): it puts the exit
 route and the routes of accepted subnets into a routing table of its own
@@ -1007,7 +1007,12 @@ exit: NOT ACTIVE (traffic is going out directly)
 
 (and `exit: ACTIVE (...)` when it works). An exit node that is enrolled but
 offline is different: the route is in, and traffic has nowhere to go until the
-node is back, so nothing leaks. If you would rather have no connectivity than
+node is back, so nothing leaks, for however long: once meshd has used an exit
+node it does not drop it for being silent. `meshd status` then says `exit node
+NAME does not answer: nothing goes out through it until it is back`. To leave
+it, take `exit_node` out of `config.toml` and restart meshd. Only revoking the
+exit node makes meshd let go of it by itself (and traffic then goes out
+directly, as above). If you would rather have no connectivity than
 direct connectivity whenever the exit is not active, set `exit_strict = true`
 (Linux only): meshd then keeps the `blackhole` rule (priority 31902) while no
 exit route is up, status says `exit: NOT ACTIVE (strict: ...)`, and a `kill -9`
@@ -1068,16 +1073,39 @@ the internet); the exit node needs its own working internet connection; and
 `net.ipv4.ip_forward` is turned on only while meshd runs, and turned off again
 only if it was off before and meshd was the one that enabled it.
 
-### IPv6 leak
+### IPv6 and exit nodes
 
-meshd tunnels IPv4 only. While an exit node is chosen, any IPv6 traffic of the
-machine (anything that resolves to an `AAAA` address and has an IPv6 route)
-goes out the normal way, with your real IPv6 address, and is not protected.
-meshd logs a prominent warning when the exit goes active on a host that has a
-global IPv6 address or an IPv6 default route, and shows it in `meshd status`.
-To stop the leak, turn IPv6 off on the machine while you use the exit
-(`sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1` on Linux,
-`networksetup -setv6off Wi-Fi` on macOS), or block it with your firewall.
+meshd tunnels IPv4 only. So that nothing goes around the exit node with your
+real address, IPv6 beyond the local networks is refused on the machine while an
+exit node is in use (and, with `exit_strict`, while it is configured). Programs
+get "network unreachable" at once and use IPv4. `meshd status` says
+`ipv6: refused while the exit node is in use`.
+
+- Link-local addresses and your LAN's own IPv6 prefix go on working.
+- Another VPN can put routes on the machine that win over the exit node or
+  over this refusal. meshd does not remove them; `meshd status` then has a
+  `warning:` line that names the interface.
+- macOS: between two networks (another Wi-Fi, waking up) IPv6 often comes
+  before IPv4. It stays refused until IPv4 is back and the exit with it, on a
+  network that gives no IPv4 at all for as long as you are on it. To have IPv6
+  there, take `exit_node` out of `config.toml` and restart meshd.
+- What depends on IPv6 alone stops: a site with no IPv4 address, a resolver
+  that is only a global IPv6 address, an incoming SSH session over IPv6.
+- Linux: two `ip -6 rule` entries. A machine that routes IPv6 for others
+  refuses it for them too.
+- macOS: two reject routes to `::1`, `2000::/3` and `64:ff9b::/32` (the
+  addresses by which an IPv6-only network with NAT64 reaches IPv4 sites).
+  Unique local (`fd..`) addresses go on working. On such a network it is not
+  tried whether meshd's own packets still get through the translator: if the
+  mesh goes silent there with an exit node, switch the exit node off.
+- A normal stop removes it. **After a crash or `kill -9` it stays** until meshd
+  starts again (the service does that by itself), so IPv6 does not leak in
+  between; `meshd-setup --uninstall` removes it too. By hand:
+  `sudo ip -6 rule del priority 31902; sudo ip -6 rule del priority 31900`
+  (Linux), `sudo route -n delete -inet6 -net 2000::/3 ::1;
+  sudo route -n delete -inet6 -net 64:ff9b::/32 ::1` (macOS).
+- `warning: IPv6 could NOT be blocked` in the status: IPv6 traffic is going out
+  directly. The log says why (another rule or route is in the way).
 
 ## While the lighthouse is away
 
@@ -1639,12 +1667,15 @@ the next start:
   the machine blocked; the connmark rules (`ip meshd-mark-mesh0` or the tagged
   iptables mangle rules) and `net.ipv4.conf.all.src_valid_mark = 1` if meshd
   had turned it on; the `ip meshd-mesh0` nft table or the tagged iptables rules
-  on a router; `net.ipv4.ip_forward = 1` if meshd had turned it on.
+  on a router; `net.ipv4.ip_forward = 1` if meshd had turned it on; the IPv6
+  rules of an exit client ([IPv6 and exit nodes](#ipv6-and-exit-nodes)); and
+  the rule for the mesh network at priority 5100, which does no harm.
 - macOS: the pf anchor rules and meshd's reference on pf (pf stays enabled),
   `net.inet.ip.forwarding = 1` if meshd had turned it on, and, with an exit
   node, the scoped default route on the uplink (the `default` line with the flags
   `I` and `1`; `sudo route -n delete -ifscope en0 -net default` removes it), and the `0/1` and `128.0/1`
-  routes if they were not removed with the interface.
+  routes if they were not removed with the interface; and the reject route that
+  refuses IPv6.
 
 meshd writes what it is about to change to a state file in its runtime directory
 (`/run/meshd/state`, or `runtime_dir` in `config.toml`) before it changes it,

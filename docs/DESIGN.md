@@ -362,7 +362,9 @@ DATA plaintext, first byte is the message type:
   authenticated packet's (the latest speaker wins; a second process with the
   same identity, an earlier run that was killed). A packet of an *older*
   session within 250 ms of the node's newer session's data is taken for a
-  reordered straggler and does not move it back. When the TCP connection a
+  reordered straggler and does not move it back; a RELAY in it is carried all
+  the same (at a renewal the last packets of the old session can arrive after
+  the first of the new one). When the TCP connection a
   node is on closes, the node goes back at once to the path it was on before
   if that is still usable (another open connection, or UDP carrying packets
   in the last 10 s); otherwise it waits for the node's next packet.
@@ -1236,7 +1238,9 @@ power it lacked.
   anything else, in particular for the platform layer, only once it is
   *proven*: an authenticated PONG arrived directly from it.
 - A peer the lighthouse stops listing keeps its entry (and sessions) until it
-  has had no session for 5 minutes.
+  has had no session for 5 minutes. The exit node in use is the exception: it
+  is kept, with or without the lighthouse, until it is revoked, because
+  dropping it would take the exit route out and send the traffic directly.
 - Packets for a peer with no usable session are queued (16 per peer, extra
   ones dropped) while a handshake runs; if the handshake fails the queue is
   discarded. Packets for a mesh address with no known peer are dropped.
@@ -1251,8 +1255,9 @@ newer list removes entries.
 
 With no lighthouse session for 5 s, the remembered peers are put in the peer
 table with those addresses; handshakes and PINGs then go to them as to any
-peer. They add no route and are no exit until they have a session, so no
-traffic calls a remembered exit node or router: one without a session is called
+peer. They add no route and are no exit until they have a session (an exit
+node once chosen stays chosen without one), so no traffic calls a remembered
+exit node or router: one without a session is called
 every 30 s meanwhile. When a lighthouse session comes up, those without a
 session are removed, and `PEER` brings back what is listed. A `relay_only` node
 does not use them.
@@ -1309,8 +1314,42 @@ that a restart wakes no resting node.
   (traffic is going out directly)` in `meshd status`. `exit_strict = true`
   (Linux) closes it instead: a `blackhole` policy rule (below) while no exit
   route is up. An exit node that resolves but is offline is fail-closed
-  by construction: the route is in and the packets have no session to go to.
-  IPv6 is never tunnelled; see the warning in INSTALL.md.
+  by construction: the route is in and the packets have no session to go to;
+  status says so once nothing was heard from it for `peer_dead_after` and it is
+  unlisted or a handshake failed. Two certificates may carry the exit node's
+  name once an expired one's name was issued again: the higher serial wins (a
+  restored lighthouse numbers above everything it ever issued, so the newer one
+  has the higher). Two cases end it otherwise: the exit node's address given to
+  another computer replaces the certificate, and traffic goes out directly,
+  with the log line above; an expired exit certificate stays chosen and
+  blocked, and status says it does not answer.
+  IPv6 is not tunnelled, so while the exit route (or the strict blackhole) is
+  in, IPv6 is refused locally, as unreachable, so that programs fall back to
+  IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at
+  `rule_priority` and `not fwmark .. unreachable` at `rule_priority + 2`, in the
+  IPv6 rules; link-local and routes of /16 and longer (the LAN) go on, meshd's
+  marked sockets pass. The first rule says `suppress_prefixlength 15`: a
+  shorter route is no local network but a VPN's share of the internet (`::/1`,
+  `2000::/3`), `fc00::/7` with them, so another VPN's unique local addresses
+  are refused too while an exit is in use. macOS: reject routes for `2000::/3` and for `64:ff9b::/32`
+  (NAT64, which lies outside it). One that goes to `::1` as a reject route is
+  taken to be meshd's, also with no record of it (a lost state file must not
+  leave IPv6 dead until a reboot); any other is left alone. They stay in while
+  an exit node is in use and there is no IPv4 default route to reach it through
+  (between two networks IPv6 is often back first). That lasts as long
+  as the exit node is chosen. They are put back at every refresh, removed at stop and by the next
+  start, and `meshd remove-device` (run by the uninstaller) removes it on
+  a machine where meshd is not started again. After `kill -9` it stays: closed
+  is the safe side.
+  After installing, on both systems, meshd asks the kernel where an address
+  nobody has leads (`192.0.2.1`; `2001:db8::1` while IPv6 is refused). Another
+  program's more specific routes win over meshd's; then status and log say
+  which interface, and never that all traffic goes through the exit node or
+  that IPv6 is refused. meshd does not fight them.
+  macOS, where meshd watches the routing table: it does not wake for its own
+  changes, a route removed three times in a minute is put back only at the
+  30 s refresh from then on (one line says so), and a failed check of the exit
+  route is not repeated on the same uplink before that either.
 - **Another VPN on the same machine.** A VPN client with its exit node on may
   take the networks of every other interface into its own tunnel, the mesh
   network with them (Tailscale does). meshd keeps the mesh out of that:
@@ -2095,9 +2134,8 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   `--join-string-file` or standard input) are out of reach.
 - **IPv6.** Neither the overlay nor the underlay: the TUN drops IPv6 packets, a
   node with an IPv6-only default route has no gateway for the exit route, and
-  IPv6 traffic bypasses an exit node (a leak, not a failure; meshd warns when
-  it activates an exit on a host with global IPv6, and INSTALL.md says how to
-  turn IPv6 off). Dual-stack needs a wire change (16-byte addresses in the
+  IPv6 traffic is refused while an exit node is in use (above), not carried.
+  Dual-stack needs a wire change (16-byte addresses in the
   certificate and PEER) and a second family in every routing step.
 - **What goes around an exit node on macOS.** New sockets bound to nothing go
   into the tunnel. For TCP connections open before the exit came up, and

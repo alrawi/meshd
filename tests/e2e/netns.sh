@@ -23,9 +23,10 @@
 # Phases: 1 mesh, routing in meshd's own table, subnet-route precedence, a
 # node killed (-9) and started again that a peer in use reaches within 5 s,
 # another VPN that takes the mesh network's route;
-# 2 exit node (policy rules, direct paths while the exit is in use, firewall:
+# 2 exit node (policy rules, IPv6 refused while it is in use, direct paths
+# while the exit is in use, firewall:
 # nothing initiated outside the mesh gets in, uplink flap, rules removed
-# behind meshd's back, a route covering the lighthouse, IPv6 warning);
+# behind meshd's back, a route covering the lighthouse);
 # 2b the exit under strict reverse-path filtering (connmark rules, and a
 # refusal when they cannot be installed); 2c the forwarding firewall and the
 # connmark rules deleted behind meshd's back; 2d two meshd instances on one
@@ -619,9 +620,24 @@ if [ "${HOLD_AFTER_PHASE1:-0}" = 1 ]; then echo "holding after phase 1 (kill the
 # phase 2: exit node
 # ---------------------------------------------------------------------------
 info "phase 2: exit node"
+# IPv6 on A's uplink: its router on the same prefix, and behind a default
+# route an address that stands for the IPv6 internet
+V6_NEAR=2001:db8:a::1
+V6_FAR=2001:db8:ffff::80
+v6_up() {
+  ip -n "$P-a" addr add 2001:db8:a::2/64 dev a-n1 nodad 2>/dev/null &&
+    ip -n "$P-a" -6 route replace default via "$V6_NEAR" dev a-n1
+}
+ping6_a() { nsx a ping -6 -c1 -W2 "$1"; }
+refused6() { ping6_a "$V6_FAR" 2>&1 | grep -qi 'unreachable'; }
+rules6() { nsx "$1" ip -6 rule show | awk -F: '$1 == 31900 || $1 == 31902' | wc -l; }
 HAVE_V6=0
-if nsx a ip -6 addr add 2001:db8:a::2/64 dev a-n1 2>/dev/null; then HAVE_V6=1; fi
+if ip -n "$P-nat1" addr add "$V6_NEAR/64" dev n1-a nodad 2>/dev/null &&
+  ip -n "$P-nat1" addr add "$V6_FAR/128" dev lo nodad 2>/dev/null && v6_up; then HAVE_V6=1; fi
 stop_node a
+if [ "$HAVE_V6" = 1 ]; then
+  eventually "setup: A reaches its IPv6 router and, behind it, the IPv6 internet" 10 bash -c "ip netns exec $P-a ping -6 -c1 -W1 $V6_NEAR && ip netns exec $P-a ping -6 -c1 -W1 $V6_FAR"
+fi
 start_node a --exit-node c
 eventually "a is connected to the lighthouse (exit mode)" 30 lh_up a
 eventually "A put a default route into meshd's table" 30 in_table a '^default dev mesh0'
@@ -650,10 +666,13 @@ eventually "S4: with the exit in use, A reaches B directly (hole punching still 
 eventually "S4: ... and reaches the exit node itself directly, not through the lighthouse" 60 direct_to a c
 ok "S4: and the exit still works" sees a 198.51.100.10
 if [ "$HAVE_V6" = 1 ]; then
-  eventually "IPv6: meshd warned that IPv6 is not tunnelled (log)" 15 log_new a "IPv6 is NOT tunnelled"
-  ok "IPv6: the warning is in meshd status" status_has a "^warning: IPv6 is NOT tunnelled"
+  ok "IPv6: with the exit in use the IPv6 internet is refused, at once (unreachable)" refused6
+  ok "IPv6: the LAN's own prefix goes on" ping6_a "$V6_NEAR"
+  ok "IPv6: meshd's own (marked) packets pass" bash -c "ip -n $P-a -6 route get $V6_FAR mark $TABLE | grep -q 'dev a-n1'"
+  ok "IPv6: the two IPv6 rules are in" test "$(rules6 a)" = 2
+  eventually "IPv6: meshd status says so" 15 status_has a '^ipv6: refused while the exit node is in use'
 else
-  echo "SKIP: IPv6 warning (no IPv6 support in this sandbox)"
+  echo "SKIP: IPv6 (no IPv6 support in this sandbox)"
 fi
 S1_PEER_COUNT=$(status_of a | grep -c '^skipped route 203.0.113.0/28')
 ok "S1: the route covering the lighthouse is still refused while the exit is in use" test "$S1_PEER_COUNT" = 1
@@ -683,6 +702,7 @@ nsx a ip addr flush dev a-n1
 sleep 2
 ip -n "$P-a" addr add 10.1.0.2/24 dev a-n1
 ip -n "$P-a" route add default via 10.1.0.1
+[ "$HAVE_V6" = 1 ] && v6_up
 eventually "B2: A reaches the web target through the exit again after the flap" 25 sees a 198.51.100.10
 eventually "B2: A and C are direct again" 40 direct_to a c
 eventually "B2: the lighthouse session is up" 20 lh_up a
@@ -702,6 +722,54 @@ eventually "... all three of them (a refresh may have run between the deletions:
 nsx a ip -4 route flush table $TABLE
 eventually "...and the same after its table was flushed" 25 sees a 198.51.100.10
 stop_a_service
+
+# another VPN's more specific routes in main win over the exit route: said
+for half in 0.0.0.0/1 128.0.0.0/1; do ip -n "$P-a" route add "$half" via 10.1.0.1 dev a-n1; done
+eventually "another's two halves win over the exit: status says so" 25 status_has a '^warning: exit: NOT all IPv4'
+ok "... and does not say the exit is ACTIVE" test -z "$(status_of a | grep '^exit: ACTIVE')"
+for half in 0.0.0.0/1 128.0.0.0/1; do ip -n "$P-a" route del "$half" via 10.1.0.1 dev a-n1; done
+eventually "... gone with them" 25 status_has a '^exit: ACTIVE'
+if [ "$HAVE_V6" = 1 ]; then
+  ip -n "$P-a" -6 route add 2000::/3 via "$V6_NEAR" dev a-n1
+  ok "IPv6: a route of 2000::/3 through the uplink does not get around the refusal" refused6
+  ip -n "$P-a" -6 route del 2000::/3 via "$V6_NEAR" dev a-n1
+fi
+
+if [ "$HAVE_V6" = 1 ]; then
+  info "IPv6 refusal: removed behind meshd's back, after a stop, after kill -9"
+  GONE=0
+  for attempt in 1 2 3 4 5; do
+    nsx a ip -6 rule del priority 31902 2>/dev/null
+    nsx a ip -6 rule del priority 31900 2>/dev/null
+    ping6_a "$V6_FAR" >/dev/null 2>&1 && { GONE=1; break; }
+  done
+  ok "IPv6: with the rules removed, IPv6 goes out again" test "$GONE" = 1
+  eventually "IPv6: meshd puts them back" 25 refused6
+  stop_node a
+  ok "IPv6: after a stop no rule is left ..." test "$(rules6 a)" = 0
+  ok "IPv6: ... and the IPv6 internet is reachable" ping6_a "$V6_FAR"
+  start_node a --exit-node c
+  eventually "IPv6: exit again: refused again" 60 refused6
+  kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+  ok "IPv6: after kill -9 the refusal stays (closed until the next start)" refused6
+  start_node a
+  eventually "IPv6: the next start, without an exit, removes it" 20 ping6_a "$V6_FAR"
+  ok "IPv6: ... both rules" test "$(rules6 a)" = 0
+  stop_node a
+  sed -i 's|^exit_strict = .*|exit_strict = true|' "$WORK/nodes/a/config.toml"
+  start_node a --exit-node ghost
+  eventually "IPv6: exit_strict without the exit node refuses IPv6 too" 60 refused6
+  eventually "IPv6: ... and says so" 15 status_has a '^ipv6: refused (exit_strict)'
+  stop_node a
+  sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
+  ok "IPv6: stopped: reachable again" ping6_a "$V6_FAR"
+  # the rest of the run is about IPv4
+  ip -n "$P-a" -6 addr flush dev a-n1 scope global
+  start_node a --exit-node c
+  # (the phases that follow expect it so, and one begins by stopping it: not
+  # before it has started)
+  eventually "IPv6: a has its exit again" 60 status_has a '^exit: ACTIVE'
+fi
 
 [ "${STOP_AFTER:-}" = 2 ] && { echo "stopping after phase 2 (STOP_AFTER=2)"; exit 0; }   # for development
 

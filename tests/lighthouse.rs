@@ -1147,8 +1147,9 @@ fn relayed_packets_follow_the_session_the_node_is_still_using() {
 /// A packet of an older session that arrives a moment after the newer
 /// session's own (the network reordered them) does not take the node back to
 /// the older one: relayed packets keep going to the session that spoke last
-/// *in time*. Once the newer one has been quiet for a while, the older
-/// speaker wins again (see the test above).
+/// *in time*. What it asks to have relayed is relayed all the same. Once the
+/// newer one has been quiet for a while, the older speaker wins again (see
+/// the test above).
 #[test]
 fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
     let s = setup();
@@ -1167,7 +1168,7 @@ fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
         raw
     };
     let mut old = connect(&s);
-    let (mut y, _cy) = s.client("y");
+    let (mut y, cy) = s.client("y");
     let mut new = connect(&s);
     let relayed = |r: &mut Raw| {
         r.recv_all(SHORT)
@@ -1187,6 +1188,20 @@ fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
     });
     assert!(relayed(&mut new), "the newer session keeps the node");
     assert!(!relayed(&mut old), "the straggler took the node back");
+
+    // a straggler's own packet for another node still gets there
+    new.send(&Message::Ping(4));
+    old.send(&Message::Relay {
+        ip: cy.ip,
+        inner: vec![0x01, 7, 7, 7],
+        pad: 0,
+    });
+    assert!(
+        y.recv_all(SHORT)
+            .iter()
+            .any(|m| matches!(m, Message::Relay { inner, .. } if inner == &[0x01, 7, 7, 7])),
+        "the straggler's relayed packet was lost"
+    );
 
     // later, the older one is the one that speaks: it gets them
     std::thread::sleep(Duration::from_millis(600));

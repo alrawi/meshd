@@ -422,6 +422,9 @@ same_routes() { # desc snapshot client-interface
 }
 # every check of an exit case is about the moment it is made at
 exit_is_on() { status_has '^exit: ACTIVE' && [ "$(halves)" = 2 ]; }
+# global IPv6 is refused by a reject route while an exit is in use
+rejected6() { netstat -rn -f inet6 | awk -v n="$1" '$1 == n && $2 == "::1" && $3 ~ /R/' | grep -q .; }
+v6_refused() { rejected6 2000::/3 && rejected6 64:ff9b::/32; }
 # start meshd with the exit node; if the exit does not come up, say so once and
 # let the case be skipped
 exit_up() { # what watchdog-seconds args...
@@ -621,6 +624,8 @@ FAKE_GW=${REAL_GW%.*}.250
 moved() { [ "$(scoped_lines | grep "^$1 ")" = "$1 $2" ] && exit_is_on; }
 if exit_up "network changes" 120; then
   IF=$(iface_with_ip "$MESH_IP")
+  netstat -rn -f inet6 | grep -E '^(Destination|2000::/3|64:ff9b|default)'
+  ok "global IPv6 is refused while the exit is on" v6_refused
   # the same interface, another gateway
   route -n delete default >/dev/null; route -n add default "$FAKE_GW"
   eventually "the scoped default follows a new gateway on $DEFAULT_IF" 20 moved "$DEFAULT_IF" "$FAKE_GW"
@@ -630,12 +635,20 @@ if exit_up "network changes" 120; then
   eventually "... and leaves the old one" 10 no_scoped
   route -n delete default >/dev/null; route -n add default "$REAL_GW"
   eventually "... and back again" 20 moved "$DEFAULT_IF" "$REAL_GW"
+  # no IPv4 network at all for a moment, as between two Wi-Fi networks
+  route -n delete default >/dev/null
+  eventually "without an IPv4 default route the exit route is out" 20 no_halves
+  sleep 3
+  ok "... and IPv6 is still refused" v6_refused
+  route -n add default "$REAL_GW"
+  eventually "... and the exit is back with the route" 20 moved "$DEFAULT_IF" "$REAL_GW"
   ok "nothing is left on feth7" bash -c "! netstat -rn -f inet | awk '\$1 == \"default\" && \$4 == \"feth7\"' | grep -q ."
   netstat -rn -f inet | grep -E '^(default|0/1|128)'
   stop_up
   disarm_watchdog
   ok "after the network changes a clean stop leaves no exit route" no_halves
   ok "... and no scoped default" no_scoped
+  ok "... and IPv6 is no longer refused" bash -c "! netstat -rn -f inet6 | grep -Eq '^(2000::/3|64:ff9b::/32)'"
   same_routes "the routing table is as it was after the network changes" "$BEFORE_EXIT" "$IF"
 fi
 route -n add default "$REAL_GW" >/dev/null 2>&1
@@ -650,12 +663,28 @@ if exit_up "before kill -9" 90; then
   disarm_watchdog
   ok "kill -9: 0/1 and 128.0/1 went with the interface" no_halves
   ok "kill -9: the scoped default is left in the table" has_scoped
+  ok "kill -9: IPv6 stays refused until the next start" v6_refused
   start_up
   eventually "the next start removes it" 20 log_has "removed the scoped default route of an earlier run"
   eventually "meshd up reports it is up (after the kill)" 20 grep -q " is up as " "$WORK/up.log"
   ok "no scoped default is left" no_scoped
+  ok "... and IPv6 is no longer refused" bash -c "! netstat -rn -f inet6 | grep -Eq '^(2000::/3|64:ff9b::/32)'"
   stop_up
   same_routes "the routing table is as it was after the kill -9 run" "$BEFORE_EXIT" "$IF"
+fi
+echo "---- kill -9, and the state file is lost"
+if exit_up "before losing the state file" 90; then
+  kill -KILL "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
+  sleep 1
+  disarm_watchdog
+  rm -f "$WORK/run/state"
+  ok "lost state: IPv6 is refused after the kill" v6_refused
+  start_up
+  eventually "meshd up reports it is up (lost state)" 20 grep -q " is up as " "$WORK/up.log"
+  ok "lost state: the next start takes the reject routes away all the same" bash -c "! netstat -rn -f inet6 | grep -Eq '^(2000::/3|64:ff9b::/32)'"
+  stop_up
+  # (the scoped default has only the record to go by)
+  route -n delete -ifscope "$DEFAULT_IF" -net default "$REAL_GW" >/dev/null 2>&1
 fi
 stop_gw
 fi

@@ -45,6 +45,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::cert::{format_cidr, net_contains};
 use crate::error::{Error, Result};
@@ -72,6 +73,9 @@ pub struct Want {
     /// `exit_strict`: while no exit route is up, IPv4 traffic that would use
     /// it is dropped (Linux only).
     pub blackhole: bool,
+    /// An exit node is in use, whether or not its route can be in right now
+    /// (macOS: there may be no IPv4 network at the moment).
+    pub exit_chosen: bool,
 }
 
 /// What a backend found installed (and effective) after a sync.
@@ -92,7 +96,33 @@ pub struct Installed {
     /// Another interface holds the mesh network's route (another VPN's), and
     /// what that means, in one line for the status and the log.
     pub mesh_route: Option<String>,
+    /// IPv6 beyond the local networks is refused, because IPv4 goes to an
+    /// exit node (or `exit_strict` holds it).
+    pub ipv6_blocked: bool,
+    /// It should be refused and could not be, on a host that has IPv6: that
+    /// traffic goes out directly.
+    pub ipv6_open: bool,
+    /// The exit route is in, and IPv4 to the internet leads through this
+    /// interface all the same: somebody else's more specific routes.
+    pub bypass4: Option<String>,
+    /// The same for IPv6 while it is refused.
+    pub bypass6: Option<String>,
+    /// Something keeps removing a route of meshd's (macOS): one line, and no
+    /// repairs but at the regular refresh.
+    pub contested: Option<String>,
 }
+
+/// So many repairs of one route within [`FIGHT_WINDOW`] are a fight.
+const FIGHT_REPAIRS: usize = 3;
+const FIGHT_WINDOW: Duration = Duration::from_secs(60);
+/// After a failed check of the exit route, it is not tried again on the same
+/// network before this: a little under the refresh interval.
+const PROBE_HOLD: Duration = Duration::from_secs(25);
+
+/// Addresses nobody has (for documentation), to ask the kernel where the
+/// internet leads.
+const PROBE4: &str = "192.0.2.1";
+const PROBE6: &str = "2001:db8::1";
 
 /// The two halves of a network.
 fn halves((net, p): (Ipv4Addr, u8)) -> Option<[(Ipv4Addr, u8); 2]> {
@@ -150,15 +180,16 @@ fn mesh_rule_text((net, p): (Ipv4Addr, u8)) -> String {
     )
 }
 
+/// What macOS refuses with one reject route each: global IPv6, and the prefix
+/// by which an IPv6-only network with NAT64 reaches IPv4 addresses, which lies
+/// outside it.
+pub const MAC_BLOCK6: [&str; 2] = ["2000::/3", "64:ff9b::/32"];
+
 /// The operating system side. Implementations keep no important state of
 /// their own beyond what they can read back from the machine.
 pub trait RouteNet: Send + Sync {
     /// The machine's real default route (never the mesh interface's).
     fn default_gateway(&self) -> Result<Option<Gateway>>;
-    /// Does the host have a global IPv6 address or a default IPv6 route?
-    fn has_ipv6(&self) -> bool {
-        false
-    }
     /// Make the machine match `want`; return what is installed afterwards.
     /// Must be safe to call at any time, any number of times.
     fn sync(&self, want: &Want) -> Installed;
@@ -298,6 +329,45 @@ pub fn linux_rule_cmd(action: &str, kind: RuleKind, prio: u32, fwmark: u32, tabl
     Cmd::with_args("ip", a)
 }
 
+/// How short a route in `main` is no local network's, for IPv6: up to this it
+/// is suppressed. VPNs take the IPv6 internet by halves and quarters (`::/1`,
+/// `2000::/3`, `fc00::/7`), which would otherwise win over the refusal.
+const SUPPRESS6: &str = "15";
+
+/// The IPv6 twin of two of the rules, in while IPv4 goes to an exit node:
+/// [`RuleKind::MainSuppress`] lets link-local, the LAN and every other
+/// route of at least /16 go on, and [`RuleKind::Blackhole`] (here `unreachable`, so
+/// that programs fall back to IPv4 at once) refuses the rest. meshd's marked
+/// sockets pass both.
+pub fn linux_rule6_cmd(action: &str, kind: RuleKind, prio: u32, fwmark: u32) -> Cmd {
+    let mut c = linux_rule_cmd(action, kind, prio, fwmark, 0);
+    c.args[0] = "-6".into();
+    if kind.suppresses() {
+        c.args.pop();
+        c.args.push(SUPPRESS6.into());
+    }
+    if let Some(a) = c.args.iter_mut().find(|a| *a == "blackhole") {
+        *a = "unreachable".into();
+    }
+    c
+}
+
+/// [`classify_rule`] for a line of `ip -6 rule show`.
+pub fn classify_rule6(text: &str, fwmark: u32, table: u32) -> Option<RuleKind> {
+    if text.split_whitespace().any(|t| t == "blackhole") {
+        return None;
+    }
+    let ours = format!("suppress_prefixlength {SUPPRESS6}");
+    if text.contains("suppress_prefixlength") && !text.ends_with(&ours) {
+        return None;
+    }
+    let text = text
+        .replace("unreachable", "blackhole")
+        .replace(&ours, "suppress_prefixlength 0");
+    classify_rule(&text, fwmark, table)
+        .filter(|k| matches!(k, RuleKind::MainSuppress | RuleKind::Blackhole))
+}
+
 /// The rules of `ip -4 rule show` as `(priority, rest of the line)`.
 pub fn parse_rules(text: &str) -> Vec<(u32, String)> {
     text.lines()
@@ -426,6 +496,8 @@ pub struct LinuxNet {
     marks: Marks,
     /// Things already said, so that a refresh does not say them again.
     said: Mutex<BTreeSet<String>>,
+    /// `ip -6 rule` said it is not supported: there are no rules to look for.
+    no_rules6: AtomicBool,
     /// The mesh network.
     base: Mutex<Option<(Ipv4Addr, u8)>>,
 }
@@ -449,6 +521,7 @@ impl LinuxNet {
             state,
             proc_root: PathBuf::from("/proc"),
             said: Mutex::new(BTreeSet::new()),
+            no_rules6: AtomicBool::new(false),
             base: Mutex::new(None),
         }
     }
@@ -608,29 +681,184 @@ impl LinuxNet {
                 });
             }
         }
-        // the last host address: hardly ever our own
-        let last = Ipv4Addr::from(u32::from(net.0) | ((u32::MAX >> net.1) & !1));
-        let get = Cmd::new("ip", &["-4", "route", "get", &last.to_string()]);
-        let out = self.quiet(&get)?.stdout;
-        let mut words = out.split_whitespace();
-        if words.clone().next() == Some("local") {
-            return None;
+        // one address in each half: a VPN may hold only a part of the network
+        let parts = halves(net).map_or_else(|| vec![net], |h| h.to_vec());
+        let taken: Vec<((Ipv4Addr, u8), String)> = parts
+            .iter()
+            .filter_map(|&part| Some((part, self.led_elsewhere(part)?)))
+            .collect();
+        let (first, dev) = taken.first()?;
+        let whole = taken.len() == parts.len() && taken.iter().all(|t| t.1 == *dev);
+        let (what, who) = if whole {
+            (net, "the mesh is")
+        } else {
+            (*first, "the computers with those addresses are")
+        };
+        Some(format!(
+            "warning: {} leads through {dev}, not through {} (another VPN?): {who} NOT reachable \
+             from this computer",
+            cidr_text(what.0, what.1),
+            self.mesh_if
+        ))
+    }
+
+    /// The other interface that an address of `net` leads through, if one
+    /// does. Asked for the last host address, or the one below it if that is
+    /// this computer's own.
+    fn led_elsewhere(&self, (net, p): (Ipv4Addr, u8)) -> Option<String> {
+        let last = u32::from(net) | ((u32::MAX >> p) & !1);
+        for addr in [last, last - 1] {
+            let addr = Ipv4Addr::from(addr).to_string();
+            let out = self
+                .quiet(&Cmd::new("ip", &["-4", "route", "get", &addr]))?
+                .stdout;
+            let mut words = out.split_whitespace();
+            if words.clone().next() == Some("local") {
+                continue;
+            }
+            words.find(|w| *w == "dev")?;
+            let dev = words.next()?;
+            return (dev != self.mesh_if).then(|| dev.to_owned());
         }
-        words.find(|w| *w == "dev")?;
-        let dev = words.next()?;
-        (dev != self.mesh_if).then(|| {
-            format!(
-                "warning: {} leads through {dev}, not through {} (another VPN?): the mesh is \
-                 NOT reachable from this computer",
-                cidr_text(net.0, net.1),
-                self.mesh_if
-            )
-        })
+        None
     }
 
     /// Delete the rule for `net`, naming all of it. `true`: it was there.
     fn delete_mesh_rule(&self, net: (Ipv4Addr, u8), prio: u32) -> bool {
         self.quiet(&linux_mesh_rule_cmd("del", net, prio)).is_some()
+    }
+
+    /// Does the host have a global IPv6 address or a default IPv6 route?
+    fn has_ipv6(&self) -> bool {
+        let nonempty = |args: &[&str]| {
+            self.quiet(&Cmd::new("ip", args))
+                .is_some_and(|o| !o.stdout.trim().is_empty())
+        };
+        nonempty(&["-6", "route", "show", "default"])
+            || nonempty(&["-6", "addr", "show", "scope", "global"])
+    }
+
+    /// False on a kernel without IPv6: there is nothing to refuse.
+    fn ipv6_stack(&self) -> bool {
+        self.proc_root.join("sys/net/ipv6").exists()
+    }
+
+    /// The IPv6 rules; none, for good, on a kernel that has IPv6 and no
+    /// policy rules for it.
+    fn rules6(&self) -> Option<Vec<(u32, String)>> {
+        if self.no_rules6.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        let cmd = Cmd::new("ip", &["-6", "rule", "show"]);
+        match self.runner.run(&cmd) {
+            Ok(o) if !o.ok && o.stderr.contains("not supported") => {
+                self.no_rules6.store(true, Ordering::Relaxed);
+                Some(Vec::new())
+            }
+            _ => self.run(&cmd).map(|o| parse_rules(&o.stdout)),
+        }
+    }
+
+    /// Delete the IPv6 rules that are ours. Returns (found, failed).
+    fn delete_own_rules6(
+        &self,
+        rules: &[(u32, String)],
+        fwmark: u32,
+        table: u32,
+    ) -> (usize, usize) {
+        let (mut found, mut failed) = (0, 0);
+        // the refusing rule first: it is never in without the one before it
+        for (prio, text) in rules.iter().rev() {
+            if let Some(kind) = classify_rule6(text, fwmark, table) {
+                found += 1;
+                let del = linux_rule6_cmd("del", kind, *prio, fwmark);
+                if self.quiet(&del).is_none() {
+                    failed += 1;
+                }
+            }
+        }
+        (found, failed)
+    }
+
+    /// Refuse IPv6 beyond the local networks exactly while `wanted`. `false`:
+    /// it is wanted and not in place.
+    fn block_ipv6(&self, wanted: bool) -> bool {
+        if !self.ipv6_stack() {
+            return true;
+        }
+        let Some(rules) = self.rules6() else {
+            return !wanted;
+        };
+        if !wanted {
+            self.delete_own_rules6(&rules, self.fwmark, self.table);
+            return true;
+        }
+        if self.no_rules6.load(Ordering::Relaxed) {
+            self.say_once("no-rules6", || {
+                "WARNING: this kernel has no policy rules for IPv6, so IPv6 cannot be refused \
+                 while the exit node is in use"
+                    .to_owned()
+            });
+            return false;
+        }
+        for kind in [RuleKind::MainSuppress, RuleKind::Blackhole] {
+            let prio = kind.priority(self.rule_priority);
+            let (mut ours, mut foreign) = (0, None);
+            for (_, t) in rules.iter().filter(|(p, _)| *p == prio) {
+                if classify_rule6(t, self.fwmark, self.table) == Some(kind) {
+                    ours += 1;
+                } else {
+                    foreign = Some(t);
+                }
+            }
+            if ours == 1 && foreign.is_none() {
+                continue;
+            }
+            let ok = if let Some(t) = foreign {
+                self.say_once(&format!("foreign-rule6-{prio}"), || {
+                    format!(
+                        "WARNING: not installing the IPv6 policy rule at priority {prio}: \
+                         another rule is there (`{t}`). Give this meshd another `rule_priority`"
+                    )
+                });
+                false
+            } else {
+                for _ in 0..ours {
+                    self.quiet(&linux_rule6_cmd("del", kind, prio, self.fwmark));
+                }
+                self.record_table()
+                    && self
+                        .run(&linux_rule6_cmd("add", kind, prio, self.fwmark))
+                        .is_some()
+            };
+            if !ok {
+                // never the refusal without the rule that spares the LAN
+                if kind == RuleKind::MainSuppress {
+                    let prio = RuleKind::Blackhole.priority(self.rule_priority);
+                    self.quiet(&linux_rule6_cmd(
+                        "del",
+                        RuleKind::Blackhole,
+                        prio,
+                        self.fwmark,
+                    ));
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Where the kernel would send a packet of meshd's users to `addr`;
+    /// `None` if nowhere (refused), or if it cannot be asked.
+    fn leads_to(&self, family: &str, addr: &str) -> Option<String> {
+        let o = self.quiet(&Cmd::new("ip", &[family, "route", "get", addr]))?;
+        let mut words = o.stdout.split_whitespace();
+        let first = words.clone().next()?;
+        if ["unreachable", "blackhole", "prohibit"].contains(&first) {
+            return None;
+        }
+        words.find(|w| *w == "dev")?;
+        words.next().map(str::to_owned)
     }
 
     fn uplink(&self) -> Option<String> {
@@ -676,15 +904,6 @@ impl RouteNet for LinuxNet {
             &Cmd::new("ip", &["-4", "route", "show", "default"]),
         )?;
         Ok(parse_linux_default(&o.stdout, &self.mesh_if))
-    }
-
-    fn has_ipv6(&self) -> bool {
-        let nonempty = |args: &[&str]| {
-            self.quiet(&Cmd::new("ip", args))
-                .is_some_and(|o| !o.stdout.trim().is_empty())
-        };
-        nonempty(&["-6", "route", "show", "default"])
-            || nonempty(&["-6", "addr", "show", "scope", "global"])
     }
 
     fn set_base_route(&self, net: (Ipv4Addr, u8)) {
@@ -804,6 +1023,18 @@ impl RouteNet for LinuxNet {
                 Entry::Subnet(..) => {}
             }
         }
+        // ---- IPv6 goes around the tunnel: refused while IPv4 goes in
+        let block = have.exit || have.blackhole;
+        let done = self.block_ipv6(block);
+        have.ipv6_blocked = block && done && self.ipv6_stack();
+        have.ipv6_open = block && !done && self.has_ipv6();
+        // ---- and does the kernel do what was asked for?
+        if have.exit {
+            have.bypass4 = self.leads_to("-4", PROBE4).filter(|i| *i != self.mesh_if);
+        }
+        if have.ipv6_blocked {
+            have.bypass6 = self.leads_to("-6", PROBE6);
+        }
         // ---- no exit route any more: the connmark rules can go
         if !exit_routes {
             self.marks.remove();
@@ -843,9 +1074,17 @@ impl RouteNet for LinuxNet {
         // rules: ours by table and mark, at whatever priority; nobody
         // else's, even at one of our priorities
         if let Some(rules) = self.rules() {
-            for (t, m) in pairs {
+            for &(t, m) in &pairs {
                 let (n, _) = self.delete_own_rules(&rules, m, t);
                 found |= n > 0;
+            }
+        }
+        if self.ipv6_stack() {
+            if let Some(rules) = self.rules6() {
+                for (t, m) in pairs {
+                    let (n, _) = self.delete_own_rules6(&rules, m, t);
+                    found |= n > 0;
+                }
             }
         }
         if let Some(text) = self.table_text(self.table) {
@@ -899,6 +1138,14 @@ impl RouteNet for LinuxNet {
                 }
             }
             None => clean = false,
+        }
+        if self.ipv6_stack() {
+            match self.rules6() {
+                Some(rules) => {
+                    clean &= self.delete_own_rules6(&rules, self.fwmark, self.table).1 == 0;
+                }
+                None => clean = false,
+            }
         }
         match self.table_text(self.table) {
             Some(t) if t.trim().is_empty() => {}
@@ -1049,9 +1296,43 @@ fn route_said_ok(o: &Output) -> bool {
 
 type Probe = Box<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>;
 
+/// What `netstat` shows for one of [`MAC_BLOCK6`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block6 {
+    Absent,
+    /// A reject route via `::1`, as meshd adds it.
+    Reject,
+    /// Some other route for it (another VPN's).
+    Other,
+    Unknown,
+}
+
+fn macos_block6_of(text: &str, net: &str) -> Block6 {
+    let line = text
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|f| f.first() == Some(&net));
+    match line.as_deref() {
+        None => Block6::Absent,
+        Some([_, "::1", flags, ..]) if flags.contains('R') => Block6::Reject,
+        Some(_) => Block6::Other,
+    }
+}
+
+/// `route -n add|delete -inet6 -net NET ::1 [-reject]`.
+pub fn macos_block6_cmd(action: &str, net: &str) -> Cmd {
+    let mut c = Cmd::new("route", &["-n", action, "-inet6", "-net", net, "::1"]);
+    if action == "add" {
+        c.args.push("-reject".into());
+    }
+    c
+}
+
 /// What meshd has added.
 #[derive(Default)]
 struct Mine {
+    /// An IPv6 reject route of meshd's is, or may be, in.
+    block6: bool,
     /// Routes through the mesh interface.
     routes: BTreeSet<(Ipv4Addr, u8)>,
     /// The scoped default on the uplink, if it is meshd's.
@@ -1064,6 +1345,10 @@ struct Mine {
     mesh_route: Option<String>,
     /// Halves that should be gone were still in at the last look.
     stuck: bool,
+    /// When each route that had vanished was last put back.
+    repaired: BTreeMap<(Ipv4Addr, u8), Vec<Instant>>,
+    /// The last failed check of the exit route: when, on which uplink, why.
+    probe_failed: Option<(Instant, String, String)>,
 }
 
 /// What `netstat` shows.
@@ -1119,6 +1404,20 @@ pub struct MacNet {
     /// Wanted routes that another interface holds, and which.
     foreign: Mutex<BTreeMap<(Ipv4Addr, u8), String>>,
     retry: AtomicBool,
+    /// [`PROBE_HOLD`], replaceable in tests.
+    probe_hold: Duration,
+}
+
+/// The line about a route that something keeps removing.
+fn contested(mine: &Mine) -> Option<String> {
+    let (&(n, p), _) = mine.repaired.iter().find(|(_, times)| {
+        times.iter().filter(|t| t.elapsed() < FIGHT_WINDOW).count() >= FIGHT_REPAIRS
+    })?;
+    Some(format!(
+        "warning: something keeps removing the route {} (another VPN?); meshd puts it back only \
+         every 30 s now",
+        cidr_text(n, p)
+    ))
 }
 
 fn lock_set<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1171,7 +1470,153 @@ impl MacNet {
         let recorded = self.record(&mine.routes);
         let scoped = !EXIT_HALVES.iter().any(|h| mine.routes.contains(h))
             && matches!(self.drop_scoped(mine), Removal::Deleted | Removal::Gone);
-        recorded && scoped && mine.routes.is_empty()
+        // IPv6 stays refused while IPv4 still goes into the tunnel
+        let block6 = EXIT_HALVES.iter().any(|h| mine.routes.contains(h)) || {
+            self.block_ipv6(mine, false);
+            !mine.block6
+        };
+        recorded && scoped && block6 && mine.routes.is_empty()
+    }
+
+    fn read_block6(&self) -> [Block6; 2] {
+        match self
+            .runner
+            .run(&Cmd::new("netstat", &["-rn", "-f", "inet6"]))
+        {
+            Ok(o) if o.ok && o.stdout.lines().any(|l| l.trim() == "Internet6:") => {
+                MAC_BLOCK6.map(|net| macos_block6_of(&o.stdout, net))
+            }
+            _ => [Block6::Unknown; 2],
+        }
+    }
+
+    fn record_block6(&self, on: bool) -> bool {
+        match self.state.update(|c| c.mac_block6 = on) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::errln!("meshd: not changing routes: {e}");
+                false
+            }
+        }
+    }
+
+    /// Refuse IPv6 beyond the local networks exactly while `wanted`, with the
+    /// reject routes of [`MAC_BLOCK6`]. Only a route that looks as meshd adds
+    /// it is removed. `false`: wanted, and not all in place.
+    fn block_ipv6(&self, mine: &mut Mine, wanted: bool) -> bool {
+        if !wanted && !mine.block6 {
+            return true;
+        }
+        let now = self.read_block6();
+        if !wanted {
+            if now.contains(&Block6::Unknown) {
+                return true;
+            }
+            for (net, was) in MAC_BLOCK6.iter().zip(now) {
+                if was == Block6::Reject {
+                    let _ = self.runner.run(&macos_block6_cmd("delete", net));
+                }
+            }
+            if !now.contains(&Block6::Reject) || !self.read_block6().contains(&Block6::Reject) {
+                mine.block6 = false;
+                self.record_block6(false);
+            }
+            return true;
+        }
+        if now.contains(&Block6::Unknown) {
+            return mine.block6;
+        }
+        if now.contains(&Block6::Absent) {
+            // record first: a crash right after the `add` must leave a note
+            if !self.record_block6(true) {
+                return false;
+            }
+            let mut done = true;
+            for (net, was) in MAC_BLOCK6.iter().zip(now) {
+                if was != Block6::Absent {
+                    done &= was == Block6::Reject;
+                    continue;
+                }
+                let add = macos_block6_cmd("add", net);
+                let out = self.runner.run(&add);
+                let index = usize::from(*net != MAC_BLOCK6[0]);
+                let added = match self.read_block6()[index] {
+                    Block6::Reject => true,
+                    Block6::Unknown => out.as_ref().is_ok_and(route_said_ok),
+                    Block6::Absent | Block6::Other => false,
+                };
+                if added {
+                    mine.block6 = true;
+                } else if let Ok(o) = out {
+                    crate::errln!("meshd: `{add}` failed: {}", failure_text(&o));
+                }
+                done &= added;
+            }
+            mine.block6 |= now.contains(&Block6::Reject);
+            if !mine.block6 {
+                self.record_block6(false);
+            }
+            return done;
+        }
+        mine.block6 |= now.contains(&Block6::Reject);
+        now == [Block6::Reject; 2]
+    }
+
+    /// [`block_ipv6`](MacNet::block_ipv6), and what to say about it.
+    ///
+    /// Between two networks (`waiting`: an exit node is in use, and IPv4 has
+    /// no network to go to it through) it stays: IPv6 is often back seconds
+    /// before IPv4, and would go out directly.
+    fn sync_block6(&self, mine: &mut Mine, waiting: bool, have: &mut Installed) {
+        let wanted =
+            EXIT_HALVES.iter().all(|h| mine.routes.contains(h)) || (waiting && mine.block6);
+        let done = self.block_ipv6(mine, wanted);
+        have.ipv6_blocked = wanted && done;
+        have.ipv6_open = wanted && !done && self.has_ipv6();
+    }
+
+    /// What `route -n get` says of `addr`: the interface it leads through;
+    /// `None` if it is refused, or if nothing can be told.
+    fn leads_to(&self, inet6: bool, addr: &str) -> Option<String> {
+        let mut args = vec!["-n", "get"];
+        args.extend(inet6.then_some("-inet6"));
+        args.push(addr);
+        let o = self.runner.run(&Cmd::new("route", &args)).ok()?;
+        let field = |name: &str| {
+            o.stdout
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(name))
+                .map(str::trim)
+        };
+        let refused =
+            field("flags:").is_some_and(|f| f.contains("REJECT") || f.contains("BLACKHOLE"));
+        (!refused).then(|| field("interface:").map(str::to_owned))?
+    }
+
+    /// Does the kernel do what was asked for?
+    fn check_bypass(&self, have: &mut Installed) {
+        if have.exit {
+            have.bypass4 = self.leads_to(false, PROBE4).filter(|i| *i != self.mesh_if);
+        }
+        if have.ipv6_blocked {
+            have.bypass6 = self.leads_to(true, PROBE6);
+        }
+    }
+
+    /// The exit route failed its check a moment ago on this very uplink:
+    /// trying again at once would only send everything into it for a moment,
+    /// over and over.
+    fn held_back(&self, mine: &Mine, table: &Table) -> Option<String> {
+        let (at, iface, why) = mine.probe_failed.as_ref()?;
+        let now = macos_primary(&table.defaults, &self.mesh_if)?;
+        (at.elapsed() < self.probe_hold && now.iface == *iface).then(|| why.clone())
+    }
+
+    fn has_ipv6(&self) -> bool {
+        self.runner
+            .run(&Cmd::new("route", &["-n", "get", "-inet6", "default"]))
+            .ok()
+            .is_some_and(|o| o.ok && o.stdout.contains("interface:"))
     }
 
     fn table(&self) -> Result<Table> {
@@ -1387,7 +1832,10 @@ impl MacNet {
             refused = Some(format!("cannot tell what is routed where: {why}"));
         }
         crate::errln!("meshd: cannot read the routing table: {why}");
-        self.installed(mine, want.exit, refused, Vec::new())
+        let mut have = self.installed(mine, want.exit, refused, Vec::new());
+        self.sync_block6(mine, want.exit_chosen && !want.exit, &mut have);
+        self.check_bypass(&mut have);
+        have
     }
 
     fn installed(
@@ -1431,6 +1879,11 @@ impl MacNet {
             skipped,
             refused,
             stuck,
+            ipv6_blocked: false,
+            ipv6_open: false,
+            bypass4: None,
+            bypass6: None,
+            contested: contested(mine),
         }
     }
 
@@ -1444,6 +1897,7 @@ impl MacNet {
             probe: Box::new(bound_probe),
             foreign: Mutex::new(BTreeMap::new()),
             retry: AtomicBool::new(false),
+            probe_hold: PROBE_HOLD,
         }
     }
 
@@ -1505,6 +1959,23 @@ impl MacNet {
         found
     }
 
+    /// A reject route for exactly one of [`MAC_BLOCK6`] via `::1` is meshd's,
+    /// whether or not a record says so (the state file can be lost): there is
+    /// no interface to go by. One that cannot be removed now is this run's to
+    /// remove, and in its record.
+    fn remove_stale_block6(&self) -> bool {
+        if !self.read_block6().contains(&Block6::Reject) {
+            return false;
+        }
+        let mut mine = lock_set(&self.mine);
+        mine.block6 = true;
+        self.block_ipv6(&mut mine, false);
+        if mine.block6 {
+            self.record_block6(true);
+        }
+        true
+    }
+
     fn record(&self, mine: &BTreeSet<(Ipv4Addr, u8)>) -> bool {
         let list: Vec<String> = mine.iter().map(|&(n, p)| cidr_text(n, p)).collect();
         match self.state.update(|c| c.mac_routes = list) {
@@ -1524,13 +1995,6 @@ impl RouteNet for MacNet {
 
     fn retry_soon(&self) -> bool {
         self.retry.load(Ordering::Relaxed)
-    }
-
-    fn has_ipv6(&self) -> bool {
-        self.runner
-            .run(&Cmd::new("route", &["-n", "get", "-inet6", "default"]))
-            .ok()
-            .is_some_and(|o| o.ok && o.stdout.contains("interface:"))
     }
 
     fn sync(&self, want: &Want) -> Installed {
@@ -1555,6 +2019,8 @@ impl RouteNet for MacNet {
                      VPN?); meshd leaves it alone",
                     cidr_text(n, p)
                 ));
+            } else if let Some(why) = self.held_back(&all, &table) {
+                refused = Some(why);
             } else {
                 match self.ensure_scoped(&mut all, &table) {
                     Ok(iface) => uplink = Some(iface),
@@ -1602,6 +2068,7 @@ impl RouteNet for MacNet {
             wanted.extend(&split);
         }
         let mesh: Vec<(Ipv4Addr, u8)> = base.into_iter().chain(split.clone()).collect();
+        let mut repaired = std::mem::take(&mut all.repaired);
         let mine = &mut all.routes;
         let mut foreign = lock_set(&self.foreign);
         // what we put in may have been taken out, or taken over
@@ -1612,10 +2079,18 @@ impl RouteNet for MacNet {
             match table.holder(r) {
                 // said in one line, below
                 Some(_) if mesh.contains(&r) => {}
-                None => crate::errln!(
-                    "meshd: the route {} is gone; adding it again",
-                    cidr_text(r.0, r.1)
-                ),
+                None => {
+                    let times = repaired.entry(r).or_default();
+                    times.retain(|t| t.elapsed() < FIGHT_WINDOW);
+                    times.push(Instant::now());
+                    // (in a fight, the one line of `contested` says it)
+                    if times.len() < FIGHT_REPAIRS {
+                        crate::errln!(
+                            "meshd: the route {} is gone; adding it again",
+                            cidr_text(r.0, r.1)
+                        );
+                    }
+                }
                 Some(other) => crate::errln!(
                     "meshd: the route {} now leads through {other}; it is not meshd's any more",
                     cidr_text(r.0, r.1)
@@ -1624,6 +2099,8 @@ impl RouteNet for MacNet {
             mine.remove(&r);
             self.record(mine);
         }
+        all.repaired = repaired;
+        let mine = &mut all.routes;
         for r in mine.clone().difference(&wanted) {
             if self.delete_route(*r, &self.mesh_if) {
                 mine.remove(r);
@@ -1694,9 +2171,11 @@ impl RouteNet for MacNet {
                     self.retry.store(true, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    refused = Some(format!(
+                    let why = format!(
                         "with the exit route in, a socket bound to {iface} cannot send: {e}"
-                    ));
+                    );
+                    all.probe_failed = Some((Instant::now(), iface.clone(), why.clone()));
+                    refused = Some(why);
                     uplink = None;
                 }
             }
@@ -1725,22 +2204,43 @@ impl RouteNet for MacNet {
                     )
                 }),
         );
-        all.mesh_route = base.zip(held_by).map(|((n, p), other)| {
-            let net = cidr_text(n, p);
-            if !split.is_empty() && split.iter().all(|h| all.routes.contains(h)) {
-                format!(
-                    "mesh route: {net} leads through {other} (another VPN?); meshd reaches the \
-                     mesh by its two halves through {}",
-                    self.mesh_if
-                )
-            } else {
-                format!(
-                    "warning: {net} leads through {other} (another VPN, or a local network with \
-                     the same range): the mesh is NOT reachable from this computer"
+        // a half is the more specific route: whoever holds one has that part
+        // of the mesh, whatever holds the whole
+        let half_taken = split.iter().find_map(|&(n, p)| {
+            let other = table.holder((n, p)).filter(|i| *i != self.mesh_if)?;
+            Some((cidr_text(n, p), other.to_owned()))
+        });
+        all.mesh_route = match (half_taken, base.zip(held_by)) {
+            (Some((half, other)), _) => Some(format!(
+                "warning: {half} leads through {other} (another VPN?): the computers with those \
+                 addresses are NOT reachable from this computer"
+            )),
+            (None, Some(((n, p), other))) => {
+                let net = cidr_text(n, p);
+                Some(
+                    if !split.is_empty() && split.iter().all(|h| all.routes.contains(h)) {
+                        format!(
+                            "mesh route: {net} leads through {other} (another VPN?); meshd \
+                             reaches the mesh by its two halves through {}",
+                            self.mesh_if
+                        )
+                    } else {
+                        format!(
+                            "warning: {net} leads through {other} (another VPN, or a local \
+                             network with the same range): the mesh is NOT reachable from this \
+                             computer"
+                        )
+                    },
                 )
             }
-        });
-        self.installed(&mut all, want.exit, refused, skipped)
+            (None, None) => None,
+        };
+        let mut have = self.installed(&mut all, want.exit, refused, skipped);
+        let waiting = want.exit_chosen
+            && (!want.exit || macos_primary(&table.defaults, &self.mesh_if).is_none());
+        self.sync_block6(&mut all, waiting, &mut have);
+        self.check_bypass(&mut have);
+        have
     }
 
     fn set_base_route(&self, net: (Ipv4Addr, u8)) {
@@ -1749,7 +2249,7 @@ impl RouteNet for MacNet {
 
     fn remove_stale(&self, prev: Option<&Changes>) -> bool {
         let Some(prev) = prev else {
-            return false;
+            return self.remove_stale_block6();
         };
         let routes = self.remove_stale_routes(prev);
         // the scoped default is on the uplink: it outlives the interface
@@ -1772,7 +2272,8 @@ impl RouteNet for MacNet {
                 }
             }
         });
-        routes || scoped
+        let block6 = self.remove_stale_block6();
+        routes || scoped || block6
     }
 
     fn remove_all(&self) -> bool {
@@ -1798,6 +2299,13 @@ impl RouteNet for MacNet {
                 for r in all {
                     let gone = self.delete_route(r, &self.mesh_if);
                     halves_gone &= gone || !EXIT_HALVES.contains(&r);
+                }
+                if changes.mac_block6 && halves_gone {
+                    for (net, now) in MAC_BLOCK6.iter().zip(self.read_block6()) {
+                        if now == Block6::Reject {
+                            let _ = self.runner.run(&macos_block6_cmd("delete", net));
+                        }
+                    }
                 }
                 if let Some(iface) = changes.mac_scoped_if.filter(|_| halves_gone) {
                     let ip = changes.mac_scoped_gw.and_then(|g| g.parse().ok());
@@ -1856,7 +2364,28 @@ struct Inner {
     /// Routes already reported as refused, so that each is logged once.
     refused_logged: BTreeSet<(Ipv4Addr, u8)>,
     refused: Vec<(Ipv4Addr, u8, String)>,
-    warnings: Vec<String>,
+}
+
+const IPV6_OPEN: &str = "IPv6 could NOT be blocked: IPv6 traffic keeps going out directly \
+                         while the exit node is in use (see \"IPv6 and exit nodes\" in \
+                         INSTALL.md)";
+
+const IPV6_WAITING: &str = "IPv6 stays refused while IPv4 has no network to reach the exit \
+                            node through (to have IPv6 without the exit node, take \
+                            `exit_node` out of config.toml and restart meshd)";
+
+fn exit_bypassed(other: &str) -> String {
+    format!(
+        "warning: exit: NOT all IPv4 traffic goes through the exit node: routes through {other} \
+         (another VPN?) win over meshd's"
+    )
+}
+
+fn ipv6_bypassed(other: &str) -> String {
+    format!(
+        "warning: IPv6 is NOT all refused: routes through {other} (another VPN?) win over \
+         meshd's, and it goes out there"
+    )
 }
 
 /// The [`Hooks`] implementation of the platform layer.
@@ -1900,7 +2429,6 @@ impl OsRoutes {
                 exit_state,
                 refused_logged: BTreeSet::new(),
                 refused: Vec::new(),
-                warnings: Vec::new(),
             }),
             board,
         });
@@ -1956,6 +2484,12 @@ impl OsRoutes {
         }
         g.read_gateway();
         g.reconcile(&self.board);
+    }
+
+    /// Something keeps removing a route: changes of the table are not to
+    /// trigger a repair.
+    pub fn contested(&self) -> bool {
+        lock(&self.inner).have.contested.is_some()
     }
 
     /// The last look at the routes could not tell: `refresh` soon.
@@ -2073,7 +2607,8 @@ impl Inner {
             self.waiting_logged = true;
             crate::errln!(
                 "meshd: exit: waiting for network (the UDP socket is not bound to a default \
-                 interface yet); the exit route goes in once it is"
+                 interface yet); the exit route goes in once it is, and until then nothing \
+                 goes through the exit node"
             );
         }
         if can_exit {
@@ -2083,9 +2618,35 @@ impl Inner {
             subnets,
             exit: self.exit.is_some() && can_exit,
             blackhole: strict && can_exit,
+            exit_chosen: self.exit.is_some(),
         };
         let before = std::mem::take(&mut self.have.mesh_route);
+        let was_open = self.have.ipv6_open;
+        let was_waiting = self.ipv6_waiting();
+        let before6 = self.have.bypass6.clone();
+        let fought = self.have.contested.is_some();
         self.have = self.net.sync(&want);
+        if let Some(line) = self.have.contested.as_ref().filter(|_| !fought) {
+            crate::errln!("meshd: {line}");
+        }
+        if let Some(other) = self
+            .have
+            .bypass6
+            .as_ref()
+            .filter(|_| self.have.bypass6 != before6)
+        {
+            crate::errln!("meshd: {}", ipv6_bypassed(other));
+        }
+        if self.ipv6_waiting() != was_waiting {
+            if !was_waiting {
+                crate::errln!("meshd: exit: {IPV6_WAITING}");
+            } else if !self.have.ipv6_blocked {
+                crate::errln!("meshd: exit: IPv6 is not refused any more");
+            }
+        }
+        if self.have.ipv6_open && !was_open {
+            crate::errln!("meshd: WARNING: {IPV6_OPEN}");
+        }
         if self.have.mesh_route != before {
             match &self.have.mesh_route {
                 Some(line) => crate::errln!("meshd: {line}"),
@@ -2096,11 +2657,17 @@ impl Inner {
         self.publish(board);
     }
 
+    /// IPv6 is refused for an exit node that nothing goes through right now,
+    /// for lack of an IPv4 network (not `exit_strict`'s doing).
+    fn ipv6_waiting(&self) -> bool {
+        self.have.ipv6_blocked && !self.have.exit && !self.have.blackhole
+    }
+
     fn note_exit_transition(&mut self) {
         let Some(name) = self.exit_cfg.configured.clone() else {
             return;
         };
-        let now = if self.have.exit && self.exit.is_some() {
+        let now = if self.have.exit && self.exit.is_some() && self.have.bypass4.is_none() {
             ExitState::Active
         } else {
             ExitState::Inactive
@@ -2109,20 +2676,20 @@ impl Inner {
             return;
         }
         self.exit_state = now;
-        self.warnings.clear();
         match now {
             ExitState::Active => {
                 crate::errln!("meshd: EXIT NODE ACTIVE: all IPv4 traffic now goes through {name}");
-                if self.net.has_ipv6() {
-                    let w = "warning: IPv6 is NOT tunnelled: this host has IPv6 connectivity, \
-                             and IPv6 traffic keeps going out directly while the exit node is \
-                             in use (see \"IPv6 leak\" in INSTALL.md)";
-                    crate::errln!("meshd: WARNING: {w}");
-                    self.warnings.push(w.to_owned());
+                if self.have.ipv6_blocked && self.have.bypass6.is_none() {
+                    crate::errln!(
+                        "meshd: exit: IPv6 beyond the local networks is refused while the exit \
+                         node is in use"
+                    );
                 }
             }
             ExitState::Inactive => {
-                if self.have.stuck {
+                if let Some(other) = &self.have.bypass4 {
+                    crate::errln!("meshd: {}", exit_bypassed(other));
+                } else if self.have.stuck {
                     crate::errln!(
                         "meshd: EXIT NODE NOT ACTIVE, but its routes could not be removed{}: \
                          traffic for them still goes into the tunnel",
@@ -2132,8 +2699,13 @@ impl Inner {
                             .map_or(String::new(), |why| format!(" (refused: {why})"))
                     );
                 } else if let Some(why) = &self.have.refused {
+                    let what = if self.have.ipv6_blocked {
+                        "IPv4 traffic"
+                    } else {
+                        "traffic"
+                    };
                     crate::errln!(
-                        "meshd: EXIT NODE NOT ACTIVE (refused: {why}): traffic is going out \
+                        "meshd: EXIT NODE NOT ACTIVE (refused: {why}): {what} is going out \
                          DIRECTLY, not through the tunnel"
                     );
                 } else if !self.bound {
@@ -2157,7 +2729,9 @@ impl Inner {
     fn publish(&self, board: &StatusBoard) {
         let mut lines = Vec::new();
         if let Some(name) = &self.exit_cfg.configured {
-            lines.push(if self.have.exit && self.exit.is_some() {
+            lines.push(if let Some(other) = &self.have.bypass4 {
+                exit_bypassed(other)
+            } else if self.have.exit && self.exit.is_some() {
                 format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
             } else if self.have.stuck {
                 let why = self.have.refused.as_ref();
@@ -2178,13 +2752,27 @@ impl Inner {
             });
         }
         lines.extend(self.have.mesh_route.clone());
+        lines.extend(self.have.contested.clone());
         for (n, p, why) in &self.refused {
             lines.push(format!("skipped route {}: {why}", cidr_text(*n, *p)));
         }
         for (r, why) in &self.have.skipped {
             lines.push(format!("skipped route {r}: {why}"));
         }
-        lines.extend(self.warnings.iter().cloned());
+        if let Some(other) = &self.have.bypass6 {
+            lines.push(ipv6_bypassed(other));
+        } else if self.have.ipv6_blocked {
+            lines.push(if self.have.exit && self.exit.is_some() {
+                "ipv6: refused while the exit node is in use".to_owned()
+            } else if self.ipv6_waiting() {
+                format!("ipv6: {IPV6_WAITING}")
+            } else {
+                "ipv6: refused (exit_strict)".to_owned()
+            });
+        }
+        if self.have.ipv6_open {
+            lines.push(format!("warning: {IPV6_OPEN}"));
+        }
         let repairs = self.net.repairs();
         if repairs > 0 {
             lines.push(format!(
@@ -2407,9 +2995,18 @@ mod tests {
     #[derive(Clone, Default)]
     struct Kernel {
         rules: Arc<Mutex<Vec<(u32, String)>>>,
+        /// The IPv6 rules.
+        rules6: Arc<Mutex<Vec<(u32, String)>>>,
+        /// The host has an IPv6 default route.
+        global6: Arc<Mutex<bool>>,
+        /// Somebody else's routes take the internet: `ip -4|-6 route get`
+        /// names this interface.
+        stolen: Arc<Mutex<[Option<String>; 2]>>,
         tables: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
         /// Where mesh addresses lead, if not into the mesh.
         taken_by: Arc<Mutex<Option<String>>>,
+        /// Somebody else's route for one address, and its interface.
+        taken_addr: Arc<Mutex<Option<(String, String)>>>,
         /// The connmark nft table, as `nft list table` would show it.
         nft_marks: Arc<Mutex<Option<String>>>,
         /// nft and iptables refuse to install the connmark rules.
@@ -2508,7 +3105,63 @@ mod tests {
                         None => err("RTNETLINK answers: No such file or directory"),
                     };
                 }
+                if let [family, "route", "get", to @ (PROBE4 | PROBE6)] = a.as_slice() {
+                    let v6 = *family == "-6";
+                    return match &k.stolen.lock().unwrap()[usize::from(v6)] {
+                        Some(dev) => ok(&format!("{to} dev {dev} src 10.0.0.1\n")),
+                        None if v6 => err("RTNETLINK answers: Network is unreachable"),
+                        None => ok(&format!("{to} dev mesh0 table 51900 src 10.77.0.2\n")),
+                    };
+                }
+                if let ["-6", "rule", action, rest @ ..] = a.as_slice() {
+                    let mut g = k.rules6.lock().unwrap();
+                    if *action == "show" {
+                        let mut r = g.clone();
+                        r.sort();
+                        let mut out = String::from("0:\tfrom all lookup local\n");
+                        for (p, t) in r {
+                            out.push_str(&format!("{p}:\t{t}\n"));
+                        }
+                        out.push_str("32766:\tfrom all lookup main\n");
+                        return ok(&out);
+                    }
+                    let (p, m, text) = match rest {
+                        ["priority", p, "not", "fwmark", m, "unreachable"] => {
+                            (p, m, "unreachable".to_owned())
+                        }
+                        ["priority", p, "not", "fwmark", m, "table", "main", tail @ ..] => {
+                            (p, m, format!("lookup main {}", tail.join(" ")))
+                        }
+                        _ => return err("bad rule"),
+                    };
+                    let p: u32 = p.parse().unwrap();
+                    let rule = (p, format!("not from all fwmark {m} {text}"));
+                    if *action == "add" {
+                        if *k.fail_rule_prio.lock().unwrap() == Some(p) {
+                            return err("RTNETLINK answers: Invalid argument");
+                        }
+                        g.push(rule);
+                        return ok("");
+                    }
+                    return match g.iter().position(|r| *r == rule) {
+                        Some(i) => {
+                            g.remove(i);
+                            ok("")
+                        }
+                        None => err("RTNETLINK answers: No such file or directory"),
+                    };
+                }
                 match a.as_slice() {
+                    ["-4", "route", "get", addr]
+                        if k.taken_addr
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|t| t.0 == *addr) =>
+                    {
+                        let dev = k.taken_addr.lock().unwrap().clone().unwrap().1;
+                        ok(&format!("{addr} dev {dev} src 10.0.0.1\n"))
+                    }
                     ["-4", "route", "get", addr] => match &*k.taken_by.lock().unwrap() {
                         // somebody's rule is consulted before ours
                         Some(dev) => ok(&format!("{addr} dev {dev} table 52 src 10.0.0.1\n")),
@@ -2621,6 +3274,9 @@ mod tests {
                     ["-4", "route", "show", "default"] => {
                         ok("default via 192.168.1.1 dev eth0 proto dhcp metric 100\n")
                     }
+                    ["-6", "route", "show", "default"] if *k.global6.lock().unwrap() => {
+                        ok("default via fe80::1 dev eth0 metric 1024\n")
+                    }
                     ["-6", ..] => ok(""),
                     _ => None,
                 }
@@ -2690,6 +3346,7 @@ mod tests {
             subnets: subnets.iter().map(|s| cidr(s)).collect(),
             exit,
             blackhole,
+            exit_chosen: exit,
         }
     }
 
@@ -2793,6 +3450,7 @@ mod tests {
         assert!(
             lines.iter().all(|l| l.ends_with(" show")
                 || l.contains(" show ")
+                || l.contains(" route get ")
                 || l.starts_with("nft list ")),
             "no changes expected: {lines:?}"
         );
@@ -3102,6 +3760,25 @@ mod tests {
     }
 
     #[test]
+    fn linux_says_when_only_a_part_of_the_mesh_network_is_taken() {
+        let (net, k, _) = linux();
+        net.set_base_route(cidr("10.77.0.0/24"));
+        for (addr, part) in [
+            ("10.77.0.126", "10.77.0.0/25"),
+            ("10.77.0.254", "10.77.0.128/25"),
+        ] {
+            *k.taken_addr.lock().unwrap() = Some((addr.into(), "wg9".into()));
+            let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
+            assert!(
+                line.contains(&format!("{part} leads through wg9")),
+                "{line}"
+            );
+        }
+        *k.taken_addr.lock().unwrap() = None;
+        assert_eq!(net.sync(&want(&[], false, false)).mesh_route, None);
+    }
+
+    #[test]
     fn linux_removes_the_mesh_rule_of_a_dead_run() {
         let (net, k, _) = linux();
         k.rules.lock().unwrap().push((5100, MESH_RULE.to_owned()));
@@ -3112,6 +3789,201 @@ mod tests {
         };
         assert!(net.remove_stale(Some(&prev)));
         assert!(k.rules().is_empty());
+    }
+
+    const MAIN6: &str = "not from all fwmark 0xca6c lookup main suppress_prefixlength 15";
+    const REFUSE6: &str = "not from all fwmark 0xca6c unreachable";
+
+    /// [`linux`] on a kernel that has IPv6.
+    fn linux6() -> (LinuxNet, Kernel, Arc<FakeRunner>, PathBuf) {
+        let (net, k, runner, proc) = linux_rp("2", "2");
+        std::fs::create_dir_all(proc.join("sys/net/ipv6")).unwrap();
+        *k.global6.lock().unwrap() = true;
+        (net, k, runner, proc)
+    }
+
+    fn rules6(k: &Kernel) -> Vec<(u32, String)> {
+        let mut r = k.rules6.lock().unwrap().clone();
+        r.sort();
+        r
+    }
+
+    fn blocked6() -> Vec<(u32, String)> {
+        vec![(31900, MAIN6.to_owned()), (31902, REFUSE6.to_owned())]
+    }
+
+    #[test]
+    fn linux_ipv6_rule_command_lines_and_reading() {
+        let r = |a: &str, k: RuleKind, p: u32| linux_rule6_cmd(a, k, p, 0xca6c).to_string();
+        assert_eq!(
+            r("add", RuleKind::MainSuppress, 31900),
+            "ip -6 rule add priority 31900 not fwmark 0xca6c table main suppress_prefixlength 15"
+        );
+        assert_eq!(
+            r("del", RuleKind::Blackhole, 31902),
+            "ip -6 rule del priority 31902 not fwmark 0xca6c unreachable"
+        );
+        let c = |t: &str| classify_rule6(t, 0xca6c, 51900);
+        assert_eq!(c(MAIN6), Some(RuleKind::MainSuppress));
+        assert_eq!(c(REFUSE6), Some(RuleKind::Blackhole));
+        assert_eq!(c("not from all fwmark 0x1 unreachable"), None);
+        assert_eq!(c("from all fwmark 0xca6c unreachable"), None);
+        assert_eq!(c("not from all fwmark 0xca6c blackhole"), None);
+        assert_eq!(c("not from all fwmark 0xca6c iif lo unreachable"), None);
+    }
+
+    #[test]
+    fn linux_says_when_other_routes_win_over_the_exit() {
+        let (net, k, _, _) = linux6();
+        let have = net.sync(&want(&[], true, false));
+        assert!(have.bypass4.is_none() && have.bypass6.is_none(), "{have:?}");
+        *k.stolen.lock().unwrap() = [Some("tun9".into()), Some("tun9".into())];
+        let have = net.sync(&want(&[], true, false));
+        assert_eq!(have.bypass4.as_deref(), Some("tun9"));
+        assert_eq!(have.bypass6.as_deref(), Some("tun9"));
+        // and the status claims neither
+        let os = OsRoutes::new(
+            Arc::new(net),
+            ExitConfig {
+                configured: Some("c".into()),
+                ..ExitConfig::default()
+            },
+            Arc::new(StatusBoard::new()),
+        );
+        os.on_exit_changed(Some(&exit_info()));
+        let lines = os.status_lines();
+        assert!(
+            !lines.iter().any(|l| l.starts_with("exit: ACTIVE")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("ipv6: refused")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("NOT all IPv4")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("IPv6 is NOT all refused")),
+            "{lines:?}"
+        );
+        *k.stolen.lock().unwrap() = [None, None];
+        os.refresh();
+        let lines = os.status_lines();
+        assert!(
+            lines.iter().any(|l| l.starts_with("exit: ACTIVE")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn linux_without_ipv6_policy_rules_stops_cleanly_and_says_so() {
+        let (net, k, runner, _) = linux6();
+        let kernel = k.handler();
+        runner.on(move |c| {
+            let rules6 = c.args.first().map(String::as_str) == Some("-6")
+                && c.args.get(1).map(String::as_str) == Some("rule");
+            if rules6 {
+                let why = "RTNETLINK answers: Address family not supported by protocol";
+                Some(Ok(Output::failure(why)))
+            } else {
+                kernel(c)
+            }
+        });
+        for _ in 0..3 {
+            net.sync(&want(&[], false, false));
+        }
+        assert!(net.remove_all(), "a clean stop without an exit");
+        let have = net.sync(&want(&[], true, false));
+        assert!(
+            have.exit && have.ipv6_open && !have.ipv6_blocked,
+            "{have:?}"
+        );
+        net.sync(&want(&[], true, false));
+        assert!(net.remove_all());
+        let asked = runner
+            .lines()
+            .iter()
+            .filter(|l| l.contains("-6 rule"))
+            .count();
+        assert_eq!(asked, 1, "asked once: {:?}", runner.lines());
+    }
+
+    #[test]
+    fn linux_exit_refuses_ipv6_and_gives_it_back() {
+        let (net, k, runner, _) = linux6();
+        // nothing without an exit
+        let have = net.sync(&want(&["192.168.50.0/24"], false, false));
+        assert!(!have.ipv6_blocked && rules6(&k).is_empty(), "{have:?}");
+        let have = net.sync(&want(&[], true, false));
+        assert!(
+            have.exit && have.ipv6_blocked && !have.ipv6_open,
+            "{have:?}"
+        );
+        assert_eq!(rules6(&k), blocked6());
+        // the rule that spares the LAN goes in first
+        let lines = runner.lines();
+        let pos = |pat: &str| lines.iter().position(|l| l.contains(pat)).unwrap();
+        assert!(pos("-6 rule add priority 31900") < pos("-6 rule add priority 31902"));
+        // nothing changes at a second look
+        let n = runner.lines().len();
+        net.sync(&want(&[], true, false));
+        assert!(!runner.lines()[n..]
+            .iter()
+            .any(|l| l.contains(" add ") || l.contains(" del ")));
+        // somebody removes a rule: back
+        k.rules6.lock().unwrap().retain(|r| r.0 != 31902);
+        assert!(net.sync(&want(&[], true, false)).ipv6_blocked);
+        assert_eq!(rules6(&k), blocked6());
+        let have = net.sync(&want(&[], false, false));
+        assert!(!have.ipv6_blocked && rules6(&k).is_empty(), "{have:?}");
+    }
+
+    #[test]
+    fn linux_exit_strict_refuses_ipv6_without_an_exit() {
+        let (net, k, _, _) = linux6();
+        let have = net.sync(&want(&[], false, true));
+        assert!(have.blackhole && have.ipv6_blocked, "{have:?}");
+        assert_eq!(rules6(&k), blocked6());
+    }
+
+    #[test]
+    fn linux_ipv6_refusal_never_stands_without_the_lan_rule() {
+        let (net, k, _, _) = linux6();
+        assert!(net.sync(&want(&[], true, false)).ipv6_blocked);
+        // somebody else takes the first priority
+        *k.rules6.lock().unwrap() = vec![
+            (31900, "from all lookup 7".to_owned()),
+            (31902, REFUSE6.to_owned()),
+        ];
+        let have = net.sync(&want(&[], true, false));
+        assert!(
+            have.exit && !have.ipv6_blocked && have.ipv6_open,
+            "{have:?}"
+        );
+        assert_eq!(rules6(&k), vec![(31900, "from all lookup 7".to_owned())]);
+    }
+
+    #[test]
+    fn linux_ipv6_rules_of_a_dead_run_are_removed() {
+        let (net, k, _, _) = linux6();
+        net.sync(&want(&[], true, false));
+        let theirs = (31899, "from all fwmark 0x7 unreachable".to_owned());
+        k.rules6.lock().unwrap().push(theirs.clone());
+        assert!(net.remove_stale(None));
+        assert_eq!(rules6(&k), vec![theirs.clone()]);
+        net.sync(&want(&[], true, false));
+        assert!(net.remove_all());
+        assert_eq!(rules6(&k), vec![theirs]);
+    }
+
+    #[test]
+    fn linux_without_ipv6_in_the_kernel_runs_no_ipv6_rule() {
+        let (net, _, runner) = linux();
+        let have = net.sync(&want(&[], true, false));
+        assert!(have.exit && !have.ipv6_blocked && !have.ipv6_open);
+        assert!(!runner.lines().iter().any(|l| l.contains("-6")));
     }
 
     #[test]
@@ -3266,7 +4138,8 @@ mod tests {
     struct FakeNet {
         wants: Mutex<Vec<Want>>,
         gateway: Mutex<Option<Gateway>>,
-        ipv6: Mutex<bool>,
+        /// `sync` cannot refuse IPv6.
+        ipv6_open: Mutex<bool>,
         /// What `sync` reports as installed: exit works unless this is set.
         fail_exit: Mutex<bool>,
         /// `sync` refuses the exit route and the blackhole with this reason.
@@ -3279,15 +4152,19 @@ mod tests {
         fn default_gateway(&self) -> Result<Option<Gateway>> {
             Ok(self.gateway.lock().unwrap().clone())
         }
-        fn has_ipv6(&self) -> bool {
-            *self.ipv6.lock().unwrap()
-        }
         fn sync(&self, want: &Want) -> Installed {
             self.wants.lock().unwrap().push(want.clone());
             let fail = *self.fail_exit.lock().unwrap();
             let refuse = self.refuse.lock().unwrap().clone();
             let refused = refuse.is_some() && (want.exit || want.blackhole);
+            let open = *self.ipv6_open.lock().unwrap();
+            let held = (want.exit && !fail || want.blackhole) && !refused;
             Installed {
+                ipv6_blocked: held && !open,
+                ipv6_open: held && open,
+                bypass4: None,
+                bypass6: None,
+                contested: None,
                 subnets: want.subnets.clone(),
                 exit: want.exit && !fail && !refused,
                 blackhole: want.blackhole && !refused,
@@ -3409,7 +4286,10 @@ mod tests {
         assert!(net.wants.lock().unwrap().last().unwrap().exit);
         assert_eq!(
             board.lines(),
-            vec!["exit: ACTIVE (all IPv4 traffic goes through c)"]
+            vec![
+                "exit: ACTIVE (all IPv4 traffic goes through c)",
+                "ipv6: refused while the exit node is in use"
+            ]
         );
         assert!(os.installed().exit);
         // the exit node disappears: fail open, loudly in the status
@@ -3450,7 +4330,10 @@ mod tests {
         );
         assert_eq!(
             board.lines(),
-            vec!["exit: NOT ACTIVE (strict: IPv4 traffic that would use it is blocked)"]
+            vec![
+                "exit: NOT ACTIVE (strict: IPv4 traffic that would use it is blocked)",
+                "ipv6: refused (exit_strict)"
+            ]
         );
         os.on_exit_changed(Some(&exit_info()));
         assert!(board.lines()[0].starts_with("exit: ACTIVE"));
@@ -3550,20 +4433,22 @@ mod tests {
     }
 
     #[test]
-    fn os_routes_warn_about_ipv6_when_the_exit_goes_up() {
+    fn os_routes_say_what_became_of_ipv6() {
         let (os, net, board) = os_routes(Some("c"), false);
-        *net.ipv6.lock().unwrap() = true;
         os.on_exit_changed(Some(&exit_info()));
+        assert_eq!(
+            board.lines()[1],
+            "ipv6: refused while the exit node is in use"
+        );
+        // it could not be: a warning instead
+        *net.ipv6_open.lock().unwrap() = true;
+        os.refresh();
         let lines = board.lines();
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[1].starts_with("warning: IPv6 is NOT tunnelled"));
+        assert!(lines[1].starts_with("warning: IPv6 could NOT be blocked"));
         assert!(lines[1].contains("INSTALL.md"));
         // gone with the exit
         os.on_exit_changed(None);
-        assert_eq!(board.lines().len(), 1);
-        // no IPv6: no warning
-        let (os, _, board) = os_routes(Some("c"), false);
-        os.on_exit_changed(Some(&exit_info()));
         assert_eq!(board.lines().len(), 1);
     }
 
@@ -3632,6 +4517,13 @@ mod tests {
         netstat_hides: Arc<Mutex<BTreeSet<String>>>,
         /// The next probes fail with these OS errors.
         probe_errors: Arc<Mutex<Vec<i32>>>,
+        /// The gateway and flags of the `2000::/3` route, if there is one.
+        block6: Arc<Mutex<Option<(String, String)>>>,
+        /// The same for `64:ff9b::/32`.
+        nat64: Arc<Mutex<Option<(String, String)>>>,
+        /// Somebody else's routes take the internet: `route get` of an
+        /// address there names this interface, for IPv4 and IPv6.
+        stolen: Arc<Mutex<[Option<String>; 2]>>,
     }
 
     fn refusal(what: &str) -> Option<std::io::Result<Output>> {
@@ -3641,6 +4533,13 @@ mod tests {
     }
 
     impl MacKernel {
+        fn reject_route(&self, net: &str) -> &Mutex<Option<(String, String)>> {
+            match MAC_BLOCK6.iter().position(|n| *n == net) {
+                Some(0) => &self.block6,
+                Some(_) => &self.nat64,
+                None => panic!("an IPv6 route for {net}"),
+            }
+        }
         fn set_defaults(&self, d: &[(&str, bool, &str)]) {
             *self.defaults.lock().unwrap() = d
                 .iter()
@@ -3669,6 +4568,18 @@ mod tests {
         }
         fn run(&self, c: &Cmd) -> Option<std::io::Result<Output>> {
             let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            if c.prog == "netstat" && a.last() == Some(&"inet6") {
+                let mut out = String::from(
+                    "Routing tables\n\nInternet6:\nDestination Gateway Flags Netif\n\
+                     default fe80::1%en0 UGcg en0\n",
+                );
+                for (net, r) in MAC_BLOCK6.iter().zip([&self.block6, &self.nat64]) {
+                    if let Some((gw, flags)) = &*r.lock().unwrap() {
+                        out.push_str(&format!("{net} {gw} {flags} lo0\n"));
+                    }
+                }
+                return Some(Ok(Output::success(&out)));
+            }
             if c.prog == "netstat" {
                 let mut runs = self.netstat_runs.lock().unwrap();
                 *runs += 1;
@@ -3768,6 +4679,25 @@ mod tests {
                             .to_owned(),
                     })))
                 }
+                ["-n", "get", "-inet6", to] if *to != "default" => Some(Ok(Output::success(
+                    &match &self.stolen.lock().unwrap()[1] {
+                        Some(i) => format!("  interface: {i}\n      flags: <UP,DONE,STATIC>\n"),
+                        None => {
+                            "  interface: lo0\n      flags: <UP,GATEWAY,REJECT,DONE>\n".to_owned()
+                        }
+                    },
+                ))),
+                ["-n", "get", "192.0.2.1"] => {
+                    let theirs = self.stolen.lock().unwrap()[0].clone();
+                    let i = theirs.or_else(|| self.holder("0.0.0.0/1"));
+                    Some(Ok(Output::success(&format!(
+                        "  interface: {}\n      flags: <UP,DONE,STATIC>\n",
+                        i.as_deref().unwrap_or("en0")
+                    ))))
+                }
+                ["-n", "get", "-inet6", "default"] => Some(Ok(Output::success(
+                    "destination: default\n  interface: en0\n",
+                ))),
                 ["-n", "get", "-ifscope", ifc, "default"] => {
                     let d = self.defaults.lock().unwrap();
                     let scoped = d.iter().find(|d| d.1 && d.2 == *ifc);
@@ -3786,6 +4716,23 @@ mod tests {
                          {ifc}\n      flags: <{flags}>\n"
                     ))))
                 }
+                ["-n", "add", "-inet6", "-net", net, "::1", "-reject"] => {
+                    let mut b = self.reject_route(net).lock().unwrap();
+                    if b.is_some() {
+                        return refusal("File exists");
+                    }
+                    *b = Some(("::1".into(), "UGRSc".into()));
+                    Some(Ok(Output::success("add net\n")))
+                }
+                ["-n", "delete", "-inet6", "-net", net, "::1"] => {
+                    if *self.deletes_fail.lock().unwrap() {
+                        return refusal("Operation not permitted");
+                    }
+                    if self.reject_route(net).lock().unwrap().take().is_none() {
+                        return refusal("not in table");
+                    }
+                    Some(Ok(Output::success("delete net\n")))
+                }
                 _ => None,
             }
         }
@@ -3798,6 +4745,8 @@ mod tests {
         let kk = k.clone();
         runner.on(move |c| kk.run(c));
         let mut net = MacNet::new(runner.clone(), "utun4", state);
+        // most tests look again at once; one checks the wait
+        net.probe_hold = Duration::ZERO;
         let kk = k.clone();
         net.probe = Box::new(move |iface| {
             if let Some(e) = kk.probe_errors.lock().unwrap().pop() {
@@ -4543,6 +5492,68 @@ mod tests {
     }
 
     #[test]
+    fn macos_says_when_another_holds_a_half_of_the_mesh_network() {
+        // beside a whole route that is meshd's, taken before and while running
+        for later in [false, true] {
+            let k = mac_kernel();
+            let (net, _, _) = mac_mesh(&k);
+            if later {
+                net.sync(&want(&[], false, false));
+            }
+            k.hold(HALF_B, "utun7");
+            let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
+            assert!(
+                line.contains(&format!("{HALF_B} leads through utun7")) && line.contains("NOT"),
+                "{line}"
+            );
+            assert_eq!(k.holder(MESH).as_deref(), Some("utun4"));
+        }
+    }
+
+    #[test]
+    fn macos_gives_up_fighting_over_a_route_that_keeps_vanishing() {
+        let k = mac_kernel();
+        let (net, _, _) = mac_mesh(&k);
+        net.sync(&want(&[], false, false));
+        for round in 1..=4 {
+            k.routes.lock().unwrap().remove(HALF_A);
+            let have = net.sync(&want(&[], false, false));
+            // put back every time it is looked at, and said from the third on
+            assert_eq!(k.holder(HALF_A).as_deref(), Some("utun4"));
+            assert_eq!(have.contested.is_some(), round >= 3, "{round}: {have:?}");
+        }
+    }
+
+    #[test]
+    fn macos_waits_after_a_failed_check_of_the_exit_route() {
+        let k = mac_kernel();
+        *k.bound_broken.lock().unwrap() = true;
+        let (mut net, runner, _) = mac_mesh(&k);
+        net.probe_hold = PROBE_HOLD;
+        assert!(net.sync(&exit_want()).refused.is_some());
+        runner.clear();
+        for _ in 0..3 {
+            assert!(net.sync(&exit_want()).refused.is_some());
+        }
+        let changes = |r: &FakeRunner| {
+            r.lines()
+                .iter()
+                .filter(|l| l.contains(" add ") || l.contains(" delete "))
+                .count()
+        };
+        assert_eq!(changes(&runner), 0, "{:?}", runner.lines());
+        // the time is up, or another network: tried again
+        net.probe_hold = Duration::ZERO;
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+        net.probe_hold = PROBE_HOLD;
+        runner.clear();
+        k.set_defaults(&[("10.0.0.1", false, "en1")]);
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+    }
+
+    #[test]
     fn macos_adds_no_halves_over_a_local_network_of_the_same_range() {
         let k = mac_kernel();
         k.hold(MESH, "en0");
@@ -4550,6 +5561,155 @@ mod tests {
         let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
         assert!(line.contains("leads through en0"), "{line}");
         assert!(!runner.lines().iter().any(|l| l.contains("add -net 10.77")));
+    }
+
+    #[test]
+    fn macos_exit_refuses_global_ipv6_and_gives_it_back() {
+        let k = mac_kernel();
+        let (state, sp) = mac_state();
+        let (net, runner) = mac_on(&k, state);
+        let have = net.sync(&want(&["192.168.50.0/24"], false, false));
+        assert!(!have.ipv6_blocked && k.block6.lock().unwrap().is_none());
+        assert!(!runner.lines().iter().any(|l| l.contains("inet6")));
+        let have = net.sync(&exit_want());
+        assert!(
+            have.exit && have.ipv6_blocked && !have.ipv6_open,
+            "{have:?}"
+        );
+        assert!(k.block6.lock().unwrap().is_some());
+        assert!(k.nat64.lock().unwrap().is_some(), "NAT64 goes around");
+        assert!(recorded(&sp).mac_block6);
+        // somebody removes one: back
+        for r in [&k.block6, &k.nat64] {
+            *r.lock().unwrap() = None;
+            assert!(net.sync(&exit_want()).ipv6_blocked);
+            assert!(r.lock().unwrap().is_some());
+        }
+        assert!(!net.sync(&want(&[], false, false)).ipv6_blocked);
+        assert!(k.block6.lock().unwrap().is_none() && k.nat64.lock().unwrap().is_none());
+        assert!(!recorded(&sp).mac_block6);
+        net.sync(&exit_want());
+        assert!(net.remove_all() && k.block6.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn macos_keeps_refusing_ipv6_while_there_is_no_ipv4_network() {
+        let k = mac_kernel();
+        let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+        let os = OsRoutes::new(
+            Arc::new(net),
+            ExitConfig {
+                configured: Some("c".into()),
+                strict: false,
+                needs_bound: true,
+            },
+            Arc::new(StatusBoard::new()),
+        );
+        os.set_bound(true);
+        os.on_exit_changed(Some(&exit_info()));
+        assert!(os.installed().exit && k.block6.lock().unwrap().is_some());
+        // the default route is gone and nobody has noticed yet
+        k.set_defaults(&[]);
+        os.refresh();
+        assert!(
+            k.block6.lock().unwrap().is_some(),
+            "opened before unbinding"
+        );
+        os.set_bound(false);
+        os.refresh();
+        assert!(!os.installed().exit && k.block6.lock().unwrap().is_some());
+        let lines = os.status_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("ipv6: IPv6 stays refused")),
+            "{lines:?}"
+        );
+        // IPv4 is back
+        k.set_defaults(&[("192.168.1.1", false, "en0")]);
+        os.set_bound(true);
+        assert!(os.installed().exit && k.block6.lock().unwrap().is_some());
+        // given up while there is no network: given back
+        k.set_defaults(&[]);
+        os.set_bound(false);
+        os.on_exit_changed(None);
+        assert!(k.block6.lock().unwrap().is_none());
+        // and a start without IPv4 refuses nothing
+        os.on_exit_changed(Some(&exit_info()));
+        assert!(k.block6.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn macos_says_when_other_routes_win_over_the_exit() {
+        let k = mac_kernel();
+        let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+        let have = net.sync(&exit_want());
+        assert!(have.bypass4.is_none() && have.bypass6.is_none(), "{have:?}");
+        *k.stolen.lock().unwrap() = [Some("utun9".into()), Some("utun9".into())];
+        let have = net.sync(&exit_want());
+        assert_eq!(have.bypass4.as_deref(), Some("utun9"));
+        assert_eq!(have.bypass6.as_deref(), Some("utun9"));
+    }
+
+    #[test]
+    fn macos_removes_only_its_own_ipv6_route() {
+        let k = mac_kernel();
+        // another VPN's route: said, and left alone
+        *k.block6.lock().unwrap() = Some(("utun7".into(), "USc".into()));
+        let (state, _) = mac_state();
+        let (net, runner) = mac_on(&k, state);
+        let have = net.sync(&exit_want());
+        assert!(have.ipv6_open && !have.ipv6_blocked, "{have:?}");
+        net.remove_all();
+        assert!(k.block6.lock().unwrap().is_some());
+        assert!(k.nat64.lock().unwrap().is_none(), "meshd's own goes");
+        assert!(!runner
+            .lines()
+            .iter()
+            .any(|l| l.contains("delete -inet6 -net 2000::")));
+    }
+
+    #[test]
+    fn macos_removes_the_ipv6_route_of_a_dead_run() {
+        let k = mac_kernel();
+        let (state, sp) = mac_state();
+        let (net, _) = mac_on(&k, state);
+        net.sync(&exit_want());
+        let prev = recorded(&sp);
+        // kill -9: the route stays until the next start
+        drop(net);
+        assert!(k.block6.lock().unwrap().is_some());
+        let (state, _) = mac_state();
+        let (net, _) = mac_on(&k, state);
+        assert!(net.remove_stale(Some(&prev)));
+        assert!(k.block6.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn macos_takes_over_a_reject_route_of_its_own_that_no_record_names() {
+        let k = mac_kernel();
+        let dead = Some(("::1".to_owned(), "UGRSc".to_owned()));
+        let foreign = Some(("utun7".to_owned(), "USc".to_owned()));
+        for prev in [None, Some(Changes::default())] {
+            *k.block6.lock().unwrap() = dead.clone();
+            *k.nat64.lock().unwrap() = foreign.clone();
+            let (state, _) = mac_state();
+            let (net, _) = mac_on(&k, state);
+            assert!(net.remove_stale(prev.as_ref()));
+            assert!(k.block6.lock().unwrap().is_none());
+            assert_eq!(*k.nat64.lock().unwrap(), foreign);
+        }
+        // one that cannot be removed now is written down, and removed later
+        *k.block6.lock().unwrap() = dead;
+        *k.deletes_fail.lock().unwrap() = true;
+        let (state, sp) = mac_state();
+        let (net, _) = mac_on(&k, state);
+        assert!(net.remove_stale(None));
+        assert!(recorded(&sp).mac_block6);
+        assert!(!net.remove_all());
+        *k.deletes_fail.lock().unwrap() = false;
+        assert!(net.remove_all() && k.block6.lock().unwrap().is_none());
+        assert!(!recorded(&sp).mac_block6);
     }
 
     fn recorded(sp: &std::path::Path) -> Changes {

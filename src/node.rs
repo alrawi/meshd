@@ -380,6 +380,10 @@ fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
 /// Without the lighthouse, how often a silent exit node or router is called.
 const RECALL_EVERY: Duration = Duration::from_secs(30);
 
+/// Said of an exit node in use that is silent.
+const EXIT_SILENT: &str = "does not answer: nothing goes out through it until it is back \
+     (to leave it, restart meshd without `exit_node` in config.toml)";
+
 /// Print a message at most once per `every`, counting what was held back.
 struct LogLimit {
     every: Duration,
@@ -590,6 +594,8 @@ pub struct Status {
     pub peers: Vec<PeerStatus>,
     pub routes: Vec<RouteEntry>,
     pub exit: Option<ExitInfo>,
+    /// The exit node does not answer; traffic for it waits.
+    pub exit_silent: bool,
     pub counters: Counters,
     /// The `pad_data` in effect and where it comes from.
     pub pad_data: PadData,
@@ -677,6 +683,9 @@ impl Status {
         match &self.exit {
             Some(e) => {
                 let _ = writeln!(s, "exit node: {} ({})", e.name, e.ip);
+                if self.exit_silent {
+                    let _ = writeln!(s, "exit node {} {EXIT_SILENT}", e.name);
+                }
             }
             None => {
                 let _ = writeln!(s, "exit node: none");
@@ -1167,6 +1176,8 @@ struct Engine {
     cache_next: Instant,
     /// When remembered exit nodes and routers are called next.
     recall_next: Instant,
+    /// The exit node in use has been reported silent.
+    exit_silent: bool,
     ca_pub: [u8; 32],
     /// Our listening port, for the endpoints we report.
     port: u16,
@@ -1358,6 +1369,7 @@ impl Engine {
             cache_text: cached,
             cache_next: now + timing.cache_first,
             recall_next: now,
+            exit_silent: false,
             name: cert.name.clone(),
             started: now_unix(),
             creds: Arc::new(Creds {
@@ -2764,7 +2776,7 @@ impl Engine {
                     let gone: Vec<Ipv4Addr> = self
                         .peers
                         .keys()
-                        .filter(|ip| !listed.contains(ip))
+                        .filter(|ip| !listed.contains(ip) && !self.chosen_exit(**ip))
                         .copied()
                         .collect();
                     for ip in gone {
@@ -3419,6 +3431,42 @@ impl Engine {
         }
     }
 
+    /// Is `ip` the exit node in use? It is never dropped for being silent:
+    /// its routes would go with it, and traffic would leave directly.
+    fn chosen_exit(&self, ip: Ipv4Addr) -> bool {
+        self.table.exit.as_ref().is_some_and(|e| e.ip == ip)
+    }
+
+    /// The exit node in use, when it does not answer: nothing heard from it
+    /// for `peer_dead_after`, and either the lighthouse no longer lists it or
+    /// a handshake to it has failed since.
+    fn silent_exit(&self, now: Instant) -> Option<&ExitInfo> {
+        let exit = self.table.exit.as_ref()?;
+        let p = self.peers.get(&exit.ip)?;
+        let dead = self.timing.peer_dead_after;
+        let old = |t: Instant| now.saturating_duration_since(t) >= dead;
+        let unlisted = self.lh.sess.is_some() && old(p.listed_at);
+        let failed = p
+            .hs_cooldown
+            .is_some_and(|c| p.last_rx.is_none_or(|t| c > t));
+        (!self.quiet() && p.last_rx.is_none_or(old) && (unlisted || failed)).then_some(exit)
+    }
+
+    fn tick_exit(&mut self, now: Instant) {
+        let silent = self.silent_exit(now).map(|e| e.name.clone());
+        if silent.is_some() == self.exit_silent {
+            return;
+        }
+        self.exit_silent = silent.is_some();
+        match silent {
+            Some(name) => crate::errln!("meshd: exit node {name} {EXIT_SILENT}"),
+            None if self.table.exit.is_some() => {
+                crate::errln!("meshd: the exit node answers again");
+            }
+            None => {}
+        }
+    }
+
     fn remove_peer(&mut self, ip: Ipv4Addr) {
         self.drop_peer_sessions(ip);
         if let Some(hs) = self.peers.get(&ip).and_then(|p| p.hs) {
@@ -3516,6 +3564,7 @@ impl Engine {
         self.tick_lighthouse(now, out);
         self.tick_stealth(now, out);
         self.tick_remembered(now, out);
+        self.tick_exit(now);
         self.tick_peers(now, out);
         self.coding_tick(now);
     }
@@ -3595,7 +3644,7 @@ impl Engine {
         let idle: Vec<Ipv4Addr> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.remembered && p.sessions.is_empty())
+            .filter(|(ip, p)| p.remembered && p.sessions.is_empty() && !self.chosen_exit(**ip))
             .map(|(ip, _)| *ip)
             .collect();
         for ip in idle {
@@ -3916,9 +3965,12 @@ impl Engine {
             }
             // forget peers the lighthouse no longer lists
             let quiet = self.quiet();
+            let chosen = self.chosen_exit(ip);
             let prune = self.peers.get(&ip).is_some_and(|p| {
-                // (a resting node is not told who is still there)
+                // (a resting node is not told who is still there; the chosen
+                // exit node goes only when it is revoked)
                 !quiet
+                    && !chosen
                     && !(p.remembered && self.lh.sess.is_none())
                     && p.sessions.is_empty()
                     && p.hs.is_none()
@@ -4366,11 +4418,14 @@ impl Engine {
         self.dirty = false;
         let table = {
             // (a remembered computer that does not answer must not take
-            // traffic: neither its routes nor the exit)
+            // traffic: neither its routes nor the exit. The chosen exit node
+            // stays, so that nothing leaves directly behind its back.)
             let certs: Vec<&Cert> = self
                 .peers
                 .iter()
-                .filter(|(ip, p)| !p.remembered || self.best_session(**ip).is_some())
+                .filter(|(ip, p)| {
+                    !p.remembered || self.best_session(**ip).is_some() || self.chosen_exit(**ip)
+                })
                 .map(|(_, p)| &p.cert)
                 .collect();
             routing::build_table(&self.policy, &certs)
@@ -4504,6 +4559,7 @@ impl Engine {
             peers,
             routes: self.table.routes.clone(),
             exit: self.table.exit.clone(),
+            exit_silent: self.silent_exit(now).is_some(),
             counters: {
                 let mut c = self.ctr.clone();
                 c.drop_obfs = self.drops.invalid();
@@ -5831,6 +5887,7 @@ mod tests {
             peers: Vec::new(),
             routes: Vec::new(),
             exit: None,
+            exit_silent: false,
             counters: Default::default(),
             pad_data: PadData::Off,
             pad_source: PadSource::Off,
