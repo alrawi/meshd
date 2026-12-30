@@ -13,7 +13,8 @@
 //! `<node directory>/probes` lists what this computer sends itself, twice a
 //! second, from its mesh address: `ping ADDR`, `dns ADDR`, `syn ADDR PORT`,
 //! `load ADDR PORT` (100 datagrams of 1000 bytes).
-//! Answers are printed as `reply ...` lines, what it answered as `served ...`.
+//! Answers are printed as `reply ...` lines, what it answered as `served ...`,
+//! and every `dns` and `syn` it sends as `sent ...`.
 
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -147,7 +148,7 @@ fn answer(name: &str, os: &MemOs, p: &[u8]) {
         UDP => {
             let (sport, dport, data) = (port(0), port(2), &b[8..]);
             if dport > PROBE_PORT && sport == 53 {
-                say(format!("reply dns {src}"));
+                say(format!("reply dns {src} {dport}"));
             } else if dport == 53 {
                 if let Some(a) = dns_answer(data) {
                     os.inject(&udp(dst, dport, src, sport, &a));
@@ -173,7 +174,7 @@ fn answer(name: &str, os: &MemOs, p: &[u8]) {
             if flags & RST != 0 {
             } else if flags & (SYN | ACK) == SYN | ACK {
                 if dport > PROBE_PORT {
-                    say(format!("reply syn {src} {sport}"));
+                    say(format!("reply syn {src} {sport} {dport}"));
                     reply(ack, seq.wrapping_add(1), RST, &[]);
                 }
             } else if flags & SYN != 0 {
@@ -214,12 +215,14 @@ fn probe(dir: &std::path::Path, me: Ipv4Addr, os: &MemOs, n: u16) {
             "dns" => {
                 let q = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
                 os.inject(&udp(me, sport, to, 53, q));
+                say(format!("sent dns {to} {sport}"));
             }
             "syn" => {
                 let Some(Ok(port)) = w.next().map(str::parse::<u16>) else {
                     continue;
                 };
                 os.inject(&tcp(me, sport, to, port, 7, 0, SYN, &[]));
+                say(format!("sent syn {to} {sport}"));
             }
             "load" => {
                 let Some(Ok(port)) = w.next().map(str::parse::<u16>) else {

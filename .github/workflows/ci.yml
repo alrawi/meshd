@@ -136,6 +136,16 @@ jobs:
         # the exit node parts take the runner's own route away for a while
         timeout-minutes: 12
         run: sudo tests/e2e/macos-peers.sh
+      - name: End-to-end, macOS certificate renewal
+        if: success() || failure()
+        timeout-minutes: 5
+        run: |
+          brew install libfaketime
+          sudo env "PATH=$PATH" tests/e2e/macos-renew.sh
+      - name: End-to-end, macOS installer and launchd, a moved lighthouse
+        if: success() || failure()
+        timeout-minutes: 8
+        run: sudo tests/e2e/macos-launchd.sh
       - name: End-to-end, macOS smoke test
         if: success() || failure()
         timeout-minutes: 10
