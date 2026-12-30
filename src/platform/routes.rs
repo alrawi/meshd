@@ -113,6 +113,9 @@ pub struct Installed {
     /// Something keeps removing a route of meshd's (macOS): one line, and no
     /// repairs but at the regular refresh.
     pub contested: Option<String>,
+    /// The route fought over is a half of the exit route: it is in for a
+    /// moment now and then only.
+    pub exit_contested: bool,
 }
 
 /// So many repairs of one route within [`FIGHT_WINDOW`] are a fight.
@@ -121,6 +124,8 @@ const FIGHT_WINDOW: Duration = Duration::from_secs(60);
 /// After a failed check of the exit route, it is not tried again on the same
 /// network before this: a little under the refresh interval.
 const PROBE_HOLD: Duration = Duration::from_secs(25);
+/// After the first failure it is tried again sooner.
+const PROBE_FIRST_HOLD: Duration = Duration::from_secs(2);
 
 /// Addresses nobody has (for documentation), to ask the kernel where the
 /// internet leads.
@@ -198,6 +203,9 @@ pub trait RouteNet: Send + Sync {
     /// Make the machine match `want`; return what is installed afterwards.
     /// Must be safe to call at any time, any number of times.
     fn sync(&self, want: &Want) -> Installed;
+    /// This run has `exit_strict`: what a killed run's strict mode left in
+    /// place stays through `remove_stale`, until this run's own takes over.
+    fn hold_strict(&self) {}
     /// At start: remove what a crashed earlier run left (`prev` is its state
     /// file, if any; without one, what is recognisably ours is removed).
     /// Returns whether something was found.
@@ -220,6 +228,8 @@ pub trait RouteNet: Send + Sync {
     fn retry_soon(&self) -> bool {
         false
     }
+    /// The machine's addresses changed: what failed before may work now.
+    fn forget_failures(&self) {}
     /// A route that must always be there, in addition to the wanted ones
     /// (macOS: the whole mesh network through the interface).
     fn set_base_route(&self, _net: (Ipv4Addr, u8)) {}
@@ -488,6 +498,17 @@ pub fn effective_rp_filter(proc_root: &std::path::Path, uplink: Option<&str>) ->
     all.max(dev)
 }
 
+/// A rule of an earlier strict run that is left in place for now.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Held {
+    v6: bool,
+    prio: u32,
+    text: String,
+    kind: RuleKind,
+    fwmark: u32,
+    table: u32,
+}
+
 pub struct LinuxNet {
     pub runner: Arc<dyn Runner>,
     pub mesh_if: String,
@@ -503,6 +524,10 @@ pub struct LinuxNet {
     said: Mutex<BTreeSet<String>>,
     /// `ip -6 rule` said it is not supported: there are no rules to look for.
     no_rules6: AtomicBool,
+    /// See [`RouteNet::hold_strict`].
+    hold_strict: AtomicBool,
+    /// Rules of an earlier strict run, kept until this run's blackhole is in.
+    held: Mutex<Vec<Held>>,
     /// The mesh network.
     base: Mutex<Option<(Ipv4Addr, u8)>>,
 }
@@ -527,6 +552,8 @@ impl LinuxNet {
             proc_root: PathBuf::from("/proc"),
             said: Mutex::new(BTreeSet::new()),
             no_rules6: AtomicBool::new(false),
+            hold_strict: AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
             base: Mutex::new(None),
         }
     }
@@ -607,6 +634,66 @@ impl LinuxNet {
         (found, failed)
     }
 
+    /// Hold back from `rules` what keeps a strict start closed: the
+    /// blackhole (IPv6: the refusal) of an earlier run, at whatever priority
+    /// and mark it had, and the rule ahead of it that keeps the local networks
+    /// reachable. Nothing without a blackhole, or when this run is not strict.
+    fn hold(&self, rules: &mut Vec<(u32, String)>, pairs: &[(u32, u32)], v6: bool) {
+        if !self.hold_strict.load(Ordering::Relaxed) {
+            return;
+        }
+        let classify = if v6 { classify_rule6 } else { classify_rule };
+        let found: Vec<Held> = rules
+            .iter()
+            .filter_map(|(prio, text)| {
+                pairs.iter().find_map(|&(table, fwmark)| {
+                    let kind = classify(text, fwmark, table)?;
+                    matches!(kind, RuleKind::MainSuppress | RuleKind::Blackhole).then(|| Held {
+                        v6,
+                        prio: *prio,
+                        text: text.clone(),
+                        kind,
+                        fwmark,
+                        table,
+                    })
+                })
+            })
+            .collect();
+        if !found.iter().any(|h| h.kind == RuleKind::Blackhole) {
+            return;
+        }
+        rules.retain(|(p, t)| !found.iter().any(|h| h.prio == *p && h.text == *t));
+        lock_set(&self.held).extend(found);
+    }
+
+    /// Is the rule at `prio` one that is being held back?
+    fn is_held(&self, v6: bool, prio: u32, text: &str) -> bool {
+        lock_set(&self.held)
+            .iter()
+            .any(|h| h.v6 == v6 && h.prio == prio && h.text == text)
+    }
+
+    /// Delete the held rules, but not one that is this run's own by now.
+    /// Returns whether all went.
+    fn release_held(&self) -> bool {
+        let mut clean = true;
+        // the refusing rules first, as ever
+        let mut held = std::mem::take(&mut *lock_set(&self.held));
+        held.sort_by_key(|h| h.kind != RuleKind::Blackhole);
+        for h in held {
+            if h.prio == h.kind.priority(self.rule_priority) && h.fwmark == self.fwmark {
+                continue;
+            }
+            clean &= if h.v6 {
+                let del = linux_rule6_cmd("del", h.kind, h.prio, h.fwmark);
+                self.quiet(&del).is_some()
+            } else {
+                self.delete_rule(h.prio, h.kind, h.fwmark, h.table)
+            };
+        }
+        clean
+    }
+
     /// Note in the state file that our table and mark are in use (before
     /// they are).
     fn record_table(&self) -> bool {
@@ -633,7 +720,7 @@ impl LinuxNet {
         for (_, t) in rules.iter().filter(|(p, _)| *p == prio) {
             if classify_rule(t, self.fwmark, self.table) == Some(kind) {
                 ours += 1;
-            } else {
+            } else if !self.is_held(false, prio, t) {
                 foreign.push(t);
             }
         }
@@ -652,11 +739,13 @@ impl LinuxNet {
             });
             return false;
         }
-        if ours == 1 {
+        // one too many goes; never all of them and one back, which would
+        // leave a moment without the rule
+        if ours > 0 {
+            for _ in 1..ours {
+                self.delete_rule(prio, kind, self.fwmark, self.table);
+            }
             return true;
-        }
-        for _ in 0..ours {
-            self.delete_rule(prio, kind, self.fwmark, self.table);
         }
         if !self.record_table() {
             return false;
@@ -760,6 +849,8 @@ impl LinuxNet {
                 self.no_rules6.store(true, Ordering::Relaxed);
                 Some(Vec::new())
             }
+            Ok(o) if o.ok => Some(parse_rules(&o.stdout)),
+            // asked again, to say what went wrong
             _ => self.run(&cmd).map(|o| parse_rules(&o.stdout)),
         }
     }
@@ -812,11 +903,14 @@ impl LinuxNet {
             for (_, t) in rules.iter().filter(|(p, _)| *p == prio) {
                 if classify_rule6(t, self.fwmark, self.table) == Some(kind) {
                     ours += 1;
-                } else {
+                } else if !self.is_held(true, prio, t) {
                     foreign = Some(t);
                 }
             }
-            if ours == 1 && foreign.is_none() {
+            if ours > 0 && foreign.is_none() {
+                for _ in 1..ours {
+                    self.quiet(&linux_rule6_cmd("del", kind, prio, self.fwmark));
+                }
                 continue;
             }
             let ok = if let Some(t) = foreign {
@@ -828,9 +922,6 @@ impl LinuxNet {
                 });
                 false
             } else {
-                for _ in 0..ours {
-                    self.quiet(&linux_rule6_cmd("del", kind, prio, self.fwmark));
-                }
                 self.record_table()
                     && self
                         .run(&linux_rule6_cmd("add", kind, prio, self.fwmark))
@@ -1039,6 +1130,11 @@ impl RouteNet for LinuxNet {
         let done = self.block_ipv6(block);
         have.ipv6_blocked = block && done && self.ipv6_stack();
         have.ipv6_open = block && !done && self.has_ipv6();
+        // ---- the earlier strict run's rules go once ours hold (or this run
+        // has given up on holding)
+        if have.blackhole || !want.blackhole {
+            self.release_held();
+        }
         // ---- and does the kernel do what was asked for?
         if have.exit {
             have.bypass4 = self.leads_to("-4", PROBE4).filter(|i| *i != self.mesh_if);
@@ -1051,6 +1147,10 @@ impl RouteNet for LinuxNet {
             self.marks.remove();
         }
         have
+    }
+
+    fn hold_strict(&self) {
+        self.hold_strict.store(true, Ordering::Relaxed);
     }
 
     fn remove_stale(&self, prev: Option<&Changes>) -> bool {
@@ -1084,14 +1184,16 @@ impl RouteNet for LinuxNet {
         }
         // rules: ours by table and mark, at whatever priority; nobody
         // else's, even at one of our priorities
-        if let Some(rules) = self.rules() {
+        if let Some(mut rules) = self.rules() {
+            self.hold(&mut rules, &pairs, false);
             for &(t, m) in &pairs {
                 let (n, _) = self.delete_own_rules(&rules, m, t);
                 found |= n > 0;
             }
         }
         if self.ipv6_stack() {
-            if let Some(rules) = self.rules6() {
+            if let Some(mut rules) = self.rules6() {
+                self.hold(&mut rules, &pairs, true);
                 for (t, m) in pairs {
                     let (n, _) = self.delete_own_rules6(&rules, m, t);
                     found |= n > 0;
@@ -1119,7 +1221,10 @@ impl RouteNet for LinuxNet {
         };
         for kind in RuleKind::ALL {
             let prio = kind.priority(self.rule_priority);
-            if let Some((_, text)) = rules.iter().find(|(p, _)| *p == prio) {
+            if let Some((_, text)) = rules
+                .iter()
+                .find(|(p, t)| *p == prio && !self.is_held(false, prio, t))
+            {
                 return Err(Error::state(format!(
                     "the policy rule priority {prio} is already used by another rule (`{prio}: \
                      {text}`); meshd needs {}, {}, {} and {}. Set another `rule_priority` in \
@@ -1163,6 +1268,7 @@ impl RouteNet for LinuxNet {
             Some(_) => clean &= self.flush_table(self.table),
             None => clean = false,
         }
+        clean &= self.release_held();
         clean &= self.marks.remove();
         clean
     }
@@ -1358,8 +1464,8 @@ struct Mine {
     stuck: bool,
     /// When each route that had vanished was last put back.
     repaired: BTreeMap<(Ipv4Addr, u8), Vec<Instant>>,
-    /// The last failed check of the exit route: when, on which uplink, why.
-    probe_failed: Option<(Instant, String, String)>,
+    /// The last failed check of the exit route.
+    probe_failed: Option<ProbeFailure>,
 }
 
 /// What `netstat` shows.
@@ -1419,16 +1525,28 @@ pub struct MacNet {
     probe_hold: Duration,
 }
 
+fn fought_over(times: &[Instant]) -> bool {
+    times.iter().filter(|t| t.elapsed() < FIGHT_WINDOW).count() >= FIGHT_REPAIRS
+}
+
 /// The line about a route that something keeps removing.
 fn contested(mine: &Mine) -> Option<String> {
-    let (&(n, p), _) = mine.repaired.iter().find(|(_, times)| {
-        times.iter().filter(|t| t.elapsed() < FIGHT_WINDOW).count() >= FIGHT_REPAIRS
-    })?;
+    let (&(n, p), _) = mine.repaired.iter().find(|(_, times)| fought_over(times))?;
     Some(format!(
         "warning: something keeps removing the route {} (another VPN?); meshd puts it back only \
          every 30 s now",
         cidr_text(n, p)
     ))
+}
+
+/// A failed check of the exit route.
+struct ProbeFailure {
+    at: Instant,
+    /// The uplink it was made on: every Wi-Fi is `en0`, so its gateway too.
+    uplink: Gateway,
+    why: String,
+    /// The one before it failed too, on the same uplink.
+    again: bool,
 }
 
 fn lock_set<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1618,9 +1736,21 @@ impl MacNet {
     /// trying again at once would only send everything into it for a moment,
     /// over and over.
     fn held_back(&self, mine: &Mine, table: &Table) -> Option<String> {
-        let (at, iface, why) = mine.probe_failed.as_ref()?;
+        let f = mine.probe_failed.as_ref()?;
         let now = macos_primary(&table.defaults, &self.mesh_if)?;
-        (at.elapsed() < self.probe_hold && now.iface == *iface).then(|| why.clone())
+        // one failure may be a moment of a change of network
+        let hold = if f.again {
+            self.probe_hold
+        } else {
+            self.probe_hold.min(PROBE_FIRST_HOLD)
+        };
+        if f.at.elapsed() >= hold || now != f.uplink {
+            return None;
+        }
+        if !f.again {
+            self.retry.store(true, Ordering::Relaxed);
+        }
+        Some(f.why.clone())
     }
 
     fn has_ipv6(&self) -> bool {
@@ -1896,6 +2026,9 @@ impl MacNet {
             bypass6: None,
             clat: None,
             contested: contested(mine),
+            exit_contested: EXIT_HALVES
+                .iter()
+                .any(|h| mine.repaired.get(h).is_some_and(|t| fought_over(t))),
         }
     }
 
@@ -2007,6 +2140,10 @@ impl RouteNet for MacNet {
 
     fn retry_soon(&self) -> bool {
         self.retry.load(Ordering::Relaxed)
+    }
+
+    fn forget_failures(&self) {
+        lock_set(&self.mine).probe_failed = None;
     }
 
     fn sync(&self, want: &Want) -> Installed {
@@ -2176,7 +2313,7 @@ impl RouteNet for MacNet {
         // check that it worked, the way meshd's sockets will find out
         if let Some(iface) = &uplink {
             match (self.probe)(iface) {
-                Ok(()) => all.unprobed = false,
+                Ok(()) => (all.unprobed, all.probe_failed) = (false, None),
                 Err(e) if was_in && !all.unprobed && !is_unreachable(&e) => {
                     crate::errln!("meshd: cannot check the exit route, will try again: {e}");
                     all.unprobed = true;
@@ -2186,7 +2323,18 @@ impl RouteNet for MacNet {
                     let why = format!(
                         "with the exit route in, a socket bound to {iface} cannot send: {e}"
                     );
-                    all.probe_failed = Some((Instant::now(), iface.clone(), why.clone()));
+                    if let Some(on) = macos_primary(&table.defaults, &self.mesh_if) {
+                        let again = all.probe_failed.as_ref().is_some_and(|f| f.uplink == on);
+                        all.probe_failed = Some(ProbeFailure {
+                            at: Instant::now(),
+                            uplink: on,
+                            why: why.clone(),
+                            again,
+                        });
+                        if !again {
+                            self.retry.store(true, Ordering::Relaxed);
+                        }
+                    }
                     refused = Some(why);
                     uplink = None;
                 }
@@ -2386,6 +2534,9 @@ const IPV6_WAITING: &str = "IPv6 stays refused while IPv4 has no network to reac
                             node through (to have IPv6 without the exit node, take \
                             `exit_node` out of config.toml and restart meshd)";
 
+const EXIT_CONTESTED: &str = "warning: exit: NOT ACTIVE all the time: something keeps removing \
+     meshd's exit routes (another VPN?), and in between IPv4 goes out DIRECTLY";
+
 fn exit_bypassed(other: &str) -> String {
     format!(
         "warning: exit: NOT all IPv4 traffic goes through the exit node: routes through {other} \
@@ -2512,6 +2663,10 @@ impl OsRoutes {
     }
 
     /// The last look at the routes could not tell: `refresh` soon.
+    pub fn forget_failures(&self) {
+        self.net.forget_failures();
+    }
+
     pub fn retry_soon(&self) -> bool {
         self.net.retry_soon()
     }
@@ -2690,7 +2845,11 @@ impl Inner {
         let Some(name) = self.exit_cfg.configured.clone() else {
             return;
         };
-        let now = if self.have.exit && self.exit.is_some() && self.have.bypass4.is_none() {
+        let now = if self.have.exit
+            && self.exit.is_some()
+            && self.have.bypass4.is_none()
+            && !self.have.exit_contested
+        {
             ExitState::Active
         } else {
             ExitState::Inactive
@@ -2710,7 +2869,9 @@ impl Inner {
                 }
             }
             ExitState::Inactive => {
-                if let Some(other) = &self.have.bypass4 {
+                if self.have.exit_contested {
+                    crate::errln!("meshd: {EXIT_CONTESTED}");
+                } else if let Some(other) = &self.have.bypass4 {
                     crate::errln!("meshd: {}", exit_bypassed(other));
                 } else if self.have.stuck {
                     crate::errln!(
@@ -2752,7 +2913,9 @@ impl Inner {
     fn publish(&self, board: &StatusBoard) {
         let mut lines = Vec::new();
         if let Some(name) = &self.exit_cfg.configured {
-            lines.push(if let Some(other) = &self.have.bypass4 {
+            lines.push(if self.have.exit_contested {
+                EXIT_CONTESTED.to_owned()
+            } else if let Some(other) = &self.have.bypass4 {
                 exit_bypassed(other)
             } else if self.have.exit && self.exit.is_some() {
                 format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
@@ -3566,6 +3729,92 @@ mod tests {
     }
 
     #[test]
+    fn linux_a_strict_start_after_a_kill_is_never_open() {
+        // the same settings, the priority moved by one and far, another mark
+        for (mark, prio) in [(MARK, 31900), (MARK, 31901), (MARK, 400), (0x777, 31900)] {
+            let (old, k, _, proc) = linux6();
+            old.sync(&want(&[], true, true));
+            k.tables.lock().unwrap().clear(); // the routes died with the run
+            let before = [k.rules(), k.rules6.lock().unwrap().clone()];
+            let runner = Arc::new(FakeRunner::new());
+            let net = linux_on(&k, &runner, &proc, 51900, mark, prio, "mesh0");
+            net.hold_strict();
+            let prev = Changes {
+                policy_table: Some(51900),
+                policy_fwmark: Some(MARK),
+                ..Changes::default()
+            };
+            assert!(net.remove_stale(Some(&prev)));
+            net.preflight().expect("held rules are not somebody else's");
+            let have = net.sync(&want(&[], true, true));
+            assert!(have.exit && have.blackhole && have.ipv6_blocked, "{have:?}");
+            // at every step there was a rule that drops, for both families
+            for (family, rules, drops) in [
+                ("-4", &before[0], "blackhole"),
+                ("-6", &before[1], "unreachable"),
+            ] {
+                let mut count = rules
+                    .iter()
+                    .filter(|(_, t)| t.ends_with("blackhole") || t.ends_with("unreachable"))
+                    .count();
+                assert_eq!(count, 1, "{family}: {rules:?}");
+                for line in runner.lines() {
+                    let is = |action| line.starts_with(&format!("ip {family} rule {action} "));
+                    if line.ends_with(drops) && is("add") {
+                        count += 1;
+                    } else if line.ends_with(drops) && is("del") {
+                        count -= 1;
+                    }
+                    assert!(count > 0, "{mark:#x} {prio}: open after `{line}`");
+                }
+                assert_eq!(count, 1, "{family} {mark:#x} {prio}: the old one is gone");
+            }
+            // and what is left is what a fresh start would have
+            let mut left = k.rules();
+            left.sort();
+            net.remove_all();
+            assert!(k.rules().is_empty() && k.rules6.lock().unwrap().is_empty());
+            let (_, k2, runner2, proc2) = linux6();
+            let fresh = linux_on(&k2, &runner2, &proc2, 51900, mark, prio, "mesh0");
+            fresh.sync(&want(&[], true, true));
+            let mut expected = k2.rules();
+            expected.sort();
+            assert_eq!(left, expected, "{mark:#x} {prio}");
+        }
+        // without strict everything of the earlier run goes
+        let (net, k, _) = linux();
+        net.sync(&want(&[], true, true));
+        assert!(net.remove_stale(None));
+        assert!(k.rules().is_empty());
+    }
+
+    #[test]
+    fn linux_a_doubled_rule_loses_the_extra_one_only() {
+        let (net, k, runner, _) = linux6();
+        net.sync(&want(&[], true, true));
+        let (four, six) = (k.rules(), rules6(&k));
+        for rules in [&k.rules, &k.rules6] {
+            let mut rules = rules.lock().unwrap();
+            let twice = rules.clone();
+            rules.extend(twice);
+        }
+        runner.clear();
+        net.sync(&want(&[], true, true));
+        let mut now = k.rules();
+        now.sort();
+        let mut before = four;
+        before.sort();
+        assert_eq!(now, before);
+        assert_eq!(rules6(&k), six);
+        let added: Vec<String> = runner
+            .lines()
+            .into_iter()
+            .filter(|l| l.contains(" rule add "))
+            .collect();
+        assert!(added.is_empty(), "{added:?}");
+    }
+
+    #[test]
     fn linux_foreign_lines_in_our_table_are_flushed() {
         let (net, k, _) = linux();
         k.tables.lock().unwrap().insert(
@@ -4249,6 +4498,7 @@ mod tests {
                 bypass6: None,
                 clat: None,
                 contested: None,
+                exit_contested: false,
                 subnets: want.subnets.clone(),
                 exit: want.exit && !fail && !refused,
                 blackhole: want.blackhole && !refused,
@@ -5633,6 +5883,47 @@ mod tests {
         net.probe_hold = PROBE_HOLD;
         runner.clear();
         k.set_defaults(&[("10.0.0.1", false, "en1")]);
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+    }
+
+    /// One failed check is tried again after 2 s, on the same uplink: the same
+    /// interface and the same gateway.
+    #[test]
+    fn macos_holds_a_failed_check_briefly_and_only_on_that_network() {
+        let changes = |r: &FakeRunner| {
+            r.lines()
+                .iter()
+                .filter(|l| l.contains(" add ") || l.contains(" delete "))
+                .count()
+        };
+        let age = |net: &MacNet, by: u64| {
+            let mut mine = net.mine.lock().unwrap();
+            let f = mine.probe_failed.as_mut().unwrap();
+            f.at = f.at.checked_sub(Duration::from_secs(by)).unwrap();
+        };
+        let k = mac_kernel();
+        *k.bound_broken.lock().unwrap() = true;
+        let (mut net, runner, _) = mac_mesh(&k);
+        net.probe_hold = PROBE_HOLD;
+        assert!(net.sync(&exit_want()).refused.is_some());
+        assert!(net.retry_soon());
+        // another gateway on the same interface: another network
+        k.set_defaults(&[("10.0.0.1", false, "en0")]);
+        runner.clear();
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+        // the first failure there holds 2 s, the next one 25 s
+        age(&net, 3);
+        runner.clear();
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+        age(&net, 3);
+        runner.clear();
+        assert!(net.sync(&exit_want()).refused.is_some());
+        assert_eq!(changes(&runner), 0, "{:?}", runner.lines());
+        // the addresses changed: forgotten
+        net.forget_failures();
         net.sync(&exit_want());
         assert!(changes(&runner) > 0);
     }

@@ -15,9 +15,10 @@
 //!   the socket's port restore it from there, before the routing decision.
 //!
 //! The TCP connection to the lighthouse (the TCP fallback) is marked the same
-//! way, and its replies need the same help; the rules for it match the mark
-//! itself (`fwmark` belongs to meshd's sockets alone), not a port, since the
-//! connection's local port is an ephemeral one.
+//! way, and its replies need the same help; so do those of a UDP socket of
+//! another port (the lookup of the lighthouse's name, see `crate::dns`). The
+//! rules for them match the mark itself (`fwmark` belongs to meshd's sockets
+//! alone), not a port, since theirs is an ephemeral one.
 //!
 //! The rules are in an nft table `ip meshd-mark-<interface>` (priority
 //! `mangle`, like wg-quick's) or, without nft, in iptables' `mangle` table
@@ -32,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::platform::cmd::{run_checked, Cmd, Runner};
+use crate::platform::cmd::{is_gone, run_checked, Cmd, Runner};
 use crate::platform::nat::{ipt_tag, iptables_cmd, remove_tagged_iptables, IptRule};
 use crate::platform::state::{Changes, StateFile};
 
@@ -53,11 +54,13 @@ pub fn nft_mark_script(mesh_if: &str, port: u16, fwmark: u32) -> String {
          \t\ttype filter hook prerouting priority mangle; policy accept;\n\
          \t\tudp dport {port} meta mark set ct mark\n\
          \t\tmeta l4proto tcp ct mark {fwmark:#x} meta mark set ct mark\n\
+         \t\tmeta l4proto udp ct mark {fwmark:#x} meta mark set ct mark\n\
          \t}}\n\
          \tchain postmangle {{\n\
          \t\ttype filter hook postrouting priority mangle; policy accept;\n\
          \t\tudp sport {port} meta mark {fwmark:#x} ct mark set meta mark\n\
          \t\tmeta l4proto tcp meta mark {fwmark:#x} ct mark set meta mark\n\
+         \t\tmeta l4proto udp meta mark {fwmark:#x} ct mark set meta mark\n\
          \t}}\n\
          }}\n"
     )
@@ -80,13 +83,16 @@ pub fn nft_mark_intact(listing: &str, port: u16) -> bool {
         && listing.lines().any(|l| {
             l.contains(&format!("udp sport {port} ")) && sets_ct(l)
         })
-        // the TCP connection's rules
-        && listing
-            .lines()
-            .any(|l| l.contains("tcp") && l.contains("ct mark") && l.contains("meta mark set ct mark"))
-        && listing
-            .lines()
-            .any(|l| l.contains("tcp") && l.contains("meta mark") && sets_ct(l))
+        // the rules by mark: the TCP connection's, and UDP's for a socket
+        // of another port (the lookup of the lighthouse's name)
+        && ["tcp", "udp"].iter().all(|p| {
+            let by_mark = format!("l4proto {p} ");
+            let has = |what: &dyn Fn(&str) -> bool| {
+                listing.lines().any(|l| l.contains(&by_mark) && what(l))
+            };
+            has(&|l| l.contains("ct mark") && l.contains("meta mark set ct mark"))
+                && has(&|l| l.contains("meta mark") && sets_ct(l))
+        })
 }
 
 /// The iptables fallback (the `mangle` table), both inserted at the top.
@@ -105,22 +111,20 @@ pub fn iptables_mark_rules(mesh_if: &str, port: u16, fwmark: u32) -> Vec<IptRule
     post.extend(s(&["-m", "comment", "--comment"]));
     post.push(tag);
     post.extend(s(&["-j", "CONNMARK", "--save-mark"]));
-    // the TCP connection (matched by the mark, see the module comment)
-    let tcp_pre = s(&["-p", "tcp", "-m", "connmark", "--mark"])
-        .into_iter()
-        .chain([format!("{fwmark:#x}")])
-        .chain(s(&["-m", "comment", "--comment"]))
-        .chain([ipt_tag(mesh_if)])
-        .chain(s(&["-j", "CONNMARK", "--restore-mark"]))
-        .collect();
-    let tcp_post = s(&["-p", "tcp", "-m", "mark", "--mark"])
-        .into_iter()
-        .chain([format!("{fwmark:#x}")])
-        .chain(s(&["-m", "comment", "--comment"]))
-        .chain([ipt_tag(mesh_if)])
-        .chain(s(&["-j", "CONNMARK", "--save-mark"]))
-        .collect();
-    vec![
+    // matched by the mark alone (see the module comment)
+    let by_mark = |proto: &str, found: &str, chain, action: &str| IptRule {
+        table: Some("mangle"),
+        chain,
+        pos: Some(1),
+        spec: s(&["-p", proto, "-m", found, "--mark"])
+            .into_iter()
+            .chain([format!("{fwmark:#x}")])
+            .chain(s(&["-m", "comment", "--comment"]))
+            .chain([ipt_tag(mesh_if)])
+            .chain(s(&["-j", "CONNMARK", action]))
+            .collect(),
+    };
+    let mut rules = vec![
         IptRule {
             table: Some("mangle"),
             chain: "PREROUTING",
@@ -133,19 +137,12 @@ pub fn iptables_mark_rules(mesh_if: &str, port: u16, fwmark: u32) -> Vec<IptRule
             pos: Some(1),
             spec: post,
         },
-        IptRule {
-            table: Some("mangle"),
-            chain: "PREROUTING",
-            pos: Some(1),
-            spec: tcp_pre,
-        },
-        IptRule {
-            table: Some("mangle"),
-            chain: "POSTROUTING",
-            pos: Some(1),
-            spec: tcp_post,
-        },
-    ]
+    ];
+    for proto in ["tcp", "udp"] {
+        rules.push(by_mark(proto, "connmark", "PREROUTING", "--restore-mark"));
+        rules.push(by_mark(proto, "mark", "POSTROUTING", "--save-mark"));
+    }
+    rules
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,7 +337,7 @@ impl Marks {
         let mut clean = true;
         if g.backend == Some(Backend::Nft) || snap.nft_marks {
             let gone = run_checked(&*self.runner, &nft_mark_delete_cmd(&self.mesh_if)).is_ok()
-                || self.quiet(&nft_mark_list_cmd(&self.mesh_if)).is_none();
+                || is_gone(&*self.runner, &nft_mark_list_cmd(&self.mesh_if));
             if gone {
                 let _ = self.state.update(|c| c.nft_marks = false);
             } else {
@@ -437,11 +434,13 @@ mod tests {
              \t\ttype filter hook prerouting priority mangle; policy accept;\n\
              \t\tudp dport 41000 meta mark set ct mark\n\
              \t\tmeta l4proto tcp ct mark 0xca6c meta mark set ct mark\n\
+             \t\tmeta l4proto udp ct mark 0xca6c meta mark set ct mark\n\
              \t}\n\
              \tchain postmangle {\n\
              \t\ttype filter hook postrouting priority mangle; policy accept;\n\
              \t\tudp sport 41000 meta mark 0xca6c ct mark set meta mark\n\
              \t\tmeta l4proto tcp meta mark 0xca6c ct mark set meta mark\n\
+             \t\tmeta l4proto udp meta mark 0xca6c ct mark set meta mark\n\
              \t}\n\
              }\n"
         );
@@ -472,7 +471,7 @@ mod tests {
 
     #[test]
     fn the_listing_check_wants_both_rules_for_this_port() {
-        let ok = "table ip meshd-mark-mesh0 {\n chain premangle {\n  type filter hook prerouting priority mangle; policy accept;\n  udp dport 41000 meta mark set ct mark\n  meta l4proto tcp ct mark 0xca6c meta mark set ct mark\n }\n chain postmangle {\n  type filter hook postrouting priority mangle; policy accept;\n  udp sport 41000 meta mark 0xca6c ct mark set meta mark\n  meta l4proto tcp meta mark 0xca6c ct mark set meta mark\n }\n}\n";
+        let ok = "table ip meshd-mark-mesh0 {\n chain premangle {\n  type filter hook prerouting priority mangle; policy accept;\n  udp dport 41000 meta mark set ct mark\n  meta l4proto tcp ct mark 0xca6c meta mark set ct mark\n  meta l4proto udp ct mark 0xca6c meta mark set ct mark\n }\n chain postmangle {\n  type filter hook postrouting priority mangle; policy accept;\n  udp sport 41000 meta mark 0xca6c ct mark set meta mark\n  meta l4proto tcp meta mark 0xca6c ct mark set meta mark\n  meta l4proto udp meta mark 0xca6c ct mark set meta mark\n }\n}\n";
         assert!(nft_mark_intact(ok, 41000));
         assert!(nft_mark_intact(&ok.replace("0xca6c", "0x0000ca6c"), 41000));
         assert!(!nft_mark_intact(ok, 41001));
@@ -531,6 +530,19 @@ mod tests {
         assert!(runner
             .lines()
             .contains(&"nft delete table ip meshd-mark-mesh0".to_owned()));
+    }
+
+    #[test]
+    fn a_hung_nft_at_the_stop_keeps_the_record() {
+        let runner = Arc::new(FakeRunner::new());
+        let state = Arc::new(StateFile::memory());
+        let mut m = Marks::new(runner.clone(), "mesh0", 0xca6c, state.clone());
+        m.proc_root = proc_with("0\n");
+        m.set_port(41000);
+        assert!(m.ensure().is_ok());
+        runner.on(|c| (c.prog == "nft").then(|| Err(std::io::ErrorKind::TimedOut.into())));
+        assert!(!m.remove());
+        assert!(state.snapshot().nft_marks);
     }
 
     #[test]

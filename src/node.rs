@@ -44,6 +44,7 @@ use crate::limiter::{IpLimiter, Limit, TokenBucket};
 use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::peers;
+use crate::platform::cmd::{Cmd, Runner as _, SystemRunner};
 use crate::platform::sys;
 use crate::probe::{self, Dialer};
 use crate::repair::{Rx, RxStats, Tx, TxStats, REPAIR_BURST};
@@ -358,6 +359,13 @@ pub fn bind_node_socket(dir: &Path, listen_port: u16, opts: SocketOpts) -> io::R
 }
 
 fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
+    let sock = bind_marked(port, opts)?;
+    sys::enlarge_udp_buffers(&sock);
+    Ok(sock)
+}
+
+/// A UDP socket that keeps off the tunnel.
+fn bind_marked(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -372,9 +380,7 @@ fn bind_udp(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
     }
     let _ = opts;
     s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
-    let sock: UdpSocket = s.into();
-    sys::enlarge_udp_buffers(&sock);
-    Ok(sock)
+    Ok(s.into())
 }
 
 /// Without the lighthouse, how often a silent exit node or router is called.
@@ -596,6 +602,9 @@ pub struct Status {
     pub exit: Option<ExitInfo>,
     /// The exit node does not answer; traffic for it waits.
     pub exit_silent: bool,
+    /// The name server meshd asks by itself for the lighthouse's name,
+    /// because the ordinary lookup goes into the exit node's dead tunnel.
+    pub own_lookup: Option<Ipv4Addr>,
     pub counters: Counters,
     /// The `pad_data` in effect and where it comes from.
     pub pad_data: PadData,
@@ -648,6 +657,13 @@ impl Status {
             .lighthouse_heard_secs
             .map_or_else(String::new, |h| format!(", heard {h}s ago"));
         let _ = writeln!(s, "lighthouse: {addr} {lh}{heard}");
+        if let Some(server) = self.own_lookup {
+            let _ = writeln!(
+                s,
+                "lighthouse: asking {server} for its address, outside the tunnel (the ordinary \
+                 lookup goes through the exit node)"
+            );
+        }
         let _ = writeln!(s, "certificate: {}", self.cert.validity(self.updated));
         if let Some(st) = &self.stealth {
             let _ = writeln!(s, "stealth: {st}");
@@ -1126,6 +1142,8 @@ impl Peer {
 
 struct LhState {
     addr: Option<SocketAddrV4>,
+    /// The last address a packet of the lighthouse came from.
+    worked: Option<SocketAddrV4>,
     /// Newest session that has heard from the lighthouse.
     sess: Option<u32>,
     last_rx: Option<Instant>,
@@ -1176,6 +1194,8 @@ struct Engine {
     cache_next: Instant,
     /// When remembered exit nodes and routers are called next.
     recall_next: Instant,
+    /// The name server meshd itself asks for the lighthouse (see [`OwnLookup`]).
+    own_lookup: Option<Ipv4Addr>,
     /// The exit node in use has been reported silent.
     exit_silent: bool,
     ca_pub: [u8; 32],
@@ -1369,6 +1389,7 @@ impl Engine {
             cache_text: cached,
             cache_next: now + timing.cache_first,
             recall_next: now,
+            own_lookup: None,
             exit_silent: false,
             name: cert.name.clone(),
             started: now_unix(),
@@ -1388,6 +1409,7 @@ impl Engine {
             crl,
             lh: LhState {
                 addr: None,
+                worked: None,
                 sess: None,
                 last_rx: None,
                 init: None,
@@ -2723,6 +2745,9 @@ impl Engine {
     ) {
         self.lh.last_rx = Some(now);
         self.lh.heard_at = Some(now);
+        if matches!(path, NetPath::Direct(a) if Some(a) == self.lh.addr) {
+            self.lh.worked = self.lh.addr;
+        }
         let took_over = self.heard_lighthouse(path, now);
         self.doorbell_answered(now, out);
         self.note_https_works(path, out);
@@ -3457,6 +3482,17 @@ impl Engine {
         if silent.is_some() == self.exit_silent {
             return;
         }
+        // (without the lighthouse an idle node cannot tell: what was said
+        // stays said until the exit node is heard)
+        if silent.is_none()
+            && self
+                .table
+                .exit
+                .as_ref()
+                .is_some_and(|e| !self.heard(e.ip, now))
+        {
+            return;
+        }
         self.exit_silent = silent.is_some();
         match silent {
             Some(name) => crate::errln!("meshd: exit node {name} {EXIT_SILENT}"),
@@ -3465,6 +3501,14 @@ impl Engine {
             }
             None => {}
         }
+    }
+
+    /// Was `ip` heard within `peer_dead_after`?
+    fn heard(&self, ip: Ipv4Addr, now: Instant) -> bool {
+        self.peers
+            .get(&ip)
+            .and_then(|p| p.last_rx)
+            .is_some_and(|t| now.saturating_duration_since(t) < self.timing.peer_dead_after)
     }
 
     fn remove_peer(&mut self, ip: Ipv4Addr) {
@@ -3480,6 +3524,15 @@ impl Engine {
     }
 
     // ----- timers -----
+
+    /// With an exit node configured, the ordinary lookup of the lighthouse's
+    /// name may go into a tunnel that only the lighthouse can bring back.
+    fn own_lookup_due(&self, now: Instant) -> bool {
+        self.policy.exit_node.is_some()
+            && self.lh.sess.is_none()
+            && now.saturating_duration_since(self.lh.waiting_since)
+                >= self.timing.lighthouse_dead_after
+    }
 
     fn lh_wants_handshake(&self, now: Instant) -> bool {
         if self.lh.init.is_some() || now < self.lh.next_attempt {
@@ -3505,6 +3558,11 @@ impl Engine {
     }
 
     fn lh_resolved(&mut self, now: Instant, addr: Option<SocketAddrV4>, out: &mut Out) {
+        // (nor one inside the mesh, which only the mesh could reach)
+        let addr = addr.filter(|a| {
+            crate::platform::net::network_of(*a.ip(), self.cert.prefix)
+                != crate::platform::net::network_of(self.cert.ip, self.cert.prefix)
+        });
         let Some(addr) = addr else {
             // The name cannot be resolved right now (the resolver may only
             // be reachable through the tunnel). With an address we know,
@@ -4559,7 +4617,8 @@ impl Engine {
             peers,
             routes: self.table.routes.clone(),
             exit: self.table.exit.clone(),
-            exit_silent: self.silent_exit(now).is_some(),
+            exit_silent: self.exit_silent && self.table.exit.is_some(),
+            own_lookup: self.own_lookup.filter(|_| self.lh.sess.is_none()),
             counters: {
                 let mut c = self.ctr.clone();
                 c.drop_obfs = self.drops.invalid();
@@ -5179,12 +5238,25 @@ fn device_loop(sh: Arc<Shared>) {
 }
 
 /// Resolve the lighthouse name to an IPv4 address (blocking; never called
-/// with the engine lock held).
+/// with the engine lock held). A name's addresses that can be no lighthouse
+/// are passed over.
 pub fn resolve(host: &str) -> Option<SocketAddrV4> {
+    if let Ok(a) = host.parse::<SocketAddrV4>() {
+        return Some(a);
+    }
+    let local = host
+        .rsplit_once(':')
+        .is_some_and(|(name, _)| name.ends_with("localhost"));
     host.to_socket_addrs().ok()?.find_map(|a| match a {
-        SocketAddr::V4(v4) => Some(v4),
-        SocketAddr::V6(_) => None,
+        SocketAddr::V4(v4) if local || can_be_lighthouse(*v4.ip()) => Some(v4),
+        _ => None,
     })
+}
+
+/// Not "this network", not loopback, not multicast, reserved or broadcast.
+fn can_be_lighthouse(ip: Ipv4Addr) -> bool {
+    let first = ip.octets()[0];
+    first != 0 && !ip.is_loopback() && first < 224
 }
 
 /// At start, before any route goes in: the lighthouse's address. The name is
@@ -5357,6 +5429,157 @@ impl Remember {
     }
 }
 
+/// Between two rounds of [`OwnLookup`], at least.
+const OWN_LOOKUP_EVERY: Duration = Duration::from_secs(30);
+
+/// The lookup of the lighthouse's name past the system's resolver (see
+/// [`crate::dns`]), for when that resolver is only reachable through an exit
+/// node that is dead because the lighthouse has moved.
+#[derive(Default)]
+struct OwnLookup {
+    /// When the address was last changed or the name server asked.
+    last: Option<Instant>,
+    /// While due: the address that last worked (else the one there was at
+    /// first). It is tried every second time, so no answer can lock the node
+    /// out.
+    anchor: Option<SocketAddrV4>,
+}
+
+impl OwnLookup {
+    /// `ordinary` is what the system's resolver said; the answer is what the
+    /// engine gets (`None`: stay).
+    fn look(
+        &mut self,
+        sh: &Shared,
+        host: &str,
+        ordinary: Option<SocketAddrV4>,
+    ) -> Option<SocketAddrV4> {
+        let now = Instant::now();
+        let (due, current, worked) = {
+            let e = lock(&sh.state);
+            (e.own_lookup_due(now), e.lh.addr, e.lh.worked)
+        };
+        let named = host
+            .rsplit_once(':')
+            .filter(|_| host.parse::<SocketAddrV4>().is_err())
+            .and_then(|(name, port)| Some((name, port.parse::<u16>().ok()?)));
+        let Some((name, port)) = named.filter(|_| due) else {
+            self.anchor = None;
+            return ordinary;
+        };
+        self.step(now, current, worked, ordinary, || {
+            let opts = SocketOpts {
+                fwmark: sh.fwmark,
+                bound_if: Some(sh.bound_if.load(Ordering::Relaxed)).filter(|i| *i != 0),
+            };
+            let found = ask_name_servers(name, &system_name_servers(), || bind_marked(0, opts));
+            if let Some((_, server)) = found {
+                let mut e = lock(&sh.state);
+                if e.own_lookup.is_none() {
+                    crate::errln!(
+                        "meshd: the lighthouse does not answer and its name may not resolve through \
+                         the exit node: asking {server} outside the tunnel"
+                    );
+                }
+                e.own_lookup = Some(server);
+            }
+            found
+                .filter(|(ip, _)| can_be_lighthouse(*ip))
+                .map(|(ip, _)| SocketAddrV4::new(ip, port))
+        })
+    }
+
+    /// What to try now, at most every 30 s: the anchor if something else was
+    /// tried last; else another answer, the system's or (`ask`) our own.
+    fn step(
+        &mut self,
+        now: Instant,
+        current: Option<SocketAddrV4>,
+        worked: Option<SocketAddrV4>,
+        ordinary: Option<SocketAddrV4>,
+        ask: impl FnOnce() -> Option<SocketAddrV4>,
+    ) -> Option<SocketAddrV4> {
+        self.anchor = worked.or(self.anchor).or(current);
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < OWN_LOOKUP_EVERY)
+        {
+            return None;
+        }
+        let other = |a: &SocketAddrV4| Some(*a) != current;
+        let next = if current != self.anchor {
+            self.anchor
+        } else {
+            ordinary.filter(other).or_else(|| ask().filter(other))
+        };
+        self.last = Some(now);
+        next
+    }
+}
+
+/// How long one name server has to answer meshd's own question.
+const DNS_WAIT: Duration = Duration::from_secs(2);
+/// Name servers asked in one round, at most.
+const DNS_SERVERS: usize = 3;
+
+/// Ask `servers` (port 53) one after another for `name`, each through a
+/// socket made by `socket`. The first address found, and who said it.
+fn ask_name_servers(
+    name: &str,
+    servers: &[Ipv4Addr],
+    socket: impl Fn() -> std::io::Result<UdpSocket>,
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    servers.iter().take(DNS_SERVERS).find_map(|&server| {
+        let sent = crate::dns::query(rand::random(), name)?;
+        let s = socket().ok()?;
+        // connected: what another address sends is not received
+        s.connect(SocketAddrV4::new(server, 53)).ok()?;
+        s.send(&sent).ok()?;
+        let deadline = Instant::now() + DNS_WAIT;
+        let mut buf = [0u8; 1500];
+        loop {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                .ok()?;
+            let n = s.recv(&mut buf).ok()?;
+            if let Some(a) = crate::dns::answer(&sent, &buf[..n]) {
+                return Some((a, server));
+            }
+        }
+    })
+}
+
+/// The name servers the system is configured with, as far as a socket that
+/// keeps off the tunnel can reach them. Never one that was not configured.
+/// The name servers the system is configured with, as far as a socket that
+/// keeps off the tunnel can reach them. Never one that was not configured.
+fn system_name_servers() -> Vec<Ipv4Addr> {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let resolv = read("/etc/resolv.conf");
+    if cfg!(target_os = "macos") {
+        let scutil = SystemRunner.run(&Cmd::new("scutil", &["--dns"]));
+        name_servers_in(&[&resolv, &scutil.map(|o| o.stdout).unwrap_or_default()])
+    } else {
+        let mut all = name_servers_in(&[&resolv]);
+        if all.is_empty() {
+            all = name_servers_in(&[&read("/run/systemd/resolve/resolv.conf")]);
+        }
+        all
+    }
+}
+
+/// The name servers named in `texts`, without local stubs (which would send
+/// the question into the tunnel).
+fn name_servers_in(texts: &[&str]) -> Vec<Ipv4Addr> {
+    let mut all: Vec<Ipv4Addr> = Vec::new();
+    for a in texts.iter().flat_map(|t| crate::dns::name_servers(t)) {
+        if !all.contains(&a) && !a.is_loopback() && !a.is_unspecified() {
+            all.push(a);
+        }
+    }
+    all
+}
+
 /// Resolves the lighthouse name when asked and hands the answer to the
 /// engine. Holds only a weak reference, and is never joined, so a lookup
 /// stuck in the resolver cannot delay shutdown or keep the socket open.
@@ -5368,9 +5591,13 @@ fn resolver_loop(
     resolver: Resolver,
     mut remember: Remember,
 ) {
+    let mut own = OwnLookup::default();
     for () in rx {
-        let addr = resolver(&host);
-        if let Some(a) = addr {
+        let mut addr = resolver(&host);
+        if let Some(sh) = sh.upgrade() {
+            addr = own.look(&sh, &host, addr);
+        }
+        if let Some(a) = addr.filter(|_| own.anchor.is_none()) {
             remember.update(&host, a);
         }
         // the TCP endpoint, when it is on another host than the lighthouse
@@ -5888,6 +6115,7 @@ mod tests {
             routes: Vec::new(),
             exit: None,
             exit_silent: false,
+            own_lookup: None,
             counters: Default::default(),
             pad_data: PadData::Off,
             pad_source: PadSource::Off,
@@ -7378,6 +7606,99 @@ mod tests {
         assert!(matches!(straight[..], [Packet::Hs3 { .. }]), "{straight:?}");
     }
 
+    /// Only the mesh could reach it.
+    #[test]
+    fn a_lighthouse_address_inside_the_mesh_is_not_taken() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine_with(&w, &me, |_| {}, |_| {});
+        let inside = SocketAddrV4::new(me.ip(), 51820);
+        let mut out = Out::default();
+        f.e.lh_resolved(w.t0, Some(inside), &mut out);
+        assert_eq!(f.e.lh.addr, None);
+        f.e.lh_resolved(w.t0, Some(LH_ADDR), &mut out);
+        f.e.lh_resolved(w.t0, Some(inside), &mut out);
+        assert_eq!(f.e.lh.addr, Some(LH_ADDR));
+    }
+
+    #[test]
+    fn without_an_exit_node_the_own_lookup_is_never_due() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine_with(&w, &me, |_| {}, |_| {});
+        let late = w.at(3_600_000);
+        assert!(f.e.lh.sess.is_none());
+        assert!(!f.e.own_lookup_due(late));
+        f.e.policy.exit_node = Some("x".into());
+        assert!(f.e.own_lookup_due(late));
+        f.e.lh.sess = Some(1);
+        assert!(!f.e.own_lookup_due(late), "while the session lives");
+    }
+
+    #[test]
+    fn the_lighthouse_address_that_worked_stays_in_the_rotation() {
+        let worked = Some(sa("203.0.113.1:51820"));
+        let wrong = |n: u8| Some(sa(&format!("203.0.113.{n}:51820")));
+        let mut own = OwnLookup::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut current = worked;
+        let mut tried = Vec::new();
+        // every answer another wrong one, from the system and from our own
+        for round in 0..6u8 {
+            let now = at(u64::from(round) * 30);
+            let next = own.step(now, current, worked, wrong(10 + round), || None);
+            current = next.or(current);
+            tried.push(current);
+        }
+        let want = [wrong(10), worked, wrong(12), worked, wrong(14), worked];
+        assert_eq!(tried, want);
+        // and at most one change, or question, in 30 s
+        let mut own = OwnLookup::default();
+        let mut asked = 0;
+        for s in 0..90 {
+            own.step(at(s), worked, worked, worked, || {
+                asked += 1;
+                None
+            });
+        }
+        assert_eq!(asked, 3);
+        // without one that worked, the address at the start is kept
+        let mut own = OwnLookup::default();
+        assert_eq!(own.step(at(0), worked, None, None, || wrong(2)), wrong(2));
+        assert_eq!(own.step(at(30), wrong(2), None, None, || wrong(3)), worked);
+        // and nothing found meanwhile is to be written down
+        assert!(own.anchor.is_some());
+    }
+
+    #[test]
+    fn name_servers_are_those_configured_without_stubs() {
+        let resolv = "nameserver 127.0.0.53\nnameserver 192.0.2.1\nnameserver 0.0.0.0\n";
+        let scutil = "  nameserver[0] : 192.0.2.1\n  nameserver[1] : 192.0.2.2\n";
+        let got = name_servers_in(&[resolv, scutil]);
+        assert_eq!(
+            got,
+            [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)]
+        );
+        assert!(name_servers_in(&["nameserver 127.0.0.1\n"]).is_empty());
+    }
+
+    #[test]
+    fn answers_that_can_be_no_lighthouse_are_passed_over() {
+        for bad in [
+            "0.1.2.3",
+            "127.0.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(!can_be_lighthouse(bad.parse().unwrap()), "{bad}");
+        }
+        for good in ["203.0.113.1", "10.0.0.1", "223.255.255.254"] {
+            assert!(can_be_lighthouse(good.parse().unwrap()), "{good}");
+        }
+    }
+
     /// No route leads to a remembered exit node or router before it has
     /// answered, so no traffic calls it: it is called again while the
     /// lighthouse is away. Another computer is not.
@@ -8569,6 +8890,30 @@ mod stealth_tests {
         let w = n.lh.relay_to_engine(n.x.ip(), hs3);
         feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
         (x, sess)
+    }
+
+    /// A node at rest forgets whom the lighthouse no longer lists, at once,
+    /// but not the exit node in use: its routes would go with it.
+    #[test]
+    fn a_resting_node_keeps_the_chosen_exit_that_is_no_longer_listed() {
+        for chosen in [true, false] {
+            let mut n = resting_net();
+            let start = at(&n, 0);
+            with_peer(&mut n, start);
+            run(&mut n, 1, 59);
+            let (mut bell, ..) = go_to_rest(&mut n, 60);
+            let ip = n.x.ip();
+            if chosen {
+                // (chosen while at rest: a configured one forbids resting)
+                n.f.e.table.exit = Some(crate::routing::ExitInfo {
+                    name: "x".into(),
+                    ip,
+                });
+            }
+            let now = at(&n, 70);
+            from_bell(&mut n, &mut bell, now, &Message::PeerList(Vec::new()));
+            assert_eq!(n.f.e.peers.contains_key(&ip), chosen);
+        }
     }
 
     #[test]

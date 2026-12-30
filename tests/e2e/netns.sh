@@ -95,6 +95,8 @@ FAILS=0
 pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
 info() { echo "---- $*"; }
+# (so that a stale binary shows)
+info "under test: $("$MESHD" --version), $MESHD, built $(date -u -r "$MESHD" +%FT%TZ)"
 
 # run a command inside namespace $1
 nsx() { local ns=$1; shift; ip netns exec "$P-$ns" "$@"; }
@@ -369,6 +371,17 @@ exec "$REAL_IP" "\$@"
 EOF
 chmod +x "$HANGBIN/ip"
 
+# a PATH of a slow machine: nft takes 11 s the first time, iptables 1.2 s a call
+SLOWBIN=$WORK/slow-bin
+mkdir -p "$SLOWBIN"
+printf '#!/bin/sh\n[ -e "%s" ] || { sleep 11; : >"%s"; }\nexec %s "$@"\n' \
+  "$WORK/warm" "$WORK/warm" "$(command -v nft)" >"$SLOWBIN/nft"
+chmod +x "$SLOWBIN/nft"
+if command -v iptables >/dev/null; then
+  printf '#!/bin/sh\nsleep 1.2\nexec %s "$@"\n' "$(command -v iptables)" >"$SLOWBIN/iptables"
+  chmod +x "$SLOWBIN/iptables"
+fi
+
 # a PATH with `ip` and nothing else: no nft, no iptables, so that meshd cannot
 # install connmark rules (or a firewall)
 IPONLY=$WORK/ip-only-bin
@@ -382,7 +395,7 @@ start_node_path() { # PATH name [args...]
   local path=$1 n=$2; shift 2
   LOGMARK[$n]=$(cat "$LOG/$n.log" 2>/dev/null | wc -l)
   rm -f "$WORK/run/$n/status"
-  ip netns exec "$P-${NS[$n]:-$n}" env PATH="$path" "$MESHD" up --dir "$WORK/nodes/$n" "$@" >>"$LOG/$n.log" 2>&1 &
+  ip netns exec "$P-${NS[$n]:-$n}" env ${SIGENV:-} PATH="$path" "$MESHD" up --dir "$WORK/nodes/$n" "$@" >>"$LOG/$n.log" 2>&1 &
   PID[$n]=$!
 }
 start_node() { start_node_path "$PATH" "$@"; }                   # name [args...]
@@ -398,15 +411,17 @@ no_link() { ! ip -n "$P-$1" link show "$2" >/dev/null 2>&1; }
 no_marks() { [ "$(nsx "$1" cat /proc/sys/net/ipv4/conf/all/src_valid_mark)" = 0 ] && ! nsx "$1" nft list table ip meshd-mark-mesh0 >/dev/null 2>&1; }
 table_empty() { [ -z "$(nsx "$1" ip -4 route show table $TABLE)" ]; }
 
-stop_node() { # name: SIGTERM, then check that it left no trace
-  local n=$1 pid=${PID[$1]} i rc
-  kill -TERM "$pid" 2>/dev/null
+stop_node() { # name: SIGTERM (or $SIG), then check that it left no trace
+  local n=$1 pid=${PID[$1]} i rc sig=${SIG:-TERM}
+  kill -"$sig" "$pid" 2>/dev/null
+  # (a closing terminal can send SIGHUP more than once)
+  [ "$sig" != HUP ] || { sleep 0.02; kill -HUP "$pid" 2>/dev/null; }
   for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
   if kill -0 "$pid" 2>/dev/null; then
-    kill -KILL "$pid"; fail "$n exits within 30 s of SIGTERM"
+    kill -KILL "$pid"; fail "$n exits within 30 s of SIG$sig"
   else
     wait "$pid"; rc=$?
-    if [ "$rc" = 0 ]; then pass "$n exits cleanly on SIGTERM"; else fail "$n exited with status $rc on SIGTERM"; fi
+    if [ "$rc" = 0 ]; then pass "$n exits cleanly on SIG$sig"; else fail "$n exited with status $rc on SIG$sig"; fi
   fi
   unset 'PID[$n]'
   ok "after stopping $n its interface is gone" no_link "$n" mesh0
@@ -1068,6 +1083,11 @@ kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
 nsx inet nft add table ip mute
 nsx inet nft add chain ip mute i '{ type filter hook input priority 0; policy accept; }'
 nsx inet nft add rule ip mute i udp dport 53 drop
+# (what happens to the rules during the start, whenever it happens)
+ip netns exec "$P-a" ip monitor rule >"$WORK/rules.monitor" 2>&1 &
+MONITOR=$!
+EXTRA_PIDS+=($MONITOR)
+sleep 0.5
 start_node a --exit-node c
 LEAKED=0
 for _ in $(seq 1 30); do
@@ -1076,6 +1096,9 @@ for _ in $(seq 1 30); do
   sleep 0.1
 done
 ok "N2: strict, restart after kill -9 with a mute resolver: nothing got out during the start" test "$LEAKED" = 0
+kill "$MONITOR" 2>/dev/null; wait "$MONITOR" 2>/dev/null
+ok "N2: ... the monitor saw the start" grep -q '^Deleted.*lookup 51900' "$WORK/rules.monitor"
+ok "N2: ... and the blackhole rule was never taken out" bash -c "! grep -q '^Deleted.*blackhole' $WORK/rules.monitor"
 eventually "N2: ... and a connects" 40 lh_up a
 eventually "N2: ... with the exit active" 40 status_has a '^exit: ACTIVE'
 nsx inet nft delete table ip mute
@@ -1093,6 +1116,72 @@ nsx nat1 nft delete table ip blockA
 eventually "N2: the network is back: the lighthouse session is re-established with no resolver and no exit" 90 lh_up a
 eventually "N2: ... and so is the exit" 90 status_has a '^exit: ACTIVE'
 eventually "N2: ... and the web target sees C" 40 sees a 198.51.100.10
+stop_node a
+
+# A17: the exit node is dead and the lighthouse has a new address. The system's
+# lookup goes into the dead tunnel; meshd asks the name server by itself. (The
+# new address is one the lighthouse's host answers on by rewriting it, and the
+# old one is cut off.) Under rp_filter=1, where the replies need the marks too.
+info "phase 3b: A17: a dead exit and a lighthouse that has moved"
+LH_NEW=203.0.113.54
+ip -n "$P-inet" addr add "$LH_NEW/32" dev lo
+ip netns exec "$P-inet" python3 "$HERE/dns.py" "$DNS_IP" "$LH_IP" >>"$LOG/dns.log" 2>&1 &
+DNS_PID=$!
+EXTRA_PIDS+=($DNS_PID)
+rp_set a 1
+start_node a --exit-node c
+eventually "A17: a is connected and the exit is active" 40 status_has a '^exit: ACTIVE'
+stop_node c
+kill "$DNS_PID" 2>/dev/null; wait "$DNS_PID" 2>/dev/null
+ip netns exec "$P-inet" python3 "$HERE/dns.py" "$DNS_IP" "$LH_NEW" >>"$LOG/dns.log" 2>&1 &
+DNS_PID=$!
+EXTRA_PIDS+=($DNS_PID)
+nsx inet nft -f - <<NFT
+table ip moved {
+  chain old { type filter hook prerouting priority -300; ip daddr $LH_IP udp dport 51820 drop; ip daddr $LH_IP tcp dport 443 drop; }
+  chain new { type nat hook prerouting priority -100; ip daddr $LH_NEW udp dport 51820 dnat to $LH_IP; }
+  chain replies { type filter hook output priority 0; ip saddr $LH_IP udp sport 51820 ct status dnat accept; ip saddr $LH_IP udp sport 51820 drop; }
+}
+NFT
+eventually "A17: the lighthouse is lost" 60 bash -c "! grep -q '^lighthouse: .* up' $WORK/run/a/status"
+eventually "A17: meshd asks the name server itself and finds the lighthouse at its new address" 150 status_has a "^lighthouse: $LH_NEW:51820 up"
+ok "A17: ... and says so" log_new a "asking $DNS_IP outside the tunnel"
+ok "A17: the exit is still chosen: nothing goes out directly" bash -c "! ip netns exec $P-a curl -s --max-time 4 http://$WEB_IP:$WEB_PORT/"
+# killed with the lookup in use: the next start and stop leave nothing
+kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null
+start_node a --exit-node c
+eventually "A17: started again after a kill (the lookup again), a is connected" 150 status_has a "^lighthouse: $LH_NEW:51820 up"
+stop_node a
+nsx inet nft delete table ip moved
+kill "$DNS_PID" 2>/dev/null; wait "$DNS_PID" 2>/dev/null
+ip -n "$P-inet" addr del "$LH_NEW/32" dev lo
+rp_set a 0
+start_node c
+
+# A28: one slow run of a tool must not spoil those after it
+info "phase 3b: A28: the exit node on a slow machine"
+eventually "A28: c is up before it is stopped" 30 lh_up c
+stop_node c
+rm -f "$WORK/warm"
+start_node_path "$SLOWBIN:$PATH" c
+eventually "A28: the exit node comes up on a slow machine" 90 lh_up c
+ok "A28: ... with its NAT" nsx c nft list table ip meshd-mesh0
+ok "A28: ... and no tool was killed" bash -c "! tail -n +$((${LOGMARK[c]} + 1)) $LOG/c.log | grep -q 'and was killed'"
+stop_node c
+start_node c
+
+# A25: a closed terminal (SIGHUP) stops meshd like SIGTERM; under nohup not
+info "phase 3b: A25: SIGHUP"
+sed -i "s|^lighthouse = .*|lighthouse = \"$LH_IP:51820\"|" "$WORK/nodes/a/config.toml"
+SIGENV=--default-signal=HUP start_node a --exit-node c
+eventually "A25: the exit is active" 40 status_has a '^exit: ACTIVE'
+SIG=HUP stop_node a
+ok "A25: ... and two SIGHUP do not cut the clean-up short" bash -c "! tail -n +$((${LOGMARK[a]} + 1)) $LOG/a.log | grep -q 'second signal'"
+SIGENV=--ignore-signal=HUP start_node a --exit-node c
+eventually "A25: (nohup) a is connected" 30 lh_up a
+kill -HUP "${PID[a]}"
+sleep 3
+ok "A25: with SIGHUP ignored at the start it goes on" bash -c "kill -0 ${PID[a]} && grep -q '^lighthouse: .* up' $WORK/run/a/status"
 stop_node a
 sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
 sed -i "s|^lighthouse = .*|lighthouse = \"$LH_IP:51820\"|" "$WORK/nodes/a/config.toml"

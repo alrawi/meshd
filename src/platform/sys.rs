@@ -99,6 +99,22 @@ pub fn enlarge_udp_buffers(sock: &UdpSocket) {
     }
 }
 
+/// Whether `signal` is ignored, as `nohup` leaves SIGHUP.
+pub fn signal_ignored(signal: i32) -> bool {
+    // SAFETY: with no new action sigaction only writes the current one into
+    // `old`, a structure of the right type for which all zeroes is valid.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Does this machine do IPv6 at all?
+pub fn has_ipv6() -> bool {
+    std::net::UdpSocket::bind("[::]:0").is_ok()
+}
+
 /// Is the process running with root's effective user id?
 pub fn is_root() -> bool {
     // SAFETY: `geteuid` takes no arguments, cannot fail and has no

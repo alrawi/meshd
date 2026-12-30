@@ -807,7 +807,13 @@ impl Raw {
         ca_pub: &[u8; 32],
         expect_kind: Kind,
     ) -> Result<Raw, ConnectError> {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // loopback of the peer's family
+        let local = if peer.is_ipv6() {
+            "[::1]:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let sock = UdpSocket::bind(local).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let obfs = Obfs::new(secret);
         let mut init = Initiator::new(key, cert.encode().unwrap()).unwrap();

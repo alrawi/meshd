@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
 use crate::node::{bind_node_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
-use crate::platform::cmd::{Runner, SystemRunner};
+use crate::platform::cmd::{self, Phase, Runner, SystemRunner};
 use crate::platform::devsel;
 use crate::platform::hosts;
 use crate::platform::iface::{configure_interface, mesh_mtu};
@@ -57,6 +57,51 @@ pub fn os_net(
             state,
         )),
         Os::MacOs => Arc::new(MacNet::new(runner, mesh_if, state)),
+    }
+}
+
+/// Sets [`Phase::Stop`] when dropped.
+struct StopPhase;
+
+impl Drop for StopPhase {
+    fn drop(&mut self) {
+        cmd::set_phase(Phase::Stop);
+    }
+}
+
+/// Put the routes right. What meshd just changed itself is not news, or a
+/// repair would call for the next one; another may have changed something
+/// meanwhile, so one more look follows, and no third.
+fn refresh_and_look(
+    refresh: impl FnOnce(),
+    changed: impl FnOnce() -> bool,
+    looks: &mut SecondLook,
+    second: bool,
+    now: Instant,
+) {
+    refresh();
+    if changed() && !second {
+        looks.ask(now);
+    }
+}
+
+/// One more look at the routes, 2 s after a refresh during which the routing
+/// table changed. That look calls for no third one.
+#[derive(Default)]
+struct SecondLook(Option<Instant>);
+
+impl SecondLook {
+    fn ask(&mut self, now: Instant) {
+        self.0 = Some(now + Duration::from_secs(2));
+    }
+
+    /// Is it time? Then it is taken.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self.0.is_some_and(|t| now >= t);
+        if due {
+            self.0 = None;
+        }
+        due
     }
 }
 
@@ -230,6 +275,7 @@ pub fn run_up(
     // First of all: a signal during startup is then honoured at the first
     // check, instead of killing us half-configured.
     let shutdown = Shutdown::install()?;
+    cmd::set_phase(Phase::Start);
     if !sys::is_root() {
         return Err(Error::state(
             "`meshd up` must run as root (it creates a network interface and changes routes); \
@@ -388,6 +434,8 @@ fn run_node(
     // Cleanup steps registered below run in reverse order, on success, on a
     // startup error and on a panic alike.
     let mut td = Teardown::new();
+    // (dropped before `td`: an error on the way up tears down as a stop does)
+    let _stopping = StopPhase;
 
     let saved = Arc::new(StateFile::new(state_path.clone(), &ifname));
     let board = Arc::new(StatusBoard::new());
@@ -416,6 +464,9 @@ fn run_node(
     // between removing them and putting ours in `exit_strict` must not be open.
     let resolve = || initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
     let early = config::load_last_lighthouse(dir, &config.lighthouse).and_then(|_| resolve());
+    if config.exit_strict && config.exit_node.is_some() {
+        net.hold_strict();
+    }
     net.remove_stale(prev.as_ref());
     // another rule at one of our priorities: not ours to remove, so not ours
     // to run beside
@@ -499,6 +550,7 @@ fn run_node(
         let f = forwarding.clone();
         let remove = opened.remover();
         shutdown.on_force(move || {
+            cmd::set_phase(Phase::Stop);
             r.cleanup_forced();
             if let Some(f) = &f {
                 f.stop_forced();
@@ -603,7 +655,9 @@ fn run_node(
     let mut route_watch = (os == Os::MacOs).then(RouteWatch::open).flatten();
     let mut routes_moved = false;
     let mut last_moved = Instant::now();
+    let mut looks = SecondLook::default();
     let mut fatal: Option<String> = None;
+    cmd::set_phase(Phase::Run);
     while !shutdown.sleep(Duration::from_millis(250)) {
         if let Some(e) = handle.fatal_error() {
             crate::errln!(
@@ -613,7 +667,8 @@ fn run_node(
             break;
         }
         board.set("device", opened.status_lines());
-        let mut due = Instant::now() >= next;
+        let second = looks.due(Instant::now());
+        let mut due = Instant::now() >= next || second;
         // macOS: the socket is bound to one interface; a failing send
         // usually means the default route moved
         // (and the routes may have asked to be looked at again)
@@ -645,6 +700,7 @@ fn run_node(
                     );
                     handle.set_local(&now.ips, &now.subnets);
                     local = now;
+                    routes.forget_failures();
                     // the new network needs its routes and rules now
                     due = true;
                 }
@@ -690,18 +746,20 @@ fn run_node(
             routes.set_bound(bound_if.is_some());
         }
         // re-assert rules and routes, whatever the interfaces did
-        routes.refresh();
-        // what meshd just changed itself is not news, or a repair would call
-        // for the next one
-        if let Some(w) = route_watch.as_mut() {
-            w.changed();
-        }
+        refresh_and_look(
+            || routes.refresh(),
+            || route_watch.as_mut().is_some_and(RouteWatch::changed),
+            &mut looks,
+            second,
+            Instant::now(),
+        );
         if let Some(fw) = &forwarding {
             fw.refresh(&*net);
         }
     }
 
     crate::errln!("meshd: shutting down");
+    cmd::set_phase(Phase::Stop);
     drop(names_file);
     // engine first (so no hook can run again), then (in this order) NAT and
     // forwarding, the routes and rules, and the state file; the interface
@@ -773,6 +831,28 @@ mod tests {
     use super::*;
     use crate::cert::Kind;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn a_change_during_a_refresh_is_looked_at_once_more_and_no_third_time() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(60);
+        let mut looks = SecondLook::default();
+        refresh_and_look(|| (), || true, &mut looks, false, t0);
+        assert!(looks.due(later), "asked for");
+        refresh_and_look(|| (), || true, &mut looks, true, later);
+        assert!(!looks.due(later + Duration::from_secs(60)), "a third look");
+    }
+
+    #[test]
+    fn one_more_look_after_a_change_during_the_refresh() {
+        let now = Instant::now();
+        let mut looks = SecondLook::default();
+        assert!(!looks.due(now));
+        looks.ask(now);
+        assert!(!looks.due(now + Duration::from_secs(1)));
+        assert!(looks.due(now + Duration::from_secs(2)));
+        assert!(!looks.due(now + Duration::from_secs(60)), "taken");
+    }
 
     #[test]
     fn what_uninstall_removes_includes_the_routes_and_rules() {

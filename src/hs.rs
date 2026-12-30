@@ -3,7 +3,9 @@
 //! overall and per source so that no single source can fill it.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
+
+use crate::limiter::source_key;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -40,7 +42,7 @@ pub struct HalfOpen<T> {
     /// Caller context (for example the path the HS1 arrived on).
     pub ctx: T,
     key: Hs1Key,
-    src: Ipv4Addr,
+    src: IpAddr,
     resp_idx: u32,
 }
 
@@ -60,7 +62,7 @@ impl<T> HalfOpen<T> {
 pub struct HalfOpenTable<T> {
     map: HashMap<u32, HalfOpen<T>>,
     dups: HashMap<Hs1Key, u32>,
-    per_src: HashMap<Ipv4Addr, usize>,
+    per_src: HashMap<IpAddr, usize>,
     cap: usize,
     per_source_cap: usize,
     expiry: Duration,
@@ -110,17 +112,20 @@ impl<T> HalfOpenTable<T> {
     }
 
     /// Does `src` already hold its share?
-    pub fn source_full(&self, src: Ipv4Addr) -> bool {
+    pub fn source_full(&self, src: impl Into<IpAddr>) -> bool {
+        let src = source_key(src);
         self.per_src.get(&src).copied().unwrap_or(0) >= self.per_source_cap
     }
 
     /// Is there room for one more handshake from `src`?
-    pub fn has_room(&self, src: Ipv4Addr) -> bool {
+    pub fn has_room(&self, src: impl Into<IpAddr>) -> bool {
+        let src = source_key(src);
         !self.is_full() && !self.source_full(src)
     }
 
     /// Entries held by `src`.
-    pub fn held_by(&self, src: Ipv4Addr) -> usize {
+    pub fn held_by(&self, src: impl Into<IpAddr>) -> usize {
+        let src = source_key(src);
         self.per_src.get(&src).copied().unwrap_or(0)
     }
 
@@ -143,12 +148,13 @@ impl<T> HalfOpenTable<T> {
         &mut self,
         resp_idx: u32,
         key: Hs1Key,
-        src: Ipv4Addr,
+        src: impl Into<IpAddr>,
         responder: Responder,
         hs2: Vec<u8>,
         now: Instant,
         ctx: T,
     ) -> bool {
+        let src = source_key(src);
         if !self.has_room(src) {
             return false;
         }
@@ -197,6 +203,7 @@ impl<T> HalfOpenTable<T> {
 mod tests {
     use super::*;
     use crate::session::generate_static_keypair;
+    use std::net::Ipv4Addr;
 
     const SRC: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 

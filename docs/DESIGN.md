@@ -1323,6 +1323,23 @@ that a restart wakes no resting node.
   another computer replaces the certificate, and traffic goes out directly,
   with the log line above; an expired exit certificate stays chosen and
   blocked, and status says it does not answer.
+  A start after a killed strict run leaves that run's blackhole (and the
+  main-table rule ahead of it) where it is while it removes the rest, so there
+  is no moment in which traffic for the internet goes out directly.
+  A dead exit node is not dropped, so a lighthouse that has moved could never
+  be found again where the resolver is only reachable through it. Hence meshd
+  has a DNS query of its own: the system's resolver cannot be told to keep off
+  the tunnel, a DNS library would be far more code, and routing the name
+  servers around the tunnel would send the user's own lookups outside it. With
+  an exit node configured and no lighthouse session for
+  `lighthouse_dead_after`, an A query for the lighthouse's name alone goes to
+  the system's name servers from a marked (Linux) or bound (macOS) socket, at
+  most every 30 s (`src/dns.rs` parses, `src/node.rs` asks). Never to a server
+  that is not configured; a loopback stub is passed over
+  (`/run/systemd/resolve/resolv.conf`, `scutil --dns`). The address that
+  last worked is tried every second time, so wrong answers cannot lock the node
+  out; answers that can be no lighthouse (0/8, 127/8, 224/4, 240/4, the mesh)
+  are dropped.
   IPv6 is not tunnelled, so while the exit route (or the strict blackhole) is
   in, IPv6 is refused locally, as unreachable, so that programs fall back to
   IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at

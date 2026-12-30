@@ -328,8 +328,25 @@ start_up
 eventually "ping of the peer after a start" 30 ping1 "$PEER"
 probes peer "ping $MAC"
 eventually "the peer's pings are answered" 20 heard peer "reply ping $MAC"
-for how in "a restart" "kill -9"; do
-  if [ "$how" = "kill -9" ]; then kill_up; else stop_up; fi
+# like a closed terminal or a lost SSH session, which can send SIGHUP twice
+hup_up() {
+  kill -HUP "$UP_PID"
+  sleep 0.02
+  kill -HUP "$UP_PID" 2>/dev/null
+  for _ in $(seq 1 30); do kill -0 "$UP_PID" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$UP_PID" 2>/dev/null; then fail "SIGHUP ends meshd up within 30 s"; kill -KILL "$UP_PID"; fi
+  wait "$UP_PID"
+  local rc=$?
+  UP_PID=""
+  ok "SIGHUP ends meshd up with status 0" test "$rc" = 0
+  ok "... and leaves no route to the subnet" test "$(route_iface 10.99.0.7)" = "$DEFAULT_IF"
+}
+for how in "a restart" "kill -9" "a closed terminal"; do
+  case $how in
+  "kill -9") kill_up ;;
+  "a restart") stop_up ;;
+  *) hup_up ;;
+  esac
   forget peer
   start_up
   # (both measured from the start; 1 to 2 s on the runner)

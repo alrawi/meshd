@@ -14,6 +14,7 @@ pub mod cert;
 pub mod codec;
 pub mod config;
 pub mod device;
+mod dns;
 pub mod endpoint;
 pub mod enroll;
 pub mod error;
