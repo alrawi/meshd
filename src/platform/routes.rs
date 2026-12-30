@@ -3741,6 +3741,23 @@ mod tests {
         assert_eq!(at_first_change.policy_fwmark, Some(0xca6c));
     }
 
+    /// What the next start needs to remove the mesh network's rule.
+    #[test]
+    fn linux_records_the_mesh_rule() {
+        let dir = std::env::temp_dir().join(format!("meshd-mr-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sp = dir.join("state");
+        let state = Arc::new(StateFile::new(sp.clone(), "mesh0"));
+        let runner = Arc::new(FakeRunner::new());
+        runner.on(Kernel::default().handler());
+        let net = LinuxNet::new(runner, "mesh0", 51900, 0xca6c, 31900, state);
+        net.set_base_route(cidr("10.77.0.0/24"));
+        net.sync(&want(&[], false, false));
+        let c = StateFile::read(&sp).unwrap().unwrap();
+        assert_eq!(c.mesh_rule.as_deref(), Some("10.77.0.0/24"));
+        assert_eq!(c.mesh_rule_priority, Some(5100));
+    }
+
     #[test]
     fn linux_without_state_file_access_changes_nothing() {
         let runner = Arc::new(FakeRunner::new());
@@ -3911,39 +3928,6 @@ mod tests {
     }
 
     #[test]
-    fn linux_without_ipv6_policy_rules_stops_cleanly_and_says_so() {
-        let (net, k, runner, _) = linux6();
-        let kernel = k.handler();
-        runner.on(move |c| {
-            let rules6 = c.args.first().map(String::as_str) == Some("-6")
-                && c.args.get(1).map(String::as_str) == Some("rule");
-            if rules6 {
-                let why = "RTNETLINK answers: Address family not supported by protocol";
-                Some(Ok(Output::failure(why)))
-            } else {
-                kernel(c)
-            }
-        });
-        for _ in 0..3 {
-            net.sync(&want(&[], false, false));
-        }
-        assert!(net.remove_all(), "a clean stop without an exit");
-        let have = net.sync(&want(&[], true, false));
-        assert!(
-            have.exit && have.ipv6_open && !have.ipv6_blocked,
-            "{have:?}"
-        );
-        net.sync(&want(&[], true, false));
-        assert!(net.remove_all());
-        let asked = runner
-            .lines()
-            .iter()
-            .filter(|l| l.contains("-6 rule"))
-            .count();
-        assert_eq!(asked, 1, "asked once: {:?}", runner.lines());
-    }
-
-    #[test]
     fn linux_behind_a_translator_leaves_ipv6_open_and_says_so() {
         let (net, k, runner, _) = linux6();
         let kernel = k.handler();
@@ -3974,6 +3958,39 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.iter().any(|l| l.starts_with("ipv6: refused")));
+    }
+
+    #[test]
+    fn linux_without_ipv6_policy_rules_stops_cleanly_and_says_so() {
+        let (net, k, runner, _) = linux6();
+        let kernel = k.handler();
+        runner.on(move |c| {
+            let rules6 = c.args.first().map(String::as_str) == Some("-6")
+                && c.args.get(1).map(String::as_str) == Some("rule");
+            if rules6 {
+                let why = "RTNETLINK answers: Address family not supported by protocol";
+                Some(Ok(Output::failure(why)))
+            } else {
+                kernel(c)
+            }
+        });
+        for _ in 0..3 {
+            net.sync(&want(&[], false, false));
+        }
+        assert!(net.remove_all(), "a clean stop without an exit");
+        let have = net.sync(&want(&[], true, false));
+        assert!(
+            have.exit && have.ipv6_open && !have.ipv6_blocked,
+            "{have:?}"
+        );
+        net.sync(&want(&[], true, false));
+        assert!(net.remove_all());
+        let asked = runner
+            .lines()
+            .iter()
+            .filter(|l| l.contains("-6 rule"))
+            .count();
+        assert_eq!(asked, 1, "asked once: {:?}", runner.lines());
     }
 
     #[test]
@@ -5657,6 +5674,55 @@ mod tests {
         assert!(!recorded(&sp).mac_block6);
         net.sync(&exit_want());
         assert!(net.remove_all() && k.block6.lock().unwrap().is_none());
+    }
+
+    /// IPv6 is not opened while IPv4 may still go into the tunnel.
+    #[test]
+    fn macos_keeps_refusing_ipv6_while_the_exit_route_will_not_go() {
+        let k = mac_kernel();
+        let (net, runner) = mac_on(&k, Arc::new(StateFile::memory()));
+        assert!(net.sync(&exit_want()).ipv6_blocked);
+        *k.deletes_fail.lock().unwrap() = true;
+        let have = net.sync(&want(&[], false, false));
+        assert!(have.stuck && have.ipv6_blocked, "{have:?}");
+        assert!(k.block6.lock().unwrap().is_some());
+        // and at stop
+        assert!(!net.remove_all());
+        assert!(k.block6.lock().unwrap().is_some());
+        // (not even tried: that the fake refuses it too proves nothing)
+        let lines = runner.lines();
+        assert!(
+            !lines.iter().any(|l| l.contains("delete -inet6")),
+            "{lines:?}"
+        );
+    }
+
+    /// Nor refused when only a half of the exit route is meshd's.
+    #[test]
+    fn macos_refuses_no_ipv6_for_half_an_exit_route() {
+        let k = mac_kernel();
+        let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+        assert!(net.sync(&exit_want()).ipv6_blocked);
+        // another takes one half, and the other cannot be taken out
+        k.hold("128.0.0.0/1", "utun9");
+        *k.deletes_fail.lock().unwrap() = true;
+        let have = net.sync(&exit_want());
+        assert!(have.stuck && !have.ipv6_blocked, "{have:?}");
+    }
+
+    /// The second signal comes while routes are being changed: the state file
+    /// says what there is to remove, the reject routes among it.
+    #[test]
+    fn macos_emergency_path_removes_the_reject_routes_too() {
+        let k = mac_kernel();
+        let (state, _) = mac_state();
+        let (net, _) = mac_on(&k, state);
+        net.sync(&exit_want());
+        assert!(k.block6.lock().unwrap().is_some());
+        let busy = net.mine.lock().unwrap();
+        net.remove_all_forced();
+        drop(busy);
+        assert!(k.block6.lock().unwrap().is_none() && k.nat64.lock().unwrap().is_none());
     }
 
     #[test]
