@@ -381,6 +381,11 @@ transfers of full-size packets, but 8 to 15 times the traffic for small
 packets and about 47 MB a day per idle peer. `meshd status` shows the value in
 use and where it came from. See DESIGN.md, "Padding and overhead".
 
+## Security
+
+What meshd protects and what it does not, where the keys are, what to do after
+a loss and how to report a fault: [docs/SECURITY.md](docs/SECURITY.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). The software that is linked into the program, and
