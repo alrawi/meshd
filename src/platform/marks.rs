@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::platform::cmd::{run_checked, Cmd, Runner};
+use crate::platform::cmd::{is_gone, run_checked, Cmd, Runner};
 use crate::platform::nat::{ipt_tag, iptables_cmd, remove_tagged_iptables, IptRule};
 use crate::platform::state::{Changes, StateFile};
 
@@ -337,7 +337,7 @@ impl Marks {
         let mut clean = true;
         if g.backend == Some(Backend::Nft) || snap.nft_marks {
             let gone = run_checked(&*self.runner, &nft_mark_delete_cmd(&self.mesh_if)).is_ok()
-                || self.quiet(&nft_mark_list_cmd(&self.mesh_if)).is_none();
+                || is_gone(&*self.runner, &nft_mark_list_cmd(&self.mesh_if));
             if gone {
                 let _ = self.state.update(|c| c.nft_marks = false);
             } else {
@@ -530,6 +530,19 @@ mod tests {
         assert!(runner
             .lines()
             .contains(&"nft delete table ip meshd-mark-mesh0".to_owned()));
+    }
+
+    #[test]
+    fn a_hung_nft_at_the_stop_keeps_the_record() {
+        let runner = Arc::new(FakeRunner::new());
+        let state = Arc::new(StateFile::memory());
+        let mut m = Marks::new(runner.clone(), "mesh0", 0xca6c, state.clone());
+        m.proc_root = proc_with("0\n");
+        m.set_port(41000);
+        assert!(m.ensure().is_ok());
+        runner.on(|c| (c.prog == "nft").then(|| Err(std::io::ErrorKind::TimedOut.into())));
+        assert!(!m.remove());
+        assert!(state.snapshot().nft_marks);
     }
 
     #[test]

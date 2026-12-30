@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Error, Result};
-use crate::platform::cmd::{run_checked, Cmd, Runner};
+use crate::platform::cmd::{is_gone, run_checked, Cmd, Runner};
 use crate::platform::net::network_of;
 use crate::platform::routes::RouteNet;
 use crate::platform::state::{Changes, StateFile, StatusBoard};
@@ -481,12 +481,14 @@ pub fn remove_tagged_iptables(runner: &dyn Runner, what: &str, tag: &str) -> boo
             args.extend(["-t", t]);
         }
         args.extend(["-S", chain]);
-        let Some(list) = runner
-            .run(&Cmd::new("iptables", &args))
-            .ok()
-            .filter(|o| o.ok)
-        else {
-            continue;
+        let list = match runner.run(&Cmd::new("iptables", &args)) {
+            Ok(o) if o.ok => o,
+            // not answered in time: not seen to be gone
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                failed = true;
+                continue;
+            }
+            _ => continue,
         };
         for del in stale_iptables_deletes(&list.stdout, table, tag) {
             if runner.run(&del).ok().is_some_and(|o| o.ok) {
@@ -881,7 +883,7 @@ impl State {
             Nat::Nft => {
                 // a table that is already gone is as good as deleted
                 if run_checked(&*self.runner, &nft_delete_cmd(&self.mesh_if)).is_err()
-                    && self.run_quiet(&nft_list_cmd(&self.mesh_if)).is_some()
+                    && !is_gone(&*self.runner, &nft_list_cmd(&self.mesh_if))
                 {
                     failed = true;
                 }
