@@ -209,7 +209,6 @@ cleanup() {
   disarm_watchdog
   first_network
   vpn_down
-  if [ "$OS" = Darwin ]; then ifconfig feth5 destroy 2>/dev/null; ifconfig feth6 destroy 2>/dev/null; fi
   [ -s "$WORK/hung/pid" ] && kill "$(cat "$WORK/hung/pid")" 2>/dev/null
   if [ -n "$UP_PID" ]; then
     for _ in $(seq 1 30); do kill -0 "$UP_PID" 2>/dev/null || break; sleep 1; done

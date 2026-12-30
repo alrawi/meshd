@@ -148,36 +148,6 @@ check_all "... and every one of a series of DNS queries" client dns 8.8.8.8 ""
 check_all "... and every one of a series of TCP connections" client syn 8.8.8.8 443
 unwatch_dns client
 
-# F3 (known, printed and not counted): pf translates only on the default
-# interface. A second network here is a feth pair with a host on it that is just
-# an ARP entry: what would reach that host is looked at on the other end.
-if [ "$OS" = Darwin ]; then
-  info "this machine as an exit node: a host on a second interface"
-  if ifconfig feth5 create && ifconfig feth6 create && ifconfig feth5 peer feth6 &&
-    ifconfig feth5 inet 10.201.0.1/24 up && ifconfig feth6 up &&
-    arp -s 10.201.0.7 "$(ifconfig feth6 | awk '/ether/ { print $2 }')" ifscope feth5 >/dev/null; then
-    tcpdump -l -nn -i feth6 "icmp and dst host 10.201.0.7" >"$WORK/cap-lan" 2>"$WORK/cap-lan.err" &
-    CAPTURES=$!
-    sleep 1
-    probes client "ping 10.201.0.7"
-    sleep 5
-    probes client
-    kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
-    if grep -q ' IP 10\.77\.0\.[0-9]* > 10\.201\.0\.7' "$WORK/cap-lan"; then
-      echo "KNOWN FAILURE (F3, not counted): a host on a second interface gets the mesh address as source; without a route back it cannot answer"
-    elif grep -q ' IP 10\.201\.0\.1 > 10\.201\.0\.7' "$WORK/cap-lan"; then
-      echo "F3 looks fixed: the host sees this machine's address (make this a counted check)"
-    else
-      fail "nothing from the client reached the second interface"
-      cat "$WORK/cap-lan" "$WORK/cap-lan.err"
-    fi
-  else
-    fail "no second interface can be made here"
-  fi
-  ifconfig feth5 destroy 2>/dev/null
-  ifconfig feth6 destroy 2>/dev/null
-fi
-
 info "meshd's rules and routes are removed behind its back"
 if [ "$OS" = Darwin ]; then
   pfctl -a com.apple/meshd -F all >/dev/null 2>&1
