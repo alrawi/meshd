@@ -1012,7 +1012,17 @@ node it does not drop it for being silent. `meshd status` then says `exit node
 NAME does not answer: nothing goes out through it until it is back`. To leave
 it, take `exit_node` out of `config.toml` and restart meshd. Only revoking the
 exit node makes meshd let go of it by itself (and traffic then goes out
-directly, as above). If you would rather have no connectivity than
+directly, as above). A restart does too: after a restart of meshd, a reboot or
+a crash while the exit node is dead, traffic goes out directly until it is back,
+and `meshd status` says so; `exit_strict` (Linux) prevents that.
+
+When the exit node is dead and the lighthouse has a new address, the ordinary
+lookup of its name would go into the dead tunnel. meshd then asks the machine's
+name servers itself: the lookup of the lighthouse's name goes outside the
+tunnel, like the connection to it.
+
+On a network with a login page, the page may not open while an exit node is in
+use: switch the exit node off first. If you would rather have no connectivity than
 direct connectivity whenever the exit is not active, set `exit_strict = true`
 (Linux only): meshd then keeps the `blackhole` rule (priority 31902) while no
 exit route is up, status says `exit: NOT ACTIVE (strict: ...)`, and a `kill -9`
@@ -1081,7 +1091,9 @@ exit node is in use (and, with `exit_strict`, while it is configured). Programs
 get "network unreachable" at once and use IPv4. `meshd status` says
 `ipv6: refused while the exit node is in use`.
 
-- Link-local addresses and your LAN's own IPv6 prefix go on working.
+- Link-local addresses and your LAN's own IPv6 prefix go on working. A route
+  shorter than /16 is no local network: a company's `fd00::/8` through another
+  VPN is refused too while an exit node is in use.
 - Another VPN can put routes on the machine that win over the exit node or
   over this refusal. meshd does not remove them; `meshd status` then has a
   `warning:` line that names the interface.
