@@ -1077,6 +1077,9 @@ get "network unreachable" at once and use IPv4. `meshd status` says
 `ipv6: refused while the exit node is in use`.
 
 - Link-local addresses and your LAN's own IPv6 prefix go on working.
+- Another VPN can put routes on the machine that win over the exit node or
+  over this refusal. meshd does not remove them; `meshd status` then has a
+  `warning:` line that names the interface.
 - macOS: between two networks (another Wi-Fi, waking up) IPv6 often comes
   before IPv4. It stays refused until IPv4 is back and the exit with it. On a
   network that gives no IPv4 at all, meshd gives the exit node up after about

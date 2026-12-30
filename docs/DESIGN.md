@@ -1316,8 +1316,11 @@ that a restart wakes no resting node.
   in, IPv6 is refused locally, as unreachable, so that programs fall back to
   IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at
   `rule_priority` and `not fwmark .. unreachable` at `rule_priority + 2`, in the
-  IPv6 rules; link-local and specific routes (the LAN) go on, meshd's marked
-  sockets pass. macOS: reject routes for `2000::/3` and for `64:ff9b::/32`
+  IPv6 rules; link-local and routes of /16 and longer (the LAN) go on, meshd's
+  marked sockets pass. The first rule says `suppress_prefixlength 15`: a
+  shorter route is no local network but a VPN's share of the internet (`::/1`,
+  `2000::/3`), `fc00::/7` with them, so another VPN's unique local addresses
+  are refused too while an exit is in use. macOS: reject routes for `2000::/3` and for `64:ff9b::/32`
   (NAT64, which lies outside it). One that goes to `::1` as a reject route is
   taken to be meshd's, also with no record of it (a lost state file must not
   leave IPv6 dead until a reboot); any other is left alone. They stay in while
@@ -1328,6 +1331,11 @@ that a restart wakes no resting node.
   start, and `meshd remove-device` (run by the uninstaller) removes it on
   a machine where meshd is not started again. After `kill -9` it stays: closed
   is the safe side.
+  After installing, on both systems, meshd asks the kernel where an address
+  nobody has leads (`192.0.2.1`; `2001:db8::1` while IPv6 is refused). Another
+  program's more specific routes win over meshd's; then status and log say
+  which interface, and never that all traffic goes through the exit node or
+  that IPv6 is refused. meshd does not fight them.
 - **Another VPN on the same machine.** A VPN client with its exit node on may
   take the networks of every other interface into its own tunnel, the mesh
   network with them (Tailscale does). meshd keeps the mesh out of that:

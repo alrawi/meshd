@@ -723,6 +723,18 @@ nsx a ip -4 route flush table $TABLE
 eventually "...and the same after its table was flushed" 25 sees a 198.51.100.10
 stop_a_service
 
+# another VPN's more specific routes in main win over the exit route: said
+for half in 0.0.0.0/1 128.0.0.0/1; do ip -n "$P-a" route add "$half" via 10.1.0.1 dev a-n1; done
+eventually "another's two halves win over the exit: status says so" 25 status_has a '^warning: exit: NOT all IPv4'
+ok "... and does not say the exit is ACTIVE" test -z "$(status_of a | grep '^exit: ACTIVE')"
+for half in 0.0.0.0/1 128.0.0.0/1; do ip -n "$P-a" route del "$half" via 10.1.0.1 dev a-n1; done
+eventually "... gone with them" 25 status_has a '^exit: ACTIVE'
+if [ "$HAVE_V6" = 1 ]; then
+  ip -n "$P-a" -6 route add 2000::/3 via "$V6_NEAR" dev a-n1
+  ok "IPv6: a route of 2000::/3 through the uplink does not get around the refusal" refused6
+  ip -n "$P-a" -6 route del 2000::/3 via "$V6_NEAR" dev a-n1
+fi
+
 if [ "$HAVE_V6" = 1 ]; then
   info "IPv6 refusal: removed behind meshd's back, after a stop, after kill -9"
   GONE=0

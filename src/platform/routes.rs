@@ -101,7 +101,17 @@ pub struct Installed {
     /// It should be refused and could not be, on a host that has IPv6: that
     /// traffic goes out directly.
     pub ipv6_open: bool,
+    /// The exit route is in, and IPv4 to the internet leads through this
+    /// interface all the same: somebody else's more specific routes.
+    pub bypass4: Option<String>,
+    /// The same for IPv6 while it is refused.
+    pub bypass6: Option<String>,
 }
+
+/// Addresses nobody has (for documentation), to ask the kernel where the
+/// internet leads.
+const PROBE4: &str = "192.0.2.1";
+const PROBE6: &str = "2001:db8::1";
 
 /// The two halves of a network.
 fn halves((net, p): (Ipv4Addr, u8)) -> Option<[(Ipv4Addr, u8); 2]> {
@@ -308,14 +318,23 @@ pub fn linux_rule_cmd(action: &str, kind: RuleKind, prio: u32, fwmark: u32, tabl
     Cmd::with_args("ip", a)
 }
 
+/// How short a route in `main` is no local network's, for IPv6: up to this it
+/// is suppressed. VPNs take the IPv6 internet by halves and quarters (`::/1`,
+/// `2000::/3`, `fc00::/7`), which would otherwise win over the refusal.
+const SUPPRESS6: &str = "15";
+
 /// The IPv6 twin of two of the rules, in while IPv4 goes to an exit node:
 /// [`RuleKind::MainSuppress`] lets link-local, the LAN and every other
-/// specific route go on, and [`RuleKind::Blackhole`] (here `unreachable`, so
+/// route of at least /16 go on, and [`RuleKind::Blackhole`] (here `unreachable`, so
 /// that programs fall back to IPv4 at once) refuses the rest. meshd's marked
 /// sockets pass both.
 pub fn linux_rule6_cmd(action: &str, kind: RuleKind, prio: u32, fwmark: u32) -> Cmd {
     let mut c = linux_rule_cmd(action, kind, prio, fwmark, 0);
     c.args[0] = "-6".into();
+    if kind.suppresses() {
+        c.args.pop();
+        c.args.push(SUPPRESS6.into());
+    }
     if let Some(a) = c.args.iter_mut().find(|a| *a == "blackhole") {
         *a = "unreachable".into();
     }
@@ -327,7 +346,13 @@ pub fn classify_rule6(text: &str, fwmark: u32, table: u32) -> Option<RuleKind> {
     if text.split_whitespace().any(|t| t == "blackhole") {
         return None;
     }
-    let text = text.replace("unreachable", "blackhole");
+    let ours = format!("suppress_prefixlength {SUPPRESS6}");
+    if text.contains("suppress_prefixlength") && !text.ends_with(&ours) {
+        return None;
+    }
+    let text = text
+        .replace("unreachable", "blackhole")
+        .replace(&ours, "suppress_prefixlength 0");
     classify_rule(&text, fwmark, table)
         .filter(|k| matches!(k, RuleKind::MainSuppress | RuleKind::Blackhole))
 }
@@ -768,6 +793,19 @@ impl LinuxNet {
         true
     }
 
+    /// Where the kernel would send a packet of meshd's users to `addr`;
+    /// `None` if nowhere (refused), or if it cannot be asked.
+    fn leads_to(&self, family: &str, addr: &str) -> Option<String> {
+        let o = self.quiet(&Cmd::new("ip", &[family, "route", "get", addr]))?;
+        let mut words = o.stdout.split_whitespace();
+        let first = words.clone().next()?;
+        if ["unreachable", "blackhole", "prohibit"].contains(&first) {
+            return None;
+        }
+        words.find(|w| *w == "dev")?;
+        words.next().map(str::to_owned)
+    }
+
     fn uplink(&self) -> Option<String> {
         self.default_gateway().ok().flatten().map(|g| g.iface)
     }
@@ -935,6 +973,13 @@ impl RouteNet for LinuxNet {
         let done = self.block_ipv6(block);
         have.ipv6_blocked = block && done && self.ipv6_stack();
         have.ipv6_open = block && !done && self.has_ipv6();
+        // ---- and does the kernel do what was asked for?
+        if have.exit {
+            have.bypass4 = self.leads_to("-4", PROBE4).filter(|i| *i != self.mesh_if);
+        }
+        if have.ipv6_blocked {
+            have.bypass6 = self.leads_to("-6", PROBE6);
+        }
         // ---- no exit route any more: the connmark rules can go
         if !exit_routes {
             self.marks.remove();
@@ -1457,6 +1502,34 @@ impl MacNet {
         have.ipv6_open = wanted && !done && self.has_ipv6();
     }
 
+    /// What `route -n get` says of `addr`: the interface it leads through;
+    /// `None` if it is refused, or if nothing can be told.
+    fn leads_to(&self, inet6: bool, addr: &str) -> Option<String> {
+        let mut args = vec!["-n", "get"];
+        args.extend(inet6.then_some("-inet6"));
+        args.push(addr);
+        let o = self.runner.run(&Cmd::new("route", &args)).ok()?;
+        let field = |name: &str| {
+            o.stdout
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(name))
+                .map(str::trim)
+        };
+        let refused =
+            field("flags:").is_some_and(|f| f.contains("REJECT") || f.contains("BLACKHOLE"));
+        (!refused).then(|| field("interface:").map(str::to_owned))?
+    }
+
+    /// Does the kernel do what was asked for?
+    fn check_bypass(&self, have: &mut Installed) {
+        if have.exit {
+            have.bypass4 = self.leads_to(false, PROBE4).filter(|i| *i != self.mesh_if);
+        }
+        if have.ipv6_blocked {
+            have.bypass6 = self.leads_to(true, PROBE6);
+        }
+    }
+
     fn has_ipv6(&self) -> bool {
         self.runner
             .run(&Cmd::new("route", &["-n", "get", "-inet6", "default"]))
@@ -1679,6 +1752,7 @@ impl MacNet {
         crate::errln!("meshd: cannot read the routing table: {why}");
         let mut have = self.installed(mine, want.exit, refused, Vec::new());
         self.sync_block6(mine, want.exit_chosen && !want.exit, &mut have);
+        self.check_bypass(&mut have);
         have
     }
 
@@ -1725,6 +1799,8 @@ impl MacNet {
             stuck,
             ipv6_blocked: false,
             ipv6_open: false,
+            bypass4: None,
+            bypass6: None,
         }
     }
 
@@ -2048,6 +2124,7 @@ impl RouteNet for MacNet {
         let waiting = want.exit_chosen
             && (!want.exit || macos_primary(&table.defaults, &self.mesh_if).is_none());
         self.sync_block6(&mut all, waiting, &mut have);
+        self.check_bypass(&mut have);
         have
     }
 
@@ -2181,6 +2258,20 @@ const IPV6_OPEN: &str = "IPv6 could NOT be blocked: IPv6 traffic keeps going out
 const IPV6_WAITING: &str = "IPv6 stays refused while IPv4 has no network to reach the exit \
                             node through (to have IPv6 without the exit node, take \
                             `exit_node` out of config.toml and restart meshd)";
+
+fn exit_bypassed(other: &str) -> String {
+    format!(
+        "warning: exit: NOT all IPv4 traffic goes through the exit node: routes through {other} \
+         (another VPN?) win over meshd's"
+    )
+}
+
+fn ipv6_bypassed(other: &str) -> String {
+    format!(
+        "warning: IPv6 is NOT all refused: routes through {other} (another VPN?) win over \
+         meshd's, and it goes out there"
+    )
+}
 
 /// The [`Hooks`] implementation of the platform layer.
 pub struct OsRoutes {
@@ -2411,7 +2502,16 @@ impl Inner {
         let before = std::mem::take(&mut self.have.mesh_route);
         let was_open = self.have.ipv6_open;
         let was_waiting = self.ipv6_waiting();
+        let before6 = self.have.bypass6.clone();
         self.have = self.net.sync(&want);
+        if let Some(other) = self
+            .have
+            .bypass6
+            .as_ref()
+            .filter(|_| self.have.bypass6 != before6)
+        {
+            crate::errln!("meshd: {}", ipv6_bypassed(other));
+        }
         if self.ipv6_waiting() != was_waiting {
             if !was_waiting {
                 crate::errln!("meshd: exit: {IPV6_WAITING}");
@@ -2442,7 +2542,7 @@ impl Inner {
         let Some(name) = self.exit_cfg.configured.clone() else {
             return;
         };
-        let now = if self.have.exit && self.exit.is_some() {
+        let now = if self.have.exit && self.exit.is_some() && self.have.bypass4.is_none() {
             ExitState::Active
         } else {
             ExitState::Inactive
@@ -2454,7 +2554,7 @@ impl Inner {
         match now {
             ExitState::Active => {
                 crate::errln!("meshd: EXIT NODE ACTIVE: all IPv4 traffic now goes through {name}");
-                if self.have.ipv6_blocked {
+                if self.have.ipv6_blocked && self.have.bypass6.is_none() {
                     crate::errln!(
                         "meshd: exit: IPv6 beyond the local networks is refused while the exit \
                          node is in use"
@@ -2462,7 +2562,9 @@ impl Inner {
                 }
             }
             ExitState::Inactive => {
-                if self.have.stuck {
+                if let Some(other) = &self.have.bypass4 {
+                    crate::errln!("meshd: {}", exit_bypassed(other));
+                } else if self.have.stuck {
                     crate::errln!(
                         "meshd: EXIT NODE NOT ACTIVE, but its routes could not be removed{}: \
                          traffic for them still goes into the tunnel",
@@ -2502,7 +2604,9 @@ impl Inner {
     fn publish(&self, board: &StatusBoard) {
         let mut lines = Vec::new();
         if let Some(name) = &self.exit_cfg.configured {
-            lines.push(if self.have.exit && self.exit.is_some() {
+            lines.push(if let Some(other) = &self.have.bypass4 {
+                exit_bypassed(other)
+            } else if self.have.exit && self.exit.is_some() {
                 format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
             } else if self.have.stuck {
                 let why = self.have.refused.as_ref();
@@ -2529,7 +2633,9 @@ impl Inner {
         for (r, why) in &self.have.skipped {
             lines.push(format!("skipped route {r}: {why}"));
         }
-        if self.have.ipv6_blocked {
+        if let Some(other) = &self.have.bypass6 {
+            lines.push(ipv6_bypassed(other));
+        } else if self.have.ipv6_blocked {
             lines.push(if self.have.exit && self.exit.is_some() {
                 "ipv6: refused while the exit node is in use".to_owned()
             } else if self.ipv6_waiting() {
@@ -2767,6 +2873,9 @@ mod tests {
         rules6: Arc<Mutex<Vec<(u32, String)>>>,
         /// The host has an IPv6 default route.
         global6: Arc<Mutex<bool>>,
+        /// Somebody else's routes take the internet: `ip -4|-6 route get`
+        /// names this interface.
+        stolen: Arc<Mutex<[Option<String>; 2]>>,
         tables: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
         /// Where mesh addresses lead, if not into the mesh.
         taken_by: Arc<Mutex<Option<String>>>,
@@ -2866,6 +2975,14 @@ mod tests {
                             ok("")
                         }
                         None => err("RTNETLINK answers: No such file or directory"),
+                    };
+                }
+                if let [family, "route", "get", to @ (PROBE4 | PROBE6)] = a.as_slice() {
+                    let v6 = *family == "-6";
+                    return match &k.stolen.lock().unwrap()[usize::from(v6)] {
+                        Some(dev) => ok(&format!("{to} dev {dev} src 10.0.0.1\n")),
+                        None if v6 => err("RTNETLINK answers: Network is unreachable"),
+                        None => ok(&format!("{to} dev mesh0 table 51900 src 10.77.0.2\n")),
                     };
                 }
                 if let ["-6", "rule", action, rest @ ..] = a.as_slice() {
@@ -3195,6 +3312,7 @@ mod tests {
         assert!(
             lines.iter().all(|l| l.ends_with(" show")
                 || l.contains(" show ")
+                || l.contains(" route get ")
                 || l.starts_with("nft list ")),
             "no changes expected: {lines:?}"
         );
@@ -3516,7 +3634,7 @@ mod tests {
         assert!(k.rules().is_empty());
     }
 
-    const MAIN6: &str = "not from all fwmark 0xca6c lookup main suppress_prefixlength 0";
+    const MAIN6: &str = "not from all fwmark 0xca6c lookup main suppress_prefixlength 15";
     const REFUSE6: &str = "not from all fwmark 0xca6c unreachable";
 
     /// [`linux`] on a kernel that has IPv6.
@@ -3542,7 +3660,7 @@ mod tests {
         let r = |a: &str, k: RuleKind, p: u32| linux_rule6_cmd(a, k, p, 0xca6c).to_string();
         assert_eq!(
             r("add", RuleKind::MainSuppress, 31900),
-            "ip -6 rule add priority 31900 not fwmark 0xca6c table main suppress_prefixlength 0"
+            "ip -6 rule add priority 31900 not fwmark 0xca6c table main suppress_prefixlength 15"
         );
         assert_eq!(
             r("del", RuleKind::Blackhole, 31902),
@@ -3555,6 +3673,51 @@ mod tests {
         assert_eq!(c("from all fwmark 0xca6c unreachable"), None);
         assert_eq!(c("not from all fwmark 0xca6c blackhole"), None);
         assert_eq!(c("not from all fwmark 0xca6c iif lo unreachable"), None);
+    }
+
+    #[test]
+    fn linux_says_when_other_routes_win_over_the_exit() {
+        let (net, k, _, _) = linux6();
+        let have = net.sync(&want(&[], true, false));
+        assert!(have.bypass4.is_none() && have.bypass6.is_none(), "{have:?}");
+        *k.stolen.lock().unwrap() = [Some("tun9".into()), Some("tun9".into())];
+        let have = net.sync(&want(&[], true, false));
+        assert_eq!(have.bypass4.as_deref(), Some("tun9"));
+        assert_eq!(have.bypass6.as_deref(), Some("tun9"));
+        // and the status claims neither
+        let os = OsRoutes::new(
+            Arc::new(net),
+            ExitConfig {
+                configured: Some("c".into()),
+                ..ExitConfig::default()
+            },
+            Arc::new(StatusBoard::new()),
+        );
+        os.on_exit_changed(Some(&exit_info()));
+        let lines = os.status_lines();
+        assert!(
+            !lines.iter().any(|l| l.starts_with("exit: ACTIVE")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("ipv6: refused")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("NOT all IPv4")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("IPv6 is NOT all refused")),
+            "{lines:?}"
+        );
+        *k.stolen.lock().unwrap() = [None, None];
+        os.refresh();
+        let lines = os.status_lines();
+        assert!(
+            lines.iter().any(|l| l.starts_with("exit: ACTIVE")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -3809,6 +3972,8 @@ mod tests {
             Installed {
                 ipv6_blocked: held && !open,
                 ipv6_open: held && open,
+                bypass4: None,
+                bypass6: None,
                 subnets: want.subnets.clone(),
                 exit: want.exit && !fail && !refused,
                 blackhole: want.blackhole && !refused,
@@ -4165,6 +4330,9 @@ mod tests {
         block6: Arc<Mutex<Option<(String, String)>>>,
         /// The same for `64:ff9b::/32`.
         nat64: Arc<Mutex<Option<(String, String)>>>,
+        /// Somebody else's routes take the internet: `route get` of an
+        /// address there names this interface, for IPv4 and IPv6.
+        stolen: Arc<Mutex<[Option<String>; 2]>>,
     }
 
     fn refusal(what: &str) -> Option<std::io::Result<Output>> {
@@ -4319,6 +4487,22 @@ mod tests {
                         None => "destination: default\n       mask: default\n  interface: en0\n"
                             .to_owned(),
                     })))
+                }
+                ["-n", "get", "-inet6", to] if *to != "default" => Some(Ok(Output::success(
+                    &match &self.stolen.lock().unwrap()[1] {
+                        Some(i) => format!("  interface: {i}\n      flags: <UP,DONE,STATIC>\n"),
+                        None => {
+                            "  interface: lo0\n      flags: <UP,GATEWAY,REJECT,DONE>\n".to_owned()
+                        }
+                    },
+                ))),
+                ["-n", "get", "192.0.2.1"] => {
+                    let theirs = self.stolen.lock().unwrap()[0].clone();
+                    let i = theirs.or_else(|| self.holder("0.0.0.0/1"));
+                    Some(Ok(Output::success(&format!(
+                        "  interface: {}\n      flags: <UP,DONE,STATIC>\n",
+                        i.as_deref().unwrap_or("en0")
+                    ))))
                 }
                 ["-n", "get", "-inet6", "default"] => Some(Ok(Output::success(
                     "destination: default\n  interface: en0\n",
@@ -5198,6 +5382,18 @@ mod tests {
         // and a start without IPv4 refuses nothing
         os.on_exit_changed(Some(&exit_info()));
         assert!(k.block6.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn macos_says_when_other_routes_win_over_the_exit() {
+        let k = mac_kernel();
+        let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+        let have = net.sync(&exit_want());
+        assert!(have.bypass4.is_none() && have.bypass6.is_none(), "{have:?}");
+        *k.stolen.lock().unwrap() = [Some("utun9".into()), Some("utun9".into())];
+        let have = net.sync(&exit_want());
+        assert_eq!(have.bypass4.as_deref(), Some("utun9"));
+        assert_eq!(have.bypass6.as_deref(), Some("utun9"));
     }
 
     #[test]
