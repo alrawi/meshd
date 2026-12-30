@@ -93,7 +93,7 @@ ok "the router saw this machine's mesh address" heard router "served ping from $
 
 # ---- this machine as a subnet router ----------------------------------------
 info "this machine as a subnet router: a played computer reaches 1.1.1.1 through it"
-ok "(control) this machine reaches 1.1.1.1 itself" dns_to 1.1.1.1
+eventually "(control) this machine reaches 1.1.1.1 itself" 5 dns_to 1.1.1.1
 # what was on the wire and in the tunnel, shown if the DNS answer does not come
 watch_dns() { # server
   tcpdump -l -v -nn -i "$DEFAULT_IF" "udp and host $1" >"$WORK/dns-up" 2>/dev/null &
@@ -142,7 +142,7 @@ unwatch_dns peer
 
 # ---- this machine as an exit node -------------------------------------------
 info "this machine as an exit node: a played client reaches 8.8.8.8 through it"
-ok "(control) this machine reaches 8.8.8.8 itself" dns_to 8.8.8.8
+eventually "(control) this machine reaches 8.8.8.8 itself" 5 dns_to 8.8.8.8
 watch_dns 8.8.8.8
 probes client "dns 8.8.8.8" "syn 8.8.8.8 443"
 eventually "DNS through this exit node: the answer comes back (pf NAT)" 30 heard client "reply dns 8.8.8.8"
@@ -267,7 +267,8 @@ fi
 stop_up
 disarm_watchdog
 ok "after the stop an address out there is not in the tunnel" test "$(route_iface 203.0.113.9)" = "$DEFAULT_IF"
-ok "... and this machine reaches the internet again" dns_to 8.8.8.8
+# (one query to the real internet can be lost: tried again)
+eventually "... and this machine reaches the internet again" 5 dns_to 8.8.8.8
 stop_after exit
 
 # ---- a second signal during the stop ----------------------------------------
