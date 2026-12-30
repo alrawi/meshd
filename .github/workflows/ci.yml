@@ -121,7 +121,7 @@ jobs:
       matrix:
         release: ["0.8.0", "0.9.0"]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout (SHA-256 repository)
         env:
