@@ -11,7 +11,8 @@
 //! answered and which source it saw).
 //!
 //! `<node directory>/probes` lists what this computer sends itself, twice a
-//! second, from its mesh address: `ping ADDR`, `dns ADDR`, `syn ADDR PORT`.
+//! second, from its mesh address: `ping ADDR`, `dns ADDR`, `syn ADDR PORT`,
+//! `load ADDR PORT` (100 datagrams of 1000 bytes).
 //! Answers are printed as `reply ...` lines, what it answered as `served ...`.
 
 use std::io::Write;
@@ -217,6 +218,14 @@ fn probe(dir: &std::path::Path, me: Ipv4Addr, os: &MemOs, n: u16) {
                     continue;
                 };
                 os.inject(&tcp(me, sport, to, port, 7, 0, SYN, &[]));
+            }
+            "load" => {
+                let Some(Ok(port)) = w.next().map(str::parse::<u16>) else {
+                    continue;
+                };
+                for _ in 0..100 {
+                    os.inject(&udp(me, sport, to, port, &[0x6d; 1000]));
+                }
             }
             _ => {}
         }

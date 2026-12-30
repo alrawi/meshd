@@ -59,6 +59,43 @@ if [ -z "$IP" ]; then echo "no address on a default interface" >&2; exit 2; fi
 # computer's endpoint on the lighthouse's address.
 LHIP=${LHIP:-198.18.77.1}
 
+if [ "$OS" = Darwin ]; then
+  PF_TEST=com.apple/meshd-test
+  PF_TOKEN=""
+  pf_load() { # rules
+    echo "$1" | pfctl -a "$PF_TEST" -f - >/dev/null 2>&1 || return 1
+    [ -n "$PF_TOKEN" ] || PF_TOKEN=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p')
+  }
+  unfilter() {
+    pfctl -a "$PF_TEST" -F all >/dev/null 2>&1
+    [ -n "$PF_TOKEN" ] && pfctl -X "$PF_TOKEN" >/dev/null 2>&1
+    PF_TOKEN=""
+    dnctl -q flush 2>/dev/null
+  }
+  # no UDP to or from this port
+  block_udp_port() {
+    pf_load "block drop quick proto udp from any to any port = $1"
+  }
+  # this share (0.05) of the datagrams to and from this port is lost
+  lose_udp_port() { # port share
+    dnctl pipe 1 config plr "$2" &&
+      pf_load "dummynet in quick proto udp from any to any port = $1 pipe 1"
+  }
+else
+  nft_load() { nft -f - <<NFT
+table ip meshd-test {
+  chain input { type filter hook input priority -10; policy accept; $1 }
+}
+NFT
+  }
+  unfilter() { nft delete table ip meshd-test 2>/dev/null; }
+  block_udp_port() { nft_load "udp dport $1 drop; udp sport $1 drop"; }
+  lose_udp_port() {
+    local n; n=$(awk -v s="$2" 'BEGIN { printf "%d", s * 1000 }')
+    nft_load "udp dport $1 numgen random mod 1000 < $n drop; udp sport $1 numgen random mod 1000 < $n drop"
+  }
+fi
+
 WORK=$(mktemp -d /tmp/meshd-peers.XXXXXX)
 PASSES=0
 FAILS=0
@@ -127,6 +164,7 @@ cleanup() {
     grep -v '# meshd-peers$' "$WORK/hosts.now" >/etc/hosts
   fi
   del_address "$LHIP" 2>/dev/null
+  unfilter
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
 }
@@ -274,6 +312,10 @@ enroll far
 enroll gw --exit
 enroll router --routes 10.99.0.0/24
 enroll client
+for n in mac peer far gw router client; do
+  configure "$n" "lighthouse_tcp = \"$LHIP:$TCPPORT\""
+done
+configure mac "listen_port = $((PORT + 3))"
 configure far 'relay_only = true'
 configure client 'exit_node = "mac"'
 MAC=$(mesh_ip mac); PEER=$(mesh_ip peer); FAR=$(mesh_ip far); GW=$(mesh_ip gw)
@@ -416,4 +458,93 @@ eventually "the relayed peer is reached again" 60 ping1 "$FAR"
 
 stop_up
 ok "no leftover route to the subnet" test "$(route_iface 10.99.0.7)" = "$DEFAULT_IF"
+stop_after restart
+
+# ---- UDP blocked: the TCP fallback ------------------------------------------
+info "UDP to the lighthouse is blocked: TCP, and back to UDP"
+start_up --tcp-fallback-secs 3 --tcp-reprobe-secs 3 --tcp-reprobe-cap-secs 3
+eventually "the lighthouse session is up over UDP" 30 status_has '^lighthouse: .* up (udp)'
+eventually "the relayed peer is reached" 30 ping1 "$FAR"
+if block_udp_port "$PORT"; then
+  eventually "with UDP blocked the session is up over TCP" 60 status_has '^lighthouse: .* up (tcp)'
+  eventually "a relayed peer is reached over TCP" 90 ping1 "$FAR"
+  ok "TCP to it and the answer back" echo_from "$FAR" 7777 far "$MAC"
+  unfilter
+  eventually "with the block gone meshd goes back to UDP" 60 status_has '^lighthouse: .* up (udp)'
+  eventually "... and the relayed peer is reached" 60 ping1 "$FAR"
+else
+  fail "UDP cannot be blocked here"
+fi
+stop_up
+stop_after tcp
+
+# ---- repair -----------------------------------------------------------------
+info "repair: the line to a peer loses packets"
+configure mac 'repair = "on"'
+start_up
+eventually "the peer is reached directly" 30 ping1 "$PEER"
+eventually "... over a direct path" 30 path_is peer direct
+# the peer sends plenty to this machine: what is lost on the way is repaired
+if lose_udp_port "$((PORT + 3))" 0.03; then
+  probes peer "load $MAC 9"
+  restored() { status | grep -Eq 'packets lost on the way, ([5-9][0-9]|100)% of them restored'; }
+  eventually "most of what is lost on the way is restored (repair)" 60 restored
+  status | grep -A1 '^  peer'
+  probes peer
+  unfilter
+else
+  fail "no loss can be made here"
+fi
+stop_up
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+stop_after repair
+
+# ---- stealth ----------------------------------------------------------------
+info "stealth: this machine rests, and a peer still reaches it"
+configure mac 'stealth = true' 'stealth_ladder = [2, 4]' 'stealth_min_gap = 2' 'stealth_quiet_after = 3'
+resting() { status_has '^stealth: resting'; }
+start_up
+eventually "a peer is reached" 30 ping1 "$PEER"
+if eventually "this machine goes to rest" 120 resting; then
+  status | grep '^stealth:'
+  probes peer "ping $MAC"
+  forget peer
+  eventually "a peer reaches the resting machine" 40 heard peer "reply ping $MAC"
+  probes peer
+  eventually "it rests again" 120 resting
+  eventually "and what it sends itself wakes it" 30 ping1 "$PEER"
+fi
+stop_up
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+stop_after stealth
+
+# ---- rotation and revocation ------------------------------------------------
+info "the mesh secret is rotated while a peer sends"
+start_up
+eventually "a peer is reached" 30 ping1 "$PEER"
+eventually "... and the relayed one" 30 ping1 "$FAR"
+probes peer "ping $MAC"
+ok "rotate-secret" "$MESHD" lighthouse rotate-secret --grace 15s --force --dir "$WORK/lh"
+eventually "this machine has the new secret" 30 status_has '^mesh secret: epoch 2'
+sleep 17
+forget peer
+eventually "after the grace the peer still reaches this machine" 15 heard peer "reply ping $MAC"
+ok "... and this machine the peer" ping1 "$PEER"
+ok "... and the relayed one" ping1 "$FAR"
+SECRETS="$WORK/nodes/mac/secrets/mesh.secrets"
+ok "the old secret is gone from this machine's file" bash -c "grep -q '^current' '$SECRETS' && ! grep -q '^previous' '$SECRETS'"
+stop_up
+start_up
+eventually "after a restart the peers are still reached (the new secret was kept)" 30 ping1 "$PEER"
+probes peer
+
+info "a peer is revoked"
+ok "revoke" "$MESHD" revoke far --dir "$WORK/lh"
+cut_off() { ! ping1 "$FAR"; }
+eventually "the revoked peer is no longer reached" 30 cut_off
+sleep 3
+ok "... and stays so" cut_off
+ok "the others are" ping1 "$PEER"
+stop_up
+stop_after revoke
 finish
