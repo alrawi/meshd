@@ -6,7 +6,7 @@
 
 use std::ffi::CStr;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::platform::net::IfEntry;
 
@@ -73,6 +73,63 @@ unsafe fn read_netmask(sa: *const libc::sockaddr) -> Option<Ipv4Addr> {
 unsafe fn read_netmask(sa: *const libc::sockaddr) -> Option<Ipv4Addr> {
     // SAFETY: forwarded to `read_v4` under the same contract.
     unsafe { read_v4(sa) }
+}
+
+/// The IPv6 address of `sa`, if it is one.
+///
+/// # Safety
+/// As for [`read_v4`].
+unsafe fn read_v6(sa: *const libc::sockaddr) -> Option<Ipv6Addr> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: `sa` is valid (caller). The address is only interpreted as a
+    // `sockaddr_in6` once the family says AF_INET6, for which `getifaddrs`
+    // allocates a full `sockaddr_in6`.
+    unsafe {
+        if i32::from((*sa).sa_family) != libc::AF_INET6 {
+            return None;
+        }
+        let sin = &*sa.cast::<libc::sockaddr_in6>();
+        Some(Ipv6Addr::from(sin.sin6_addr.s6_addr))
+    }
+}
+
+/// The IPv6 addresses of the up, non-loopback interfaces but `exclude` that
+/// mean something to another computer (no link-local ones), sorted and
+/// unique.
+pub fn list_ipv6(exclude: &str) -> io::Result<Vec<Ipv6Addr>> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `head` is a valid out-pointer for the list head.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let list = IfAddrs(head);
+    let mut out = Vec::new();
+    let mut cur = list.0;
+    while !cur.is_null() {
+        // SAFETY: as in `list_interfaces`.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        // SAFETY: `ifa_addr` is null or a valid sockaddr owned by the list.
+        let Some(ip) = (unsafe { read_v6(ifa.ifa_addr) }) else {
+            continue;
+        };
+        let up = ifa.ifa_flags & (libc::IFF_UP as u32) != 0;
+        let loopback = ifa.ifa_flags & (libc::IFF_LOOPBACK as u32) != 0;
+        if !up || loopback || ifa.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a NUL-terminated string owned by the list.
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) };
+        let link_local = ip.segments()[0] & 0xffc0 == 0xfe80;
+        if name.to_string_lossy() != exclude && !link_local && !ip.is_loopback() {
+            out.push(ip);
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// Every IPv4 address of every interface, up or not.

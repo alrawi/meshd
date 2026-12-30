@@ -1393,6 +1393,73 @@ fn register6_does_not_move_where_a_node_is_answered() {
     assert!(other.recv_from(&mut buf).is_err(), "answered elsewhere");
 }
 
+/// What a REGISTER6 said stays through REGISTERs, which are IPv4's (they come
+/// without it over TCP, and first when a node wakes), until enough have come
+/// with no REGISTER6 among them. A REGISTER6 alone says nothing about IPv4.
+#[test]
+fn each_family_stays_known_while_only_the_other_speaks() {
+    let timing = meshd::lighthouse::Timing {
+        register_per_session: Limit {
+            burst: 64.0,
+            per_sec: 32.0,
+        },
+        ..fast_lh_timing()
+    };
+    let s = setup_full(true, None, timing);
+    let (mut x, cx) = s.client("x");
+    let (mut y, _) = s.client("y");
+    let six = eps6(&["[2001:db8::5]:4000"]);
+    let register = |c: &mut Raw, at: &str| {
+        c.send(&Message::Register {
+            epoch: 1,
+            endpoints: eps(&[at]),
+        });
+    };
+    let peer6_of_x = |m: &Message| match m {
+        Message::Peer6 { ip, endpoints } if *ip == cx.ip => Some(endpoints.clone()),
+        _ => None,
+    };
+
+    y.send(&Message::Register6(Vec::new()));
+    register(&mut y, "192.168.1.6:4000");
+    register(&mut x, "192.168.1.5:4000");
+    x.send(&Message::Register6(six.clone()));
+    y.recv_all(Duration::from_millis(1500));
+
+    // IPv4 speaks alone: IPv6 stays
+    for _ in 0..3 {
+        register(&mut x, "192.168.1.5:4000");
+    }
+    settle(&mut x, 1);
+    register(&mut y, "192.168.1.6:4000");
+    let told: Vec<_> = settle(&mut y, 2).iter().filter_map(peer6_of_x).collect();
+    assert_eq!(told, std::slice::from_ref(&six));
+
+    // IPv6 speaks alone: nothing is pushed about IPv4, not even when the
+    // node's address there looks different by now (seen from another socket)
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let own = std::mem::replace(&mut x.sock, other);
+    x.send(&Message::Ping(3));
+    assert!(x.recv(WAIT).is_some());
+    let other = std::mem::replace(&mut x.sock, own);
+    y.recv_all(Duration::from_millis(1500));
+    let before = s.lh.stats().peer_pushes;
+    x.send(&Message::Register6(six.clone()));
+    assert_eq!(y.recv_all(Duration::from_millis(1500)), []);
+    assert_eq!(s.lh.stats().peer_pushes, before);
+    drop(other);
+
+    // and IPv6 that stays away while the node goes on registering is dropped
+    for _ in 0..6 {
+        register(&mut x, "192.168.1.5:4000");
+    }
+    loop {
+        if next_peer6(&mut y, cx.ip).is_empty() {
+            break;
+        }
+    }
+}
+
 /// Over IPv6 itself; not run where the machine has none.
 #[test]
 fn a_node_reaches_the_lighthouse_over_ipv6() {

@@ -811,7 +811,10 @@ fn a_check_in_brings_only_what_the_node_lacks() {
 fn going_to_rest_and_waking_pushes_nothing_to_the_others() {
     let mesh = Mesh::with_tcp();
     let b = mesh.node("b", NodeCfg::default());
-    let a = mesh.node("a", sleeper(4 * SEC));
+    // (with an IPv6 address to report, on a machine that has IPv6)
+    let mut cfg = sleeper(4 * SEC);
+    cfg.local_ips6 = vec!["fd00::5".parse().unwrap()];
+    let a = mesh.node("a", cfg);
     mesh.wait_peers(&[&a, &b]);
     answered_after(&a, &b, 1);
     rests(&a);

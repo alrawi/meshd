@@ -258,6 +258,12 @@ lighthouse's IPv6 address if it has one. Its source is what the lighthouse
 tells others in `PEER6`, which only a node that has sent `REGISTER6` is sent.
 `REGISTER6` never moves the session. meshd 0.9 and older ignore both types.
 
+`REGISTER6` carries the node's own IPv6 addresses (not link-local ones) with
+the port of its IPv6 socket. A node adds what `PEER6` lists to the addresses
+it tries for a peer; `PEER` replaces the IPv4 ones only and `PEER6` the IPv6
+ones only. Paths are proven and kept as over IPv4. `peers.cache` holds IPv4
+addresses only.
+
 ## Obfuscation
 
 Every datagram meshd puts on its UDP socket (nodes, lighthouse, the `join`

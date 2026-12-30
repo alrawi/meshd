@@ -737,14 +737,14 @@ impl Message {
                 Ok(Message::Register { epoch, endpoints })
             }
             MSG_REGISTER6 => {
+                // (from 29 on, what follows the fields known here is ignored:
+                // a later version may add to a message)
                 let endpoints = get_endpoints6(&mut r)?;
-                r.finish()?;
                 Ok(Message::Register6(endpoints))
             }
             MSG_PEER6 => {
                 let ip = Ipv4Addr::from(r.array::<4>()?);
                 let endpoints = get_endpoints6(&mut r)?;
-                r.finish()?;
                 Ok(Message::Peer6 { ip, endpoints })
             }
             MSG_PEER_LIST => {
@@ -1010,6 +1010,28 @@ mod tests {
         let many = vec![ep; MAX_ENDPOINTS + 1];
         assert!(Message::Register6(many).encode().is_err());
         assert!(Message::decode(&[29, 33]).is_err(), "too many");
+    }
+
+    /// Unlike types 1 to 28, which are what they are, 29 and 30 may grow at
+    /// the end: a longer one is read as far as it is known.
+    #[test]
+    fn a_longer_register6_or_peer6_is_taken_and_a_shorter_one_is_not() {
+        let ep = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9, 0, 0);
+        for m in [
+            Message::Register6(vec![ep]),
+            Message::Register6(Vec::new()),
+            Message::Peer6 {
+                ip: Ipv4Addr::new(10, 77, 0, 2),
+                endpoints: vec![ep],
+            },
+        ] {
+            let mut enc = m.encode().unwrap();
+            for n in 0..enc.len() {
+                assert!(Message::decode(&enc[..n]).is_err(), "{m:?} cut at {n}");
+            }
+            enc.extend([0xff, 0, 7]);
+            assert_eq!(Message::decode(&enc).unwrap(), m);
+        }
     }
 
     #[test]
