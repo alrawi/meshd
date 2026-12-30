@@ -3,7 +3,11 @@
 
 use std::fmt;
 use std::io::{self, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
@@ -107,6 +111,11 @@ impl Runner for SystemRunner {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let limit = if HUNG.load(Ordering::Relaxed) {
+            AFTER_A_HANG
+        } else {
+            LIMIT
+        };
         let mut child = c.spawn()?;
         if let Some(text) = &cmd.stdin {
             if let Some(mut si) = child.stdin.take() {
@@ -115,14 +124,80 @@ impl Runner for SystemRunner {
                 let _ = si.write_all(text.as_bytes());
             }
         }
-        let out = child.wait_with_output()?;
-        Ok(Output {
-            ok: out.status.success(),
-            code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        match finish(&mut child, limit)? {
+            Some((status, stdout, stderr)) => {
+                HUNG.store(false, Ordering::Relaxed);
+                Ok(Output {
+                    ok: status.success(),
+                    code: status.code(),
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                })
+            }
+            None => {
+                HUNG.store(true, Ordering::Relaxed);
+                crate::errln!(
+                    "meshd: `{cmd}` did not end within {} s and was killed",
+                    limit.as_secs()
+                );
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "did not end in time",
+                ))
+            }
+        }
     }
+}
+
+/// How long a tool may run.
+const LIMIT: Duration = Duration::from_secs(10);
+/// After one that hung, until one ends again: a stop runs many, and must end.
+const AFTER_A_HANG: Duration = Duration::from_secs(1);
+static HUNG: AtomicBool = AtomicBool::new(false);
+
+/// The exit status and both outputs of `child`; `None`: it was still running
+/// after `limit` and has been killed.
+#[allow(clippy::type_complexity)]
+fn finish(
+    child: &mut Child,
+    limit: Duration,
+) -> io::Result<Option<(ExitStatus, Vec<u8>, Vec<u8>)>> {
+    let deadline = Instant::now() + limit;
+    // read beside the wait, or a tool that says much would never end
+    fn drain(mut from: impl io::Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = from.read_to_end(&mut all);
+            let _ = tx.send(all);
+        });
+        rx
+    }
+    let (out, err) = (
+        child.stdout.take().map(drain),
+        child.stderr.take().map(drain),
+    );
+    let read = |r: Option<mpsc::Receiver<Vec<u8>>>| match r {
+        Some(r) => r
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok(),
+        None => Some(Vec::new()),
+    };
+    let (out, err) = (read(out), read(err));
+    let mut pause = Duration::from_millis(1);
+    while out.is_some() && err.is_some() {
+        if let Some(status) = child.try_wait()? {
+            return Ok(out.zip(err).map(|(o, e)| (status, o, e)));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(None)
 }
 
 /// Run `cmd` and require success. On failure the command line and what the
@@ -238,6 +313,23 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_that_hangs_is_killed_and_the_next_gets_less_time() {
+        let hang = Cmd::new("sleep", &["60"]);
+        let start = Instant::now();
+        let e = SystemRunner.run(&hang).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        let start = Instant::now();
+        assert!(SystemRunner.run(&hang).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // much output and a normal end
+        let o = SystemRunner
+            .run(&Cmd::new("head", &["-c", "200000", "/dev/zero"]))
+            .unwrap();
+        assert!(o.ok && o.stdout.len() == 200_000);
+    }
 
     #[test]
     fn display_shows_the_command_line() {
