@@ -1354,7 +1354,8 @@ that a restart wakes no resting node.
   take the networks of every other interface into its own tunnel, the mesh
   network with them (Tailscale does). meshd keeps the mesh out of that:
   - Linux: a policy rule `to <mesh network> lookup main
-    suppress_prefixlength 0` at priority 5100 (`rule_priority` - 26800), ahead
+    suppress_prefixlength 0` at priority 5100 (`rule_priority` - 26800, never
+    later than 5100), ahead
     of such a client's rules, which come before `main` (Tailscale: table 52 at
     5270).
   - macOS: beside the mesh network's route meshd always has its two halves
@@ -1860,7 +1861,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   (`/var/run/meshd`), `interface` (`mesh0`; Linux only), `route_table`
   (51900), `fwmark` (51900), `pad_data` (unset, which follows the lighthouse's
   default and then means off; `0`, a number from 2 to 1472, or `"mtu"`; see
-  "Padding and overhead"), `rule_priority` (31900, 2 to 32763; the rules use
+  "Padding and overhead"), `rule_priority` (31900, 3 to 32763; the rules use
   P-1 to P+2) (Linux only), `refresh_secs` (30), `exit_strict` (false), `hosts` (true).
   Unknown keys are an error. A re-join replaces
   `lighthouse` and `ca_pubkey` and keeps everything else.

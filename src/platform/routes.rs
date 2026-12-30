@@ -141,12 +141,14 @@ fn is_tunnel(iface: &str) -> bool {
 
 /// The priority of the Linux rule for the mesh network: ahead of the rules
 /// that other VPNs put before `main` (Tailscale's start at 5210). 5100 with
-/// the default `rule_priority`; another instance has another.
+/// the default `rule_priority`; another instance with a lower one has another.
+/// Never later than 5100, whatever `rule_priority` says.
 pub fn mesh_rule_priority(rule_priority: u32) -> u32 {
     match rule_priority.checked_sub(26800) {
         Some(p) if p > 0 => p,
         _ => rule_priority.saturating_sub(2).max(1),
     }
+    .min(5100)
 }
 
 /// `ip -4 rule add|del priority P to NET table main suppress_prefixlength 0`:
@@ -3737,6 +3739,13 @@ mod tests {
         assert_eq!(mesh_rule_priority(31900), 5100);
         assert_eq!(mesh_rule_priority(31800), 5000);
         assert_eq!(mesh_rule_priority(1000), 998);
+        // behind 5210 it would not help; on one of meshd's own priorities it
+        // would be taken for somebody else's rule
+        for p in crate::config::MIN_RULE_PRIORITY..=crate::config::MAX_RULE_PRIORITY {
+            let m = mesh_rule_priority(p);
+            assert!((1..=5100).contains(&m), "{p}: {m}");
+            assert!(!(p - 1..=p + 2).contains(&m), "{p}: {m}");
+        }
         let (net, k, _) = linux();
         net.set_base_route(cidr("10.77.0.0/24"));
         let have = net.sync(&want(&[], false, false));
