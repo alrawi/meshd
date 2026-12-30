@@ -1203,13 +1203,13 @@ struct LhState {
     waiting_since: Instant,
     last_hint: Option<Instant>,
     /// Where the TCP connection goes (see [`Engine::update_tcp_addr`]).
-    tcp_addr: Option<SocketAddrV4>,
+    tcp_addr: Option<SocketAddr>,
     /// The resolved TCP endpoint when it is on another host than the
     /// lighthouse.
-    tcp_named: Option<SocketAddrV4>,
+    tcp_named: Option<SocketAddr>,
     /// The plain stream's address while the HTTPS fallback is known and the
     /// plain one is somewhere else.
-    tcp_plain: Option<SocketAddrV4>,
+    tcp_plain: Option<SocketAddr>,
     /// The first frame of the current TCP connection (an HS1) has been
     /// queued: nothing else may go before it.
     tcp_hello: bool,
@@ -1572,7 +1572,7 @@ impl Engine {
             .map(|a| a.ip())
             .into_iter()
             .chain(self.lh.addr6.map(|a| IpAddr::V6(*a.ip())))
-            .chain(self.lh.tcp_addr.map(|a| IpAddr::V4(*a.ip())))
+            .chain(self.lh.tcp_addr.map(|a| a.ip()))
             .filter(|ip| !(self.allow_loopback && ip.is_loopback()))
             .collect();
         match e {
@@ -1882,11 +1882,7 @@ impl Engine {
             Some(web) => Some(web.port),
             None => spec.same_host.then_some(spec.port),
         };
-        // (the TCP fallback is IPv4 only)
-        let on = |port| match self.lh.addr {
-            Some(SocketAddr::V4(a)) => Some(SocketAddrV4::new(*a.ip(), port)),
-            _ => None,
-        };
+        let on = |port| self.lh.addr.map(|a| SocketAddr::new(a.ip(), port));
         let plain = match spec.same_host {
             true => on(spec.port),
             false => self.lh.tcp_named,
@@ -1965,7 +1961,16 @@ impl Engine {
             .map(|t| format!("{}:{}", t.host, t.port))
     }
 
-    fn lh_tcp_resolved(&mut self, addr: Option<SocketAddrV4>) {
+    /// The lighthouse's two addresses, when both are known: a TCP connection
+    /// to the one is tried at the other if it leads nowhere.
+    fn tcp_other(&self) -> Option<(Ipv4Addr, Ipv6Addr)> {
+        match (self.lh.addr, self.lh.addr6) {
+            (Some(SocketAddr::V4(a)), Some(b)) => Some((*a.ip(), *b.ip())),
+            _ => None,
+        }
+    }
+
+    fn lh_tcp_resolved(&mut self, addr: Option<SocketAddr>) {
         if self.tcp.as_ref().is_some_and(|t| !t.same_host) && addr.is_some() {
             self.lh.tcp_named = addr;
             self.update_tcp_addr();
@@ -4565,6 +4570,7 @@ impl Engine {
             crl: self.crl.clone(),
             pad: self.pad.effective().0,
             target,
+            other: self.tcp_other(),
             web,
             fwmark: None,
             bound_if: None,
@@ -4752,7 +4758,7 @@ impl Engine {
             prefix: self.policy.prefix,
             relay_only: self.relay_only,
             lighthouse_addr: if doorbell || self.ctl.active() == Some(Transport::Tcp) {
-                self.lh.tcp_addr.map(SocketAddr::V4).or(self.lh.addr)
+                self.lh.tcp_addr.or(self.lh.addr)
             } else {
                 self.lh.addr
             },
@@ -4891,7 +4897,7 @@ impl Shared {
                 r,
                 e.pad.effective().0,
                 (e.lh.addr, e.lh.addr6.map(SocketAddr::V6)),
-                (e.ctl.tcp_wanted(), e.lh.tcp_addr),
+                (e.ctl.tcp_wanted(), e.lh.tcp_addr, e.tcp_other()),
                 e.web_route(),
                 e.quiet(),
                 e.coding.wake_timer(),
@@ -4902,6 +4908,7 @@ impl Shared {
         }
         if let Some(c) = &self.tcp {
             c.set_silent(silent);
+            c.set_other(tcp_want.2);
             c.set_route(tcp_want.1, web);
             c.set_wanted(tcp_want.0);
             if out.net_changed {
@@ -5252,6 +5259,13 @@ impl Shared {
     fn status(&self) -> Status {
         let mut status = lock(&self.state).status(Instant::now());
         status.web_error = self.tcp.as_ref().and_then(TcpClient::web_error);
+        if status.lighthouse_transport == Some(Transport::Tcp) {
+            status.lighthouse_addr = self
+                .tcp
+                .as_ref()
+                .and_then(TcpClient::peer)
+                .or(status.lighthouse_addr);
+        }
         status
     }
 
@@ -5558,10 +5572,7 @@ fn exit_status_line(line: String, status: &Status, send_error: Option<&str>) -> 
 }
 
 fn write_status(sh: &Shared, ensured: &mut bool) {
-    let status = {
-        let e = lock(&sh.state);
-        e.status(Instant::now())
-    };
+    let status = sh.status();
     let send_error = sh
         .lh_send_error
         .lock()
@@ -5834,10 +5845,7 @@ fn resolver_loop(
             remember.update(&host, a);
         }
         // the TCP endpoint, when it is on another host than the lighthouse
-        let tcp_addr = tcp_host
-            .as_deref()
-            .and_then(|h| resolver(h))
-            .and_then(v4_of);
+        let tcp_addr = tcp_host.as_deref().and_then(|h| resolver(h));
         let addr6 = v6.then(|| resolve6(&host)).flatten();
         let Some(sh) = sh.upgrade() else {
             return;
@@ -6010,10 +6018,7 @@ impl Node {
             _ => None,
         };
         engine.update_tcp_addr();
-        if let Some(a) = engine
-            .tcp_name()
-            .and_then(|n| n.parse::<SocketAddrV4>().ok())
-        {
+        if let Some(a) = engine.tcp_name().and_then(|n| n.parse::<SocketAddr>().ok()) {
             engine.lh_tcp_resolved(Some(a));
         }
         let tcp_name = engine.tcp_name();

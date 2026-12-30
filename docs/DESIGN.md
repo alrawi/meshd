@@ -399,6 +399,13 @@ it tries for a peer; `PEER` replaces the IPv4 ones only and `PEER6` the IPv6
 ones only. Paths are proven and kept as over IPv4. `peers.cache` holds IPv4
 addresses only.
 
+The TCP fallback listens on IPv6 too: for each `listen_tcp` entry on all
+addresses (or on the one UDP is on), the same port at the address UDP has over
+IPv6, IPv6 only. Its limits per source count an IPv6 /64 as one, as everything
+here does. A node whose TCP or HTTPS connection to the lighthouse's IPv4
+address leads nowhere tries the IPv6 one, and back; where there is a plain
+stream beside HTTPS, both are tried at one address first.
+
 ## Obfuscation
 
 Every datagram meshd puts on its UDP socket (nodes, lighthouse, the `join`
@@ -2305,7 +2312,8 @@ TCP 443 -> TLS 1.3 as Chrome, SNI = the domain, certificate verified
   server has the new one.
 - All connections come from 127.0.0.1, so the per-address limits use the last
   `X-Forwarded-For` entry, which Caddy sets. It is believed only on this listener.
-  Without one, or with anything but an IPv4 address, the request is refused.
+  Without one, or with anything but an address, the request is refused. IPv6
+  addresses count per /64.
 - **A local user of the server can connect to the listener directly and forge that
   entry.** What this gets them is what a stranger gets: they still need the path
   to be upgraded and the mesh secret to be answered. The waiting room of

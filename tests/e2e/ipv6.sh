@@ -6,8 +6,9 @@
 #
 # 1 the nodes find a direct path over IPv6 when IPv4 between them is filtered;
 # 2 an IPv6 address that changes is learned; 3 a node with no IPv4 at all
-# joins the mesh through the lighthouse's IPv6 address. Skipped on a machine
-# without IPv6.
+# joins the mesh through the lighthouse's IPv6 address; 4 a node whose IPv4
+# way to the lighthouse is dead, and UDP with it, reaches it by TCP over IPv6.
+# Skipped on a machine without IPv6.
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -75,7 +76,7 @@ for n in lh a b; do
   ip -n "$P-$n" link set eth0 up
 done
 
-"$MESHD" lighthouse init --dir "$WORK/lh" --network 10.77.0.0/24 --endpoint lh.meshd.test:443 >"$WORK/init.out" 2>&1
+"$MESHD" lighthouse init --dir "$WORK/lh" --network 10.77.0.0/24 --endpoint lh.meshd.test:443 --tcp-port 443 >"$WORK/init.out" 2>&1
 JOIN=$(grep -o 'meshd://[^ ]*' "$WORK/init.out" | head -1)
 ip netns exec "$P-lh" "$MESHD" lighthouse run --dir "$WORK/lh" >"$WORK/lighthouse.log" 2>&1 &
 PID[lh]=$!
@@ -129,6 +130,19 @@ start_node a
 eventually "A, with no IPv4 at all, is in the mesh: it pings B" 60 nsx a ping -c1 -W1 "$B"
 eventually "... directly, over IPv6" 30 direct_at a b 2001:db8:1::33 "$B"
 eventually "... and B pings A" 30 nsx b ping -c1 -W1 "$A"
+
+# IPv4 is back, but leads nowhere; UDP to the lighthouse is dropped as well
+stop_node a
+ip -n "$P-a" addr add 203.0.113.2/24 dev eth0
+nsx lh nft -f - <<'NFT'
+table inet m6test {
+  chain in { type filter hook input priority 0; ip saddr 203.0.113.2 drop; ip6 saddr 2001:db8:1::2 udp dport 443 drop; }
+}
+NFT
+start_node a
+tcp_up() { status_of a | grep -q '^lighthouse: \[2001:db8:1::1\]:443 up (tcp)'; }
+eventually "A, with its IPv4 way dead and no UDP, reaches the lighthouse by TCP over IPv6" 90 tcp_up
+eventually "... and is in the mesh: it pings B" 30 nsx a ping -c1 -W1 "$B"
 
 echo
 echo "$PASSES passed, $FAILS failed"

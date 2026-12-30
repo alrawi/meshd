@@ -139,17 +139,10 @@ pub(crate) fn tcp_endpoint_of(info: &crate::ca::JoinInfo) -> String {
     }
 }
 
-fn resolve_v4(endpoint: &str) -> Result<SocketAddr> {
-    endpoint
-        .to_socket_addrs()
-        .map_err(|e| Error::state(format!("cannot resolve {endpoint}: {e}")))?
-        .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| Error::state(format!("{endpoint} has no IPv4 address")))
-}
-
-/// Where to talk UDP to the lighthouse: its IPv4 address, else (it has none,
-/// or there is no way there over IPv4) its IPv6 one.
-fn resolve_udp(endpoint: &str) -> Result<SocketAddr> {
+/// Where to reach the lighthouse (UDP, or the TCP fallback): its IPv4
+/// address, else (it has none, or there is no way there over IPv4) its IPv6
+/// one.
+fn resolve_address(endpoint: &str) -> Result<SocketAddr> {
     crate::node::resolve(endpoint)
         .or_else(|| endpoint.to_socket_addrs().ok()?.next())
         .ok_or_else(|| Error::state(format!("cannot resolve {endpoint}")))
@@ -215,7 +208,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     };
     let public = config::public_from_private(&private)?;
 
-    let lighthouse = resolve_udp(&info.endpoint)?;
+    let lighthouse = resolve_address(&info.endpoint)?;
     let sock = UdpSocket::bind(match lighthouse {
         SocketAddr::V4(_) => "0.0.0.0:0",
         SocketAddr::V6(_) => "[::]:0",
@@ -235,7 +228,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     // delivers comes through a channel and is handled with the UDP replies
     let (tcp_tx, tcp_rx) = channel::<ClientEvent>();
     // the way by HTTPS, until the lighthouse has answered through it
-    let mut untried: Option<(std::net::SocketAddrV4, WebRoute)> = None;
+    let mut untried: Option<(SocketAddr, WebRoute)> = None;
     // whether the connection that is up is that way
     let mut by_https = false;
     let tcp = if mode == TransportMode::Udp {
@@ -247,7 +240,7 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
         let web = info.web.as_deref().map(WebAddr::parse).transpose()?;
         let target = match &web {
             Some(w) => Ok(SocketAddr::new(lighthouse.ip(), w.port)),
-            None => resolve_v4(&crate::enroll::tcp_endpoint_of(&info)),
+            None => resolve_address(&crate::enroll::tcp_endpoint_of(&info)),
         };
         let key_obfs = obfs.clone();
         let tx = Mutex::new(tcp_tx);
@@ -260,23 +253,26 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
         )?;
         let web = web.map(|addr| WebRoute {
             proven: false,
-            plain: resolve_v4(&crate::enroll::tcp_endpoint_of(&info))
+            plain: resolve_address(&crate::enroll::tcp_endpoint_of(&info))
                 .ok()
-                .and_then(|a| match a {
-                    SocketAddr::V4(a) => Some(a),
-                    SocketAddr::V6(_) => None,
-                })
                 .filter(|a| info.tcp.is_some() && a.port() != addr.port),
             addr,
         });
         let cover_obfs = obfs.clone();
         c.set_cover(move || cover_obfs.cover_datagram());
         match target {
-            Ok(SocketAddr::V4(a)) => {
+            Ok(a) => {
+                // the lighthouse's other address, if it has one
+                if let (SocketAddr::V4(v4), Ok(all)) = (a, info.endpoint.to_socket_addrs()) {
+                    let v6 = all.into_iter().find_map(|x| match x {
+                        SocketAddr::V6(v6) => Some(*v6.ip()),
+                        SocketAddr::V4(_) => None,
+                    });
+                    c.set_other(v6.map(|v6| (*v4.ip(), v6)));
+                }
                 untried = web.clone().map(|w| (a, w));
                 c.set_route(Some(a), web);
             }
-            Ok(_) => {}
             // a name that does not resolve is the same as a lighthouse that
             // does not answer: UDP carries on, and the error is the hint
             Err(e) if mode == TransportMode::Tcp => return Err(e),
@@ -683,7 +679,7 @@ fn ask_lighthouse(
 
     let cert = config::load_node_cert(dir)?;
     let key = config::load_node_key(dir)?;
-    let lighthouse = resolve_udp(&cfg.lighthouse)?;
+    let lighthouse = resolve_address(&cfg.lighthouse)?;
     // Linux: marked like the daemon's own sockets (the UDP one and the TCP
     // connection), so that an exit node's policy rules do not send them into
     // the tunnel (needs privilege; the node directory is private to root

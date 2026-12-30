@@ -86,7 +86,8 @@ fn dialer(mesh: &Mesh, id: &Ident, target: SocketAddrV4) -> Dialer {
         ca_pub: mesh.ca_pub,
         crl: None,
         pad: PadData::default(),
-        target,
+        target: target.into(),
+        other: None,
         web: None,
         fwmark: None,
         bound_if: None,
@@ -1037,7 +1038,7 @@ fn tcp_datagrams(mesh: &Mesh) -> (TcpClient, Receiver<ClientEvent>, Arc<Obfs>) {
     let SocketAddr::V4(target) = mesh.tcp_addr() else {
         panic!("not IPv4");
     };
-    client.set_route(Some(target), None);
+    client.set_route(Some(target.into()), None);
     client.set_wanted(true);
     assert!(matches!(rx.recv_timeout(WAIT), Ok(ClientEvent::Up(_))));
     (client, rx, obfs)

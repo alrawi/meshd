@@ -26,7 +26,7 @@
 //! inside [`crate::weblink`]: TLS and a WebSocket upgrade first.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -126,7 +126,11 @@ pub struct ClientStats {
 #[derive(Default)]
 struct State {
     wanted: bool,
-    target: Option<SocketAddrV4>,
+    target: Option<SocketAddr>,
+    /// The second way to one of the two: see [`TcpClient::set_other`].
+    other: Option<(Ipv4Addr, Ipv6Addr)>,
+    /// The next connection goes that way.
+    use_other: bool,
     fwmark: Option<u32>,
     bound_if: Option<u32>,
     /// The HTTPS fallback: connections are TLS and an upgrade of this.
@@ -192,11 +196,11 @@ pub struct WebRoute {
     pub proven: bool,
     /// The plain stream, if the lighthouse has one somewhere else than
     /// `addr`: what is used for as long as HTTPS has never worked.
-    pub plain: Option<SocketAddrV4>,
+    pub plain: Option<SocketAddr>,
 }
 
 impl WebRoute {
-    fn fallback(&self) -> Option<SocketAddrV4> {
+    fn fallback(&self) -> Option<SocketAddr> {
         self.plain.filter(|_| !self.proven)
     }
 }
@@ -204,7 +208,7 @@ impl WebRoute {
 /// What one connection was made to.
 #[derive(Clone, Debug)]
 struct Made {
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     web: Option<WebAddr>,
 }
 
@@ -212,11 +216,12 @@ impl Made {
     /// Is this still a connection that the settings ask for?
     fn fits(&self, st: &State) -> bool {
         match (&self.web, &st.web) {
-            (None, None) => st.target == Some(self.addr),
+            (None, None) => st.target.is_some_and(|t| st.reaches(t, self.addr)),
             // (a working plain stream is kept until HTTPS works)
-            (None, Some(w)) => w.fallback() == Some(self.addr),
+            (None, Some(w)) => w.fallback().is_some_and(|f| st.reaches(f, self.addr)),
             (Some(a), Some(w)) => {
-                st.target == Some(self.addr) && a.authority() == w.addr.authority()
+                st.target.is_some_and(|t| st.reaches(t, self.addr))
+                    && a.authority() == w.addr.authority()
             }
             (Some(_), None) => false,
         }
@@ -228,7 +233,37 @@ impl Made {
 pub type Cover = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 
 impl State {
+    /// `addr` by its second way, if it has one.
+    fn other_way(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        self.other
+            .filter(|(v4, _)| addr.ip() == *v4)
+            .map(|(_, v6)| SocketAddr::new(v6.into(), addr.port()))
+    }
+
+    /// Where to connect to for `addr` next.
+    fn at(&self, addr: SocketAddr) -> SocketAddr {
+        self.other_way(addr)
+            .filter(|_| self.use_other)
+            .unwrap_or(addr)
+    }
+
+    /// Is `made` a way to `addr`?
+    fn reaches(&self, addr: SocketAddr, made: SocketAddr) -> bool {
+        addr == made || self.other_way(addr) == Some(made)
+    }
+
+    /// The attempt `made` led nowhere: the next goes the second way, or
+    /// back. Not before the plain stream, where there is one beside HTTPS,
+    /// has had its try the same way.
+    fn try_other(&mut self, made: &Made) {
+        let plain = self.web.as_ref().and_then(WebRoute::fallback);
+        if self.other.is_some() && (made.web.is_none() || plain.is_none()) {
+            self.use_other = !self.use_other;
+        }
+    }
+
     fn new_network(&mut self) {
+        self.use_other = false;
         self.networks += 1;
         self.web_fails = 0;
         self.next_trial = None;
@@ -328,7 +363,7 @@ impl TcpClient {
     }
 
     /// Where to connect. A change drops the current connection.
-    pub fn set_target(&self, target: Option<SocketAddrV4>) {
+    pub fn set_target(&self, target: Option<SocketAddr>) {
         let mut st = self.inner.lock();
         if st.target != target {
             st.target = target;
@@ -338,10 +373,17 @@ impl TcpClient {
         self.inner.cv.notify_all();
     }
 
+    /// The lighthouse's IPv4 and IPv6 address: a connection to the first
+    /// that leads nowhere is tried at the second (same port) instead, and
+    /// back, until one of them is heard through.
+    pub fn set_other(&self, other: Option<(Ipv4Addr, Ipv6Addr)>) {
+        self.inner.lock().other = other;
+    }
+
     /// Where to connect, and by HTTPS to `web` if given (its address and
     /// port are `target`'s; both change together here). A connection that no
     /// longer fits is replaced; a new path is used from the next one on.
-    pub fn set_route(&self, target: Option<SocketAddrV4>, web: Option<WebRoute>) {
+    pub fn set_route(&self, target: Option<SocketAddr>, web: Option<WebRoute>) {
         let mut st = self.inner.lock();
         if st.target != target || st.web != web {
             let name = |w: &Option<WebRoute>| w.as_ref().map(|w| w.addr.authority());
@@ -405,6 +447,13 @@ impl TcpClient {
                 }
             }
         }
+    }
+
+    /// Where the current connection goes: not always the address it was
+    /// given (see [`TcpClient::set_other`]).
+    pub fn peer(&self) -> Option<SocketAddr> {
+        let st = self.inner.lock();
+        st.sock.as_ref().and_then(|s| s.peer_addr().ok())
     }
 
     /// The TCP segments received on the current connection, where the system
@@ -584,13 +633,13 @@ fn jittered(d: Duration) -> Duration {
 }
 
 fn connect(
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     fwmark: Option<u32>,
     bound_if: Option<u32>,
     t: Duration,
 ) -> io::Result<TcpStream> {
     use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(mark) = fwmark {
         s.set_mark(mark)
@@ -598,11 +647,15 @@ fn connect(
     }
     #[cfg(target_os = "macos")]
     if let Some(i) = bound_if {
-        s.bind_device_by_index_v4(std::num::NonZeroU32::new(i))
-            .map_err(|e| io::Error::new(e.kind(), format!("cannot bind to interface {i}: {e}")))?;
+        let i4 = std::num::NonZeroU32::new(i);
+        match addr {
+            SocketAddr::V4(_) => s.bind_device_by_index_v4(i4),
+            SocketAddr::V6(_) => s.bind_device_by_index_v6(i4),
+        }
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot bind to interface {i}: {e}")))?;
     }
     let _ = (fwmark, bound_if);
-    s.connect_timeout(&SocketAddr::V4(addr).into(), t)?;
+    s.connect_timeout(&addr.into(), t)?;
     let stream: TcpStream = s.into();
     let _ = stream.set_nodelay(true);
     keepalive(&stream);
@@ -631,9 +684,12 @@ fn manager(inner: &Arc<Inner>) {
                 let plain = st.web.as_ref().and_then(WebRoute::fallback);
                 let plain_next = ready.as_ref().is_none_or(|(_, a)| a.is_none());
                 match plain.filter(|_| st.web_failed && plain_next) {
-                    Some(addr) => Made { addr, web: None },
+                    Some(addr) => Made {
+                        addr: st.at(addr),
+                        web: None,
+                    },
                     None => Made {
-                        addr: target,
+                        addr: st.at(target),
                         web: st.web.as_ref().map(|w| w.addr.clone()),
                     },
                 }
@@ -673,8 +729,13 @@ fn manager(inner: &Arc<Inner>) {
                         st.web_error = None;
                     }
                 }
+                let heard = inner.stats.frames_in.load(Ordering::Relaxed);
                 session(inner, dialled, &made, generation);
+                let heard = inner.stats.frames_in.load(Ordering::Relaxed) != heard;
                 let mut st = inner.lock();
+                if !heard && st.generation == generation {
+                    st.try_other(&made);
+                }
                 let mut at_once = false;
                 if made.web.is_none() {
                     st.web_failed = false;
@@ -698,6 +759,7 @@ fn manager(inner: &Arc<Inner>) {
                 inner.stats.connect_failures.fetch_add(1, Ordering::Relaxed);
                 let mut st = inner.lock();
                 st.last_error = Some(e.to_string());
+                st.try_other(&made);
                 let mut at_once = false;
                 if made.web.is_some() {
                     st.web_error = Some(e.to_string());
@@ -785,7 +847,7 @@ fn maybe_try_web(inner: &Arc<Inner>) {
             return;
         }
         let made = Made {
-            addr: target,
+            addr: st.at(target),
             web: Some(w.addr.clone()),
         };
         st.trying = true;

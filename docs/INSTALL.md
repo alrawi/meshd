@@ -656,8 +656,9 @@ first). Everything below runs as root on the VPS.
    address, give the endpoint's name an AAAA record beside the A record and
    open the port for IPv6 too (`ufw` and `firewalld` rules cover both). Nodes
    use IPv4 where they can and IPv6 where they cannot. `--endpoint` also
-   takes an address in brackets, `[2001:db8::1]:443`. The TCP and HTTPS
-   fallbacks use IPv4.
+   takes an address in brackets, `[2001:db8::1]:443`. The TCP fallback listens
+   on both and computers use either; so does the HTTPS fallback where your web
+   server listens on IPv6 (Caddy does).
 
    **Optional TCP fallback.** For nodes on networks that block UDP, the
    lighthouse can also listen on a TCP port (443 by default for nodes):
