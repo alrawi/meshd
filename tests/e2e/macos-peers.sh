@@ -148,6 +148,36 @@ check_all "... and every one of a series of DNS queries" client dns 8.8.8.8 ""
 check_all "... and every one of a series of TCP connections" client syn 8.8.8.8 443
 unwatch_dns client
 
+# F3 (known, printed and not counted): pf translates only on the default
+# interface. A second network here is a feth pair with a host on it that is just
+# an ARP entry: what would reach that host is looked at on the other end.
+if [ "$OS" = Darwin ]; then
+  info "this machine as an exit node: a host on a second interface"
+  if ifconfig feth5 create && ifconfig feth6 create && ifconfig feth5 peer feth6 &&
+    ifconfig feth5 inet 10.201.0.1/24 up && ifconfig feth6 up &&
+    arp -s 10.201.0.7 "$(ifconfig feth6 | awk '/ether/ { print $2 }')" ifscope feth5 >/dev/null; then
+    tcpdump -l -nn -i feth6 "icmp and dst host 10.201.0.7" >"$WORK/cap-lan" 2>"$WORK/cap-lan.err" &
+    CAPTURES=$!
+    sleep 1
+    probes client "ping 10.201.0.7"
+    sleep 5
+    probes client
+    kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
+    if grep -q ' IP 10\.77\.0\.[0-9]* > 10\.201\.0\.7' "$WORK/cap-lan"; then
+      echo "KNOWN FAILURE (F3, not counted): a host on a second interface gets the mesh address as source; without a route back it cannot answer"
+    elif grep -q ' IP 10\.201\.0\.1 > 10\.201\.0\.7' "$WORK/cap-lan"; then
+      echo "F3 looks fixed: the host sees this machine's address (make this a counted check)"
+    else
+      fail "nothing from the client reached the second interface"
+      cat "$WORK/cap-lan" "$WORK/cap-lan.err"
+    fi
+  else
+    fail "no second interface can be made here"
+  fi
+  ifconfig feth5 destroy 2>/dev/null
+  ifconfig feth6 destroy 2>/dev/null
+fi
+
 info "meshd's rules and routes are removed behind its back"
 if [ "$OS" = Darwin ]; then
   pfctl -a com.apple/meshd -F all >/dev/null 2>&1
@@ -196,6 +226,23 @@ if eventually "the exit becomes active" 45 exit_on; then
   sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
   ok "nothing of it left through $DEFAULT_IF" bash -c "! grep -q ' IP ' '$WORK/cap-exit'"
 
+  if [ "$OS" = Darwin ]; then
+    info "the two halves of the exit route are deleted behind meshd's back"
+    halves_back() { [ "$(route_iface 203.0.113.9)" = "$IF" ] && [ "$(route_iface 1.0.0.1)" = "$IF" ]; }
+    route -n delete -net 0.0.0.0/1 >/dev/null 2>&1
+    route -n delete -net 128.0.0.0/1 >/dev/null 2>&1
+    ok "(control) they are gone" test "$(route_iface 203.0.113.9)" != "$IF"
+    # (Linux looks every refresh_secs; macOS is told of the change)
+    eventually "they are put back within 4 s" 4 halves_back
+    CAPTURES=""
+    tcpdump -l -nn -i "$DEFAULT_IF" "net 203.0.113.0/24" >"$WORK/cap-back" 2>"$WORK/cap-back.err" &
+    CAPTURES=$!
+    sleep 1
+    ok "the traffic goes through the exit node again" ping1 203.0.113.9
+    sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
+    ok "... and not through $DEFAULT_IF" bash -c "! grep -q ' IP ' '$WORK/cap-back'"
+  fi
+
   info "the exit node goes away and comes back"
   stop_player gw
   CAPTURES=""
@@ -223,6 +270,52 @@ disarm_watchdog
 ok "after the stop an address out there is not in the tunnel" test "$(route_iface 203.0.113.9)" = "$DEFAULT_IF"
 ok "... and this machine reaches the internet again" dns_to 8.8.8.8
 stop_after exit
+
+# ---- a second signal during the stop ----------------------------------------
+if [ "$OS" = Darwin ]; then
+  info "a second signal while the stop hangs"
+  # a `route` that hangs once, the first time it is run after $WORK/hang exists
+  mkdir -p "$WORK/hangbin"
+  cat >"$WORK/hangbin/route" <<SH
+#!/bin/sh
+if [ -e "$WORK/hang" ] && mkdir "$WORK/hung" 2>/dev/null; then echo \$\$ >"$WORK/hung/pid"; exec sleep 60; fi
+exec $(command -v route) "\$@"
+SH
+  chmod +x "$WORK/hangbin/route"
+  ROUTES_BEFORE=$(route_snapshot)
+  FWD_BEFORE=$(sysctl -n net.inet.ip.forwarding)
+  no_pf_rules() { ! { pfctl -a com.apple/meshd -s nat; pfctl -a com.apple/meshd -s rules; } 2>/dev/null | grep -q .; }
+  no_names() { ! grep -q '\.mesh$' /etc/hosts; }
+  arm_watchdog 90
+  OLD_PATH=$PATH
+  export PATH="$WORK/hangbin:$PATH"
+  start_up --exit-node gw
+  export PATH=$OLD_PATH
+  eventually "the exit is active" 45 status_has '^exit: ACTIVE'
+  touch "$WORK/hang"
+  kill -TERM "$UP_PID"
+  sleep 2
+  ok "the first SIGTERM does not end a meshd that is stuck in its stop" kill -0 "$UP_PID"
+  ok "(control) it is stuck in route" test -s "$WORK/hung/pid"
+  START=$SECONDS
+  kill -TERM "$UP_PID"
+  for _ in $(seq 1 24); do kill -0 "$UP_PID" 2>/dev/null || break; sleep 0.5; done
+  if kill -0 "$UP_PID" 2>/dev/null; then fail "the second SIGTERM ends it within 12 s"; kill -KILL "$UP_PID"; fi
+  wait "$UP_PID"; RC=$?
+  UP_PID=""
+  ok "the second SIGTERM ends it ($((SECONDS - START)) s), with status 143" test "$RC" -eq 143
+  kill "$(cat "$WORK/hung/pid" 2>/dev/null)" 2>/dev/null
+  rm -f "$WORK/hang"
+  disarm_watchdog
+  ok "after the forced exit the routes are as before" test "$(route_snapshot)" = "$ROUTES_BEFORE"
+  ok "... no pf rule of meshd is left" no_pf_rules
+  ok "... no name is left in /etc/hosts" no_names
+  ok "... and forwarding is as before" test "$(sysctl -n net.inet.ip.forwarding)" = "$FWD_BEFORE"
+  start_up
+  eventually "the next start works" 30 ping1 "$PEER"
+  stop_up
+fi
+stop_after signal
 
 # ---- restart and kill -9 with traffic ---------------------------------------
 info "restart and kill -9 while a peer sends"
@@ -268,6 +361,13 @@ if block_udp_port "$PORT"; then
   eventually "with UDP blocked the session is up over TCP" 60 status_has '^lighthouse: .* up (tcp)'
   eventually "a relayed peer is reached over TCP" 90 ping1 "$FAR"
   ok "TCP to it and the answer back" echo_from "$FAR" 7777 far "$MAC"
+  # a new computer joins while no UDP gets through (the join string names the
+  # TCP port, as after `init --tcp-port`)
+  JOIN_UDP=$JOIN
+  JOIN="$JOIN?tcp=$TCPPORT"
+  enroll tcpjoin
+  JOIN=$JOIN_UDP
+  ok "a new computer joins with UDP blocked, over TCP" grep -q "^lighthouse_tcp = \"$LHIP:$TCPPORT\"" "$WORK/nodes/tcpjoin/config.toml"
   unfilter
   eventually "with the block gone meshd goes back to UDP" 60 status_has '^lighthouse: .* up (udp)'
   eventually "... and the relayed peer is reached" 60 ping1 "$FAR"
@@ -338,11 +438,36 @@ eventually "after a restart the peers are still reached (the new secret was kept
 probes peer
 
 info "a peer is revoked"
+# What passes to and from the revoked computer's UDP port (all of this is on
+# the loopback interface). It is started afresh, so that it is on UDP and not
+# still on TCP from the block above.
+stop_player far
+start_player far
+eventually "(setup) the computer to be revoked is reached" 60 ping1 "$FAR"
+LO=lo; [ "$OS" != Darwin ] || LO=lo0
+FARPORT=$(sed -n 's/^far is up as .*UDP port \([0-9]*\).*/\1/p' "$WORK/player-far.log" | tail -1)
+capture_far() { # seconds
+  tcpdump -l -nn -i "$LO" "udp port $FARPORT" >"$WORK/cap-far" 2>"$WORK/cap-far.err" &
+  CAPTURES=$!
+  sleep "$1"
+  kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
+  FAR_SENT=$(grep -c "\.$FARPORT > " "$WORK/cap-far")
+  FAR_GOT=$(grep -c " > [0-9.]*\.$FARPORT: " "$WORK/cap-far")
+  echo "the computer on port $FARPORT sent $FAR_SENT packets, got $FAR_GOT"
+}
+probes far "ping $MAC"
+capture_far 6
+ok "(control) before it is revoked the capture sees answers to it" test "${FAR_GOT:-0}" -gt 0
 ok "revoke" "$MESHD" revoke far --dir "$WORK/lh"
 cut_off() { ! ping1 "$FAR"; }
 eventually "the revoked peer is no longer reached" 30 cut_off
 sleep 3
 ok "... and stays so" cut_off
+capture_far 25
+ok "it goes on trying" test "${FAR_SENT:-0}" -gt 0
+ok "... and gets no answer at all" test "${FAR_GOT:-1}" -eq 0
+[ "${FAR_GOT:-1}" -eq 0 ] || head -20 "$WORK/cap-far"
+probes far
 ok "the others are" ping1 "$PEER"
 stop_up
 

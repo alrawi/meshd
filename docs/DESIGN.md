@@ -2810,22 +2810,22 @@ without the system's routes, firewall or interface.
 | Linux | macOS | not on macOS, and why |
 | --- | --- | --- |
 | netns 1: mesh, subnet route, a node killed and started again | peers direct and relayed, subnet route, restart and `kill -9` with traffic (10 s), `.mesh` names | hole punching through two NATs: one machine. Precedence within meshd's routing table: Linux only |
-| netns 2: exit node, both ends | played exit node: traffic there and back, nothing leaves the uplink, peers still reached, restart, `kill -9`. The Mac as exit node: DNS and TCP through pf NAT | "nothing from outside gets in": the pf rule is checked, no outside computer can send. A route covering the lighthouse, a peer or the gateway: unit test only (`os_routes_refuse_a_route_that_covers_the_lighthouse_a_peer_or_the_gateway`), the lighthouse here is this machine |
+| netns 2: exit node, both ends | played exit node: traffic there and back, nothing leaves the uplink, peers still reached, restart, `kill -9`, the exit route's halves deleted and put back. The Mac as exit node: DNS and TCP through pf NAT | "nothing from outside gets in": the pf rule is checked, no outside computer can send. A route covering the lighthouse, a peer or the gateway: unit test only (`os_routes_refuse_a_route_that_covers_the_lighthouse_a_peer_or_the_gateway`), the lighthouse here is this machine. A host on a second interface gets mesh source addresses: pf translates on the default interface only (printed as a known failure) |
 | netns 2b: strict reverse-path filtering | none | Linux only |
 | netns 2c: rules removed behind meshd's back | pf anchor and a subnet route put back | |
 | netns 2d: foreign rules, two instances | second `meshd up` refused; an exit route another interface holds is left alone | rule priorities: Linux only |
-| netns 3: exit node unavailable | never online; goes away (nothing leaks) and comes back | `exit_strict` is not offered on macOS |
-| netns 3b: lighthouse by name, resolver off the LAN | lighthouse by name, moved while meshd runs | resolver only reachable through the tunnel: to do |
+| netns 3: exit node unavailable | never online; goes away (nothing leaks) and comes back | `exit_strict` is not offered on macOS. An exit node coming back while the client rests: left out, the rest and the return are each tested |
+| netns 3b: lighthouse by name, resolver off the LAN | lighthouse by name, moved while meshd runs | resolver only reachable through the tunnel: left out, needs a resolver on a played computer set as the system's |
 | netns 4: iptables | none | Linux only |
 | netns 5, 5b: relay only, unpunchable NAT | `relay_only` | a NAT with random ports: one machine |
 | netns 5c: padding lighthouse | engine | |
-| netns 5d: TCP fallback | UDP blocked by pf: over TCP and back to UDP | join, rekey and exit node over TCP, probes and captures: engine or to do |
-| netns 6: crashes and kills | `kill -9`, corrupt and implausible state, runtime directory, second instance | a second signal: to do. Interface deleted under meshd: a `utun` cannot be removed from outside |
-| netns 7, 7a, 7b: rotation, revocation | both, together, and `meshd rekey` after two missed rotations | the capture that shows silence towards the revoked: engine |
+| netns 5d: TCP fallback | UDP blocked by pf: over TCP and back to UDP, a new computer joins | rekey and exit node over TCP, probes and captures: engine or not done |
+| netns 6: crashes and kills | `kill -9`, a second signal while the stop hangs, corrupt and implausible state, runtime directory, second instance | interface deleted under meshd: a `utun` cannot be removed from outside |
+| netns 7, 7a, 7b: rotation, revocation | both, together, `meshd rekey` after two missed rotations; a revoked computer gets no datagram (capture) | |
 | netns 8: clean stop | everything as before after each part | |
 | netns F1: another VPN takes the mesh route | a second `utun` takes the route and the default route, in both orders | |
 | away | both restarted with the lighthouse gone | |
-| stealth | rests, a peer reaches it, its own traffic wakes it | a router that forgets idle connections, and what it sees: needs a NAT. An exit node coming back to a resting node: to do |
+| stealth | rests, a peer reaches it, its own traffic wakes it | a router that forgets idle connections, and what it sees: needs a NAT |
 | repair | most of what a lossy line drops is restored (dummynet) | speed with and without: needs the system's TCP at both ends |
 | renew | renewed while meshd runs, join again | |
 | move | the installer with the real launchd; the lighthouse moves to another port and another address; uninstall | backup, restore, a wrong address refused: engine |
