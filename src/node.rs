@@ -291,6 +291,8 @@ pub struct NodeOpts {
     /// the listening port. (Enumerating interfaces needs libc and arrives
     /// with the platform layer.)
     pub local_ips: Vec<Ipv4Addr>,
+    /// The same for IPv6.
+    pub local_ips6: Vec<Ipv6Addr>,
     /// Subnets of our interfaces: peers' routes overlapping them are skipped.
     pub local_subnets: Vec<(Ipv4Addr, u8)>,
     /// The network of the default route, if known (see
@@ -494,6 +496,7 @@ impl NodeOpts {
             device,
             hooks: Arc::new(NoHooks),
             local_ips: Vec::new(),
+            local_ips6: Vec::new(),
             local_subnets: Vec::new(),
             network: None,
             timing: Timing::default(),
@@ -1248,8 +1251,9 @@ struct Engine {
     relay_only: bool,
     policy: Policy,
     local_endpoints: Vec<SocketAddrV4>,
-    /// There is an IPv6 socket.
-    ipv6: bool,
+    /// The port of the IPv6 socket, if there is one.
+    port6: Option<u16>,
+    local_endpoints6: Vec<SocketAddrV6>,
     crl: Option<Crl>,
     lh: LhState,
     /// Which way lighthouse packets go (UDP, TCP or both); see
@@ -1458,7 +1462,8 @@ impl Engine {
             relay_only: config.relay_only,
             policy: Policy::new(cert, config, local_subnets),
             local_endpoints,
-            ipv6: false,
+            port6: None,
+            local_endpoints6: Vec::new(),
             crl,
             lh: LhState {
                 addr: None,
@@ -1582,7 +1587,10 @@ impl Engine {
                 let mesh = (self.policy.ip, self.policy.prefix);
                 endpoint_allowed(e, mesh, &lh, self.allow_loopback)
             }
-            SocketAddr::V6(e) => endpoint6_allowed(e, &lh, self.allow_loopback),
+            // (nothing to send it from)
+            SocketAddr::V6(e) => {
+                self.port6.is_some() && endpoint6_allowed(e, &lh, self.allow_loopback)
+            }
         }
     }
 
@@ -2864,6 +2872,7 @@ impl Engine {
             Message::Ping(nonce) => self.send_msg(idx, path, &Message::Pong(nonce), out),
             Message::Pong(_) => {}
             Message::Peer { endpoints, cert } => self.on_peer_msg(now, endpoints, &cert),
+            Message::Peer6 { ip, endpoints } => self.on_peer6_msg(now, ip, endpoints),
             Message::PeerList(listed) if path == NetPath::LhTcp => {
                 self.listed.retain(|ip, _| listed.contains(ip));
                 // (an active node forgets who is gone in its own time)
@@ -3092,16 +3101,32 @@ impl Engine {
     /// address gets it the usual way, and answers with PEER6 all the same.
     fn register6(&mut self, out: &mut Out) {
         let to = self.lh.addr6.map(SocketAddr::V6).or(self.lh.addr);
-        let (true, Some(to), Some(idx)) = (self.ipv6, to, self.lh.sess) else {
+        let (Some(_), Some(to), Some(idx)) = (self.port6, to, self.lh.sess) else {
             return;
         };
         if self.mode == NodeMode::Normal {
-            self.send_msg(
-                idx,
-                NetPath::Direct(to),
-                &Message::Register6(Vec::new()),
-                out,
-            );
+            let said = Message::Register6(self.local_endpoints6.clone());
+            self.send_msg(idx, NetPath::Direct(to), &said, out);
+        }
+    }
+
+    /// Our IPv6 addresses with the port of the IPv6 socket.
+    fn endpoints6(&self, ips: &[Ipv6Addr]) -> Vec<SocketAddrV6> {
+        let Some(port) = self.port6 else {
+            return Vec::new();
+        };
+        let ours = ips.iter().take(MAX_ENDPOINTS - 1);
+        ours.map(|ip| SocketAddrV6::new(*ip, port, 0, 0)).collect()
+    }
+
+    /// The machine's IPv6 addresses changed: the lighthouse is told.
+    fn set_local6(&mut self, now: Instant, ips: &[Ipv6Addr], out: &mut Out) {
+        let eps = self.endpoints6(ips);
+        if eps != self.local_endpoints6 {
+            self.local_endpoints6 = eps;
+            if self.lh.sess.is_some() {
+                self.send_register(now, out);
+            }
         }
     }
 
@@ -3419,18 +3444,47 @@ impl Engine {
             Some(p) if p.cert.serial > cert.serial && p.cert.pubkey != cert.pubkey => return,
             Some(_) => self.update_peer_cert(cert),
         }
+        let eps = self.usable(endpoints.into_iter().map(SocketAddr::V4));
+        if let Some(p) = self.peers.get_mut(&ip) {
+            p.listed_at = now;
+            self.dirty |= p.remembered;
+            p.remembered = false;
+        }
+        self.relist(now, ip, eps, false);
+    }
+
+    /// PEER6: the IPv6 addresses of a peer the lighthouse has listed.
+    fn on_peer6_msg(&mut self, now: Instant, ip: Ipv4Addr, endpoints: Vec<SocketAddrV6>) {
+        let eps = self.usable(endpoints.into_iter().map(SocketAddr::V6));
+        self.relist(now, ip, eps, true);
+    }
+
+    /// Those of a listed peer's addresses that are any use.
+    fn usable(&self, listed: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
         let mut eps: Vec<SocketAddr> = Vec::new();
-        for e in endpoints.into_iter().map(SocketAddr::V4) {
+        for e in listed {
             if self.endpoint_ok(&e) && !eps.contains(&e) {
                 eps.push(e);
             }
         }
         eps.truncate(MAX_ENDPOINTS);
+        eps
+    }
+
+    /// The lighthouse's addresses of peer `ip` in one family are now `fresh`;
+    /// those of the other family stay.
+    fn relist(&mut self, now: Instant, ip: Ipv4Addr, fresh: Vec<SocketAddr>, v6: bool) {
         let every = self.timing.ping_interval;
         if let Some(p) = self.peers.get_mut(&ip) {
-            p.listed_at = now;
-            self.dirty |= p.remembered;
-            p.remembered = false;
+            let says_nothing = fresh.is_empty();
+            let kept = p.endpoints.iter().copied().filter(|a| a.is_ipv6() != v6);
+            let mut eps: Vec<SocketAddr> = kept.collect();
+            // (IPv4 before IPv6)
+            if v6 {
+                eps.extend(fresh);
+            } else {
+                eps.splice(0..0, fresh);
+            }
             if p.endpoints != eps {
                 // The direct address was one the lighthouse listed and is no
                 // longer: the peer has moved (or restarted). Relay until it
@@ -3441,9 +3495,9 @@ impl Engine {
                 // swaps two lists back and forth must not hold the pair on
                 // the relay. Then the address is only suspected: it has a
                 // moment to answer, which a healthy one does.
-                let gone = p.direct.filter(|(a, _)| {
-                    !eps.is_empty() && p.endpoints.contains(a) && !eps.contains(a)
-                });
+                let gone = p
+                    .direct
+                    .filter(|(a, _)| !says_nothing && p.endpoints.contains(a) && !eps.contains(a));
                 if let Some((a, until)) = gone {
                     let soonest = now + UNLISTED_GRACE;
                     if p.unlisted_at
@@ -3815,9 +3869,10 @@ impl Engine {
         // (a remembered one's list holds what was recalled, not what the
         // lighthouse said)
         // (peers.cache holds IPv4 addresses)
+        let listed: Vec<SocketAddrV4> = p.endpoints.iter().copied().filter_map(v4_of).collect();
         let endpoints = match old {
-            Some(e) if p.remembered || p.endpoints.is_empty() => e.endpoints.clone(),
-            _ => p.endpoints.iter().copied().filter_map(v4_of).collect(),
+            Some(e) if p.remembered || listed.is_empty() => e.endpoints.clone(),
+            _ => listed,
         };
         let e = peers::Entry {
             cert: p.cert.clone(),
@@ -5863,6 +5918,7 @@ impl Node {
             device,
             hooks,
             local_ips,
+            local_ips6,
             local_subnets,
             network,
             timing,
@@ -5944,7 +6000,11 @@ impl Node {
         })?;
         let mut engine = engine;
         engine.lh.addr = lighthouse_hint;
-        engine.ipv6 = sock6.is_some();
+        engine.port6 = sock6
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.port());
+        engine.local_endpoints6 = engine.endpoints6(&local_ips6);
         engine.lh.addr6 = match lighthouse_hint {
             Some(SocketAddr::V6(a)) => Some(a),
             _ => None,
@@ -6103,6 +6163,12 @@ impl NodeHandle {
     pub fn set_local(&self, local_ips: &[Ipv4Addr], local_subnets: &[(Ipv4Addr, u8)]) {
         self.shared
             .with(|e, now, out| e.set_local(now, local_ips, local_subnets.to_vec(), out));
+    }
+
+    /// The IPv6 addresses of our interfaces, reported like those of
+    /// [`NodeHandle::set_local`].
+    pub fn set_local6(&self, ips: &[Ipv6Addr]) {
+        self.shared.with(|e, now, out| e.set_local6(now, ips, out));
     }
 
     /// Which network the default route is on (its subnet and next hop, see
@@ -6905,7 +6971,7 @@ mod tests {
         let lh6 = "[2001:db8::1]:51820".parse().unwrap();
         for (ipv6, known) in [(false, true), (true, true), (true, false)] {
             let mut n = net();
-            n.f.e.ipv6 = ipv6;
+            n.f.e.port6 = ipv6.then_some(4000);
             n.f.e.lh.addr6 = known.then_some(lh6);
             n.f.e.lh.next_register = None;
             let out = tick(&mut n.f.e, n.w.at(100));
@@ -6916,6 +6982,34 @@ mod tests {
             assert_eq!(to.contains(&six), ipv6 && known, "{to:?}");
             assert_eq!(out.udp.len(), if ipv6 { 2 } else { 1 }, "{to:?}");
         }
+    }
+
+    #[test]
+    fn each_family_of_a_peers_list_is_replaced_by_itself() {
+        let mut n = net();
+        let now = n.w.at(10);
+        let (x_ip, cert) = (n.x.ip(), n.x.cert.encode().unwrap());
+        let six = |s: &str| -> SocketAddrV6 { s.parse().unwrap() };
+        let (one, two) = (six("[2001:db8::7]:1"), six("[2001:db8::8]:1"));
+        let listed = |e: &Engine| e.peers[&x_ip].endpoints.clone();
+        let (v4, v6) = (sa(X_ADDR), SocketAddr::V6(one));
+        n.f.e.on_peer_msg(now, vec![sa4(X_ADDR)], &cert);
+        // without an IPv6 socket there is nothing to try them from
+        n.f.e.on_peer6_msg(now, x_ip, vec![one]);
+        assert_eq!(listed(&n.f.e), [v4]);
+        n.f.e.port6 = Some(4000);
+        n.f.e.on_peer6_msg(now, x_ip, vec![one, six("[fe80::1]:1")]);
+        assert_eq!(listed(&n.f.e), [v4, v6]);
+        // proven over IPv6: a PEER, which holds IPv4 only, does not drop it
+        let until = now + Duration::from_secs(60);
+        n.f.e.peers.get_mut(&x_ip).unwrap().direct = Some((v6, until));
+        n.f.e
+            .on_peer_msg(now, vec![sa4("198.51.100.77:4000")], &cert);
+        assert_eq!(listed(&n.f.e), [sa("198.51.100.77:4000"), v6]);
+        assert_eq!(n.f.e.direct_endpoint(x_ip, now), Some(v6));
+        // a PEER6 without it does
+        n.f.e.on_peer6_msg(now, x_ip, vec![two]);
+        assert_eq!(n.f.e.direct_endpoint(x_ip, now), None);
     }
 
     #[test]
