@@ -153,6 +153,8 @@ fn answer(name: &str, os: &MemOs, p: &[u8]) {
                     os.inject(&udp(dst, dport, src, sport, &a));
                     say(format!("served dns from {src} to {dst}"));
                 }
+            } else if dport > PROBE_PORT {
+                say(format!("udp from {src}:{sport} to port {dport}"));
             } else if dport == 7 {
                 os.inject(&udp(dst, dport, src, sport, data));
                 say(format!("served udp from {src} to {dst}"));

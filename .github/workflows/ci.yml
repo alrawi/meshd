@@ -132,10 +132,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build meshd and the played computers
         run: cargo build --locked && cargo build --locked --example player
-      - name: Probe (temporary)
-        run: sudo tests/e2e/macos-probe.sh
-        continue-on-error: true
-        timeout-minutes: 4
       - name: End-to-end, macOS round trips
         # the exit node parts take the runner's own route away for a while
         timeout-minutes: 12

@@ -84,7 +84,7 @@ if [ "$OS" = Darwin ]; then
 else
   nft_load() { nft -f - <<NFT
 table ip meshd-test {
-  chain input { type filter hook input priority -10; policy accept; $1 }
+  chain input { type filter hook input priority -10; policy accept; $1; }
 }
 NFT
   }
@@ -380,18 +380,36 @@ ok "the router saw this machine's mesh address" heard router "served ping from $
 # ---- this machine as a subnet router ----------------------------------------
 info "this machine as a subnet router: a played computer reaches 1.1.1.1 through it"
 ok "(control) this machine reaches 1.1.1.1 itself" dns_to 1.1.1.1
+# what was on the wire and in the tunnel, shown if the DNS answer does not come
+watch_dns() { # server
+  tcpdump -l -v -nn -i "$DEFAULT_IF" "udp and host $1" >"$WORK/dns-up" 2>/dev/null &
+  CAPTURES=$!
+  tcpdump -l -v -nn -i "$IF" "udp and host $1" >"$WORK/dns-tun" 2>/dev/null &
+  CAPTURES="$CAPTURES $!"
+}
+unwatch_dns() { # player
+  kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
+  if ! heard "$1" "reply dns"; then
+    echo "-- on $DEFAULT_IF"; head -20 "$WORK/dns-up"
+    echo "-- on $IF"; head -20 "$WORK/dns-tun"
+  fi
+}
+watch_dns 1.1.1.1
 probes peer "dns 1.1.1.1" "syn 1.1.1.1 443"
 eventually "DNS through this router: the answer comes back (pf NAT)" 30 heard peer "reply dns 1.1.1.1"
 eventually "TCP through this router: the SYN is answered" 30 heard peer "reply syn 1.1.1.1 443"
 probes peer
+unwatch_dns peer
 
 # ---- this machine as an exit node -------------------------------------------
 info "this machine as an exit node: a played client reaches 8.8.8.8 through it"
 ok "(control) this machine reaches 8.8.8.8 itself" dns_to 8.8.8.8
+watch_dns 8.8.8.8
 probes client "dns 8.8.8.8" "syn 8.8.8.8 443"
 eventually "DNS through this exit node: the answer comes back (pf NAT)" 30 heard client "reply dns 8.8.8.8"
 eventually "TCP through this exit node: the SYN is answered" 30 heard client "reply syn 8.8.8.8 443"
 probes client
+unwatch_dns client
 stop_up
 stop_after forward
 
