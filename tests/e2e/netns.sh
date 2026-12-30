@@ -371,6 +371,17 @@ exec "$REAL_IP" "\$@"
 EOF
 chmod +x "$HANGBIN/ip"
 
+# a PATH of a slow machine: nft takes 11 s the first time, iptables 1.2 s a call
+SLOWBIN=$WORK/slow-bin
+mkdir -p "$SLOWBIN"
+printf '#!/bin/sh\n[ -e "%s" ] || { sleep 11; : >"%s"; }\nexec %s "$@"\n' \
+  "$WORK/warm" "$WORK/warm" "$(command -v nft)" >"$SLOWBIN/nft"
+chmod +x "$SLOWBIN/nft"
+if command -v iptables >/dev/null; then
+  printf '#!/bin/sh\nsleep 1.2\nexec %s "$@"\n' "$(command -v iptables)" >"$SLOWBIN/iptables"
+  chmod +x "$SLOWBIN/iptables"
+fi
+
 # a PATH with `ip` and nothing else: no nft, no iptables, so that meshd cannot
 # install connmark rules (or a firewall)
 IPONLY=$WORK/ip-only-bin
@@ -1145,6 +1156,18 @@ nsx inet nft delete table ip moved
 kill "$DNS_PID" 2>/dev/null; wait "$DNS_PID" 2>/dev/null
 ip -n "$P-inet" addr del "$LH_NEW/32" dev lo
 rp_set a 0
+start_node c
+
+# A28: one slow run of a tool must not spoil those after it
+info "phase 3b: A28: the exit node on a slow machine"
+eventually "A28: c is up before it is stopped" 30 lh_up c
+stop_node c
+rm -f "$WORK/warm"
+start_node_path "$SLOWBIN:$PATH" c
+eventually "A28: the exit node comes up on a slow machine" 90 lh_up c
+ok "A28: ... with its NAT" nsx c nft list table ip meshd-mesh0
+ok "A28: ... and no tool was killed" bash -c "! tail -n +$((${LOGMARK[c]} + 1)) $LOG/c.log | grep -q 'and was killed'"
+stop_node c
 start_node c
 
 # A25: a closed terminal (SIGHUP) stops meshd like SIGTERM; under nohup not

@@ -1023,6 +1023,12 @@ boot until meshd has started) traffic goes out directly. After a crash or a
 `kill -9` the blackhole rule stays, and the next start leaves it in until its
 own is in place.
 
+(Without an address remembered from an earlier run, for example after the
+lighthouse's name was changed, a start after a killed `exit_strict` run can
+leave the rules out for the few seconds the lookup takes.) A
+`lighthouse_tcp` or HTTPS address under another name than the lighthouse's is
+not looked up outside the tunnel.
+
 When the exit node is dead and the lighthouse has a new address, the ordinary
 lookup of its name would go into the dead tunnel. meshd then asks the machine's
 name servers itself: the lookup of the lighthouse's name goes outside the

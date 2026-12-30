@@ -1336,8 +1336,10 @@ that a restart wakes no resting node.
   the system's name servers from a marked (Linux) or bound (macOS) socket, at
   most every 30 s (`src/dns.rs` parses, `src/node.rs` asks). Never to a server
   that is not configured; a loopback stub is passed over
-  (`/run/systemd/resolve/resolv.conf`, `scutil --dns`). The address it had
-  stays in the rotation, so a forged answer cannot lock the node out.
+  (`/run/systemd/resolve/resolv.conf`, `scutil --dns`). The address that
+  last worked is tried every second time, so wrong answers cannot lock the node
+  out; answers that can be no lighthouse (0/8, 127/8, 224/4, 240/4, the mesh)
+  are dropped.
   IPv6 is not tunnelled, so while the exit route (or the strict blackhole) is
   in, IPv6 is refused locally, as unreachable, so that programs fall back to
   IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at
