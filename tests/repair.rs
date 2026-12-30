@@ -378,9 +378,11 @@ fn two_nodes_that_call_at_once_still_renew_their_sessions() {
         take(&a.os, b.ip(), a.ip(), &mut at_a);
         take(&b.os, a.ip(), b.ip(), &mut at_b);
     }
-    // one change for every second and a half at the least (the other end
-    // waits a quarter of an interval, a handshake here takes a fifth)
-    let least = (start.elapsed().as_millis() / 2000) as u64;
+    // A change takes the interval of 1 s, up to a quarter more, and a
+    // handshake over four delayed hops: 1.5 s or so, but several seconds when
+    // the machine is busy (seen: one change in 7 s). One in 4 s, then, and
+    // one at the very least.
+    let least = (start.elapsed().as_millis() / 4000).max(1) as u64;
     let after = changes();
     let end = Instant::now() + WAIT;
     while at_a.len().min(at_b.len()) < PACKETS as usize && Instant::now() < end {
