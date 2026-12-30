@@ -1993,10 +1993,25 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   that another interface holds is refused and left there; a scoped default
   added by hand is used and kept;
   the gateway and the default interface change (a `feth` pair); kill -9 and the
-  next start. A watchdog takes the routes out if the script gets stuck. It has
-  one machine, so no peer paths and no round trip through an exit node; those
-  first run on the owner's Mac. `cargo check` for both
-  `aarch64-apple-darwin` and `x86_64-apple-darwin` runs in CI.
+  next start. A watchdog takes the routes out if the script gets stuck.
+  `cargo check` for both `aarch64-apple-darwin` and `x86_64-apple-darwin` runs
+  in CI.
+- macOS round trips, `tests/e2e/macos-peers.sh`, `macos-renew.sh` and
+  `macos-launchd.sh` (root, a CI job of their own with the smoke test). The
+  real `meshd up` and a real lighthouse run on the runner; the other computers
+  are `tests/macos/player.rs`, the engine with a virtual device, one process
+  each, enrolled with `meshd join`. It answers ping, DNS and TCP from user
+  space, whatever address the packet is for, and sends its own probes. So one
+  program is a peer, a host behind a subnet router and everything behind an
+  exit node, and every answer comes back through meshd's `utun`. Where the Mac
+  is the router or the exit node, a played computer reaches a real DNS server
+  through pf's NAT. The computers meet on the address of the default interface
+  (which also exercises `IP_BOUND_IF`); the lighthouse has a second address,
+  because meshd takes no computer's endpoint on the lighthouse's address. A
+  further address must be on another network: a second alias on the same one
+  gets no route of its own, and the Mac then asks on the wire for itself. The
+  same scripts run on Linux in a namespace, to try a change without a Mac. What
+  they cover of the Linux tests is at the end of this document.
 
 - Without `/dev/net/tun`: `tests/e2e/veth.sh` (root; two nodes in user
   namespaces of an ordinary user with an empty `/dev/net`, one of them subnet
@@ -2098,14 +2113,12 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   interface itself (`IP_BOUND_IF`, as meshd's are) always use the scoped
   default. Connected UDP sockets were not checked separately with forwarding
   on.
-- **What has not run on macOS.** CI runs `meshd up` with an exit node on one
-  runner (the exit node is a second meshd there): meshd installs the routes,
-  its own sockets still get out through the real gateway and other traffic
-  goes into the `utun`. There is no full round trip through an exit node
-  there, and a Mac as the exit node has had only its pf rules tried, not mesh
-  traffic. Untested: changes that `configd` makes itself (the test changes
-  routes with `route`), sleep and wake, real Wi-Fi/Ethernet switching and PPP
-  uplinks.
+- **What has not run on macOS.** A second machine: the other computers are
+  played on the runner, so there is no NAT between them, no hole punching and
+  no real uplink that loses or changes anything. A change of the uplink's own
+  address, changes that `configd` makes itself (the tests change routes with
+  `route`), sleep and wake, real Wi-Fi/Ethernet switching and PPP uplinks. A
+  subnet router whose network is not behind its default interface.
 - **DNS under an exit node** is not managed on either OS (a resolver on the LAN
   keeps being used; macOS per-interface scoped resolvers may too).
 - **`rp_filter = 1` and peers never contacted.** With the connmark rules a
@@ -2787,3 +2800,34 @@ rule; a simulated link with TCP-like senders (`src/repair/sim.rs`);
 off; a resting node); `tests/e2e/repair.sh` (the program in namespaces with
 the kernel's TCP and netem). `cargo test --release --lib repair::tests::cost --
 --ignored --nocapture` prints the costs.
+
+## The Mac beside Linux
+
+What each Linux end-to-end test has on macOS (CI, one machine; see Testing).
+"Engine" means the integration tests of `cargo test`, which run on macOS too,
+without the system's routes, firewall or interface.
+
+| Linux | macOS | not on macOS, and why |
+| --- | --- | --- |
+| netns 1: mesh, subnet route, a node killed and started again | peers direct and relayed, subnet route, restart and `kill -9` with traffic (10 s), `.mesh` names | hole punching through two NATs: one machine. Precedence within meshd's routing table: Linux only |
+| netns 2: exit node, both ends | played exit node: traffic there and back, nothing leaves the uplink, peers still reached, restart, `kill -9`. The Mac as exit node: DNS and TCP through pf NAT | "nothing from outside gets in": the pf rule is checked, no outside computer can send. A route covering the lighthouse, a peer or the gateway: unit test only (`os_routes_refuse_a_route_that_covers_the_lighthouse_a_peer_or_the_gateway`), the lighthouse here is this machine |
+| netns 2b: strict reverse-path filtering | none | Linux only |
+| netns 2c: rules removed behind meshd's back | pf anchor and a subnet route put back | |
+| netns 2d: foreign rules, two instances | second `meshd up` refused; an exit route another interface holds is left alone | rule priorities: Linux only |
+| netns 3: exit node unavailable | never online; goes away (nothing leaks) and comes back | `exit_strict` is not offered on macOS |
+| netns 3b: lighthouse by name, resolver off the LAN | lighthouse by name, moved while meshd runs | resolver only reachable through the tunnel: to do |
+| netns 4: iptables | none | Linux only |
+| netns 5, 5b: relay only, unpunchable NAT | `relay_only` | a NAT with random ports: one machine |
+| netns 5c: padding lighthouse | engine | |
+| netns 5d: TCP fallback | UDP blocked by pf: over TCP and back to UDP | join, rekey and exit node over TCP, probes and captures: engine or to do |
+| netns 6: crashes and kills | `kill -9`, corrupt and implausible state, runtime directory, second instance | a second signal: to do. Interface deleted under meshd: a `utun` cannot be removed from outside |
+| netns 7, 7a, 7b: rotation, revocation | both, together, and `meshd rekey` after two missed rotations | the capture that shows silence towards the revoked: engine |
+| netns 8: clean stop | everything as before after each part | |
+| netns F1: another VPN takes the mesh route | a second `utun` takes the route and the default route, in both orders | |
+| away | both restarted with the lighthouse gone | |
+| stealth | rests, a peer reaches it, its own traffic wakes it | a router that forgets idle connections, and what it sees: needs a NAT. An exit node coming back to a resting node: to do |
+| repair | most of what a lossy line drops is restored (dummynet) | speed with and without: needs the system's TCP at both ends |
+| renew | renewed while meshd runs, join again | |
+| move | the installer with the real launchd; the lighthouse moves to another port and another address; uninstall | backup, restore, a wrong address refused: engine |
+| https, veth, lxc | none | TLS part is engine; Caddy, veth and LXC are Linux |
+| (roaming) | the default route moves to another network and back | the uplink's own address changing: the runner has one uplink |
