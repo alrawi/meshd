@@ -147,6 +147,14 @@ fn resolve_v4(endpoint: &str) -> Result<SocketAddr> {
         .ok_or_else(|| Error::state(format!("{endpoint} has no IPv4 address")))
 }
 
+/// Where to talk UDP to the lighthouse: its IPv4 address, else (it has none,
+/// or there is no way there over IPv4) its IPv6 one.
+fn resolve_udp(endpoint: &str) -> Result<SocketAddr> {
+    crate::node::resolve(endpoint)
+        .or_else(|| endpoint.to_socket_addrs().ok()?.next())
+        .ok_or_else(|| Error::state(format!("cannot resolve {endpoint}")))
+}
+
 /// Check an issued certificate against everything we know before trusting it.
 fn check_issued(bytes: &[u8], ca_pub: &[u8; 32], pubkey: &[u8; 32], name: &str) -> Result<Cert> {
     let cert = Cert::decode(bytes)
@@ -207,8 +215,11 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     };
     let public = config::public_from_private(&private)?;
 
-    let lighthouse = resolve_v4(&info.endpoint)?;
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    let lighthouse = resolve_udp(&info.endpoint)?;
+    let sock = UdpSocket::bind(match lighthouse {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    })?;
     sock.connect(lighthouse)?; // the kernel then drops datagrams from anyone else
     let mode = opts.transport.unwrap_or_default();
     let mut ctl = TransportCtl::new(
@@ -672,12 +683,7 @@ fn ask_lighthouse(
 
     let cert = config::load_node_cert(dir)?;
     let key = config::load_node_key(dir)?;
-    let SocketAddr::V4(lighthouse) = resolve_v4(&cfg.lighthouse)? else {
-        return Err(Error::state(format!(
-            "{} has no IPv4 address",
-            cfg.lighthouse
-        )));
-    };
+    let lighthouse = resolve_udp(&cfg.lighthouse)?;
     // Linux: marked like the daemon's own sockets (the UDP one and the TCP
     // connection), so that an exit node's policy rules do not send them into
     // the tunnel (needs privilege; the node directory is private to root

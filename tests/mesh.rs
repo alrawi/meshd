@@ -798,10 +798,10 @@ fn lighthouse_name_is_resolved_when_connecting() {
     mesh.wait_peers(&[&a, &b]);
     assert_eq!(
         a.status().lighthouse_addr,
-        Some(std::net::SocketAddrV4::new(
+        Some(std::net::SocketAddr::from((
             Ipv4Addr::LOCALHOST,
             mesh.lh_addr.port()
-        ))
+        )))
     );
     let p = packet(a.ip(), b.ip(), 1);
     a.os.inject(&p);
@@ -983,7 +983,7 @@ fn a_hostile_node_cannot_steer_endpoint_candidates_or_the_endpoint_hook() {
     wait_until("A to learn m", WAIT, || a.status().peer("m").is_some());
 
     // The only candidate A holds for m is the public one.
-    assert_eq!(a.status().peer("m").unwrap().endpoint, Some(public));
+    assert_eq!(a.status().peer("m").unwrap().endpoint, Some(public.into()));
 
     // A talks to m: handshakes go to the relay and to 203.0.113.9:53 only.
     a.os.inject(&packet(a.ip(), mcert.ip, 1));
@@ -1063,7 +1063,7 @@ fn a_hostile_member_cannot_get_an_address_it_does_not_control_marked_direct() {
         let status = e.status();
         let st = status.peer("x").unwrap();
         assert!(
-            st.path != PathState::Direct && st.endpoint != Some(a),
+            st.path != PathState::Direct && st.endpoint != Some(std::net::SocketAddr::from(a)),
             "an address x does not control was marked direct: {st:?}"
         );
     }
@@ -1079,7 +1079,7 @@ fn a_hostile_member_cannot_get_an_address_it_does_not_control_marked_direct() {
         let status = e.status();
         let st = status.peer("x").unwrap();
         if st.path == PathState::Direct {
-            assert_eq!(st.endpoint, Some(r));
+            assert_eq!(st.endpoint, Some(r.into()));
             return;
         }
     }
@@ -1316,7 +1316,7 @@ fn a_slow_lighthouse_lookup_does_not_stall_the_timer_or_shutdown() {
         c2.fetch_add(1, Ordering::SeqCst);
         thread::sleep(Duration::from_secs(4));
         match lh {
-            std::net::SocketAddr::V4(a) => Some(a),
+            std::net::SocketAddr::V4(a) => Some(std::net::SocketAddr::V4(a)),
             std::net::SocketAddr::V6(_) => None,
         }
     });
@@ -1381,7 +1381,7 @@ fn a_node_with_a_known_lighthouse_address_connects_without_the_resolver() {
         NodeCfg {
             resolver: Some(resolver),
             lighthouse_host: Some("lh.meshd.test:51820".into()),
-            lighthouse_hint: Some(v4(mesh.lh_addr)),
+            lighthouse_hint: Some(mesh.lh_addr),
             ..NodeCfg::default()
         },
     );
@@ -1407,7 +1407,7 @@ fn a_hanging_resolver_does_not_keep_a_node_with_a_known_address_from_connecting(
         NodeCfg {
             resolver: Some(resolver),
             lighthouse_host: Some("lh.meshd.test:51820".into()),
-            lighthouse_hint: Some(v4(mesh.lh_addr)),
+            lighthouse_hint: Some(mesh.lh_addr),
             ..NodeCfg::default()
         },
     );
@@ -1427,7 +1427,7 @@ fn the_resolved_lighthouse_address_is_remembered_in_the_node_directory() {
     use std::os::unix::fs::PermissionsExt;
     let mesh = Mesh::new();
     let lh = v4(mesh.lh_addr);
-    let resolver: meshd::node::Resolver = Arc::new(move |_| Some(lh));
+    let resolver: meshd::node::Resolver = Arc::new(move |_| Some(lh.into()));
     let a = mesh.node(
         "a",
         NodeCfg {
@@ -1443,7 +1443,7 @@ fn the_resolved_lighthouse_address_is_remembered_in_the_node_directory() {
     wait_until("the address to be saved", WAIT, || path.exists());
     assert_eq!(
         meshd::config::load_last_lighthouse(&a.dir, "lh.meshd.test:51820"),
-        Some(lh)
+        Some(lh.into())
     );
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -1584,4 +1584,58 @@ fn hooks_can_add_lines_to_the_status_file() {
         fs::read_to_string(a.runtime.join("status"))
             .is_ok_and(|s| s.contains("exit: NOT ACTIVE (traffic is going out directly)\n"))
     });
+}
+
+/// A node whose lighthouse address is an IPv6 one runs its session there and
+/// is a member like any other; the lighthouse learns where it is seen.
+#[test]
+fn a_node_reaches_the_mesh_through_an_ipv6_lighthouse_address() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    }
+    let mesh = Mesh::with_ipv6();
+    let lh6 = mesh.lh().local_addr6().unwrap();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(lh6.to_string()),
+            ..NodeCfg::default()
+        },
+    );
+    let b = mesh.node("b", NodeCfg::default());
+    mesh.wait_peers(&[&a, &b]);
+    assert_eq!(a.status().lighthouse_addr, Some(lh6));
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let p = packet(from.ip(), to.ip(), 1);
+        from.os.inject(&p);
+        expect_next(&to.os, &p);
+    }
+
+    let (cert, key) = issue(&mesh.ca_dir, "spy", &[], false);
+    let mut spy = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &cert,
+        &key,
+        &mesh.ca_pub,
+        meshd::cert::Kind::Lighthouse,
+    )
+    .expect("handshake with the lighthouse");
+    spy.send(&meshd::wire::Message::Register6(Vec::new()));
+    let end = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < end, "no PEER6 about a");
+        match spy.recv(WAIT) {
+            Some(meshd::wire::Message::Peer6 { ip, endpoints }) if ip == a.ip() => {
+                if let [seen] = endpoints[..] {
+                    assert_eq!(*seen.ip(), std::net::Ipv6Addr::LOCALHOST);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        // (a node's REGISTER6 ages out: ask again for what there is)
+        spy.send(&meshd::wire::Message::Ping(1));
+    }
 }

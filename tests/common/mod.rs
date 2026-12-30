@@ -270,7 +270,7 @@ pub struct NodeCfg {
     pub resolver: Option<meshd::node::Resolver>,
     /// The lighthouse address the node already knows at start (resolved
     /// just before, or remembered from an earlier run).
-    pub lighthouse_hint: Option<std::net::SocketAddrV4>,
+    pub lighthouse_hint: Option<SocketAddr>,
     pub local_ips: Vec<Ipv4Addr>,
     /// See `NodeOpts::wall_ahead`.
     pub wall_ahead: Option<Arc<std::sync::atomic::AtomicU32>>,
@@ -359,6 +359,14 @@ impl TestNode {
 impl Mesh {
     pub fn new() -> Mesh {
         Mesh::with(false)
+    }
+
+    /// A mesh whose lighthouse also listens on `[::1]` (see
+    /// [`LighthouseHandle::local_addr6`]); only where there is IPv6.
+    pub fn with_ipv6() -> Mesh {
+        Mesh::build_opts(false, fast_lh_timing(), None, None, None, |o| {
+            o.listen6 = Some("[::1]:0".parse().unwrap());
+        })
     }
 
     /// A mesh whose lighthouse (and, with `strict_endpoints`, nodes) apply
