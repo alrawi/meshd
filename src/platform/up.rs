@@ -60,6 +60,26 @@ pub fn os_net(
     }
 }
 
+/// One more look at the routes, 2 s after a refresh during which the routing
+/// table changed. That look calls for no third one.
+#[derive(Default)]
+struct SecondLook(Option<Instant>);
+
+impl SecondLook {
+    fn ask(&mut self, now: Instant) {
+        self.0 = Some(now + Duration::from_secs(2));
+    }
+
+    /// Is it time? Then it is taken.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self.0.is_some_and(|t| now >= t);
+        if due {
+            self.0 = None;
+        }
+        due
+    }
+}
+
 fn enumerate(mesh_if: &str) -> Result<LocalNets> {
     let all = list_interfaces()?;
     Ok(local_nets(&all, mesh_if))
@@ -603,6 +623,7 @@ fn run_node(
     let mut route_watch = (os == Os::MacOs).then(RouteWatch::open).flatten();
     let mut routes_moved = false;
     let mut last_moved = Instant::now();
+    let mut looks = SecondLook::default();
     let mut fatal: Option<String> = None;
     while !shutdown.sleep(Duration::from_millis(250)) {
         if let Some(e) = handle.fatal_error() {
@@ -613,7 +634,8 @@ fn run_node(
             break;
         }
         board.set("device", opened.status_lines());
-        let mut due = Instant::now() >= next;
+        let second = looks.due(Instant::now());
+        let mut due = Instant::now() >= next || second;
         // macOS: the socket is bound to one interface; a failing send
         // usually means the default route moved
         // (and the routes may have asked to be looked at again)
@@ -645,6 +667,7 @@ fn run_node(
                     );
                     handle.set_local(&now.ips, &now.subnets);
                     local = now;
+                    routes.forget_failures();
                     // the new network needs its routes and rules now
                     due = true;
                 }
@@ -692,9 +715,10 @@ fn run_node(
         // re-assert rules and routes, whatever the interfaces did
         routes.refresh();
         // what meshd just changed itself is not news, or a repair would call
-        // for the next one
-        if let Some(w) = route_watch.as_mut() {
-            w.changed();
+        // for the next one; another may have changed something meanwhile, so
+        // one more look follows
+        if route_watch.as_mut().is_some_and(RouteWatch::changed) && !second {
+            looks.ask(Instant::now());
         }
         if let Some(fw) = &forwarding {
             fw.refresh(&*net);
@@ -773,6 +797,17 @@ mod tests {
     use super::*;
     use crate::cert::Kind;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn one_more_look_after_a_change_during_the_refresh() {
+        let now = Instant::now();
+        let mut looks = SecondLook::default();
+        assert!(!looks.due(now));
+        looks.ask(now);
+        assert!(!looks.due(now + Duration::from_secs(1)));
+        assert!(looks.due(now + Duration::from_secs(2)));
+        assert!(!looks.due(now + Duration::from_secs(60)), "taken");
+    }
 
     #[test]
     fn what_uninstall_removes_includes_the_routes_and_rules() {

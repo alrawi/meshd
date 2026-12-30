@@ -113,6 +113,9 @@ pub struct Installed {
     /// Something keeps removing a route of meshd's (macOS): one line, and no
     /// repairs but at the regular refresh.
     pub contested: Option<String>,
+    /// The route fought over is a half of the exit route: it is in for a
+    /// moment now and then only.
+    pub exit_contested: bool,
 }
 
 /// So many repairs of one route within [`FIGHT_WINDOW`] are a fight.
@@ -121,6 +124,8 @@ const FIGHT_WINDOW: Duration = Duration::from_secs(60);
 /// After a failed check of the exit route, it is not tried again on the same
 /// network before this: a little under the refresh interval.
 const PROBE_HOLD: Duration = Duration::from_secs(25);
+/// After the first failure it is tried again sooner.
+const PROBE_FIRST_HOLD: Duration = Duration::from_secs(2);
 
 /// Addresses nobody has (for documentation), to ask the kernel where the
 /// internet leads.
@@ -220,6 +225,8 @@ pub trait RouteNet: Send + Sync {
     fn retry_soon(&self) -> bool {
         false
     }
+    /// The machine's addresses changed: what failed before may work now.
+    fn forget_failures(&self) {}
     /// A route that must always be there, in addition to the wanted ones
     /// (macOS: the whole mesh network through the interface).
     fn set_base_route(&self, _net: (Ipv4Addr, u8)) {}
@@ -760,6 +767,8 @@ impl LinuxNet {
                 self.no_rules6.store(true, Ordering::Relaxed);
                 Some(Vec::new())
             }
+            Ok(o) if o.ok => Some(parse_rules(&o.stdout)),
+            // asked again, to say what went wrong
             _ => self.run(&cmd).map(|o| parse_rules(&o.stdout)),
         }
     }
@@ -1358,8 +1367,8 @@ struct Mine {
     stuck: bool,
     /// When each route that had vanished was last put back.
     repaired: BTreeMap<(Ipv4Addr, u8), Vec<Instant>>,
-    /// The last failed check of the exit route: when, on which uplink, why.
-    probe_failed: Option<(Instant, String, String)>,
+    /// The last failed check of the exit route.
+    probe_failed: Option<ProbeFailure>,
 }
 
 /// What `netstat` shows.
@@ -1419,16 +1428,28 @@ pub struct MacNet {
     probe_hold: Duration,
 }
 
+fn fought_over(times: &[Instant]) -> bool {
+    times.iter().filter(|t| t.elapsed() < FIGHT_WINDOW).count() >= FIGHT_REPAIRS
+}
+
 /// The line about a route that something keeps removing.
 fn contested(mine: &Mine) -> Option<String> {
-    let (&(n, p), _) = mine.repaired.iter().find(|(_, times)| {
-        times.iter().filter(|t| t.elapsed() < FIGHT_WINDOW).count() >= FIGHT_REPAIRS
-    })?;
+    let (&(n, p), _) = mine.repaired.iter().find(|(_, times)| fought_over(times))?;
     Some(format!(
         "warning: something keeps removing the route {} (another VPN?); meshd puts it back only \
          every 30 s now",
         cidr_text(n, p)
     ))
+}
+
+/// A failed check of the exit route.
+struct ProbeFailure {
+    at: Instant,
+    /// The uplink it was made on: every Wi-Fi is `en0`, so its gateway too.
+    uplink: Gateway,
+    why: String,
+    /// The one before it failed too, on the same uplink.
+    again: bool,
 }
 
 fn lock_set<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1618,9 +1639,21 @@ impl MacNet {
     /// trying again at once would only send everything into it for a moment,
     /// over and over.
     fn held_back(&self, mine: &Mine, table: &Table) -> Option<String> {
-        let (at, iface, why) = mine.probe_failed.as_ref()?;
+        let f = mine.probe_failed.as_ref()?;
         let now = macos_primary(&table.defaults, &self.mesh_if)?;
-        (at.elapsed() < self.probe_hold && now.iface == *iface).then(|| why.clone())
+        // one failure may be a moment of a change of network
+        let hold = if f.again {
+            self.probe_hold
+        } else {
+            self.probe_hold.min(PROBE_FIRST_HOLD)
+        };
+        if f.at.elapsed() >= hold || now != f.uplink {
+            return None;
+        }
+        if !f.again {
+            self.retry.store(true, Ordering::Relaxed);
+        }
+        Some(f.why.clone())
     }
 
     fn has_ipv6(&self) -> bool {
@@ -1896,6 +1929,9 @@ impl MacNet {
             bypass6: None,
             clat: None,
             contested: contested(mine),
+            exit_contested: EXIT_HALVES
+                .iter()
+                .any(|h| mine.repaired.get(h).is_some_and(|t| fought_over(t))),
         }
     }
 
@@ -2007,6 +2043,10 @@ impl RouteNet for MacNet {
 
     fn retry_soon(&self) -> bool {
         self.retry.load(Ordering::Relaxed)
+    }
+
+    fn forget_failures(&self) {
+        lock_set(&self.mine).probe_failed = None;
     }
 
     fn sync(&self, want: &Want) -> Installed {
@@ -2176,7 +2216,7 @@ impl RouteNet for MacNet {
         // check that it worked, the way meshd's sockets will find out
         if let Some(iface) = &uplink {
             match (self.probe)(iface) {
-                Ok(()) => all.unprobed = false,
+                Ok(()) => (all.unprobed, all.probe_failed) = (false, None),
                 Err(e) if was_in && !all.unprobed && !is_unreachable(&e) => {
                     crate::errln!("meshd: cannot check the exit route, will try again: {e}");
                     all.unprobed = true;
@@ -2186,7 +2226,18 @@ impl RouteNet for MacNet {
                     let why = format!(
                         "with the exit route in, a socket bound to {iface} cannot send: {e}"
                     );
-                    all.probe_failed = Some((Instant::now(), iface.clone(), why.clone()));
+                    if let Some(on) = macos_primary(&table.defaults, &self.mesh_if) {
+                        let again = all.probe_failed.as_ref().is_some_and(|f| f.uplink == on);
+                        all.probe_failed = Some(ProbeFailure {
+                            at: Instant::now(),
+                            uplink: on,
+                            why: why.clone(),
+                            again,
+                        });
+                        if !again {
+                            self.retry.store(true, Ordering::Relaxed);
+                        }
+                    }
                     refused = Some(why);
                     uplink = None;
                 }
@@ -2386,6 +2437,9 @@ const IPV6_WAITING: &str = "IPv6 stays refused while IPv4 has no network to reac
                             node through (to have IPv6 without the exit node, take \
                             `exit_node` out of config.toml and restart meshd)";
 
+const EXIT_CONTESTED: &str = "warning: exit: NOT ACTIVE all the time: something keeps removing \
+     meshd's exit routes (another VPN?), and in between IPv4 goes out DIRECTLY";
+
 fn exit_bypassed(other: &str) -> String {
     format!(
         "warning: exit: NOT all IPv4 traffic goes through the exit node: routes through {other} \
@@ -2512,6 +2566,10 @@ impl OsRoutes {
     }
 
     /// The last look at the routes could not tell: `refresh` soon.
+    pub fn forget_failures(&self) {
+        self.net.forget_failures();
+    }
+
     pub fn retry_soon(&self) -> bool {
         self.net.retry_soon()
     }
@@ -2690,7 +2748,11 @@ impl Inner {
         let Some(name) = self.exit_cfg.configured.clone() else {
             return;
         };
-        let now = if self.have.exit && self.exit.is_some() && self.have.bypass4.is_none() {
+        let now = if self.have.exit
+            && self.exit.is_some()
+            && self.have.bypass4.is_none()
+            && !self.have.exit_contested
+        {
             ExitState::Active
         } else {
             ExitState::Inactive
@@ -2710,7 +2772,9 @@ impl Inner {
                 }
             }
             ExitState::Inactive => {
-                if let Some(other) = &self.have.bypass4 {
+                if self.have.exit_contested {
+                    crate::errln!("meshd: {EXIT_CONTESTED}");
+                } else if let Some(other) = &self.have.bypass4 {
                     crate::errln!("meshd: {}", exit_bypassed(other));
                 } else if self.have.stuck {
                     crate::errln!(
@@ -2752,7 +2816,9 @@ impl Inner {
     fn publish(&self, board: &StatusBoard) {
         let mut lines = Vec::new();
         if let Some(name) = &self.exit_cfg.configured {
-            lines.push(if let Some(other) = &self.have.bypass4 {
+            lines.push(if self.have.exit_contested {
+                EXIT_CONTESTED.to_owned()
+            } else if let Some(other) = &self.have.bypass4 {
                 exit_bypassed(other)
             } else if self.have.exit && self.exit.is_some() {
                 format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
@@ -4249,6 +4315,7 @@ mod tests {
                 bypass6: None,
                 clat: None,
                 contested: None,
+                exit_contested: false,
                 subnets: want.subnets.clone(),
                 exit: want.exit && !fail && !refused,
                 blackhole: want.blackhole && !refused,
@@ -5633,6 +5700,47 @@ mod tests {
         net.probe_hold = PROBE_HOLD;
         runner.clear();
         k.set_defaults(&[("10.0.0.1", false, "en1")]);
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+    }
+
+    /// One failed check is tried again after 2 s, on the same uplink: the same
+    /// interface and the same gateway.
+    #[test]
+    fn macos_holds_a_failed_check_briefly_and_only_on_that_network() {
+        let changes = |r: &FakeRunner| {
+            r.lines()
+                .iter()
+                .filter(|l| l.contains(" add ") || l.contains(" delete "))
+                .count()
+        };
+        let age = |net: &MacNet, by: u64| {
+            let mut mine = net.mine.lock().unwrap();
+            let f = mine.probe_failed.as_mut().unwrap();
+            f.at = f.at.checked_sub(Duration::from_secs(by)).unwrap();
+        };
+        let k = mac_kernel();
+        *k.bound_broken.lock().unwrap() = true;
+        let (mut net, runner, _) = mac_mesh(&k);
+        net.probe_hold = PROBE_HOLD;
+        assert!(net.sync(&exit_want()).refused.is_some());
+        assert!(net.retry_soon());
+        // another gateway on the same interface: another network
+        k.set_defaults(&[("10.0.0.1", false, "en0")]);
+        runner.clear();
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+        // the first failure there holds 2 s, the next one 25 s
+        age(&net, 3);
+        runner.clear();
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+        age(&net, 3);
+        runner.clear();
+        assert!(net.sync(&exit_want()).refused.is_some());
+        assert_eq!(changes(&runner), 0, "{:?}", runner.lines());
+        // the addresses changed: forgotten
+        net.forget_failures();
         net.sync(&exit_want());
         assert!(changes(&runner) > 0);
     }
