@@ -39,6 +39,11 @@ webpki-root-certs = "1"
 # The test server's side of certificate compression.
 brotli = "9"
 
+# The other computers in the macOS end-to-end test (tests/e2e/macos-peers.sh).
+[[example]]
+name = "player"
+path = "tests/macos/player.rs"
+
 [profile.release]
 lto = true
 strip = true
