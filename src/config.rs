@@ -150,6 +150,13 @@ fn parse_config(path: &Path, text: &str) -> Result<Config> {
     })
 }
 
+// (for fuzz/ only: a way in to what has none; not in any build of meshd)
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_parse_config(text: &str) -> Result<Config> {
+    parse_config(Path::new("config.toml"), text)
+}
+
 /// `config.toml`. Unknown keys are an error so that a typo in a security
 /// relevant setting cannot silently leave it at its default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

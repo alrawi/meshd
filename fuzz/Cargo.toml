@@ -1,0 +1,158 @@
+# Fuzzing of what takes bytes from outside. A workspace of its own: nothing
+# here is part of a build of meshd or of THIRD_PARTY.md.
+#
+#     python3 fuzz/seeds.py
+#     cargo +nightly fuzz run <target>
+[package]
+name = "meshd-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+meshd = { path = ".." }
+base64 = "0.22"
+blake2 = "0.10.6"
+boring = "5.7.2"
+chacha20 = "0.9.1"
+ed25519-dalek = "2"
+stats_alloc = "0.1"
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
+
+# Overflows and debug assertions stop the run.
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "datagram"
+path = "fuzz_targets/datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repair"
+path = "fuzz_targets/repair.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "certificate"
+path = "fuzz_targets/certificate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crl"
+path = "fuzz_targets/crl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enrollment"
+path = "fuzz_targets/enrollment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_string"
+path = "fuzz_targets/join_string.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_text"
+path = "fuzz_targets/config_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup_plain"
+path = "fuzz_targets/backup_plain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup_restore"
+path = "fuzz_targets/backup_restore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcp_framing"
+path = "fuzz_targets/tcp_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upgrade_request"
+path = "fuzz_targets/upgrade_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upgrade_answer"
+path = "fuzz_targets/upgrade_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tool_output"
+path = "fuzz_targets/tool_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ip_packet"
+path = "fuzz_targets/ip_packet.rs"
+test = false
+doc = false
+bench = false

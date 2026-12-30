@@ -208,6 +208,13 @@ pub fn iptables_cmd(action: &str, rule: &IptRule) -> Cmd {
 /// Seconds to wait for the xtables lock.
 const IPT_WAIT: &str = "5";
 
+// (for fuzz/ only: a way in to what has none; not in any build of meshd)
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_split_words(line: &str) -> Vec<String> {
+    split_words(line)
+}
+
 /// Split an `iptables -S` line into words, honouring double quotes.
 fn split_words(line: &str) -> Vec<String> {
     let mut out = Vec::new();
