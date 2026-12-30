@@ -845,7 +845,23 @@ before 1.0 is released.*
 The join string, `mesh.secrets` and the backup file go on **refusing a part they
 do not know, with a message that says so**: better than half understood. A new
 part needs a new minor version on both ends (where it is used by one end only,
-on that one).
+on that one). The message for an unknown key in `config.toml` or `mesh.secrets`
+adds that a newer meshd may have written it.
+
+### The state directories
+
+The lighthouse directory may hold a file `format`: one integer, the layout of
+the directory; absent means 1. 1.0 reads it and writes none. If the number is
+higher than the program knows, or the file holds no number, every command that
+opens the directory stops and says that a newer meshd wrote it. A backup holds
+the file like any other, and `restore` refuses it in the same way.
+
+**The number is raised only when an older program would do harm** in the
+directory, such as handing out a number twice or accepting what was revoked,
+and then by the release that first writes such a directory. 0.8 and 0.9 do not
+read the file.
+
+A computer's directory has no such mark.
 
 ### What a 1.0 program does with more than it knows
 
@@ -872,5 +888,6 @@ on that one).
 | join string | — | unknown query or path part: refused |
 | `mesh.secrets` | — | unknown key: refused |
 | backup file | refused | version other than 1, unknown file name: refused |
+| `format` in the lighthouse directory | — | above 1, or no number: refused |
 
 "Refused" means the whole message, packet, string or file.

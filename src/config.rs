@@ -133,6 +133,23 @@ fn is_default_device(d: &DeviceMode) -> bool {
     *d == DeviceMode::Auto
 }
 
+/// What to add to a TOML error: a key that this program does not know may be
+/// one that a later release writes, after someone went back from it.
+pub(crate) fn newer_hint(error: &str) -> &'static str {
+    if error.contains("unknown field") {
+        " (a newer meshd may have written this)"
+    } else {
+        ""
+    }
+}
+
+fn parse_config(path: &Path, text: &str) -> Result<Config> {
+    toml::from_str(text).map_err(|e| {
+        let newer = newer_hint(e.message());
+        Error::state(format!("{}: {e}{newer}", path.display()))
+    })
+}
+
 /// `config.toml`. Unknown keys are an error so that a typo in a security
 /// relevant setting cannot silently leave it at its default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,8 +433,7 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Config> {
         let text = fs::read_to_string(path).map_err(|e| io_ctx(path, e))?;
-        let cfg: Config =
-            toml::from_str(&text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+        let cfg: Config = parse_config(path, &text)?;
         cfg.validate()
             .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
         Ok(cfg)
@@ -466,8 +482,7 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
-    let new: Config =
-        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    let new: Config = parse_config(&path, &new_text)?;
     new.validate()?;
     atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
     Ok(true)
@@ -499,8 +514,7 @@ pub fn set_lighthouse(dir: &Path, endpoint: &str) -> Result<bool> {
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
-    let new: Config =
-        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    let new: Config = parse_config(&path, &new_text)?;
     new.validate()?;
     atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
     Ok(true)
@@ -557,8 +571,7 @@ fn set_setting(
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
-    let new: Config =
-        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    let new: Config = parse_config(&path, &new_text)?;
     new.validate()?;
     atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
     Ok(true)
@@ -610,8 +623,7 @@ pub fn set_lighthouse_web(dir: &Path, web: Option<&str>) -> Result<bool> {
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
-    let new: Config =
-        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    let new: Config = parse_config(&path, &new_text)?;
     new.validate()?;
     atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
     Ok(true)

@@ -404,8 +404,11 @@ impl SecretSet {
     /// Parse the TOML form. The error never repeats the file's text. The
     /// caller wipes `text`; the copies made here are wiped.
     pub fn from_toml(text: &str) -> Result<SecretSet> {
-        let form: FileForm = toml::from_str(text)
-            .map_err(|e| Error::state(format!("not a valid mesh secrets file: {}", e.message())))?;
+        let form: FileForm = toml::from_str(text).map_err(|e| {
+            let why = e.message();
+            let newer = crate::config::newer_hint(why);
+            Error::state(format!("not a valid mesh secrets file: {why}{newer}"))
+        })?;
         let current = decode32(&form.current, "current")?;
         let previous = match (form.previous.as_deref(), form.previous_not_after) {
             (None, None) => None,

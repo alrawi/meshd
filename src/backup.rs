@@ -346,6 +346,10 @@ pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
     }
     let plain = open(password, &read_backup(file)?)?;
     let (created, mut entries) = decode(&plain)?;
+    // (before what it lacks is named: a newer layout may lack it rightly)
+    if let Some(format) = entries.iter().find(|e| e.name == ca::FORMAT_FILE) {
+        ca::check_format_text(&format.data)?;
+    }
     if let Some(missing) = NEEDED
         .iter()
         .find(|n| !entries.iter().any(|e| e.name == **n))
@@ -533,6 +537,32 @@ mod tests {
         let third = tmp().join("third");
         restore(&third, &file, PASSWORD).unwrap();
         assert!(enroll(&third, "more", 7).serial > next.serial);
+    }
+
+    #[test]
+    fn the_format_mark_goes_along_and_a_newer_one_is_refused() {
+        let (dir, file) = lighthouse();
+        fs::write(dir.join("format"), "1\n").unwrap();
+        backup(&dir, &file, PASSWORD).unwrap();
+        let back = tmp().join("lh");
+        restore(&back, &file, PASSWORD).unwrap();
+        assert_eq!(fs::read(back.join("format")).unwrap(), b"1\n");
+
+        // the same backup as a newer program would have made it, without a
+        // file that this one needs
+        let plain = open(PASSWORD, &fs::read(&file).unwrap()).unwrap();
+        let (created, mut entries) = decode(&plain).unwrap();
+        entries.retain(|e| e.name != "lighthouse.cert");
+        for e in entries.iter_mut().filter(|e| e.name == "format") {
+            e.data = Zeroizing::new(b"2\n".to_vec());
+        }
+        let newer = tmp().join("newer");
+        let sealed = seal(PASSWORD, &encode(created, &entries).unwrap()).unwrap();
+        fs::write(&newer, sealed).unwrap();
+        let into = tmp().join("lh");
+        let e = restore(&into, &newer, PASSWORD).unwrap_err().to_string();
+        assert!(e.contains("written by a newer meshd (format 2)"), "{e}");
+        assert!(!into.exists(), "something was written");
     }
 
     #[test]

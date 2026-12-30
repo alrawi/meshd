@@ -166,7 +166,44 @@ impl MeshConfig {
     }
 }
 
+/// The newest layout of the lighthouse directory that this program knows.
+const DIR_FORMAT: u64 = 1;
+/// One integer: the layout of the directory. Absent means 1, and nothing
+/// writes it yet; a release whose directory an older one would harm does.
+pub(crate) const FORMAT_FILE: &str = "format";
+
+/// What the [`FORMAT_FILE`] holds, if this program may use such a directory.
+pub(crate) fn check_format_text(text: &[u8]) -> Result<()> {
+    let text = String::from_utf8_lossy(text);
+    let text = text.trim();
+    if text.parse::<u64>().is_ok_and(|n| n <= DIR_FORMAT) {
+        return Ok(());
+    }
+    // (whatever the file holds goes to a terminal)
+    let shown: String = text
+        .chars()
+        .take(20)
+        .flat_map(char::escape_default)
+        .collect();
+    Err(Error::state(format!(
+        "this directory was written by a newer meshd (format {shown}); use that release or \
+         a newer one"
+    )))
+}
+
+/// Refuse a lighthouse directory that a newer program has marked as its own.
+/// Everything that opens the directory comes through here, before it writes.
+fn check_format(dir: &Path) -> Result<()> {
+    let path = p(dir, FORMAT_FILE);
+    match fs::read(&path) {
+        Ok(text) => check_format_text(&text),
+        Err(e) if is_missing(&e) => Ok(()),
+        Err(e) => Err(io_ctx(&path, e)),
+    }
+}
+
 pub fn load_mesh(dir: &Path) -> Result<MeshConfig> {
+    check_format(dir)?;
     let s = fs::read_to_string(p(dir, "mesh.toml"))?;
     toml::from_str(&s).map_err(|e| Error::state(format!("bad mesh.toml: {e}")))
 }
@@ -655,6 +692,8 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
 
 /// Exclusive lock on `<dir>/ca.lock`, held until the guard is dropped.
 pub(crate) fn lock_ca(dir: &Path) -> Result<FileLock> {
+    // (first: the lock file is a write)
+    check_format(dir)?;
     let path = p(dir, "ca.lock");
     lock_exclusive(&path).map_err(|e| io_ctx(&path, e))
 }
@@ -703,6 +742,7 @@ pub fn load_ca_key(dir: &Path) -> Result<SigningKey> {
 /// Load the lighthouse's X25519 private key. Refuses a key file that group or
 /// others can access.
 pub fn load_lighthouse_key(dir: &Path) -> Result<[u8; 32]> {
+    check_format(dir)?;
     read_private_key32(&p(dir, "lighthouse.key"))
 }
 
@@ -1111,6 +1151,7 @@ pub fn write_pending_at(
 
 /// Pending requests, oldest first.
 pub fn list_pending(dir: &Path) -> Result<Vec<PendingRequest>> {
+    check_format(dir)?;
     let mut v = Vec::new();
     for name in pending_names(dir)? {
         if let Some(r) = read_pending(dir, &name)? {
@@ -1157,6 +1198,7 @@ fn read_certs(path: &Path) -> Result<Vec<Cert>> {
 }
 
 pub fn list_issued(dir: &Path) -> Result<Vec<Cert>> {
+    check_format(dir)?;
     read_certs(&dir.join("issued"))
 }
 
