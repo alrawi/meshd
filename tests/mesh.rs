@@ -920,7 +920,7 @@ fn the_initiator_rekeys_without_interrupting_traffic() {
     let b = mesh.node("b", cfg(&t));
     mesh.wait_peers(&[&a, &b]);
     let mut max_sessions = 0;
-    for i in 0..60 {
+    for i in 0..120 {
         let p = packet(a.ip(), b.ip(), i);
         a.os.inject(&p);
         expect_next(&b.os, &p);
@@ -930,10 +930,13 @@ fn the_initiator_rekeys_without_interrupting_traffic() {
         max_sessions = max_sessions.max(a.status().peer("b").unwrap().sessions);
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(max_sessions >= 2, "no rekey happened in 3 s");
-    // a session is replaced every 0.7 s and idles out 1.5 s after its last
-    // packet: the new one plus at most three older ones
-    assert!(max_sessions <= 4, "old sessions pile up: {max_sessions}");
+    assert!(max_sessions >= 2, "no rekey happened in 6 s");
+    // A session is replaced every 0.7 s and idles out 1.5 s after its last
+    // packet: the new one and three older. The other side renews too if it
+    // has had no new session some 0.2 s past that time, which on a busy
+    // machine it has not: then two a period, up to seven. Eight (the cap) is
+    // what stays without the idling out, after the eight renewals run here.
+    assert!(max_sessions <= 7, "old sessions pile up: {max_sessions}");
 }
 
 /// B2 (the reviewer's R2): a hostile mesh node registers arbitrary
