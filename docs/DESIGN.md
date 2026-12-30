@@ -402,6 +402,11 @@ lighthouse's IPv6 address if it has one. Its source is what the lighthouse
 tells others in `PEER6`, which only a node that has sent `REGISTER6` is sent.
 `REGISTER6` never moves the session. meshd 0.9 and older ignore both types.
 
+Nothing from type 29 on is sent over a session before a packet of the other
+side has arrived on it: 0.8 and 0.9 do not take a session into use if the
+first message on it is one they do not know. Since 1.0 an unreadable first
+message confirms a session like the PING.
+
 `REGISTER6` carries the node's own IPv6 addresses (not link-local ones) with
 the port of its IPv6 socket. A node adds what `PEER6` lists to the addresses
 it tries for a peer; `PEER` replaces the IPv4 ones only and `PEER6` the IPv6

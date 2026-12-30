@@ -2759,8 +2759,13 @@ impl Engine {
             // own copy when dropped)
             zeroize::Zeroize::zeroize(&mut plain);
         }
-        let Ok(msg) = decoded else {
-            return;
+        let msg = match decoded {
+            Ok(msg) => msg,
+            // (what this program does not know may be the first to arrive on
+            // a session: it counts like the PING that was sent before it, or
+            // the packets that wait for the handshake would wait for good)
+            Err(_) if confirms => Message::Pong(0),
+            Err(_) => return,
         };
         // neither keeps a session alive
         if matches!(msg, Message::Report(_) | Message::Repair { .. }) {
@@ -6719,9 +6724,26 @@ mod tests {
     impl FakeLh {
         /// The engine's HS1 to the lighthouse, answered and completed.
         pub(super) fn connect(w: &World, e: &mut Engine, now: Instant) -> FakeLh {
-            let lh = w.party_kind("lh", 1, Kind::Lighthouse, |_| {});
             let mut out = Out::default();
             e.lh_resolved(now, Some(LH_ADDR), &mut out);
+            let mut f = FakeLh::answer(w, e, now, &out, 7777);
+            // the first packet from the lighthouse confirms the session
+            let ping = f.seal(&Message::Ping(7));
+            feed(e, now, NetPath::Direct(LH_ADDR), &ping);
+            assert!(e.lh_usable(), "lighthouse session is up");
+            f
+        }
+
+        /// The HS1 in `out` answered and the handshake completed; nothing
+        /// has been sent on the session yet.
+        pub(super) fn answer(
+            w: &World,
+            e: &mut Engine,
+            now: Instant,
+            out: &Out,
+            resp_idx: u32,
+        ) -> FakeLh {
+            let lh = w.party_kind("lh", 1, Kind::Lighthouse, |_| {});
             let (init_idx, msg1) = out
                 .udp
                 .iter()
@@ -6733,7 +6755,6 @@ mod tests {
             let mut r = Responder::new(&lh.key, lh.cert.encode().unwrap()).unwrap();
             r.read_msg1(&msg1).unwrap();
             let m2 = r.write_msg2().unwrap();
-            let resp_idx = 7777;
             let hs2 = Packet::Hs2 {
                 resp_idx,
                 init_idx,
@@ -6754,16 +6775,11 @@ mod tests {
                 .read_msg3(&msg3, &w.anchor(), |_| Ok(()))
                 .map_err(ReadFailure::into_error)
                 .unwrap();
-            let mut f = FakeLh {
+            FakeLh {
                 sess,
                 remote_idx: init_idx,
                 local_idx: resp_idx,
-            };
-            // the first packet from the lighthouse confirms the session
-            let ping = f.seal(&Message::Ping(7));
-            feed(e, now, NetPath::Direct(LH_ADDR), &ping);
-            assert!(e.lh_usable(), "lighthouse session is up");
-            f
+            }
         }
 
         pub(super) fn seal(&mut self, m: &Message) -> Vec<u8> {
@@ -6964,6 +6980,89 @@ mod tests {
         let w = n.lh.relay_to_engine(n.x.ip(), hs3);
         feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
         (x, sess)
+    }
+
+    // ----- a message of a newer release, first on a session -----
+
+    /// A message of a type this program does not know, sealed for the engine.
+    fn unknown(sess: &mut Session, receiver_idx: u32) -> Vec<u8> {
+        let (counter, ciphertext) = sess.seal(&[200, 1, 2, 3]).unwrap();
+        Packet::Data {
+            receiver_idx,
+            counter,
+            ciphertext,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// What the engine sent to `x` through the relay.
+    fn relayed(n: &mut Net, out: &Out) -> Vec<Vec<u8>> {
+        let ip = n.x.cert.ip;
+        sent(out, Some(&mut n.lh))
+            .into_iter()
+            .filter_map(|s| match s {
+                Sent::Relayed(to, p) if to == ip => Some(p.encode().unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `x` answers the HS1 in `out`; its session with `engine`, on which
+    /// nothing has been sent.
+    fn x_answers(n: &mut Net, now: Instant, out: &Out, idx: u32) -> RemoteSess {
+        let mut x = Answerer::new(clone_party(&n.x), idx);
+        let hs2 = x.hs2(&relayed(n, out)[0]);
+        let w = n.lh.relay_to_engine(n.x.cert.ip, hs2);
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
+        let hs3 = relayed(n, &out).remove(0);
+        x.accept(&n.w, &hs3)
+    }
+
+    #[test]
+    fn a_session_is_taken_into_use_whatever_arrives_on_it_first() {
+        let mut n = net();
+        n.f.e.timing.rekey_after = Duration::from_secs(5);
+        let x = n.x.cert.ip;
+        let cert = n.x.cert.encode().unwrap();
+        let start = n.w.at(100);
+        n.f.e.on_peer_msg(start, vec![], &cert);
+        let pkt = ip_packet(n.f.e.policy.ip, x);
+        let mut out = Out::default();
+        n.f.e.on_device_packet(start, &pkt, &mut out);
+        let mut xs = x_answers(&mut n, start, &out, 900);
+        assert_eq!(n.f.e.peers[&x].queue.len(), 1);
+        // the PING that x sent first is lost
+        let late = unknown(&mut xs.s, xs.remote_idx);
+        let late = n.lh.relay_to_engine(x, late);
+        let out = feed(&mut n.f.e, start, NetPath::Direct(LH_ADDR), &late);
+        let want = Some(Message::Ip(pkt.clone()));
+        assert!(relayed(&mut n, &out).iter().any(|w| xs.open(w) == want));
+
+        // the same at a renewal: the new session is the one in use
+        let later = n.w.at(9000);
+        let ping = xs.seal(&Message::Ping(1));
+        let ping = n.lh.relay_to_engine(x, ping);
+        feed(&mut n.f.e, later, NetPath::Direct(LH_ADDR), &ping);
+        let out = tick(&mut n.f.e, later);
+        let mut ys = x_answers(&mut n, later, &out, 901);
+        let late = unknown(&mut ys.s, ys.remote_idx);
+        let late = n.lh.relay_to_engine(x, late);
+        feed(&mut n.f.e, later, NetPath::Direct(LH_ADDR), &late);
+        assert_eq!(n.f.e.best_session(x), Some(ys.remote_idx));
+    }
+
+    #[test]
+    fn a_new_lighthouse_session_is_taken_whatever_arrives_on_it_first() {
+        let mut n = net();
+        n.f.e.timing.rekey_after = Duration::from_secs(5);
+        let now = n.w.at(9000);
+        let out = tick(&mut n.f.e, now);
+        let mut new = FakeLh::answer(&n.w, &mut n.f.e, now, &out, 7778);
+        let old = n.f.e.lh.sess;
+        let late = unknown(&mut new.sess, new.remote_idx);
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &late);
+        assert_ne!(n.f.e.lh.sess, old);
     }
 
     // ----- certificates that end -----

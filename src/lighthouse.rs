@@ -2824,7 +2824,17 @@ impl Core {
         let Some(rec) = self.nodes.get(&ip) else {
             return false;
         };
-        let (idx, to) = (rec.route.current, rec.route.observed);
+        let (mut idx, mut to) = (rec.route.current, rec.route.observed);
+        // Nothing from type 29 on goes over a session before a packet of the
+        // node has arrived on it: 0.8 and 0.9 would not take it into use.
+        // (The session before it still carries what the node is to hear.)
+        let heard = |i: u32| self.sessions.get(&i).is_some_and(|s| s.heard);
+        if matches!(msg, Message::Peer6 { .. }) && !heard(idx) {
+            match rec.route.alt {
+                Some((path, before)) if heard(before) => (idx, to) = (before, path),
+                _ => return false,
+            }
+        }
         self.send_on(idx, to, msg)
     }
 
