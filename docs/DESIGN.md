@@ -1336,6 +1336,10 @@ that a restart wakes no resting node.
   program's more specific routes win over meshd's; then status and log say
   which interface, and never that all traffic goes through the exit node or
   that IPv6 is refused. meshd does not fight them.
+  macOS, where meshd watches the routing table: it does not wake for its own
+  changes, a route removed three times in a minute is put back only at the
+  30 s refresh from then on (one line says so), and a failed check of the exit
+  route is not repeated on the same uplink before that either.
 - **Another VPN on the same machine.** A VPN client with its exit node on may
   take the networks of every other interface into its own tunnel, the mesh
   network with them (Tailscale does). meshd keeps the mesh out of that:

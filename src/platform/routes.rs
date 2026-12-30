@@ -45,6 +45,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::cert::{format_cidr, net_contains};
 use crate::error::{Error, Result};
@@ -106,7 +107,17 @@ pub struct Installed {
     pub bypass4: Option<String>,
     /// The same for IPv6 while it is refused.
     pub bypass6: Option<String>,
+    /// Something keeps removing a route of meshd's (macOS): one line, and no
+    /// repairs but at the regular refresh.
+    pub contested: Option<String>,
 }
+
+/// So many repairs of one route within [`FIGHT_WINDOW`] are a fight.
+const FIGHT_REPAIRS: usize = 3;
+const FIGHT_WINDOW: Duration = Duration::from_secs(60);
+/// After a failed check of the exit route, it is not tried again on the same
+/// network before this: a little under the refresh interval.
+const PROBE_HOLD: Duration = Duration::from_secs(25);
 
 /// Addresses nobody has (for documentation), to ask the kernel where the
 /// internet leads.
@@ -1312,6 +1323,10 @@ struct Mine {
     mesh_route: Option<String>,
     /// Halves that should be gone were still in at the last look.
     stuck: bool,
+    /// When each route that had vanished was last put back.
+    repaired: BTreeMap<(Ipv4Addr, u8), Vec<Instant>>,
+    /// The last failed check of the exit route: when, on which uplink, why.
+    probe_failed: Option<(Instant, String, String)>,
 }
 
 /// What `netstat` shows.
@@ -1367,6 +1382,20 @@ pub struct MacNet {
     /// Wanted routes that another interface holds, and which.
     foreign: Mutex<BTreeMap<(Ipv4Addr, u8), String>>,
     retry: AtomicBool,
+    /// [`PROBE_HOLD`], replaceable in tests.
+    probe_hold: Duration,
+}
+
+/// The line about a route that something keeps removing.
+fn contested(mine: &Mine) -> Option<String> {
+    let (&(n, p), _) = mine.repaired.iter().find(|(_, times)| {
+        times.iter().filter(|t| t.elapsed() < FIGHT_WINDOW).count() >= FIGHT_REPAIRS
+    })?;
+    Some(format!(
+        "warning: something keeps removing the route {} (another VPN?); meshd puts it back only \
+         every 30 s now",
+        cidr_text(n, p)
+    ))
 }
 
 fn lock_set<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1550,6 +1579,15 @@ impl MacNet {
         if have.ipv6_blocked {
             have.bypass6 = self.leads_to(true, PROBE6);
         }
+    }
+
+    /// The exit route failed its check a moment ago on this very uplink:
+    /// trying again at once would only send everything into it for a moment,
+    /// over and over.
+    fn held_back(&self, mine: &Mine, table: &Table) -> Option<String> {
+        let (at, iface, why) = mine.probe_failed.as_ref()?;
+        let now = macos_primary(&table.defaults, &self.mesh_if)?;
+        (at.elapsed() < self.probe_hold && now.iface == *iface).then(|| why.clone())
     }
 
     fn has_ipv6(&self) -> bool {
@@ -1823,6 +1861,7 @@ impl MacNet {
             ipv6_open: false,
             bypass4: None,
             bypass6: None,
+            contested: contested(mine),
         }
     }
 
@@ -1836,6 +1875,7 @@ impl MacNet {
             probe: Box::new(bound_probe),
             foreign: Mutex::new(BTreeMap::new()),
             retry: AtomicBool::new(false),
+            probe_hold: PROBE_HOLD,
         }
     }
 
@@ -1957,6 +1997,8 @@ impl RouteNet for MacNet {
                      VPN?); meshd leaves it alone",
                     cidr_text(n, p)
                 ));
+            } else if let Some(why) = self.held_back(&all, &table) {
+                refused = Some(why);
             } else {
                 match self.ensure_scoped(&mut all, &table) {
                     Ok(iface) => uplink = Some(iface),
@@ -2004,6 +2046,7 @@ impl RouteNet for MacNet {
             wanted.extend(&split);
         }
         let mesh: Vec<(Ipv4Addr, u8)> = base.into_iter().chain(split.clone()).collect();
+        let mut repaired = std::mem::take(&mut all.repaired);
         let mine = &mut all.routes;
         let mut foreign = lock_set(&self.foreign);
         // what we put in may have been taken out, or taken over
@@ -2014,10 +2057,18 @@ impl RouteNet for MacNet {
             match table.holder(r) {
                 // said in one line, below
                 Some(_) if mesh.contains(&r) => {}
-                None => crate::errln!(
-                    "meshd: the route {} is gone; adding it again",
-                    cidr_text(r.0, r.1)
-                ),
+                None => {
+                    let times = repaired.entry(r).or_default();
+                    times.retain(|t| t.elapsed() < FIGHT_WINDOW);
+                    times.push(Instant::now());
+                    // (in a fight, the one line of `contested` says it)
+                    if times.len() < FIGHT_REPAIRS {
+                        crate::errln!(
+                            "meshd: the route {} is gone; adding it again",
+                            cidr_text(r.0, r.1)
+                        );
+                    }
+                }
                 Some(other) => crate::errln!(
                     "meshd: the route {} now leads through {other}; it is not meshd's any more",
                     cidr_text(r.0, r.1)
@@ -2026,6 +2077,8 @@ impl RouteNet for MacNet {
             mine.remove(&r);
             self.record(mine);
         }
+        all.repaired = repaired;
+        let mine = &mut all.routes;
         for r in mine.clone().difference(&wanted) {
             if self.delete_route(*r, &self.mesh_if) {
                 mine.remove(r);
@@ -2096,9 +2149,11 @@ impl RouteNet for MacNet {
                     self.retry.store(true, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    refused = Some(format!(
+                    let why = format!(
                         "with the exit route in, a socket bound to {iface} cannot send: {e}"
-                    ));
+                    );
+                    all.probe_failed = Some((Instant::now(), iface.clone(), why.clone()));
+                    refused = Some(why);
                     uplink = None;
                 }
             }
@@ -2409,6 +2464,12 @@ impl OsRoutes {
         g.reconcile(&self.board);
     }
 
+    /// Something keeps removing a route: changes of the table are not to
+    /// trigger a repair.
+    pub fn contested(&self) -> bool {
+        lock(&self.inner).have.contested.is_some()
+    }
+
     /// The last look at the routes could not tell: `refresh` soon.
     pub fn retry_soon(&self) -> bool {
         self.net.retry_soon()
@@ -2541,7 +2602,11 @@ impl Inner {
         let was_open = self.have.ipv6_open;
         let was_waiting = self.ipv6_waiting();
         let before6 = self.have.bypass6.clone();
+        let fought = self.have.contested.is_some();
         self.have = self.net.sync(&want);
+        if let Some(line) = self.have.contested.as_ref().filter(|_| !fought) {
+            crate::errln!("meshd: {line}");
+        }
         if let Some(other) = self
             .have
             .bypass6
@@ -2665,6 +2730,7 @@ impl Inner {
             });
         }
         lines.extend(self.have.mesh_route.clone());
+        lines.extend(self.have.contested.clone());
         for (n, p, why) in &self.refused {
             lines.push(format!("skipped route {}: {why}", cidr_text(*n, *p)));
         }
@@ -4043,6 +4109,7 @@ mod tests {
                 ipv6_open: held && open,
                 bypass4: None,
                 bypass6: None,
+                contested: None,
                 subnets: want.subnets.clone(),
                 exit: want.exit && !fail && !refused,
                 blackhole: want.blackhole && !refused,
@@ -4623,6 +4690,8 @@ mod tests {
         let kk = k.clone();
         runner.on(move |c| kk.run(c));
         let mut net = MacNet::new(runner.clone(), "utun4", state);
+        // most tests look again at once; one checks the wait
+        net.probe_hold = Duration::ZERO;
         let kk = k.clone();
         net.probe = Box::new(move |iface| {
             if let Some(e) = kk.probe_errors.lock().unwrap().pop() {
@@ -5384,6 +5453,49 @@ mod tests {
             );
             assert_eq!(k.holder(MESH).as_deref(), Some("utun4"));
         }
+    }
+
+    #[test]
+    fn macos_gives_up_fighting_over_a_route_that_keeps_vanishing() {
+        let k = mac_kernel();
+        let (net, _, _) = mac_mesh(&k);
+        net.sync(&want(&[], false, false));
+        for round in 1..=4 {
+            k.routes.lock().unwrap().remove(HALF_A);
+            let have = net.sync(&want(&[], false, false));
+            // put back every time it is looked at, and said from the third on
+            assert_eq!(k.holder(HALF_A).as_deref(), Some("utun4"));
+            assert_eq!(have.contested.is_some(), round >= 3, "{round}: {have:?}");
+        }
+    }
+
+    #[test]
+    fn macos_waits_after_a_failed_check_of_the_exit_route() {
+        let k = mac_kernel();
+        *k.bound_broken.lock().unwrap() = true;
+        let (mut net, runner, _) = mac_mesh(&k);
+        net.probe_hold = PROBE_HOLD;
+        assert!(net.sync(&exit_want()).refused.is_some());
+        runner.clear();
+        for _ in 0..3 {
+            assert!(net.sync(&exit_want()).refused.is_some());
+        }
+        let changes = |r: &FakeRunner| {
+            r.lines()
+                .iter()
+                .filter(|l| l.contains(" add ") || l.contains(" delete "))
+                .count()
+        };
+        assert_eq!(changes(&runner), 0, "{:?}", runner.lines());
+        // the time is up, or another network: tried again
+        net.probe_hold = Duration::ZERO;
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
+        net.probe_hold = PROBE_HOLD;
+        runner.clear();
+        k.set_defaults(&[("10.0.0.1", false, "en1")]);
+        net.sync(&exit_want());
+        assert!(changes(&runner) > 0);
     }
 
     #[test]

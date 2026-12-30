@@ -617,6 +617,8 @@ fn run_node(
             due = true;
         }
         routes_moved |= route_watch.as_mut().is_some_and(RouteWatch::changed);
+        // (in a fight over a route only the regular refresh repairs)
+        routes_moved &= !routes.contested();
         // (not at once: the other program may still be at work)
         if routes_moved && last_moved.elapsed() >= Duration::from_secs(2) {
             routes_moved = false;
@@ -681,6 +683,11 @@ fn run_node(
         }
         // re-assert rules and routes, whatever the interfaces did
         routes.refresh();
+        // what meshd just changed itself is not news, or a repair would call
+        // for the next one
+        if let Some(w) = route_watch.as_mut() {
+            w.changed();
+        }
         if let Some(fw) = &forwarding {
             fw.refresh(&*net);
         }
