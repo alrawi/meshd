@@ -110,6 +110,11 @@ pub fn signal_ignored(signal: i32) -> bool {
     }
 }
 
+/// Does this machine do IPv6 at all?
+pub fn has_ipv6() -> bool {
+    std::net::UdpSocket::bind("[::]:0").is_ok()
+}
+
 /// Is the process running with root's effective user id?
 pub fn is_root() -> bool {
     // SAFETY: `geteuid` takes no arguments, cannot fail and has no

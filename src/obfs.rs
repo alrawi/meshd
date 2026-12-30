@@ -140,6 +140,8 @@ pub fn kind_of_message(msg: &crate::wire::Message) -> PacketKind {
         Message::Ping(_)
         | Message::Pong(_)
         | Message::Register { .. }
+        | Message::Register6(_)
+        | Message::Peer6 { .. }
         | Message::PeerList(_)
         | Message::ProbeWait { .. }
         | Message::ProbeDone
@@ -293,14 +295,14 @@ pub struct Drops {
     replay_full: AtomicU64,
     /// Datagrams from a peer that speaks the previous wire version.
     other_version: AtomicU64,
-    version_log: Mutex<std::collections::HashMap<std::net::Ipv4Addr, Instant>>,
+    version_log: Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>,
     /// Datagrams accepted under the previous mesh secret (a rotation's grace
     /// window): nodes that have not updated yet, or have no way to.
     previous_key: AtomicU64,
     /// Packets this side could not send because they do not fit a datagram.
     oversize: AtomicU64,
     oversize_logged: Mutex<Option<Instant>>,
-    skew_log: Mutex<std::collections::HashMap<std::net::Ipv4Addr, Instant>>,
+    skew_log: Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>,
 }
 
 /// At most one clock-skew line per source this often.
@@ -325,7 +327,8 @@ impl Drops {
     /// valid, so the sender holds the secret) this also returns a line to log
     /// saying how far the sender's clock is off, at most one per source per
     /// [`SKEW_LOG_EVERY`]; nothing is ever logged for an invalid tag.
-    pub fn reject(&self, r: Reject, src: std::net::Ipv4Addr, who: &str) -> Option<String> {
+    pub fn reject(&self, r: Reject, src: impl Into<std::net::IpAddr>, who: &str) -> Option<String> {
+        let src = crate::limiter::source_key(src);
         self.count(r);
         match r {
             Reject::Stale { skew_secs } => self.skew_line(src, skew_secs, who, Instant::now()),
@@ -337,7 +340,13 @@ impl Drops {
     /// The rate-limited line about a peer of another release (the clock is
     /// a parameter for tests): at most one per source per
     /// [`SKEW_LOG_EVERY`].
-    pub fn version_line(&self, src: std::net::Ipv4Addr, who: &str, now: Instant) -> Option<String> {
+    pub fn version_line(
+        &self,
+        src: impl Into<std::net::IpAddr>,
+        who: &str,
+        now: Instant,
+    ) -> Option<String> {
+        let src = crate::limiter::source_key(src);
         let mut log = self
             .version_log
             .lock()
@@ -387,11 +396,12 @@ impl Drops {
     /// The rate-limited skew line (the clock is a parameter for tests).
     pub fn skew_line(
         &self,
-        src: std::net::Ipv4Addr,
+        src: impl Into<std::net::IpAddr>,
         skew_secs: i64,
         who: &str,
         now: Instant,
     ) -> Option<String> {
+        let src = crate::limiter::source_key(src);
         let mut log = self.skew_log.lock().unwrap_or_else(PoisonError::into_inner);
         if log.len() >= SKEW_LOG_MAX {
             log.retain(|_, t| now.saturating_duration_since(*t) < SKEW_LOG_EVERY);
