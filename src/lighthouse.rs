@@ -1053,6 +1053,10 @@ const ROUTE_NEWS_GAP: Duration = Duration::from_secs(60);
 /// long, TCP first is not news that it has no address.
 const WAKE_SETTLE: Duration = Duration::from_secs(5);
 
+/// REGISTERs without a REGISTER6 after which what the last one said is
+/// dropped. A node sends one with each, so this many were lost in a row.
+const V6_MISSED: u8 = 5;
+
 /// A probe connection: one silence to try.
 struct Probe {
     ip: Ipv4Addr,
@@ -1071,7 +1075,10 @@ struct SecretPush {
 
 /// What a node's latest REGISTER6 said.
 struct Register6 {
-    at: Instant,
+    /// REGISTERs taken since this came. An age would run out while a node
+    /// rests; a node that goes on registering and no longer speaks over IPv6
+    /// is found by this instead.
+    missed: u8,
     /// The source address, when it came over IPv6 UDP.
     observed: Option<SocketAddrV6>,
     reported: Vec<SocketAddrV6>,
@@ -1797,14 +1804,10 @@ impl Core {
         v
     }
 
-    /// The same for IPv6, from a REGISTER6 that is not older than a node is
-    /// taken to be there.
-    fn endpoints6_of(&self, now: Instant, rec: &NodeRec) -> Vec<SocketAddrV6> {
-        let Some(said) = rec
-            .v6
-            .as_ref()
-            .filter(|r| now.saturating_duration_since(r.at) < self.timing.peer_fresh)
-        else {
+    /// The same for IPv6, from the last REGISTER6 (see [`V6_MISSED`]). A
+    /// REGISTER, over whichever family or over TCP, leaves it be.
+    fn endpoints6_of(&self, rec: &NodeRec) -> Vec<SocketAddrV6> {
+        let Some(said) = rec.v6.as_ref().filter(|r| r.missed < V6_MISSED) else {
             return Vec::new();
         };
         let mut v: Vec<SocketAddrV6> = Vec::new();
@@ -1817,19 +1820,19 @@ impl Core {
         v
     }
 
-    fn lists_of(&self, now: Instant, rec: &NodeRec) -> (Vec<SocketAddrV4>, Vec<SocketAddrV6>) {
-        (self.endpoints_of(rec), self.endpoints6_of(now, rec))
+    fn lists_of(&self, rec: &NodeRec) -> (Vec<SocketAddrV4>, Vec<SocketAddrV6>) {
+        (self.endpoints_of(rec), self.endpoints6_of(rec))
     }
 
     /// What node `to` is told about `rec`: PEER, and PEER6 after it if `to`
     /// has shown that it takes one (also an empty one, so that addresses that
     /// are gone go there too).
-    fn peer_messages(&self, now: Instant, to: Ipv4Addr, rec: &NodeRec) -> Vec<Message> {
+    fn peer_messages(&self, to: Ipv4Addr, rec: &NodeRec) -> Vec<Message> {
         let mut v = vec![self.peer_message(rec)];
         if self.nodes.get(&to).is_some_and(|r| r.v6.is_some()) {
             v.push(Message::Peer6 {
                 ip: rec.cert.ip,
-                endpoints: self.endpoints6_of(now, rec),
+                endpoints: self.endpoints6_of(rec),
             });
         }
         v
@@ -1867,14 +1870,24 @@ impl Core {
         }
         let first = rec.v6.is_none();
         rec.v6 = Some(Register6 {
-            at: now,
+            missed: 0,
             observed,
             reported,
         });
-        let changed = self
-            .nodes
-            .get(&ip)
-            .is_some_and(|rec| Some(self.lists_of(now, rec)) != rec.advertised);
+        // Only a change of the IPv6 list is this message's news: it does not
+        // move the node, so what the IPv4 list would be now may be only half
+        // of a waking node's REGISTER (and see `WAKE_SETTLE`).
+        let changed = self.nodes.get(&ip).is_some_and(|rec| {
+            let settling = rec.route.observed.is_tcp()
+                && rec
+                    .woke
+                    .is_some_and(|t| now.saturating_duration_since(t) < WAKE_SETTLE);
+            !settling
+                && rec
+                    .advertised
+                    .as_ref()
+                    .is_none_or(|(_, six)| *six != self.endpoints6_of(rec))
+        });
         if let Some(rec) = self.nodes.get_mut(&ip) {
             if changed && !rec.push_pending {
                 rec.push_pending = true;
@@ -1890,7 +1903,7 @@ impl Core {
                 .iter()
                 .filter(|(other, rec)| **other != ip && self.is_fresh(rec, now))
                 .filter_map(|(other, rec)| {
-                    let endpoints = self.endpoints6_of(now, rec);
+                    let endpoints = self.endpoints6_of(rec);
                     (!endpoints.is_empty()).then_some(Message::Peer6 {
                         ip: *other,
                         endpoints,
@@ -2172,7 +2185,7 @@ impl Core {
                 l.digest == digest && now.saturating_duration_since(l.at) < LIST_AGAIN
             });
         if send {
-            news.extend(others.iter().flat_map(|r| self.peer_messages(now, ip, r)));
+            news.extend(others.iter().flat_map(|r| self.peer_messages(ip, r)));
             // (a lighthouse that has just started has not heard from all
             // nodes yet: it cannot say who is gone)
             if now.saturating_duration_since(self.started) >= self.timing.peer_fresh
@@ -3032,6 +3045,9 @@ impl Core {
         if rec.rest.is_none() {
             rec.reported = reported;
             rec.epoch = Some(node_epoch);
+            if let Some(six) = &mut rec.v6 {
+                six.missed = six.missed.saturating_add(1);
+            }
         }
         let name = rec.cert.name.clone();
         if node_epoch > self.secrets.epoch() {
@@ -3045,7 +3061,7 @@ impl Core {
                 && rec
                     .woke
                     .is_some_and(|t| now.saturating_duration_since(t) < WAKE_SETTLE);
-            rec.rest.is_none() && !settling && Some(self.lists_of(now, rec)) != rec.advertised
+            rec.rest.is_none() && !settling && Some(self.lists_of(rec)) != rec.advertised
         });
         let mut came = false;
         if let Some(rec) = self.nodes.get_mut(&ip) {
@@ -3067,7 +3083,7 @@ impl Core {
             .nodes
             .iter()
             .filter(|(other, rec)| **other != ip && self.is_fresh(rec, now))
-            .flat_map(|(_, rec)| self.peer_messages(now, ip, rec))
+            .flat_map(|(_, rec)| self.peer_messages(ip, rec))
             .collect();
         if let Some(crl) = &self.crl_msg {
             replies.push(Message::Crl(crl.clone()));
@@ -3486,7 +3502,7 @@ impl Core {
             let Some(rec) = self.nodes.get(&ip) else {
                 continue;
             };
-            let eps = self.lists_of(now, rec);
+            let eps = self.lists_of(rec);
             let unchanged = rec.advertised.as_ref() == Some(&eps);
             let trigger = rec.push_trigger;
             if let Some(rec) = self.nodes.get_mut(&ip) {
@@ -3513,7 +3529,7 @@ impl Core {
                 if rests {
                     continue;
                 }
-                let Some(msgs) = self.nodes.get(&ip).map(|r| self.peer_messages(now, o, r)) else {
+                let Some(msgs) = self.nodes.get(&ip).map(|r| self.peer_messages(o, r)) else {
                     continue;
                 };
                 for (i, msg) in msgs.iter().enumerate() {
@@ -3546,11 +3562,7 @@ impl Core {
         // down a TCP connection: no datagram sets a size to hold to
         let outer = std::mem::replace(&mut self.bound, Bound::Free);
         for other in told {
-            let Some(msgs) = self
-                .nodes
-                .get(&ip)
-                .map(|r| self.peer_messages(now, other, r))
-            else {
+            let Some(msgs) = self.nodes.get(&ip).map(|r| self.peer_messages(other, r)) else {
                 break;
             };
             let mut sent = false;

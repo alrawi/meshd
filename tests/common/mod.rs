@@ -272,6 +272,7 @@ pub struct NodeCfg {
     /// just before, or remembered from an earlier run).
     pub lighthouse_hint: Option<SocketAddr>,
     pub local_ips: Vec<Ipv4Addr>,
+    pub local_ips6: Vec<std::net::Ipv6Addr>,
     /// See `NodeOpts::wall_ahead`.
     pub wall_ahead: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// A mesh secret other than the mesh's (a node that cannot talk to it).
@@ -627,6 +628,7 @@ impl Mesh {
         opts.local_subnets = cfg.local_subnets;
         opts.wall_ahead = cfg.wall_ahead;
         opts.local_ips = cfg.local_ips;
+        opts.local_ips6 = cfg.local_ips6;
         opts.resolver = cfg.resolver;
         opts.lighthouse_hint = cfg.lighthouse_hint;
         opts.allow_loopback_endpoints = !(cfg.strict_endpoints || self.strict);
