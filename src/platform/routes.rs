@@ -53,8 +53,8 @@ use crate::node::{ExitInfo, Hooks, RouteEntry};
 use crate::platform::cmd::{failure_text, Cmd, Output, Runner};
 use crate::platform::marks::Marks;
 use crate::platform::net::{
-    macos_primary, parse_linux_default, parse_macos_defaults, parse_macos_routes,
-    prefix_to_netmask, Gateway, MacDefault, MacRoute,
+    macos_ipv6_interface, macos_primary, parse_linux_default, parse_macos_defaults,
+    parse_macos_routes, prefix_to_netmask, Gateway, MacDefault, MacRoute,
 };
 use crate::platform::state::{Changes, StateFile, StatusBoard};
 
@@ -200,6 +200,11 @@ pub const MAC_BLOCK6: [&str; 2] = ["2000::/3", "64:ff9b::/32"];
 pub trait RouteNet: Send + Sync {
     /// The machine's real default route (never the mesh interface's).
     fn default_gateway(&self) -> Result<Option<Gateway>>;
+    /// macOS: the interface to bind IPv6 sockets to, `v4` being the one of
+    /// IPv4's default route. `None`: IPv6 has no default of its own.
+    fn ipv6_interface(&self, _v4: Option<&str>) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Make the machine match `want`; return what is installed afterwards.
     /// Must be safe to call at any time, any number of times.
     fn sync(&self, want: &Want) -> Installed;
@@ -2152,6 +2157,15 @@ impl MacNet {
 impl RouteNet for MacNet {
     fn default_gateway(&self) -> Result<Option<Gateway>> {
         Ok(macos_primary(&self.table()?.defaults, &self.mesh_if))
+    }
+
+    fn ipv6_interface(&self, v4: Option<&str>) -> Result<Option<String>> {
+        let o = crate::platform::cmd::run_checked(
+            &*self.runner,
+            &Cmd::new("netstat", &["-rn", "-f", "inet6"]),
+        )?;
+        let defaults = parse_macos_defaults(&o.stdout);
+        Ok(macos_ipv6_interface(&defaults, v4, &self.mesh_if))
     }
 
     fn retry_soon(&self) -> bool {

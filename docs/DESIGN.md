@@ -1402,7 +1402,11 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   - **macOS: interface binding.** The UDP socket is bound to the default
     interface's index (`IP_BOUND_IF`, via `socket2`), re-bound when the default
     interface changes (the 30 s refresh) and immediately after a
-    `ENETUNREACH`/`EHOSTUNREACH` send error. Subnet routes and the exit halves
+    `ENETUNREACH`/`EHOSTUNREACH` send error. The IPv6
+    sockets are bound to the interface of IPv6's own default route
+    (`IPV6_BOUND_IF`): the one IPv4 uses if that one has IPv6, else the first
+    that is no tunnel, else IPv4's. A bound socket sends past the reject route
+    of the IPv6 refusal. Subnet routes and the exit halves
     `0.0.0.0/1`, `128.0.0.0/1` are `route -n add` (never `change`, so a route
     that another interface holds is skipped with a warning, and for a half of
     the exit route the exit is refused), and recorded in the state file.

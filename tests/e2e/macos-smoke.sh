@@ -646,6 +646,25 @@ if exit_up "network changes" 120; then
   IF=$(iface_with_ip "$MESH_IP")
   netstat -rn -f inet6 | grep -E '^(Destination|2000::/3|64:ff9b|default)'
   ok "global IPv6 is refused while the exit is on" v6_refused
+  # an IPv6 network appears, on another interface than IPv4's: meshd binds its
+  # IPv6 sockets there, and a socket so bound sends past the reject route
+  ifconfig feth7 inet6 2001:db8:feed::1 prefixlen 64
+  route -n add -inet6 -ifscope feth7 default 2001:db8:feed::2 >/dev/null
+  V6IF=$(python3 -I -c 'import socket; print(socket.if_nametoindex("feth7"))')
+  bound6() { grep -Eq "now sending through interface index .*IPv6: Some\($V6IF\)" "$WORK/up.log"; }
+  # send6 <interface index, or 0 for an unbound socket>; 125 is IPV6_BOUND_IF
+  send6() {
+    python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+i = int(sys.argv[1])
+if i:
+    s.setsockopt(socket.IPPROTO_IPV6, 125, i)
+s.sendto(b"x", ("2001:db8:77::1", 9))' "$1" 2>/dev/null
+  }
+  eventually "meshd binds its IPv6 sockets to the interface of IPv6's default route" 45 bound6
+  ok "... a socket bound there sends with the reject route in" send6 "$V6IF"
+  ok "... and an unbound one does not" bash -c "$(declare -f send6); ! send6 0"
+  route -n delete -inet6 -ifscope feth7 default >/dev/null
   # the same interface, another gateway
   route -n delete default >/dev/null; route -n add default "$FAKE_GW"
   eventually "the scoped default follows a new gateway on $DEFAULT_IF" 20 moved "$DEFAULT_IF" "$FAKE_GW"

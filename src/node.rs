@@ -328,8 +328,28 @@ pub struct NodeOpts {
 pub struct SocketOpts {
     /// Linux: `SO_MARK` for the UDP socket (needs `CAP_NET_ADMIN`).
     pub fwmark: Option<u32>,
-    /// macOS: bind the socket to this interface (`IP_BOUND_IF`).
-    pub bound_if: Option<u32>,
+    /// macOS: what the sockets are bound to.
+    pub bound: Bound,
+}
+
+/// macOS: the interface the sockets of each family are bound to
+/// (`IP_BOUND_IF`, `IPV6_BOUND_IF`). The two default routes need not leave
+/// by the same one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bound {
+    pub v4: Option<u32>,
+    pub v6: Option<u32>,
+}
+
+impl Bound {
+    /// The interface for a socket to `addr`.
+    pub fn to(self, addr: SocketAddr) -> Option<u32> {
+        if addr.is_ipv6() {
+            self.v6
+        } else {
+            self.v4
+        }
+    }
 }
 
 /// Bind the node's UDP socket on `0.0.0.0:port` with `opts` applied.
@@ -391,7 +411,7 @@ fn bind_marked6(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
             .map_err(|e| io::Error::new(e.kind(), format!("cannot set SO_MARK {mark}: {e}")))?;
     }
     #[cfg(target_os = "macos")]
-    if let Some(i) = opts.bound_if {
+    if let Some(i) = opts.bound.v6 {
         s.bind_device_by_index_v6(std::num::NonZeroU32::new(i))
             .map_err(|e| io::Error::new(e.kind(), format!("cannot bind to interface {i}: {e}")))?;
     }
@@ -416,7 +436,7 @@ fn bind_marked(port: u16, opts: SocketOpts) -> io::Result<UdpSocket> {
             .map_err(|e| io::Error::new(e.kind(), format!("cannot set SO_MARK {mark}: {e}")))?;
     }
     #[cfg(target_os = "macos")]
-    if let Some(i) = opts.bound_if {
+    if let Some(i) = opts.bound.v4 {
         s.bind_device_by_index_v4(std::num::NonZeroU32::new(i))
             .map_err(|e| io::Error::new(e.kind(), format!("cannot bind to interface {i}: {e}")))?;
     }
@@ -4650,7 +4670,7 @@ impl Engine {
             other: self.tcp_other(),
             web,
             fwmark: None,
-            bound_if: None,
+            bound: Bound::default(),
             timing: self.timing.tcp_client.clone(),
         })
     }
@@ -4937,8 +4957,9 @@ struct Shared {
     /// `SO_MARK` of the sockets, for a TCP socket made later.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fwmark: Option<u32>,
-    /// The interface the sockets are bound to (macOS; 0: none).
-    bound_if: AtomicU32,
+    /// The interfaces the sockets are bound to (macOS; 0: none).
+    bound4: AtomicU32,
+    bound6: AtomicU32,
     /// The probe connections under way, by their id, with their stop flags.
     probes: Mutex<HashMap<u32, Arc<AtomicBool>>>,
     /// This, for the threads of the probes.
@@ -4950,6 +4971,14 @@ fn lock(m: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 }
 
 impl Shared {
+    fn bound(&self) -> Bound {
+        let get = |a: &AtomicU32| Some(a.load(Ordering::Relaxed)).filter(|i| *i != 0);
+        Bound {
+            v4: get(&self.bound4),
+            v6: get(&self.bound6),
+        }
+    }
+
     /// Run `f` on the engine, then perform its I/O with the lock released.
     fn with<R>(&self, f: impl FnOnce(&mut Engine, Instant, &mut Out) -> R) -> R {
         let (r, jobs) = self.locked(f);
@@ -5150,7 +5179,7 @@ impl Shared {
                 let me = self.me.clone();
                 let dialer = dialer.map(|mut d| {
                     d.fwmark = self.fwmark;
-                    d.bound_if = Some(self.bound_if.load(Ordering::Relaxed)).filter(|i| *i != 0);
+                    d.bound = self.bound();
                     d
                 });
                 // A lighthouse older than probes takes the check's connection
@@ -5432,7 +5461,7 @@ fn start_tcp_client(
     sh: Weak<Shared>,
     timing: ClientTiming,
     fwmark: Option<u32>,
-    bound_if: Option<u32>,
+    bound: Bound,
 ) -> Option<TcpClient> {
     let keys = sh.clone();
     let covers = sh.clone();
@@ -5464,7 +5493,7 @@ fn start_tcp_client(
     };
     match TcpClient::start(timing, key, on_event) {
         Ok(c) => {
-            c.set_socket_opts(fwmark, bound_if);
+            c.set_socket_opts(fwmark, bound);
             c.set_cover(move || covers.upgrade().and_then(|s| s.obfs.cover_datagram()));
             Some(c)
         }
@@ -5791,7 +5820,7 @@ impl OwnLookup {
         self.step(now, current, worked, ordinary, || {
             let opts = SocketOpts {
                 fwmark: sh.fwmark,
-                bound_if: Some(sh.bound_if.load(Ordering::Relaxed)).filter(|i| *i != 0),
+                bound: sh.bound(),
             };
             let servers: Vec<SocketAddr> = system_name_servers()
                 .into_iter()
@@ -6143,12 +6172,13 @@ impl Node {
         let fwmark = socket_opts.fwmark;
         let shared = Arc::new_cyclic(|weak: &Weak<Shared>| {
             let tcp = want_tcp
-                .then(|| start_tcp_client(weak.clone(), tcp_timing, fwmark, socket_opts.bound_if))
+                .then(|| start_tcp_client(weak.clone(), tcp_timing, fwmark, socket_opts.bound))
                 .flatten();
             Shared {
                 tcp,
                 fwmark,
-                bound_if: AtomicU32::new(socket_opts.bound_if.unwrap_or(0)),
+                bound4: AtomicU32::new(socket_opts.bound.v4.unwrap_or(0)),
+                bound6: AtomicU32::new(socket_opts.bound.v6.unwrap_or(0)),
                 probes: Mutex::new(HashMap::new()),
                 me: weak.clone(),
                 dir: engine_dir,
@@ -6351,29 +6381,33 @@ impl NodeHandle {
         self.shared.net_error.swap(false, Ordering::Relaxed)
     }
 
-    /// macOS: bind the UDP socket to the interface with this index (`None`:
-    /// to no interface in particular). A no-op elsewhere.
-    pub fn bind_interface(&self, index: Option<u32>) -> io::Result<()> {
+    /// macOS: bind the sockets to these interfaces (`None`: to no interface
+    /// in particular). A no-op elsewhere.
+    pub fn bind_interfaces(&self, bound: Bound) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
             // the TCP connection (if any) is made again on the new interface
             self.shared
-                .bound_if
-                .store(index.unwrap_or(0), Ordering::Relaxed);
+                .bound4
+                .store(bound.v4.unwrap_or(0), Ordering::Relaxed);
+            self.shared
+                .bound6
+                .store(bound.v6.unwrap_or(0), Ordering::Relaxed);
             if let Some(c) = &self.shared.tcp {
-                c.set_socket_opts(self.shared.fwmark, index);
+                c.set_socket_opts(self.shared.fwmark, bound);
             }
-            let index = index.and_then(std::num::NonZeroU32::new);
             if let Some(s) = &self.shared.sock6 {
+                let index = bound.v6.and_then(std::num::NonZeroU32::new);
                 if let Err(e) = socket2::SockRef::from(s).bind_device_by_index_v6(index) {
                     crate::errln!("meshd: cannot bind the IPv6 socket to the interface: {e}");
                 }
             }
+            let index = bound.v4.and_then(std::num::NonZeroU32::new);
             socket2::SockRef::from(&self.shared.sock).bind_device_by_index_v4(index)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = index;
+            let _ = bound;
             Ok(())
         }
     }
@@ -6550,7 +6584,7 @@ mod tests {
                 0,
                 SocketOpts {
                     fwmark: Some(51900),
-                    bound_if: None,
+                    bound: Bound::default(),
                 },
             );
             match r {
