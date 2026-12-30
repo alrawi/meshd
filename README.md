@@ -13,7 +13,8 @@ directly keep doing so while the lighthouse is away.
 **New here? [docs/QUICKSTART.md](docs/QUICKSTART.md)**: a server and two
 computers in ten minutes, one command at a time.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full design and
+See [docs/DESIGN.md](docs/DESIGN.md) for the full design,
+[docs/PROTOCOL.md](docs/PROTOCOL.md) for what goes over the wire, and
 [docs/INSTALL.md](docs/INSTALL.md) for installing and running it.
 
 ## Status

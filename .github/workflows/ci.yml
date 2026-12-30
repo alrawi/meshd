@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request replaces the runs of its older commits, which
+# would only queue behind each other. Every other run has a group of its own:
+# nothing on main or for a tag is cancelled or waits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -60,6 +67,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # The test vectors of docs/PROTOCOL.md, read by a program that shares no
+      # code with meshd (`cargo test` has just made them from the code).
+      - name: Test vectors, read with Python alone
+        run: python3 tests/vectors.py
       - name: THIRD_PARTY.md is current
         run: python3 packaging/third_party.py | diff THIRD_PARTY.md -
       - name: pcap_check.py rejects un-obfuscated traffic (self-test)
@@ -116,6 +127,47 @@ jobs:
         run: |
           sudo apt-get install -y caddy
           sudo -E env "PATH=$PATH" tests/e2e/https.sh
+
+  # The released programs against this build, as real programs in network
+  # namespaces: every mix of old and new, join, revocation, rotation, renewal
+  # and the upgrade in place. A job for each release, beside the others.
+  compat:
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["0.8.0", "0.9.0"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked
+      # (the script checks the archive's SHA-256, cached or not)
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/meshd-released
+          key: meshd-released-${{ matrix.release }}
+      - name: Download the released program
+        run: COMPAT_CACHE="$HOME/.cache/meshd-released" tests/e2e/compat.sh fetch ${{ matrix.release }}
+      # certificates, revocation list, join string, backup: made by one program
+      # and read by the other, both ways
+      - name: Files and strings, released meshd and this build
+        run: COMPAT_CACHE="$HOME/.cache/meshd-released" tests/e2e/formats.sh ${{ matrix.release }}
+      - name: End-to-end, released meshd against this build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 nftables iputils-ping curl python3 faketime
+          sudo -E env "PATH=$PATH" COMPAT_CACHE="$HOME/.cache/meshd-released" tests/e2e/compat.sh ${{ matrix.release }}
 
   # A real utun interface on a real macOS: `meshd up`, routes, pf, SIGTERM,
   # and round trips with played computers. A job of its own: with `cargo test`

@@ -813,14 +813,21 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
     let report = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGUSR1, report.clone())?;
     let mut failed: Option<String> = None;
+    let mut refused: Option<String> = None;
     while !shutdown.sleep(Duration::from_millis(250)) {
         if report.swap(false, Ordering::Relaxed) {
             crate::outln!("{}", handle.stats().report());
         }
+        let failure = handle.worker_failure();
+        // (first: the thread that refused the directory has ended too)
+        if let Some(why) = handle.refusal() {
+            refused = Some(why.to_owned());
+            break;
+        }
         // A daemon with a dead worker must not go on looking alive: end
         // (after the usual cleanup) with a failure, so that systemd or
         // launchd start a new one.
-        if let Some(e) = handle.worker_failure() {
+        if let Some(e) = failure {
             crate::errln!("meshd: lighthouse: fatal: {e}; shutting down");
             failed = Some(e);
             break;
@@ -829,6 +836,10 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
     crate::outln!("meshd: lighthouse shutting down");
     handle.shutdown();
     crate::outln!("meshd: lighthouse stopped");
+    // (said once, by `main`, like any command that meets such a directory)
+    if let Some(why) = refused {
+        return Err(Error::DirFormat(why));
+    }
     match failed {
         None => Ok(()),
         Some(e) => Err(Error::state(format!(

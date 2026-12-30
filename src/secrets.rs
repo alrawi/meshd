@@ -404,8 +404,11 @@ impl SecretSet {
     /// Parse the TOML form. The error never repeats the file's text. The
     /// caller wipes `text`; the copies made here are wiped.
     pub fn from_toml(text: &str) -> Result<SecretSet> {
-        let form: FileForm = toml::from_str(text)
-            .map_err(|e| Error::state(format!("not a valid mesh secrets file: {}", e.message())))?;
+        let form: FileForm = toml::from_str(text).map_err(|e| {
+            let why = e.message();
+            let newer = crate::config::newer_hint(why);
+            Error::state(format!("not a valid mesh secrets file: {why}{newer}"))
+        })?;
         let current = decode32(&form.current, "current")?;
         let previous = match (form.previous.as_deref(), form.previous_not_after) {
             (None, None) => None,
@@ -676,13 +679,20 @@ pub fn save(dir: &Path, set: &SecretSet) -> Result<()> {
     res.map_err(|e| io_ctx(&p, e))
 }
 
+/// Whether there is a secrets file in a legacy place, for [`migrate`].
+pub(crate) fn has_legacy(dir: &Path) -> bool {
+    [legacy_toml_path(dir), legacy_path(dir)]
+        .iter()
+        .any(|p| is_present(p))
+}
+
 /// Move a legacy secrets file to `secrets/mesh.secrets` and delete it (a
 /// retired secret must not stay on disk). Does nothing when there is no
 /// legacy file. The caller holds the lock that protects the directory.
 /// Returns whether anything was migrated.
 pub fn migrate(dir: &Path) -> Result<bool> {
     let legacy = [legacy_toml_path(dir), legacy_path(dir)];
-    if !legacy.iter().any(|p| is_present(p)) {
+    if !has_legacy(dir) {
         return Ok(false);
     }
     let set = load_any(dir)?;

@@ -734,10 +734,11 @@ fn run(cli: Cli) -> Result<()> {
                             errln!("meshd: {}", meshd::backup::WRONG_PASSWORD);
                             tries += 1;
                         }
-                        done => break done?.created,
+                        done => break done?,
                     }
                 };
-                let made = format_date(made);
+                let unknown = made.unknown;
+                let made = format_date(made.created);
                 outln!(
                     "Restored the backup of {made} into {}.\n\
                      - The lighthouse it was made on must stay off: what one of two revokes, \
@@ -747,6 +748,12 @@ fn run(cli: Cli) -> Result<()> {
                      that renewed since is recorded here when it connects (`meshd list`).",
                     dir.dir.display()
                 );
+                if !unknown.is_empty() {
+                    outln!(
+                        "Put back as well, though this meshd does not know them: {}",
+                        unknown.join(", ")
+                    );
+                }
                 Ok(())
             }
             LighthouseCommand::Endpoint { address, dir } => {
@@ -1218,7 +1225,7 @@ fn main() -> ExitCode {
         Err(e) => {
             errln!("meshd: error: {e}");
             match e {
-                Error::NoDevice(_) => ExitCode::from(EXIT_NO_DEVICE),
+                Error::NoDevice(_) | Error::DirFormat(_) => ExitCode::from(EXIT_NO_DEVICE),
                 _ => ExitCode::FAILURE,
             }
         }

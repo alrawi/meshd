@@ -166,7 +166,58 @@ impl MeshConfig {
     }
 }
 
+/// The newest layout of the lighthouse directory that this program knows.
+const DIR_FORMAT: u64 = 1;
+/// One integer: the layout of the directory. Absent means 1, and nothing
+/// writes it yet; a release whose directory an older one would harm does.
+pub(crate) const FORMAT_FILE: &str = "format";
+
+/// What the [`FORMAT_FILE`] holds, if this program may use such a directory.
+/// `place` is where the file was found, for the message.
+pub(crate) fn check_format_text(text: &[u8], place: &str) -> Result<()> {
+    let text = String::from_utf8_lossy(text);
+    let text = text.trim();
+    let why = if text.is_empty() {
+        "it is empty".to_owned()
+    } else if text.bytes().all(|b| b.is_ascii_digit()) {
+        if text.parse::<u64>().is_ok_and(|n| n <= DIR_FORMAT) {
+            return Ok(());
+        }
+        let shown: String = text.chars().take(20).collect();
+        return Err(Error::DirFormat(format!(
+            "this directory was written by a newer meshd (format {shown}); use that release or \
+             a newer one"
+        )));
+    } else {
+        // (whatever the file holds goes to a terminal)
+        let shown: String = text
+            .chars()
+            .take(20)
+            .flat_map(char::escape_default)
+            .collect();
+        format!("it holds \"{shown}\"")
+    };
+    Err(Error::DirFormat(format!(
+        "the file `{FORMAT_FILE}` in {place} cannot be read: {why}; it should hold a number or \
+         not be there"
+    )))
+}
+
+/// Refuse a lighthouse directory that a newer program has marked as its own.
+/// Everything that opens the directory comes through here before it writes,
+/// whoever takes the lock comes through again once it has it, and the running
+/// lighthouse looks again and again.
+pub(crate) fn check_format(dir: &Path) -> Result<()> {
+    let path = p(dir, FORMAT_FILE);
+    match fs::read(&path) {
+        Ok(text) => check_format_text(&text, &dir.display().to_string()),
+        Err(e) if is_missing(&e) => Ok(()),
+        Err(e) => Err(io_ctx(&path, e)),
+    }
+}
+
 pub fn load_mesh(dir: &Path) -> Result<MeshConfig> {
+    check_format(dir)?;
     let s = fs::read_to_string(p(dir, "mesh.toml"))?;
     toml::from_str(&s).map_err(|e| Error::state(format!("bad mesh.toml: {e}")))
 }
@@ -655,8 +706,13 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
 
 /// Exclusive lock on `<dir>/ca.lock`, held until the guard is dropped.
 pub(crate) fn lock_ca(dir: &Path) -> Result<FileLock> {
+    // (first: the lock file is a write)
+    check_format(dir)?;
     let path = p(dir, "ca.lock");
-    lock_exclusive(&path).map_err(|e| io_ctx(&path, e))
+    let lock = lock_exclusive(&path).map_err(|e| io_ctx(&path, e))?;
+    // (again: the holder we waited for may have been a newer release)
+    check_format(dir)?;
+    Ok(lock)
 }
 
 // ---------- key files ----------
@@ -703,6 +759,7 @@ pub fn load_ca_key(dir: &Path) -> Result<SigningKey> {
 /// Load the lighthouse's X25519 private key. Refuses a key file that group or
 /// others can access.
 pub fn load_lighthouse_key(dir: &Path) -> Result<[u8; 32]> {
+    check_format(dir)?;
     read_private_key32(&p(dir, "lighthouse.key"))
 }
 
@@ -722,6 +779,12 @@ pub fn load_secrets(dir: &Path) -> Result<SecretSet> {
 /// which run unconfined: the lighthouse daemon never does this. Returns
 /// whether anything was moved.
 pub fn migrate_secrets(dir: &Path) -> Result<bool> {
+    // Nothing to move: nothing is written, not even the lock, and the
+    // directory's format is for the command that follows to judge. The
+    // service runs this before the daemon, which must be the one to say it.
+    if !secrets::has_legacy(dir) {
+        return Ok(false);
+    }
     let _lock = lock_ca(dir)?;
     secrets::migrate(dir)
 }
@@ -1111,6 +1174,7 @@ pub fn write_pending_at(
 
 /// Pending requests, oldest first.
 pub fn list_pending(dir: &Path) -> Result<Vec<PendingRequest>> {
+    check_format(dir)?;
     let mut v = Vec::new();
     for name in pending_names(dir)? {
         if let Some(r) = read_pending(dir, &name)? {
@@ -1157,6 +1221,7 @@ fn read_certs(path: &Path) -> Result<Vec<Cert>> {
 }
 
 pub fn list_issued(dir: &Path) -> Result<Vec<Cert>> {
+    check_format(dir)?;
     read_certs(&dir.join("issued"))
 }
 
@@ -1246,6 +1311,16 @@ pub fn note_unrecorded(dir: &Path, cert: &Cert) -> io::Result<()> {
     }
 }
 
+/// The entries of `pending/`; none if the directory is not there (a lighthouse
+/// directory put together by hand may lack it: nothing is waiting then).
+fn read_pending_dir(pending: &Path) -> Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    match fs::read_dir(pending) {
+        Ok(entries) => Ok(Some(entries).into_iter().flatten()),
+        Err(e) if is_missing(&e) => Ok(None.into_iter().flatten()),
+        Err(e) => Err(io_ctx(pending, e)),
+    }
+}
+
 /// Put what [`note_unrecorded`] left on record, so that it is listed, renewed
 /// and can be revoked, and its address is not given again. Nothing is trusted
 /// but the CA's signature. `ca.lock` is held by the caller.
@@ -1260,7 +1335,7 @@ fn take_in_found(dir: &Path) -> Result<()> {
     let (ca_pub, crl) = (load_ca_pub(dir)?, load_crl(dir)?);
     let floor = restored_floor(dir)?;
     let pending = dir.join("pending");
-    for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
+    for entry in read_pending_dir(&pending)? {
         let path = entry.map_err(|e| io_ctx(&pending, e))?.path();
         if path.extension().is_none_or(|e| e != "found") {
             continue;
@@ -1820,7 +1895,7 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
     let _lock = lock_ca(dir)?;
     let mut names = Vec::new();
     let pending = dir.join("pending");
-    for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
+    for entry in read_pending_dir(&pending)? {
         let entry = entry.map_err(|e| io_ctx(&pending, e))?;
         let file = entry.file_name().to_string_lossy().into_owned();
         if let Some(name) = file.strip_suffix(".renew") {
@@ -3718,5 +3793,24 @@ mod tests {
         let crl = revoke(&d, "studio").unwrap();
         assert!(list_superseded(&d).unwrap().is_empty());
         assert!(!crl.contains(old.serial), "{:?}", crl.serials);
+    }
+
+    #[test]
+    fn the_format_mark_is_looked_at_again_once_the_lock_is_held() {
+        let d = std::env::temp_dir().join(format!("meshd-ca-mark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let held = lock_ca(&d).unwrap();
+        let waiting = {
+            let d = d.clone();
+            std::thread::spawn(move || lock_ca(&d).map(drop).map_err(|e| e.to_string()))
+        };
+        // (it has looked at the directory and now waits for the lock)
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        fs::write(p(&d, FORMAT_FILE), "2\n").unwrap();
+        drop(held);
+        let err = waiting.join().unwrap().unwrap_err();
+        assert!(err.contains("format 2"), "{err}");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

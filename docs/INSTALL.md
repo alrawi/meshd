@@ -1383,6 +1383,12 @@ nothing else.
 `sudo meshd remove-device` if it was killed: 0.9 does not know the refusal of
 IPv6 that a killed newer meshd leaves behind, and IPv6 would stay dead.
 
+Also take out of a computer's `config.toml` what 0.9 and 0.8 cannot read, or
+they do not start: an `ipv6 = false` line, and an IPv6 address of the lighthouse
+(`lighthouse = "[2001:db8::1]:443"`, also in `lighthouse_tcp`). For the second,
+give the computer the lighthouse's name or IPv4 address again:
+`sudo meshd lighthouse-address HOST:PORT`.
+
 **From 0.8 or earlier, use that command**, not `meshd-setup --upgrade`: the
 `meshd-setup` of 0.8 brings the new program but not the daily renewal timer of
 0.9. (If that happened, running the command above puts it right.) From 0.9 on,

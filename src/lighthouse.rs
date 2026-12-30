@@ -25,7 +25,7 @@ use std::net::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -767,6 +767,7 @@ pub struct LighthouseHandle {
     counters: Arc<Counters>,
     drops: Arc<Drops>,
     stop: Arc<AtomicBool>,
+    refused: Arc<OnceLock<String>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -949,6 +950,13 @@ impl LighthouseHandle {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+    }
+
+    /// Why the daemon has given up its state directory: the `format` file
+    /// now says that a newer release owns it. To be asked before
+    /// [`Self::worker_failure`], because the thread that noticed has ended.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refused.get().map(String::as_str)
     }
 
     /// Which worker thread has ended (it panicked, or returned) although
@@ -1256,6 +1264,8 @@ struct Core {
     ahead_logged: HashMap<Ipv4Addr, Instant>,
     /// The last forced CRL reload (before a rotation is taken up) failed.
     crl_failed: bool,
+    /// Set once: see [`LighthouseHandle::refusal`].
+    refused: Arc<OnceLock<String>>,
     /// The epoch of the key the datagram being handled came under, and the
     /// epoch to seal the next datagram under (see [`LhSess::rx_epoch`]).
     cur_epoch: Option<u32>,
@@ -1532,6 +1542,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     ctr.secret_epoch.store(secrets.epoch(), Ordering::Relaxed);
     ctr.previous_until
         .store(secrets.previous_not_after().unwrap_or(0), Ordering::Relaxed);
+    let refused = Arc::new(OnceLock::new());
     let core = Core {
         tcp: hub.clone(),
         conn_nodes: HashMap::new(),
@@ -1554,6 +1565,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         bridge_ends: None,
         ahead_logged: HashMap::new(),
         crl_failed: false,
+        refused: refused.clone(),
         cur_epoch: None,
         send_epoch: None,
         secrets,
@@ -1631,6 +1643,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         threads.push(reader);
     }
     Ok(LighthouseHandle {
+        refused,
         addr,
         tcp: tcp_side,
         hub,
@@ -1736,6 +1749,9 @@ fn run(
         if now >= next_housekeeping {
             next_housekeeping = now + core.timing.tick;
             core.housekeeping(now);
+            if core.refused.get().is_some() {
+                break;
+            }
         }
     }
     // `core` drops here, closing the enrollment channel and so ending the
@@ -3429,7 +3445,7 @@ impl Core {
             if self.check_crl(now) {
                 self.crl_failed = false;
                 self.take_up_secrets(now, key);
-            } else {
+            } else if self.refused.get().is_none() {
                 // The list that says who must not get the secret cannot be
                 // read: nobody gets it (and this lighthouse keeps the one it
                 // has) until a load succeeds. Tried again at the next check.
@@ -3503,6 +3519,8 @@ impl Core {
     /// works; the socket thread never waits for it).
     fn scrub_secrets_file(&mut self, unix: u64) {
         match crate::fsutil::try_lock_exclusive(&self.dir.join("ca.lock")) {
+            // (marked as a newer release's since the last look: not ours)
+            Ok(Some(_lock)) if ca::check_format(&self.dir).is_err() => {}
             Ok(Some(_lock)) => match secrets::scrub_expired(&self.dir, unix) {
                 Ok(_) => self.scrub_pending = false,
                 Err(e) => {
@@ -3823,6 +3841,9 @@ impl Core {
         self.ring(now);
         self.drop_ended(now);
         self.check_crl(now);
+        if self.refused.get().is_some() {
+            return;
+        }
         self.check_secrets(now);
         self.flush_secret_pushes(now);
         self.flush_pushes(now);
@@ -3846,6 +3867,11 @@ impl Core {
             return true;
         }
         self.next_crl_check = now + self.timing.crl_check;
+        // (the other errors are the business of whatever reads next)
+        if let Err(Error::DirFormat(why)) = ca::check_format(&self.dir) {
+            let _ = self.refused.set(why);
+            return false;
+        }
         let key = file_key(&self.dir.join("crl"));
         if key == self.crl_key {
             return true;

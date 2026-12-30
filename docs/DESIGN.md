@@ -48,49 +48,28 @@ the lighthouse only (see "TCP fallback").
 
 - CA: Ed25519 key pair created by `meshd lighthouse init` on the VPS.
 - Node identity: X25519 static key generated on the node; never leaves it.
-- Certificate: compact binary, signed by the CA.
-
-```
-version u8 (=1) | kind u8 (0 node, 1 lighthouse) | serial u64
-name (u8 len + utf8) | ip [4] | prefix u8 | pubkey [32]
-flags u8 (bit0 = may be exit node) | not_before u64 | not_after u64
-routes (u8 count, each [4] + prefix u8) | signature [64]
-```
-
-  Signature covers `"meshd-cert-v1" || all preceding bytes`. Integers big-endian.
-- Revocation list: `version u64 | count u32 | serials u64... | signature [64]`,
-  signature over `"meshd-crl-v1" || preceding bytes`. Serials are strictly
-  ascending (no duplicates); decoders reject anything else. Nodes keep the
-  highest version they have seen and persist it.
-- Certificate constraints enforced on both encode and decode: name
-  `[a-z0-9-]{1,32}`, prefix <= 32, at most 32 routes, route prefix <= 32 with no
-  host bits set, and a public key that is not all zero. Encoders return an error
-  rather than clamp an oversized length.
-- A certificate is accepted only if: signature valid, now within validity,
-  serial not revoked, and its pubkey equals the Noise remote static key.
+- Certificate: compact binary, signed by the CA. Its layout, the revocation
+  list's and the rules for accepting them are in
+  [PROTOCOL.md](PROTOCOL.md#12-certificates-and-revocation-list). Encoders
+  return an error rather than clamp an oversized length.
 
 ## Enrollment
 
 1. VPS: `meshd lighthouse init --network 10.77.0.0/24 --endpoint host:port`
-   prints a join string
-   `meshd://host:port/<base64url CA public key>/<base64url mesh secret>[/<epoch>]`
-   (the epoch part is absent for epoch 1, see "Secret rotation") and
+   prints a [join string](PROTOCOL.md#13-mesh-secret-join-string-rotation) and
    writes the 32-byte mesh secret to `secrets/mesh.secrets` (0600, in a 0700
    directory of its own) in the state directory. **The join string is a secret**: whoever holds it can fingerprint
    the mesh's traffic and talk to the enrollment endpoint (approval, with
    `--code`, is still the gate). `meshd lighthouse join-string` prints it again.
 2. New machine: `sudo meshd join <join-string> --name studio` generates a key,
-   then sends an unauthenticated request (inside the obfuscation layer, below)
-   every 3 s, give or take 20%:
-   `0x10 | pubkey [32] | name (u8 len + bytes)`. It prints a verification code:
-   the first 8 bytes of SHA-256(name || pubkey) as `XXXX-XXXX-XXXX-XXXX`. The
-   request is no longer readable on the wire, but anyone holding the join
-   string can read it, and a member-level attacker could try to grind a
-   different key to the same code; 64 bits makes that infeasible where 32
-   would not be.
+   then asks the lighthouse until it has an answer
+   ([PROTOCOL.md](PROTOCOL.md#11-enrollment-and-renewal)) and prints a
+   verification code of 64 bits. The request is not readable on the wire, but
+   anyone holding the join string can read it, and a member-level attacker could
+   try to grind a different key to the same code; 64 bits makes that infeasible
+   where 32 would not be.
 3. Lighthouse stores `pending/<name>.req` (first request for a name wins; at
-   most 64 pending; names are `[a-z0-9-]{1,32}`) and answers `0x11` (pending),
-   `0x12 | cert` (issued, pubkey matches) or `0x13` (name taken by another key).
+   most 64 pending).
 4. VPS: `meshd pending` lists name, source address and verification code.
    `meshd approve <name> [--code C] [--ip A] [--routes CIDR,...] [--exit] [--days N]`
    signs and writes `issued/<name>.cert`. `meshd deny <name>` discards.
@@ -215,180 +194,66 @@ asks again over TCP when UDP gets no answer and `config.toml` sets no
 
 ## Wire protocol (UDP)
 
-Every datagram on the UDP socket is wrapped in the obfuscation layer (next
-section). What follows describes the packet inside the wrapper; its first byte
-is the packet type.
+What is sent is written down in [PROTOCOL.md](PROTOCOL.md): packets, handshake,
+sessions, messages, limits, and what may change. Here is why.
 
-```
-0x01 HS1   | init_idx u32 | noise msg 1
-0x02 HS2   | resp_idx u32 | init_idx u32 | noise msg 2 (payload: responder cert)
-0x03 HS3   | resp_idx u32 | noise msg 3 (payload: initiator cert)
-0x04 DATA  | receiver_idx u32 | counter u64 | ciphertext
-0x10-0x13  enrollment (above)
-```
-
-- Handshake: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"meshd-v4"`
-  (version 1 had `"meshd-v1"`; nothing was deployed, so there is no
-  compatibility with it, nor with its unwrapped wire format or two-part join
-  string).
-- **Wire version.** The prologue and the labels of the obfuscation keys
-  (`meshd-obfs-v4`, below) name the wire format, and a release that changes
-  the format changes them. Version 3 (meshd 0.2.0) was version 2 (0.1.x) plus
-  the `pad` field of RELAY (below). Version 4 (meshd 0.3.0) adds the mesh
-  secret epoch to REGISTER and the SECRET message (see "Secret rotation"): a
-  0.2 node would reject a longer REGISTER outright, and a 0.2 lighthouse
-  would reject the new REGISTER, so the two cannot work together and say so
-  loudly instead of failing in some quieter way. With the
-  labels changed, a peer of another release is refused at its first datagram. **The lighthouse and every node must run the same release.** A
-  0.3 lighthouse or node recognises a 0.2 peer's datagrams (their tag is
-  valid under the version 3 key; checked only for datagrams that fail the
-  current tag, at most 50 times a second), never accepts or answers them,
-  counts them (`from another meshd wire version` in the lighthouse's
-  `SIGUSR1` report) and logs at most once a minute per source `<ip> speaks a
-  different meshd wire version (an older release) ...`. A 0.2 lighthouse or
-  node cannot know the new version: it drops a 0.3 peer's datagrams like any
-  with a bad tag, and the 0.2 side, hearing nothing, prints the "no reply
-  from the lighthouse" hint, which now also asks whether both run the same
-  release. Old and new nodes cannot talk to each other at all, not even
-  directly; nodes of one release keep working with each other.
-  meshd 0.4.0 (TCP fallback) **keeps version 4**: no UDP message changed and
-  the only addition is the key label `meshd-obfs-v4 k_stream` used by the TCP
-  stream, so 0.3.0 nodes and a 0.4.0 lighthouse (and the reverse) work with
-  each other over UDP. A 0.3 node cannot use TCP, and a 0.3 lighthouse
-  cannot serve it. meshd 0.5.0 (the veth pair) changes nothing on the wire.
-  Upgrading is replacing the binary everywhere, lighthouse first; keys,
-  certificates and the mesh secret are unchanged (a bare 0.2 `mesh.secret` is
-  read as epoch 1 and moved to `secrets/mesh.secrets` by the tools), so
-  nobody re-enrolls (see INSTALL.md, "Upgrading").
+- **Wire version.** The prologue `meshd-v4` and the labels of the obfuscation
+  keys name the wire format. Version 1 was never deployed. Version 3 (meshd
+  0.2.0) was version 2 (0.1.x) plus the `pad` field of RELAY. Version 4 (meshd
+  0.3.0) added the mesh secret epoch to REGISTER and the SECRET message: a 0.2
+  program rejects a longer REGISTER outright, so the two could not work
+  together, and with the labels changed they say so at the first datagram
+  instead of failing in some quieter way. A program recognises datagrams of
+  version 3 (their tag is valid under that key; checked only for datagrams that
+  fail the current tag, at most 50 times a second), never answers them, counts
+  them (`from another meshd wire version`) and logs at most once a minute per
+  source. Since 0.4.0 the version has stayed 4 and releases talk to each other;
+  what each added are new messages, which older programs ignore. Upgrading is
+  replacing the binary, lighthouse first; keys, certificates and the mesh secret
+  stay (see INSTALL.md, "Upgrading").
 - The session API takes a required trust anchor (CA key, current CRL, time) and
-  verifies the peer's certificate itself: static-key binding, then CA signature,
-  validity and revocation, then the caller's own check. There is no way to obtain
-  a `Session` without CA verification. A failed handshake step consumes the
-  handshake object; start over with a new one.
-- Initiator checks the responder is who it expected (lighthouse kind, or the
-  expected mesh IP) before sending HS3.
-- Transport: stateless mode with the explicit counter as nonce and a 128-packet
-  sliding replay window, checked before and updated after decryption.
-- Either side may initiate; simultaneous handshakes yield two sessions, both
-  valid. Each side sends on its newest and receives on any. Liveness is per peer.
-- Initiator resends HS1 (1 s, 5 tries) and HS3 until the first authenticated
-  packet arrives. Each resend is a new datagram (fresh nonce, `ts` and padding).
-  Responder caches HS2 per HS1 to answer duplicates and caps
-  half-open handshakes at 256 for 10 s.
-- Rekey: the initiator of a node's newest session with a peer starts a fresh
-  handshake after 1 hour. The other end does so too, about 15 minutes later, if
-  that session is still its newest then: two nodes that call each other at the
+  verifies the peer's certificate itself, so there is no way to obtain a
+  `Session` without CA verification. A failed handshake step consumes the
+  handshake object.
+- A handshake that fails at the Noise level changes nothing, so forged or stale
+  packets cannot cancel a pending one or discard the packets queued behind it.
+  A direct HS2 from the wrong party (a stale NAT mapping now held by another
+  node) restarts the handshake at once, up to three times, keeping the queue.
+- Both ends rekey, the responder later: two nodes that call each other at the
   same moment each hold the other's session as the newest, and neither is its
   initiator.
-- "5 tries" means five HS1 transmissions in total (the first plus four resends,
-  1 s apart); HS3 is resent every second, at most ten times, until the first
-  authenticated packet from the responder.
-- A packet that fails at the Noise level (garbage, truncated, forged) is
-  dropped and changes nothing: it does not cancel a pending handshake or
-  discard the packets queued behind it. A genuine HS2 whose certificate is
-  refused ends the handshake, except that a direct HS2 from the wrong party
-  (a stale NAT mapping now held by another node) restarts the handshake at
-  once, up to three times, keeping the queue. A direct HS2 is accepted only
-  from an address the HS1 was sent to (so a peer that answers from another
-  interface address is reached through the relay instead).
-- The responder sends a PING right after accepting HS3 (the lighthouse too).
-  The initiator treats its session as usable, and flushes its queue, only
-  once that first packet has arrived. A repeated HS3 for a session that has
-  not been heard from yet makes the responder send another PING.
-- Handshake packets may arrive directly from any address (a peer reaches us
-  over UDP without the lighthouse) or relayed. A relayed packet is attributed
-  to the mesh IP the lighthouse names, taken from the sender's authenticated
-  session, and an HS3 relayed from X (or answering an HS1 relayed from X) must
-  carry a certificate for X. A direct HS2 is accepted only from an address the
-  HS1 went to; HS2 from the lighthouse only directly.
-- Sessions are capped per peer (8 on a node, 4 per node on the lighthouse);
-  the oldest go first. A non-current session with no traffic for 60 s is
-  dropped; a peer silent for 60 s loses all its sessions.
-- Enrollment packets (0x10-0x13) are answered by the lighthouse only. The
-  lighthouse limits them per source IP (burst 10, one per second) and overall
-  (burst 100, 20 per second); excess requests get no answer, and the node
-  simply asks again 3 s later. Handshake initiations are limited per source IP
-  too (burst 64, 32 per second). These limits apply to datagrams that already
-  passed the obfuscation layer: they defend against holders of the mesh secret
-  (a stolen join string, a compromised member), not against outsiders, who
-  never reach them. The enrollment disk work runs on its own
-  thread so a busy `ca.lock` cannot stall relaying.
-- Handshake flood protection on a node (an HS1 costs three X25519 operations to
-  answer, and one source must not be able to occupy every slot):
-  HS1s that arrive over UDP are limited per source IP (burst 16, 4/s) and
-  overall (256/s); HS1s relayed by the lighthouse are limited per relayed mesh
-  IP (burst 8, 2/s). Half-open handshakes live in two tables of 128 for 10 s,
-  one for each way an HS1 arrived, and one source (an IP, or one relayed mesh
-  IP) may hold 4 in either, so a flood on one path cannot starve the other.
-  The lighthouse also limits the handshake packets one node has relayed to
-  others (burst 32, 8/s), and caps one source IP at 32 of its 256 half-open
-  slots. The Diffie-Hellman work for an admitted HS1 runs with the engine
-  lock released.
-
-DATA plaintext, first byte is the message type:
-
-```
-0  PING | nonce u64          1  IP packet                2  PONG | nonce u64
-10 REGISTER  | epoch u32 | n u8 | n x (ip [4] + port u16)   node -> lighthouse, every 10 s
-11 PEER      | n u8 | endpoints | cert              lighthouse -> node
-12 RELAY     | ip [4] | pad u16 | inner | pad zeros  to LH: destination; from LH: source
-13 CRL       | revocation list
-14 PAD_DATA  | value u16                            lighthouse -> node: mesh-wide pad_data
-15 SECRET    | epoch u32 | secret [32] | previous_not_after u64   lighthouse -> node
-```
-
-- A PING carries an 8-byte random nonce and the PONG echoes it. A node
-  remembers the nonces of its direct PINGs with the addresses they went to
-  (at most 8 outstanding per peer, 64 addresses each, 5 s each). A peer
-  counts as direct only if an authenticated PONG *arrived directly* from an
-  address that PING went to and echoes its nonce within that time; the
-  record is consumed. A PONG with another nonce, an old one, or from another
-  address does not prove the path. Relayed PINGs record nothing (their
-  PONGs come back relayed and prove nothing about a direct path). The
-  lighthouse's closing PONG after a REGISTER uses nonce 0; it answers no PING.
-- The lighthouse answers REGISTER with one PEER per other node seen in the
-  last 60 s, the CRL if there is one, PAD_DATA (the mesh-wide `pad_data`
-  default, see "Padding and overhead"), and always a final PONG, so a node with
-  no peers and no CRL still hears from it (that is what the node's 35 s
-  silence timer listens for). It also pushes a node's PEER to the others when
-  the node first registers or its endpoints really change, and pushes the CRL
-  to everyone when the file changes, so neither waits for the next REGISTER.
-- REGISTER churn is bounded: the lighthouse honours REGISTERs per session at
-  a burst of 3 and then one a second, dropping the rest unanswered (a node
-  sends one every 10 s); PEER pushes about one node are sent at most once a
-  second, and changes that arrive sooner are coalesced into the next push (a
-  change that is undone before it is sent is never sent). A node does not
-  re-verify a PEER certificate it already holds, and delivers hook events
-  debounced (default 500 ms, coalesced per kind, unchanged values dropped).
-- The `ip` in a RELAY *from* the lighthouse is taken from the sender's
-  authenticated session, never from anything the sender wrote. Inner packets
-  over 1398 bytes (`MAX_RELAY_INNER`, sized so the relayed datagram still fits
-  one 1472-byte UDP payload, see "Obfuscation"), relays to a node that is not online, and relays to oneself
-  are dropped. A RELAY is only honoured inside the node's lighthouse session
-  and only once: what it carries is processed like a UDP packet, with the
-  sender's mesh IP as the path.
-- **Which session and path the lighthouse sends a node on**: the latest
-  authenticated packet's (the latest speaker wins; a second process with the
-  same identity, an earlier run that was killed). A packet of an *older*
-  session within 250 ms of the node's newer session's data is taken for a
-  reordered straggler and does not move it back; a RELAY in it is carried all
-  the same (at a renewal the last packets of the old session can arrive after
-  the first of the new one). When the TCP connection a
-  node is on closes, the node goes back at once to the path it was on before
-  if that is still usable (another open connection, or UDP carrying packets
-  in the last 10 s); otherwise it waits for the node's next packet.
-- Endpoint hygiene, applied by the lighthouse to REGISTER (and to the observed
-  address it adds) and again by every node to the endpoints in a PEER: an
-  endpoint is refused if its port is 0 or its address is in 0/8 (including the
-  unspecified address), loopback, link-local 169.254/16, multicast, 240/4
-  (including broadcast), inside the mesh network, or the lighthouse's own
-  address (any port). A node chooses what it registers, so none of these may
-  reach another node's candidate list. The lighthouse's own addresses are its
-  listening address (when specific) and what `mesh.toml` names. The
-  lighthouse reports the observed address first, then the self-reported ones,
-  at most 32 in total. Tests, which run everything on 127.0.0.1, set the
-  `allow_loopback_endpoints` field of `NodeOpts` / `LighthouseOpts`; it
-  defaults to false and cannot be set from `config.toml` or the command line.
+- The initiator waits for the responder's first packet before it sends data, so
+  that nothing goes into a session the other side does not have.
+- A PONG proves a direct path only if it echoes a nonce sent a moment ago to the
+  address it came from; a node remembers at most 8 outstanding nonces per peer,
+  64 addresses each. Relayed PINGs prove nothing about a direct path.
+- The lighthouse's closing PONG means that a node with no peers and no CRL still
+  hears from it, which is what the node's silence timer listens for. PEER pushes
+  are coalesced (a change undone before it is sent is never sent). A node does
+  not re-verify a certificate it already holds, and delivers hook events
+  debounced (default 500 ms).
+- The lighthouse attributes a RELAY to the mesh IP of the sender's session,
+  never to anything the sender wrote.
+- The latest speaker wins: a second process with the same identity, or an
+  earlier run that was killed, must not keep the node unreachable. The 250 ms
+  for an older session is for packets reordered at a renewal. When the TCP
+  connection a node is on closes, the node goes back at once to the path it was
+  on before if that is still usable (another open connection, or UDP carrying
+  packets in the last 10 s).
+- Endpoint filtering: a node chooses what it registers, so nothing that leads to
+  the receiver itself, to a group of hosts, into the mesh or to the lighthouse
+  may reach another node's list. Tests, which run on 127.0.0.1, set
+  `allow_loopback_endpoints`; it cannot be set from `config.toml` or the command
+  line.
+- The limits on enrollment requests and handshakes apply to datagrams that
+  already passed the obfuscation layer: they defend against holders of the mesh
+  secret (a stolen join string, a compromised member), not against outsiders,
+  who never reach them. An HS1 costs three X25519 operations to answer, and one
+  source must not be able to occupy every slot; a node keeps the half-open
+  handshakes of the direct and the relayed path apart, so a flood on one cannot
+  starve the other, and the Diffie-Hellman work runs with the engine lock
+  released. The lighthouse's enrollment disk work has its own thread, so a busy
+  `ca.lock` cannot stall relaying.
 
 ## IPv6 outside the tunnel
 
@@ -493,31 +358,14 @@ What it does not do:
 
 ### Layout
 
-```
-datagram = nonce [24, random] | masked | tag [8]
-masked   = XChaCha20(k_mask, nonce) XOR ( ts u32 BE | len u16 BE | packet | padding )
-tag      = BLAKE2s-MAC(k_tag, nonce | masked)[..8]
-k_mask   = BLAKE2s-MAC(key = secret, "meshd-obfs-v4 k_mask")
-k_tag    = BLAKE2s-MAC(key = secret, "meshd-obfs-v4 k_tag")
-```
-
-`secret` is the 32 bytes of the current secret in `mesh.secrets` (or, while a
-rotation's grace period runs, the previous one; see "Secret rotation"). The two keys are derived with
-different domain strings so the masking key never doubles as the MAC key. A
-receiver does, in this order: reject if the datagram is shorter than 38 bytes
-or longer than 1472; compute the tag over `nonce | masked` and compare it in
-constant time; only then unmask, read `ts` and `len` and cut `packet` out
-(`len` must fit inside the datagram and be non-zero; whatever follows it is
-padding and is ignored). Anything that fails is dropped silently, added to a
-counter (the lighthouse's `obfs_invalid`, the node's `drop_obfs`, both
-visible in the status output) and never logged per packet. Opening allocates
-nothing before the tag has verified, and afterwards no more than the
-datagram's own length.
-
-The nonce is 24 random bytes per datagram (XChaCha20 makes random nonces
-safe); the 8-byte tag gives a 2^-64 chance per forgery attempt, and every
-attempt costs the attacker a datagram and a MAC check at the receiver, with no
-oracle (nothing is ever answered).
+The bytes and the steps of a receiver are in
+[PROTOCOL.md](PROTOCOL.md#2-obfuscated-datagram). The masking key and the MAC key
+are derived with different domain strings so that one never doubles as the
+other. Anything that fails is dropped silently, added to a counter (the
+lighthouse's `obfs_invalid`, the node's `drop_obfs`) and never logged per
+packet. Opening allocates nothing before the tag has verified. A 24-byte random
+nonce is safe with XChaCha20; the 8-byte tag gives a 2^-64 chance per forgery,
+and every attempt costs the attacker a datagram, with no oracle.
 
 ### `ts` and the clock
 
@@ -609,8 +457,7 @@ described under "What a padding lighthouse can be made to send" below.
 --pad-data` writes the setting into `mesh.toml`, `lighthouse run --pad-data`
 overrides it for the run (`0` turns it off); the one effective value both
 pads the lighthouse's datagrams and is the **mesh-wide default**: the
-lighthouse advertises it in a PAD_DATA message (type 14, a `u16`: 0 off,
-0xFFFF constant size, otherwise the bucket size) with every REGISTER reply, so
+lighthouse advertises it in a PAD_DATA message with every REGISTER reply, so
 a node with no setting of its own takes it within a REGISTER (and follows a
 change after the lighthouse restarts). The message arrives inside the node's
 authenticated lighthouse session, so nobody else can set a node's padding. A
@@ -625,8 +472,7 @@ fixed size) from relayed traffic, and a padding that depends on the class
 cannot be chosen there. The padding is therefore chosen by the **sender**, who
 knows the class, and carried where the lighthouse can repeat it:
 
-- RELAY has an explicit padding length: `RELAY | ip [4] | pad u16 | inner
-  packet | pad zero bytes`. The sender puts in `pad` what its class and its
+- RELAY has an explicit padding length. The sender puts in `pad` what its class and its
   `pad_data` call for: for a PING or PONG (control class) with `pad_data` off,
   a random 0..=63 bytes, for DATA with `pad_data` off none, for a bucket size
   or constant size the number of bytes that makes the datagram to the
@@ -858,61 +704,29 @@ own, so a connection that floods valid frames cannot crowd out UDP nodes.
 
 ### Framing
 
-```
-client -> server:  nonce_c[24]  frame frame frame ...
-server -> client:  nonce_s[24]  frame frame frame ...      (only after the
-                                                            first frame is accepted)
-frame = masked_len[2]  datagram[len]
-```
+The bytes are in [PROTOCOL.md](PROTOCOL.md#10-tcp-fallback-and-its-https-form).
 
-**The nonce never travels alone.** Each side writes its nonce in the same
-`write_all` (one buffer, so one segment with `TCP_NODELAY`) as its first
-frames: the client's nonce, its HS1 (or enrollment request) and a cover frame;
-the server's nonce and its first reply frame. A bare 24-byte segment at the
-start of a connection, in both directions, would be a size-only signature
-that needs neither entropy tests nor probing. The cover frame is a validly
-sealed datagram in the handshake length range (a random length per datagram,
-like the HS1 before it) whose one-byte packet has a type nothing uses; the
-lighthouse opens it and ignores it. The first segment of the client is
-therefore 24 + 2 + |HS1| + 2 + |cover| bytes, and the server's 24 + 2 + |HS2|,
-both with random parts; `tests/tcp.rs` reads the segment sizes of 24
-connections off a recording proxy, and the netns e2e checks a `tcpdump` of 20+
-connections (`pcap_check.py tcpsegments`).
+**The nonce never travels alone.** A bare 24-byte segment at the start of a
+connection, in both directions, would be a size-only signature that needs
+neither entropy tests nor probing. So each side writes its nonce in the same
+`write_all` (one segment with `TCP_NODELAY`) as its first frames, and the client
+adds a cover frame of random length after its HS1. `tests/tcp.rs` reads the
+segment sizes of 24 connections off a recording proxy, and the netns e2e checks
+a `tcpdump` of 20+ connections (`pcap_check.py tcpsegments`).
 
-- `datagram` is exactly the UDP payload: `nonce[24] | masked | tag[8]`,
-  at most 1472 bytes. The datagram is already uniformly random.
-- `masked_len` is the u16 big-endian length XORed with the next two bytes of
-  an XChaCha20 keystream. The keystream key is BLAKE2s-MAC(`k_stream`,
-  `"meshd-stream c2s"` or `"meshd-stream s2c"`) and its nonce is the nonce
-  the sender opened the stream with, so the length field is not readable in
-  the byte stream, and the two directions use different streams. This hides
-  the field, not the length: where a frame ends is still inferable from TCP
-  segment sizes and timing (a small frame is usually one small segment, a
-  burst of full-size ones is bulk data), and the lengths themselves are
-  those of the datagrams. What hides them is `pad_data`, which rounds each
-  datagram up; the mask only keeps the length prefix from being a fixed
-  pattern in the stream. Frames consume the keystream in order;
-  a stream ends after 2^32 frames (the node reconnects).
-- `k_stream` derives from the mesh secret like the other obfuscation keys
-  and rotates with it. The server tries the current and the previous
-  secret's stream key, the same grace as for datagrams.
-- **A connection keeps its stream key until it ends**, so a rotation is
-  carried through to the stream explicitly. When a node adopts a new secret
-  epoch it replaces its TCP connection after a random 0.5-5 s (so a mesh does
-  not reconnect in one instant): the queued writes are finished, the
-  connection is closed and a new one is made at once, with new nonces and
-  stream keys under the new secret and a fresh lighthouse handshake as its
-  first frame; the node is without a lighthouse path for the length of one
-  connect and handshake. The lighthouse, for its part, closes every
-  connection whose stream key derives from a secret that is neither current
-  nor in its grace (at the end of the grace, or right after the bridge of a
-  `--grace 0` rotation), so a retired, possibly leaked, secret stops
-  unmasking the lengths of a stream within a second of its retirement
-  (`closed for a retired stream key` in the `SIGUSR1` report). A node that
-  was offline across the whole grace is cut off the same way, which only
-  repeats that its datagrams are no longer accepted.
-- A length of 0 or above 1472 is a violation. Padding (`pad_data`) applies to
-  the datagram as on UDP, so frame sizes hide packet sizes the same way.
+- The masked length hides the field, not the length: where a frame ends is still
+  inferable from segment sizes and timing. What hides sizes is `pad_data`; the
+  mask only keeps the length from being a fixed pattern in the stream.
+- The stream key derives from the mesh secret and rotates with it.
+- **A connection keeps its stream key until it ends**, so a rotation is carried
+  through to the stream explicitly. When a node adopts a new secret epoch it
+  replaces its TCP connection after a random 0.5-5 s (so a mesh does not
+  reconnect in one instant): the queued writes are finished, and a new
+  connection is made with a fresh lighthouse handshake as its first frame. The
+  lighthouse closes every connection whose stream key derives from a secret that
+  is neither current nor in its grace (`closed for a retired stream key` in the
+  `SIGUSR1` report), so a retired, possibly leaked, secret stops unmasking the
+  lengths within a second.
 
 ### Who speaks first, and probe resistance
 
@@ -1167,8 +981,8 @@ running node watches `secrets/mesh.secrets` and picks a change up within a few
 seconds. `join` on an enrolled directory with a newer join string says to use
 `rekey`. The "no reply from the lighthouse" hint names this case.
 
-**Join string.** `meshd://host:port/<CA key>/<secret>[/<epoch>]`: no epoch part
-means epoch 1, so strings from `init` of 0.2 stay valid; later epochs say theirs.
+**Join string.** One without an epoch part means epoch 1, so strings from `init`
+of 0.2 stay valid.
 Joining with a string older than what the machine has is refused. `join`,
 `rekey` and the daemon's own saves serialise on the node lock and none of them
 writes a lower epoch than is on disk, except the online rekey, which is
@@ -2292,12 +2106,9 @@ someone who connects to the server to see what is there.
 
 ### On the wire
 
-```
-TCP 443 -> TLS 1.3 as Chrome, SNI = the domain, certificate verified
-  GET /<secret path> HTTP/1.1, Upgrade: websocket, headers and order as Chrome
-  101 Switching Protocols
-  the stream of "TCP fallback", unchanged: nonces, masked lengths, sealed datagrams
-```
+The node speaks TLS 1.3 as Chrome does, makes one WebSocket upgrade on a secret
+path, and then sends the stream of "TCP fallback"
+([PROTOCOL.md](PROTOCOL.md#10-tcp-fallback-and-its-https-form)).
 
 - Inside, nothing changes: a wrong certificate, a TLS-inspecting proxy or Caddy
   itself still sees only obfuscated Noise traffic. TLS is the disguise, not the
@@ -2603,33 +2414,17 @@ sleep of the machine.
 
 ### Messages
 
-All inside authenticated sessions. An older meshd ignores types it does not
-know, so there is no wire version change.
+The messages (REST, RING, PEER_LIST and the rest) are in
+[PROTOCOL.md](PROTOCOL.md#9-resting-nodes).
 
-| Message | Direction | Meaning |
-| --- | --- | --- |
-| `Rest{nonce, answers, ring_in, have}` | node, on the doorbell | ring me here in `ring_in` seconds; `answers` is the ring being answered, 0 to begin; `have` is below |
-| `PeerList(addresses)` | lighthouse | the nodes there are; a resting node drops the others |
-| `RestAck(nonce)` | lighthouse | only for `answers = 0`: the lighthouse can do this |
-| `Ring(nonce)` | lighthouse | the check-in |
-| `RestProbe{nonce, ring_in}` | node, on a profile connection | ring this connection once, and send nothing else on it |
-| `ProbeRing(nonce)` | lighthouse | that ring |
-| `ProbeWait{nonce, ask_in, about}` | lighthouse | instead of serving a probe: not this node's turn |
-| `ProbeDone` | node | it has measured: the next one's turn |
-
-A check-in is three packets: Ring, Rest, TCP ACK.
-
-A resting node whose connection closes before its ring is due (a new stream key,
-a router that resets) counts as heard then, and has the usual time to make
-another. The lighthouse counts a resting node as online until 30 s after the
-ring was due, exempts the session and the connection from its idle limits, and switches
-TCP keepalives off on it. Relayed traffic goes down the doorbell at once. Peer
-address updates are not pushed to it (see below); revocations and secret rotations are
-sent at once. A datagram sent before the Rest that arrives after it does not
-end the rest. Profile connections never carry relayed traffic, do not count
-against the two connections a node may have nor against the listener's caps for
-nodes (`auth_per_ip`, `max_auth`), and are capped at 12 a node, two nodes at a
-time.
+A check-in is three packets: Ring, Rest, TCP ACK. A resting node whose
+connection closes before its ring is due (a new stream key, a router that
+resets) counts as heard then, and has the usual time to make another. The
+lighthouse switches TCP keepalives off on a resting node's connection. A datagram
+sent before the Rest that arrives after it does not end the rest. Profile
+connections never carry relayed traffic, do not count against the two
+connections a node may have nor against the listener's caps for nodes
+(`auth_per_ip`, `max_auth`), and two nodes measure at a time.
 
 ### Catching up at a check-in
 
@@ -2762,16 +2557,10 @@ behind a peer is not lowered there.
 
 ### Messages
 
-All inside the session, new types, no version bump. The session's packet
-counter is the sequence number, so none is sent: every sealed message uses one
-up, and the sender knows which carried a protected packet.
-
-| message | |
-| --- | --- |
-| `FlowIp(flow, fseq, packet)` | an IP packet while the guard is open. Flow 0: deliver at once. Flows 1 to 255 (a hash of addresses, protocol and ports): deliver in `fseq` order, holding what follows a gap |
-| `Ip(packet)` | while the guard is closed. Says: nothing more will be repaired, hand over all that is held |
-| `Repair(base, span, set, seed, hold_ms, symbol)` | a combination over GF(2^8) (polynomial 0x11d) of the protected packets of a set out of the `span` counters from `base` (1 to 240). Symbol: length, flow, `fseq`, packet, padded with zeros to the longest |
-| `Report(highest, received, silent, age_ms, missing, bitmap)` | counts of the session: highest counter, datagrams received, lost inside silences of more than 80 ms (dropouts), age of `highest`, lowest missing counter and a bitmap of the 1024 after it |
+The messages (FLOW_IP, REPAIR, REPORT) and the code are in
+[PROTOCOL.md](PROTOCOL.md#8-repair). The session's packet counter is the sequence
+number, so none is sent: every sealed message uses one up, and the sender knows
+which carried a protected packet.
 
 The longest repair fits the 1472 bytes of the relayed path; a packet too long
 for that (only with a raised MTU) is sent but not repaired.
