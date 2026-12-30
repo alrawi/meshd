@@ -789,6 +789,9 @@ What one side relies on from the other. "±20 %" is random jitter.
 - The datagram form, the three key labels, the TCP framing and its two labels.
 - The Noise pattern and the prologue `meshd-v4`. The three Noise payloads: empty,
   certificate, certificate.
+- The responder's first message on a new session is a PING. A node learns from
+  the first message that the session works; if it cannot read that one, it does
+  not switch to the session as it should.
 - The packet types and the message numbers above, and the meaning of every field.
 - The replay window may grow, not shrink.
 - **The certificate and the revocation list**, byte for byte. Programs check
