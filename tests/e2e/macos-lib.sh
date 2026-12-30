@@ -334,6 +334,14 @@ lighthouse_up() {
 }
 peer_path() { status | awk -v p="$1" '$1 == p { print $3 }'; }
 path_is() { [ "$(peer_path "$1")" = "$2" ]; }
+# (macOS) the interface that carries this address
+iface_with_ip() {
+  local i
+  for i in $(ifconfig -l); do
+    if ifconfig "$i" inet 2>/dev/null | grep -q "inet $1 "; then echo "$i"; return 0; fi
+  done
+  return 1
+}
 lighthouse_away() { ! status | grep -q '^lighthouse: .* up'; }
 
 # TCP to ADDR PORT: one line out, the echo back (the player says who it is and

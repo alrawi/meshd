@@ -146,6 +146,13 @@ jobs:
         if: success() || failure()
         timeout-minutes: 8
         run: sudo tests/e2e/macos-launchd.sh
+      # (a step that timed out takes its script's cleanup with it)
+      - name: Remove what the launchd test may have left
+        if: always()
+        run: |
+          sudo launchctl bootout system/com.meshd 2>/dev/null || true
+          sudo rm -rf /Library/LaunchDaemons/com.meshd.plist /etc/meshd /var/run/meshd
+          sudo sed -i '' '/# meshd-peers$/d' /etc/hosts
       - name: End-to-end, macOS smoke test
         if: success() || failure()
         timeout-minutes: 10

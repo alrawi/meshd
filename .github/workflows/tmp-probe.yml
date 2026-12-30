@@ -1,0 +1,67 @@
+name: probe (temporary)
+on:
+  push:
+    branches: [v1.0-mac]
+jobs:
+  alias:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - name: Two aliases on the uplink
+        run: |
+          cat > /tmp/probe.sh <<'SH'
+          DIF=$(route -n get default | awk '/interface:/ { print $2 }')
+          ifconfig $DIF | grep inet
+          cat > /tmp/early.py <<'PY'
+          import socket, subprocess, sys, time
+          iface, a = sys.argv[1], sys.argv[2]
+          c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); c.settimeout(2)
+          c.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(iface))
+          def send(what):
+              try:
+                  c.sendto(b"x", (a, 45000)); print(what, "sent")
+              except OSError as e:
+                  print(what, "send failed:", e)
+          def echo(what):
+              try:
+                  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2); s.bind((a, 45000))
+                  c.sendto(b"x", (a, 45000)); d, f = s.recvfrom(9); s.sendto(d, f); c.recvfrom(9)
+                  print(what, "there and back, from", f)
+              except OSError as e:
+                  print(what, "FAILED:", e)
+          if len(sys.argv) > 3:
+              send("before the address exists:"); send("again:")
+          subprocess.run(["netstat -rn -f inet | grep 198.18; arp -an | grep 198.18"], shell=True)
+          subprocess.run(["ifconfig", iface, "alias", a, "255.255.255.255"])
+          echo("the old socket, right after:")
+          time.sleep(30)
+          echo("the old socket, after 30 s:")
+          subprocess.run(["netstat -rn -f inet | grep 198.18; arp -an | grep 198.18"], shell=True)
+          PY
+          ifconfig $DIF alias 198.18.77.1 255.255.255.255
+          for a in 198.18.77.1; do python3 -I tests/e2e/macos_echo.py $DIF $a; done
+          echo "== a second one, nothing sent to it before"
+          python3 -I /tmp/early.py $DIF 198.18.77.2
+          python3 -I tests/e2e/macos_echo.py $DIF 198.18.77.2; ping -c1 -t2 198.18.77.2
+          echo "== a third one, sent to before it exists"
+          python3 -I /tmp/early.py $DIF 198.18.77.3 early
+          echo "== a fresh socket to it"
+          python3 -I tests/e2e/macos_echo.py $DIF 198.18.77.3
+          for a in 1 2 3; do ifconfig $DIF -alias 198.18.77.$a; done
+          SH
+          sudo bash /tmp/probe.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked && cargo build --locked --example player
+      - name: The launchd test alone
+        timeout-minutes: 12
+        run: sudo tests/e2e/macos-launchd.sh

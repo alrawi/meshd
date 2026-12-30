@@ -51,6 +51,17 @@ peer_status_has() { grep -q -- "$1" "$WORK/run-peer/status" 2>/dev/null; }
 said() {
   echo "---- status"; status
   echo "---- /var/log/meshd.log"; tail -n 60 /var/log/meshd.log
+  echo "---- the lighthouse's log"; tail -n 30 "$WORK/lighthouse.log"
+  echo "---- routes and ARP"; netstat -rn -f inet | grep '198\.18'; arp -an | grep '198\.18'
+  echo "---- on the wire (10 s)"
+  local i
+  for i in lo0 "$DEFAULT_IF"; do
+    tcpdump -l -nn -i "$i" "udp port $PORT" >"$WORK/said-$i" 2>/dev/null &
+    CAPTURES="$CAPTURES $!"
+  done
+  sleep 10; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
+  for i in lo0 "$DEFAULT_IF"; do echo "-- $i"; head -12 "$WORK/said-$i"; done
+  echo "---- the control"; python3 -I "$HERE/macos_echo.py" "$DEFAULT_IF" "$LHIP"
   echo "---- the name"; dscacheutil -q host -a name "$NAME"
   python3 -I -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$NAME"
 }
@@ -58,7 +69,7 @@ said() {
 timed() { # description limit cmd...
   local d=$1 limit=$2 start=$SECONDS; shift 2
   while ! "$@" >/dev/null 2>&1; do
-    if ((SECONDS - start > 400)); then fail "$d (not after 400 s)"; said; return 1; fi
+    if ((SECONDS - start > limit + 30)); then fail "$d (not after $((limit + 30)) s)"; said; return 1; fi
     sleep 1
   done
   local took=$((SECONDS - start))
@@ -115,6 +126,7 @@ timed "... and the peer reaches this machine" 15 heard peer "reply ping $MAC"
 info "the lighthouse moves to another address behind the name"
 kill -TERM "$LH_PID"; wait "$LH_PID" 2>/dev/null; LH_PID=""
 ok "a second address" add_address "$LHIP2"
+ok "(control) the second address answers a socket bound to $DEFAULT_IF" python3 -I "$HERE/macos_echo.py" "$DEFAULT_IF" "$LHIP2"
 LHIP=$LHIP2
 : >"$WORK/lighthouse.log"
 start_lighthouse

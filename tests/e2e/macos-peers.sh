@@ -147,6 +147,28 @@ probes client
 check_all "... and every one of a series of DNS queries" client dns 8.8.8.8 ""
 check_all "... and every one of a series of TCP connections" client syn 8.8.8.8 443
 unwatch_dns client
+
+info "meshd's rules and routes are removed behind its back"
+if [ "$OS" = Darwin ]; then
+  pfctl -a com.apple/meshd -F all >/dev/null 2>&1
+  route -n delete -net 10.99.0.0/24 >/dev/null 2>&1
+else
+  nft delete table ip meshd-mesh0
+fi
+# (looked for every refresh_secs: 30 unless set)
+probes client "dns 8.8.8.8"
+forget client
+eventually "the NAT rule is put back: the client's query is answered again" 45 heard client "reply dns 8.8.8.8"
+eventually "the subnet route is put back" 45 ping1 10.99.0.7
+probes client
+
+info "a peer's route that covers the lighthouse"
+enroll cover --routes "${LHIP%.*}.0/28"
+start_player cover
+eventually "it is refused, and status says so" 45 status_has "${LHIP%.*}.0/28"
+ok "the lighthouse is not routed into the tunnel" test "$(route_iface "$LHIP")" != "$IF"
+status | grep -i 'skip'
+stop_player cover
 stop_up
 stop_after forward
 
@@ -171,6 +193,19 @@ if eventually "the exit becomes active" 45 exit_on; then
   ok "... and the relayed one" ping1 "$FAR"
   sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
   ok "nothing of it left through $DEFAULT_IF" bash -c "! grep -q ' IP ' '$WORK/cap-exit'"
+
+  info "the exit node goes away and comes back"
+  stop_player gw
+  CAPTURES=""
+  tcpdump -l -nn -i "$DEFAULT_IF" "net 203.0.113.0/24" >"$WORK/cap-gone" 2>"$WORK/cap-gone.err" &
+  CAPTURES=$!
+  sleep 1
+  gone() { ! ping1 203.0.113.9; }
+  ok "with the exit node gone nothing is answered" gone
+  sleep 1; kill $CAPTURES 2>/dev/null; wait $CAPTURES 2>/dev/null; CAPTURES=""
+  ok "... and nothing leaves through $DEFAULT_IF instead" bash -c "! grep -q ' IP ' '$WORK/cap-gone'"
+  start_player gw
+  eventually "the exit node is back: the traffic goes on" 90 ping1 203.0.113.9
 
   info "a restart and kill -9 with the exit on"
   stop_up
@@ -208,6 +243,13 @@ info "the lighthouse goes away and comes back"
 kill -TERM "$LH_PID"; wait "$LH_PID" 2>/dev/null; LH_PID=""
 sleep 2
 ok "with the lighthouse gone the direct peer is still reached" ping1 "$PEER"
+ok "(setup) the peer is direct" path_is peer direct
+sleep 8 # what was seen is written down after 5 s
+stop_up
+stop_player peer
+start_up
+start_player peer
+eventually "both restarted with the lighthouse gone: they find each other again" 60 ping1 "$PEER"
 start_lighthouse
 eventually "the relayed peer is reached again" 60 ping1 "$FAR"
 
@@ -300,6 +342,32 @@ eventually "the revoked peer is no longer reached" 30 cut_off
 sleep 3
 ok "... and stays so" cut_off
 ok "the others are" ping1 "$PEER"
+stop_up
+
+info "revoke and rotate together, and a computer that missed two rotations"
+start_up
+eventually "a peer is reached" 30 ping1 "$PEER"
+ok "revoke --rotate-secret" "$MESHD" revoke router --rotate-secret --grace 10s --force --dir "$WORK/lh"
+router_gone() { ! ping1 10.99.0.7; }
+eventually "the revoked router is cut off during the grace" 15 router_gone
+eventually "the others have the new secret" 30 status_has '^mesh secret: epoch 3'
+eventually "... and are reached" 20 ping1 "$PEER"
+stop_up
+for _ in 1 2; do
+  sleep 11
+  "$MESHD" lighthouse rotate-secret --grace 1s --force --dir "$WORK/lh" >/dev/null 2>&1 || fail "rotate-secret"
+done
+sleep 3
+start_up
+sleep 15
+ok "after two missed rotations this computer is not connected" lighthouse_away
+stop_up
+"$MESHD" lighthouse join-string --dir "$WORK/lh" | grep -o 'meshd://[^ ]*' >"$WORK/rekey.join"
+chmod 600 "$WORK/rekey.join"
+ok "meshd rekey" "$MESHD" rekey --join-string-file "$WORK/rekey.join" --dir "$WORK/nodes/mac"
+start_up
+eventually "... and it is back" 30 status_has '^lighthouse: .* up'
+eventually "... with the peers" 90 ping1 "$PEER"
 stop_up
 stop_after revoke
 
