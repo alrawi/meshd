@@ -1638,7 +1638,9 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   and start time, so a reader can tell a live status from an old one.
 - Startup and shutdown order. `meshd up` (root only) installs the signal
   handlers first, takes the instance lock, undoes a dead run's leftovers (and
-  refuses to start if a foreign rule has one of its priorities), creates the
+  refuses to start if a foreign rule has one of its priorities; with a
+  remembered lighthouse address the name is looked up first, so that a killed
+  run's rules are not gone while a slow resolver is waited for), creates the
   TUN, configures the address, binds the UDP socket, resolves the lighthouse
   name (5 s at most; the last known address is used otherwise), installs the
   routing rules, starts forwarding, then the engine. Every step registers its undo in a LIFO

@@ -1062,6 +1062,23 @@ eventually "N2: strict, resolver dead: a connects with the address it had last t
 ok "N2: ... and says so" log_new a "using the address it had last time"
 eventually "N2: ... the exit is active" 40 status_has a '^exit: ACTIVE'
 
+# after a kill, with a resolver that does not answer: the start waits for it,
+# and nothing may leave meanwhile
+kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+nsx inet nft add table ip mute
+nsx inet nft add chain ip mute i '{ type filter hook input priority 0; policy accept; }'
+nsx inet nft add rule ip mute i udp dport 53 drop
+start_node a --exit-node c
+LEAKED=0
+for _ in $(seq 1 30); do
+  ip netns exec "$P-a" curl -s --max-time 0.2 "http://$WEB_IP:$WEB_PORT/" >/dev/null 2>&1 && LEAKED=1
+  sleep 0.1
+done
+ok "N2: strict, restart after kill -9 with a mute resolver: nothing got out during the start" test "$LEAKED" = 0
+eventually "N2: ... and a connects" 40 lh_up a
+eventually "N2: ... with the exit active" 40 status_has a '^exit: ACTIVE'
+nsx inet nft delete table ip mute
+
 # both sessions lost with the exit routes in (and no resolver): the node must come back
 nsx nat1 nft add table ip blockA
 nsx nat1 nft add chain ip blockA f '{ type filter hook forward priority -50; policy accept; }'

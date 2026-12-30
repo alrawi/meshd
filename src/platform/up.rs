@@ -408,6 +408,11 @@ fn run_node(
     if unusable {
         recover_unidentified(&*runner, os, &ifname);
     }
+    // With an address to fall back on, the lighthouse is looked up while a
+    // killed run's rules are still in: the lookup can take seconds, and
+    // between removing them and putting ours in `exit_strict` must not be open.
+    let resolve = || initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
+    let early = config::load_last_lighthouse(dir, &config.lighthouse).and_then(|_| resolve());
     net.remove_stale(prev.as_ref());
     // another rule at one of our priorities: not ours to remove, so not ours
     // to run beside
@@ -525,7 +530,7 @@ fn run_node(
     net.set_socket_port(port);
     // The lighthouse's address, before any route can keep the resolver from
     // answering (its server may only be reachable through the tunnel).
-    let lighthouse_hint = initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
+    let lighthouse_hint = early.or_else(resolve);
     let mut opts = NodeOpts::new(
         dir.to_path_buf(),
         config.clone(),
