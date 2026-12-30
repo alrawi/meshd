@@ -546,14 +546,17 @@ ignored.
 1. A node with no traffic sends REST with `answers` = 0. The lighthouse replies
    REST_ACK. No REST_ACK: it cannot do this, and the node does not rest.
 2. The lighthouse sends RING after `ring_in` seconds. The node answers with a new
-   REST, `answers` = the ring's nonce. Before that the lighthouse sends what the
-   node lacks by the three fields of the REST: PEERs and PEER_LIST if the digest
-   differs, CRL if newer, SECRET if the epoch is behind.
-3. The lighthouse counts a resting node as online until 30 s after the ring was
+   REST, `answers` = the ring's nonce.
+3. For each REST the lighthouse first sends what the node lacks by its three
+   fields: PEERs (and PEER6) if the digest differs, then PEER_LIST; CRL if newer;
+   SECRET if the epoch is behind. REST_ACK comes after these. PEER_LIST is left
+   out in the lighthouse's first 60 s and when there are more than 300 nodes; a
+   list that did not change the node's digest is not sent again for an hour.
+4. The lighthouse counts a resting node as online until 30 s after the ring was
    due, keeps its session and connection, and closes both if nothing came.
-4. A resting node is not sent address changes. It is sent relayed packets,
+5. A resting node is not sent address changes. It is sent relayed packets,
    revocations and secrets at once.
-5. A REGISTER (epoch not 0) or RELAY sent after the REST ends the rest.
+6. A REGISTER (epoch not 0) or RELAY sent after the REST ends the rest.
 
 A node may open extra connections, each with its own session, to measure how long
 a silent connection lives: it sends REST_PROBE and nothing else. The lighthouse
