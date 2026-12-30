@@ -1707,6 +1707,16 @@ previous run ... ended without cleaning up`). Under systemd,
 `RuntimeDirectoryPreserve=yes` keeps the file across restarts of the unit; if
 the machine rebooted, nothing is left to undo.
 
+On a Mac, if the state file is lost after a kill (deleted, say), the next start
+cannot know what these two were: **IP forwarding stays on and pf stays
+enabled**, also after meshd stops. Put them back by hand, if nothing else on the
+Mac wants them:
+
+```sh
+sudo sysctl -w net.inet.ip.forwarding=0
+sudo pfctl -d
+```
+
 If you cannot or do not want to start meshd again, undo it by hand:
 
 ```sh
