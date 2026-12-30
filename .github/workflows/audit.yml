@@ -47,10 +47,14 @@ jobs:
         run: |
           sed 's/^deny = \[$/deny = [\n    { crate = "libc" },/' deny.toml > "$RUNNER_TEMP/deny-control.toml"
           grep -q 'crate = "libc"' "$RUNNER_TEMP/deny-control.toml"
-          if cargo deny --locked check --config "$RUNNER_TEMP/deny-control.toml" bans 2> "$RUNNER_TEMP/deny-control.log"; then
-            echo "a forbidden crate passed"; exit 1
+          log="$RUNNER_TEMP/deny-control.log"
+          if cargo deny --locked --color never --config "$RUNNER_TEMP/deny-control.toml" check bans > "$log" 2>&1; then
+            echo "a forbidden crate passed"; cat "$log"; exit 1
           fi
-          grep -q 'libc' "$RUNNER_TEMP/deny-control.log"
+          # failed, and for that reason: not for an argument or a file
+          if ! grep -qF "error[banned]: crate 'libc = " "$log"; then
+            echo "cargo deny failed, but not with the ban of libc:"; cat "$log"; exit 1
+          fi
 
   # fuzz/: every parser that takes bytes from outside, a short while each.
   # A crash, a panic, an overflow or an allocation beyond its bound fails the
