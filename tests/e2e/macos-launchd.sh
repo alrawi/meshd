@@ -19,7 +19,9 @@ fi
 # shellcheck source=tests/e2e/macos-lib.sh
 . "$HERE/macos-lib.sh"
 
-LHIP2=198.18.77.2
+# (another network: a second alias on the first one's network gets no route of
+# its own on macOS, and the machine asks on the wire for its own address)
+LHIP2=198.18.78.1
 NAME=lh.meshd-ld.test
 installer() { sh "$ROOT/install.sh" "$@" </dev/null; }
 # (cleanup of the library runs after this one)
