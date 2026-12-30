@@ -1523,7 +1523,7 @@ mod tests {
     #[test]
     fn both_listeners_of_a_port_stop_at_once() {
         if std::net::UdpSocket::bind("[::1]:0").is_err() {
-            eprintln!("skipped: no IPv6 on this machine");
+            crate::errln!("skipped: no IPv6 on this machine");
             return;
         }
         let server = TcpServer::start(
