@@ -1238,7 +1238,9 @@ power it lacked.
   anything else, in particular for the platform layer, only once it is
   *proven*: an authenticated PONG arrived directly from it.
 - A peer the lighthouse stops listing keeps its entry (and sessions) until it
-  has had no session for 5 minutes.
+  has had no session for 5 minutes. The exit node in use is the exception: it
+  is kept, with or without the lighthouse, until it is revoked, because
+  dropping it would take the exit route out and send the traffic directly.
 - Packets for a peer with no usable session are queued (16 per peer, extra
   ones dropped) while a handshake runs; if the handshake fails the queue is
   discarded. Packets for a mesh address with no known peer are dropped.
@@ -1253,8 +1255,9 @@ newer list removes entries.
 
 With no lighthouse session for 5 s, the remembered peers are put in the peer
 table with those addresses; handshakes and PINGs then go to them as to any
-peer. They add no route and are no exit until they have a session, so no
-traffic calls a remembered exit node or router: one without a session is called
+peer. They add no route and are no exit until they have a session (an exit
+node once chosen stays chosen without one), so no traffic calls a remembered
+exit node or router: one without a session is called
 every 30 s meanwhile. When a lighthouse session comes up, those without a
 session are removed, and `PEER` brings back what is listed. A `relay_only` node
 does not use them.
@@ -1311,7 +1314,15 @@ that a restart wakes no resting node.
   (traffic is going out directly)` in `meshd status`. `exit_strict = true`
   (Linux) closes it instead: a `blackhole` policy rule (below) while no exit
   route is up. An exit node that resolves but is offline is fail-closed
-  by construction: the route is in and the packets have no session to go to.
+  by construction: the route is in and the packets have no session to go to;
+  status says so once nothing was heard from it for `peer_dead_after` and it is
+  unlisted or a handshake failed. Two certificates may carry the exit node's
+  name once an expired one's name was issued again: the higher serial wins (a
+  restored lighthouse numbers above everything it ever issued, so the newer one
+  has the higher). Two cases end it otherwise: the exit node's address given to
+  another computer replaces the certificate, and traffic goes out directly,
+  with the log line above; an expired exit certificate stays chosen and
+  blocked, and status says it does not answer.
   IPv6 is not tunnelled, so while the exit route (or the strict blackhole) is
   in, IPv6 is refused locally, as unreachable, so that programs fall back to
   IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at
@@ -1325,9 +1336,8 @@ that a restart wakes no resting node.
   taken to be meshd's, also with no record of it (a lost state file must not
   leave IPv6 dead until a reboot); any other is left alone. They stay in while
   an exit node is in use and there is no IPv4 default route to reach it through
-  (between two networks IPv6 is often back first). That ends when the engine
-  gives the exit node up, about five minutes after the lighthouse last listed
-  it. They are put back at every refresh, removed at stop and by the next
+  (between two networks IPv6 is often back first). That lasts as long
+  as the exit node is chosen. They are put back at every refresh, removed at stop and by the next
   start, and `meshd remove-device` (run by the uninstaller) removes it on
   a machine where meshd is not started again. After `kill -9` it stays: closed
   is the safe side.

@@ -1007,7 +1007,12 @@ exit: NOT ACTIVE (traffic is going out directly)
 
 (and `exit: ACTIVE (...)` when it works). An exit node that is enrolled but
 offline is different: the route is in, and traffic has nowhere to go until the
-node is back, so nothing leaks. If you would rather have no connectivity than
+node is back, so nothing leaks, for however long: once meshd has used an exit
+node it does not drop it for being silent. `meshd status` then says `exit node
+NAME does not answer: nothing goes out through it until it is back`. To leave
+it, take `exit_node` out of `config.toml` and restart meshd. Only revoking the
+exit node makes meshd let go of it by itself (and traffic then goes out
+directly, as above). If you would rather have no connectivity than
 direct connectivity whenever the exit is not active, set `exit_strict = true`
 (Linux only): meshd then keeps the `blackhole` rule (priority 31902) while no
 exit route is up, status says `exit: NOT ACTIVE (strict: ...)`, and a `kill -9`
@@ -1081,10 +1086,9 @@ get "network unreachable" at once and use IPv4. `meshd status` says
   over this refusal. meshd does not remove them; `meshd status` then has a
   `warning:` line that names the interface.
 - macOS: between two networks (another Wi-Fi, waking up) IPv6 often comes
-  before IPv4. It stays refused until IPv4 is back and the exit with it. On a
-  network that gives no IPv4 at all, meshd gives the exit node up after about
-  5 minutes, and IPv6 with it goes out directly. To have IPv6 at once, take
-  `exit_node` out of `config.toml` and restart meshd.
+  before IPv4. It stays refused until IPv4 is back and the exit with it, on a
+  network that gives no IPv4 at all for as long as you are on it. To have IPv6
+  there, take `exit_node` out of `config.toml` and restart meshd.
 - What depends on IPv6 alone stops: a site with no IPv4 address, a resolver
   that is only a global IPv6 address, an incoming SSH session over IPv6.
 - Linux: two `ip -6 rule` entries. A machine that routes IPv6 for others
