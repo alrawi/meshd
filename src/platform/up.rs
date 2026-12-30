@@ -81,7 +81,9 @@ fn old_names<'a>(config: &'a config::Config, prev: Option<&'a Changes>) -> Vec<&
     names
 }
 
-/// Remove the veth pairs a killed `meshd up` or probe left (for `uninstall`).
+/// Remove what a killed `meshd up` or probe left (for `uninstall`): routes,
+/// rules (the refusal of IPv6 among them, which stays until then), veth pairs
+/// and the names in `/etc/hosts`.
 /// Nothing is touched while a meshd runs with this node's runtime directory.
 pub fn remove_leftovers(dir: &Path) -> Result<()> {
     let os = Os::current();
@@ -102,17 +104,30 @@ pub fn remove_leftovers(dir: &Path) -> Result<()> {
     // the .mesh names of a meshd that was killed
     let tag = hosts_tag(&config, os);
     drop(hosts::Keeper::new(Path::new(hosts::HOSTS), &tag, true));
+    // an unusable state file only means that there are no older names
+    let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
+    remove_stale_routes(os, Arc::new(SystemRunner), &config, prev.as_ref());
     if os != Os::Linux {
         return Ok(());
     }
-    // an unusable state file only means that there are no older names
-    let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
     #[cfg(target_os = "linux")]
     let owner = crate::platform::veth::owner_of(runtime_dir);
     #[cfg(not(target_os = "linux"))]
     let owner = String::new();
     devsel::remove_stale(&runner, os, &owner, &old_names(&config, prev.as_ref()));
     Ok(())
+}
+
+/// The routes and rules of a dead run, as the next start would remove them.
+/// The state file is left as it is.
+fn remove_stale_routes(
+    os: Os,
+    runner: Arc<dyn Runner>,
+    config: &config::Config,
+    prev: Option<&Changes>,
+) {
+    let state = Arc::new(StateFile::memory());
+    os_net(os, runner, config, &config.interface, state).remove_stale(prev);
 }
 
 /// What tells the block of this meshd in `/etc/hosts` from another's: the
@@ -404,7 +419,8 @@ fn run_node(
     } else if prev.is_some() {
         // unless it already is the new run's, with a route that could not be
         // removed carried over
-        if saved.snapshot().mac_scoped_if.is_none() {
+        let now = saved.snapshot();
+        if now.mac_scoped_if.is_none() && !now.mac_block6 {
             let _ = std::fs::remove_file(&state_path);
         }
     }

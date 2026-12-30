@@ -73,6 +73,10 @@ pub struct Changes {
     /// (Older releases ignore both fields.)
     pub mac_scoped_if: Option<String>,
     pub mac_scoped_gw: Option<String>,
+    /// macOS: meshd (was about to) add the reject route that refuses global
+    /// IPv6 while an exit node is in use. It is on `lo0`, so it outlives the
+    /// interface.
+    pub mac_block6: bool,
     /// Linux: the policy rule that keeps the mesh network in `main`, by its
     /// network and priority.
     pub mesh_rule: Option<String>,
@@ -258,10 +262,14 @@ impl StateFile {
             crate::errln!("meshd: leaving the state file for the next start to finish the cleanup");
             return false;
         }
-        if self.lock().mac_scoped_if.is_some() {
+        let left = {
+            let c = self.lock();
+            c.mac_scoped_if.is_some() || c.mac_block6
+        };
+        if left {
             crate::errln!(
-                "meshd: the scoped default route could not be removed; leaving the state file \
-                 for the next start"
+                "meshd: the scoped default route or the IPv6 reject route could not be removed; \
+                 leaving the state file for the next start"
             );
             return false;
         }

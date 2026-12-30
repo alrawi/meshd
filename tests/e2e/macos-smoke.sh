@@ -420,6 +420,8 @@ same_routes() { # desc snapshot client-interface
 }
 # every check of an exit case is about the moment it is made at
 exit_is_on() { status_has '^exit: ACTIVE' && [ "$(halves)" = 2 ]; }
+# global IPv6 is refused by a reject route while an exit is in use
+v6_refused() { netstat -rn -f inet6 | awk '$1 == "2000::/3" && $2 == "::1" && $3 ~ /R/' | grep -q .; }
 # start meshd with the exit node; if the exit does not come up, say so once and
 # let the case be skipped
 exit_up() { # what watchdog-seconds args...
@@ -619,6 +621,8 @@ FAKE_GW=${REAL_GW%.*}.250
 moved() { [ "$(scoped_lines | grep "^$1 ")" = "$1 $2" ] && exit_is_on; }
 if exit_up "network changes" 120; then
   IF=$(iface_with_ip "$MESH_IP")
+  netstat -rn -f inet6 | grep -E '^(Destination|2000::/3|default)'
+  ok "global IPv6 is refused while the exit is on" v6_refused
   # the same interface, another gateway
   route -n delete default >/dev/null; route -n add default "$FAKE_GW"
   eventually "the scoped default follows a new gateway on $DEFAULT_IF" 20 moved "$DEFAULT_IF" "$FAKE_GW"
@@ -634,6 +638,7 @@ if exit_up "network changes" 120; then
   disarm_watchdog
   ok "after the network changes a clean stop leaves no exit route" no_halves
   ok "... and no scoped default" no_scoped
+  ok "... and IPv6 is no longer refused" bash -c "! netstat -rn -f inet6 | grep -q '^2000::/3'"
   same_routes "the routing table is as it was after the network changes" "$BEFORE_EXIT" "$IF"
 fi
 route -n add default "$REAL_GW" >/dev/null 2>&1
@@ -648,10 +653,12 @@ if exit_up "before kill -9" 90; then
   disarm_watchdog
   ok "kill -9: 0/1 and 128.0/1 went with the interface" no_halves
   ok "kill -9: the scoped default is left in the table" has_scoped
+  ok "kill -9: IPv6 stays refused until the next start" v6_refused
   start_up
   eventually "the next start removes it" 20 log_has "removed the scoped default route of an earlier run"
   eventually "meshd up reports it is up (after the kill)" 20 grep -q " is up as " "$WORK/up.log"
   ok "no scoped default is left" no_scoped
+  ok "... and IPv6 is no longer refused" bash -c "! netstat -rn -f inet6 | grep -q '^2000::/3'"
   stop_up
   same_routes "the routing table is as it was after the kill -9 run" "$BEFORE_EXIT" "$IF"
 fi

@@ -48,10 +48,10 @@ end; on macOS the single-node smoke test is what has run so far, so expect rough
 edges with peers and exit nodes there. Not supported: IPv6, Windows, DNS
 management.
 
-**IPv6 is not tunnelled.** An exit node carries IPv4 only: on a machine with
-IPv6 connectivity, IPv6 traffic keeps going out directly, with the machine's
-real address, while an exit node is in use (meshd warns; see
-[docs/INSTALL.md](docs/INSTALL.md#ipv6-leak)). If the exit node is not
+**IPv6 is not tunnelled.** An exit node carries IPv4 only. While one is in use
+meshd refuses IPv6 beyond the local networks, so that programs fall back to IPv4
+and nothing leaves with the machine's real address (see
+[docs/INSTALL.md](docs/INSTALL.md#ipv6-and-exit-nodes)). If the exit node is not
 available the client fails open and says so (`exit_strict = true` blocks IPv4
 instead, on Linux).
 

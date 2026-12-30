@@ -1310,7 +1310,16 @@ that a restart wakes no resting node.
   (Linux) closes it instead: a `blackhole` policy rule (below) while no exit
   route is up. An exit node that resolves but is offline is fail-closed
   by construction: the route is in and the packets have no session to go to.
-  IPv6 is never tunnelled; see the warning in INSTALL.md.
+  IPv6 is not tunnelled, so while the exit route (or the strict blackhole) is
+  in, IPv6 is refused locally, as unreachable, so that programs fall back to
+  IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at
+  `rule_priority` and `not fwmark .. unreachable` at `rule_priority + 2`, in the
+  IPv6 rules; link-local and specific routes (the LAN) go on, meshd's marked
+  sockets pass. macOS: a reject route for `2000::/3`, deleted only if it looks
+  as meshd adds it. It is put back at every refresh, removed at stop and by the
+  next start, and `meshd remove-device` (run by the uninstaller) removes it on
+  a machine where meshd is not started again. After `kill -9` it stays: closed
+  is the safe side.
 - **Another VPN on the same machine.** A VPN client with its exit node on may
   take the networks of every other interface into its own tunnel, the mesh
   network with them (Tailscale does). meshd keeps the mesh out of that:
@@ -2079,9 +2088,8 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   `--join-string-file` or standard input) are out of reach.
 - **IPv6.** Neither the overlay nor the underlay: the TUN drops IPv6 packets, a
   node with an IPv6-only default route has no gateway for the exit route, and
-  IPv6 traffic bypasses an exit node (a leak, not a failure; meshd warns when
-  it activates an exit on a host with global IPv6, and INSTALL.md says how to
-  turn IPv6 off). Dual-stack needs a wire change (16-byte addresses in the
+  IPv6 traffic is refused while an exit node is in use (above), not carried.
+  Dual-stack needs a wire change (16-byte addresses in the
   certificate and PEER) and a second family in every routing step.
 - **What goes around an exit node on macOS.** New sockets bound to nothing go
   into the tunnel. For TCP connections open before the exit came up, and
