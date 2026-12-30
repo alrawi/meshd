@@ -471,8 +471,11 @@ fn lighthouse_run_logs_clock_skew_and_prints_counters_on_sigusr1() {
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
     );
+    // 432 when a second ticked over on the way
     assert!(
-        se.contains("differs from this machine's by 431 s"),
+        ["431 s", "432 s"]
+            .iter()
+            .any(|d| se.contains(&format!("differs from this machine's by {d}"))),
         "stderr: {se}"
     );
     assert!(se.contains("behind"), "{se}");
