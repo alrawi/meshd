@@ -1,0 +1,68 @@
+name: probe
+on:
+  push:
+    branches: [probe-v6-mac]
+permissions: {}
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: bound IPv6 socket against the reject route
+        run: |
+          set -u
+          sw_vers
+          echo "--- IPv6 routes of the runner"; netstat -rn -f inet6 | grep -E '^default|^2000' || true
+          sudo ifconfig feth0 create; sudo ifconfig feth1 create
+          sudo ifconfig feth0 peer feth1
+          sudo ifconfig feth0 inet6 2001:db8:1::1 prefixlen 64 up
+          sudo ifconfig feth1 up
+          MAC1=$(ifconfig feth1 | awk '/ether/ {print $2}')
+          sleep 3
+          sudo ndp -s 2001:db8:1::2 "$MAC1"
+          cat > /tmp/p.py <<'PY'
+          import errno, socket, sys
+          idx = socket.if_nametoindex("feth0")
+          def sock(kind, bound):
+              s = socket.socket(socket.AF_INET6, kind)
+              if bound:
+                  s.setsockopt(socket.IPPROTO_IPV6, 125, idx)  # IPV6_BOUND_IF
+              return s
+          for bound in (False, True):
+              who = "bound  " if bound else "unbound"
+              s = sock(socket.SOCK_DGRAM, bound)
+              try:
+                  s.sendto(("probe-" + sys.argv[1] + "-" + who.strip()).encode(), ("2001:db8:99::1", 4999))
+                  print(who, "UDP send: ok")
+              except OSError as e:
+                  print(who, "UDP send:", errno.errorcode.get(e.errno, e.errno))
+              t = sock(socket.SOCK_STREAM, bound)
+              t.settimeout(2)
+              try:
+                  t.connect(("2001:db8:99::1", 4999))
+                  print(who, "TCP connect: ok")
+              except socket.timeout:
+                  print(who, "TCP connect: sent, no answer")
+              except OSError as e:
+                  print(who, "TCP connect:", errno.errorcode.get(e.errno, e.errno))
+          PY
+          case_() { # name
+            echo "=== $1"
+            netstat -rn -f inet6 | grep -E '^default|^2000' || true
+            sudo tcpdump -i feth1 -l -n 'ip6 and dst host 2001:db8:99::1' >/tmp/cap 2>/dev/null &
+            sleep 2
+            python3 /tmp/p.py "$1"
+            sleep 1
+            sudo pkill tcpdump; sleep 1
+            echo "on the wire: $(grep -c UDP /tmp/cap) UDP, $(grep -c 'Flags \[S\]' /tmp/cap) TCP SYN"
+          }
+          sudo route -n add -inet6 default 2001:db8:1::2
+          case_ "default-only"
+          sudo route -n add -inet6 -net 2000::/3 ::1 -reject
+          case_ "reject-and-unscoped-default"
+          sudo route -n add -inet6 -ifscope feth0 default 2001:db8:1::2
+          case_ "reject-and-scoped-default"
+          sudo route -n delete -inet6 default 2001:db8:1::2
+          case_ "reject-and-only-the-scoped-default"
+          sudo route -n delete -inet6 -ifscope feth0 default
+          case_ "reject-and-no-default"
