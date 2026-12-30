@@ -107,6 +107,9 @@ pub struct Installed {
     pub bypass4: Option<String>,
     /// The same for IPv6 while it is refused.
     pub bypass6: Option<String>,
+    /// IPv6 is left open on purpose: IPv4 itself goes through this
+    /// translator, which needs IPv6 to carry it (Linux, clatd).
+    pub clat: Option<String>,
     /// Something keeps removing a route of meshd's (macOS): one line, and no
     /// repairs but at the regular refresh.
     pub contested: Option<String>,
@@ -1026,7 +1029,13 @@ impl RouteNet for LinuxNet {
             }
         }
         // ---- IPv6 goes around the tunnel: refused while IPv4 goes in
-        let block = have.exit || have.blackhole;
+        let mut block = have.exit || have.blackhole;
+        if block {
+            // behind a 464XLAT translator meshd's own packets leave it as
+            // unmarked IPv6: refused, the tunnel would have no carrier
+            have.clat = self.uplink().filter(|i| i.starts_with("clat"));
+            block = have.clat.is_none();
+        }
         let done = self.block_ipv6(block);
         have.ipv6_blocked = block && done && self.ipv6_stack();
         have.ipv6_open = block && !done && self.has_ipv6();
@@ -1885,6 +1894,7 @@ impl MacNet {
             ipv6_open: false,
             bypass4: None,
             bypass6: None,
+            clat: None,
             contested: contested(mine),
         }
     }
@@ -2383,6 +2393,13 @@ fn exit_bypassed(other: &str) -> String {
     )
 }
 
+fn ipv6_translated(dev: &str) -> String {
+    format!(
+        "IPv6 is NOT refused while the exit node is in use: IPv4 goes through {dev}, which needs \
+         IPv6 to carry it, so IPv6 goes out directly"
+    )
+}
+
 fn ipv6_bypassed(other: &str) -> String {
     format!(
         "warning: IPv6 is NOT all refused: routes through {other} (another VPN?) win over \
@@ -2626,6 +2643,7 @@ impl Inner {
         let was_open = self.have.ipv6_open;
         let was_waiting = self.ipv6_waiting();
         let before6 = self.have.bypass6.clone();
+        let clat = self.have.clat.is_some();
         let fought = self.have.contested.is_some();
         self.have = self.net.sync(&want);
         if let Some(line) = self.have.contested.as_ref().filter(|_| !fought) {
@@ -2638,6 +2656,9 @@ impl Inner {
             .filter(|_| self.have.bypass6 != before6)
         {
             crate::errln!("meshd: {}", ipv6_bypassed(other));
+        }
+        if let Some(dev) = self.have.clat.as_deref().filter(|_| !clat) {
+            crate::errln!("meshd: WARNING: {}", ipv6_translated(dev));
         }
         if self.ipv6_waiting() != was_waiting {
             if !was_waiting {
@@ -2774,6 +2795,9 @@ impl Inner {
         }
         if self.have.ipv6_open {
             lines.push(format!("warning: {IPV6_OPEN}"));
+        }
+        if let Some(dev) = &self.have.clat {
+            lines.push(format!("warning: {}", ipv6_translated(dev)));
         }
         let repairs = self.net.repairs();
         if repairs > 0 {
@@ -3920,6 +3944,39 @@ mod tests {
     }
 
     #[test]
+    fn linux_behind_a_translator_leaves_ipv6_open_and_says_so() {
+        let (net, k, runner, _) = linux6();
+        let kernel = k.handler();
+        runner.on(move |c| {
+            if c.args == ["-4", "route", "show", "default"] {
+                Some(Ok(Output::success("default dev clat scope link\n")))
+            } else {
+                kernel(c)
+            }
+        });
+        let have = net.sync(&want(&[], true, false));
+        assert_eq!(have.clat.as_deref(), Some("clat"), "{have:?}");
+        assert!(!have.ipv6_blocked && !have.ipv6_open && rules6(&k).is_empty());
+        let os = OsRoutes::new(
+            Arc::new(net),
+            ExitConfig {
+                configured: Some("c".into()),
+                ..ExitConfig::default()
+            },
+            Arc::new(StatusBoard::new()),
+        );
+        os.on_exit_changed(Some(&exit_info()));
+        let lines = os.status_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("warning: IPv6 is NOT refused")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with("ipv6: refused")));
+    }
+
+    #[test]
     fn linux_exit_refuses_ipv6_and_gives_it_back() {
         let (net, k, runner, _) = linux6();
         // nothing without an exit
@@ -4173,6 +4230,7 @@ mod tests {
                 ipv6_open: held && open,
                 bypass4: None,
                 bypass6: None,
+                clat: None,
                 contested: None,
                 subnets: want.subnets.clone(),
                 exit: want.exit && !fail && !refused,

@@ -1093,6 +1093,12 @@ get "network unreachable" at once and use IPv4. `meshd status` says
   that is only a global IPv6 address, an incoming SSH session over IPv6.
 - Linux: two `ip -6 rule` entries. A machine that routes IPv6 for others
   refuses it for them too.
+- Linux behind a 464XLAT translator (`clatd`, an IPv6-only network): IPv6 is
+  **not** refused, because meshd's own packets need it to get out. `meshd
+  status` has a `warning:` line that says so.
+- macOS: connections opened before the exit came up, and programs bound to the
+  interface, are described above for IPv4; how they behave with IPv6 has not
+  been tried.
 - macOS: two reject routes to `::1`, `2000::/3` and `64:ff9b::/32` (the
   addresses by which an IPv6-only network with NAT64 reaches IPv4 sites).
   Unique local (`fd..`) addresses go on working. On such a network it is not
