@@ -157,6 +157,15 @@ compromised daemon can at most have a due certificate renewed that would
 otherwise have run out; `revoke` stops that. A node before 0.9 never asks; its
 old certificate stays valid to its end.
 
+**A session ends with the certificate.** A certificate is checked at the
+handshake, and again for as long as the session lasts: when the newest
+certificate an end holds for the other has passed its `not_after` (same clock,
+no tolerance), it closes every session with it, at the node and at the
+lighthouse. A node keeps the peer's entry, so that a clock that was wrong for
+a while undoes nothing, but drops its routes; the exit node in use keeps its
+route, and traffic for it waits. So a revocation serial may be dropped from
+the list once the certificate has ended.
+
 All CA mutations (`init`, enrollment writes, `deny`, `approve`, `revoke`, `renew`) hold an
 exclusive lock on `ca.lock` in the state directory, so concurrent commands
 cannot issue the same serial or address or overwrite each other's CRL. Files and

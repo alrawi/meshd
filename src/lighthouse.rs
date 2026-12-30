@@ -3811,6 +3811,7 @@ impl Core {
             self.remove_session(i);
         }
         self.ring(now);
+        self.drop_ended(now);
         self.check_crl(now);
         self.check_secrets(now);
         self.flush_secret_pushes(now);
@@ -3873,6 +3874,33 @@ impl Core {
                 false
             }
         }
+    }
+
+    /// A session ends with the certificate: a node whose newest certificate
+    /// has ended is gone, like a revoked one, until it shows a new one.
+    fn drop_ended(&mut self, now: Instant) {
+        let skew = self.cert_skew.as_ref();
+        let unix = now_unix() + skew.map_or(0, |s| s.load(Ordering::SeqCst));
+        let ended: Vec<(Ipv4Addr, String, u64)> = self
+            .nodes
+            .iter()
+            .filter(|(_, r)| r.cert.not_after < unix)
+            .map(|(ip, r)| (*ip, r.cert.name.clone(), r.cert.not_after))
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        for (ip, name, end) in ended {
+            crate::errln!(
+                "meshd: lighthouse: the certificate of {name} ({ip}) ended on {}: its sessions \
+                 are closed",
+                crate::cert::format_date(end)
+            );
+            self.sessions.retain(|_, s| s.ip != ip);
+            self.nodes.remove(&ip);
+            self.close_conns_of(ip);
+        }
+        self.update_online(now);
     }
 
     /// Forget every node and session whose certificate is revoked.

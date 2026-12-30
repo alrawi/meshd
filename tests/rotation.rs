@@ -619,9 +619,8 @@ fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
     skew.store(2 * 86_400, Ordering::SeqCst);
     rotate(&mesh, 600);
     wait_until("b on epoch 2", WAIT, || epoch_of(&b) == 2);
-    // a is still online and goes on saying it is on epoch 1
+    // the lighthouse closes a's sessions; a calls again and again
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(mesh.lh().stats().nodes_online, 2);
     assert_eq!(
         epoch_of(&a),
         1,
