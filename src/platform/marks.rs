@@ -23,6 +23,19 @@
 //! The rules are in an nft table `ip meshd-mark-<interface>` (priority
 //! `mangle`, like wg-quick's) or, without nft, in iptables' `mangle` table
 //! (`CONNMARK --save-mark` / `--restore-mark`) tagged `meshd:<interface>`.
+//! IPv6 has no reverse-path filter of the kernel's own, but firewalls have
+//! one (firewalld's `IPv6_rpfilter`, on by default). With IPv6 refused beside
+//! an exit node, their lookup for a reply to meshd's sockets meets the
+//! refusal, unless the reply carries the mark when they look. Some look at
+//! the `raw` priority, before connection tracking has run, so there is no
+//! mark to restore from a conntrack entry: an earlier rule asks which socket
+//! the packet is for and, if that one carries `fwmark`, gives the packet the
+//! same mark (nft table `ip6 meshd-mark-<interface>` with `socket mark`, or
+//! ip6tables' `raw` table with `-m socket --restore-skmark`). It needs no
+//! port and serves the UDP socket, the TCP connection and the name lookup
+//! alike. It is in while IPv6 is refused; if it cannot be installed, meshd
+//! warns and goes on.
+//!
 //! They are installed before an exit route goes in, checked at every refresh
 //! (and installed again, with a warning and a count in the status, if
 //! something removed them), and removed with the route. The original value
@@ -34,7 +47,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::platform::cmd::{is_gone, run_checked, Cmd, Runner};
-use crate::platform::nat::{ipt_tag, iptables_cmd, remove_tagged_iptables, IptRule};
+use crate::platform::nat::{
+    ipt_tag, iptables_cmd, remove_tagged_iptables, stale_iptables_deletes, IptRule,
+};
 use crate::platform::state::{Changes, StateFile};
 
 pub const SRC_VALID_MARK: &str = "sys/net/ipv4/conf/all/src_valid_mark";
@@ -95,6 +110,82 @@ pub fn nft_mark_intact(listing: &str, port: u16) -> bool {
         })
 }
 
+/// The IPv6 rule (see the module comment), as an nft script. The priority is
+/// ahead of `raw`, where the earliest reverse-path checks sit.
+pub fn nft_mark6_script(mesh_if: &str, fwmark: u32) -> String {
+    let t = nft_mark_table(mesh_if);
+    format!(
+        "add table ip6 {t}\n\
+         delete table ip6 {t}\n\
+         table ip6 {t} {{\n\
+         \tchain prerouting {{\n\
+         \t\ttype filter hook prerouting priority -310; policy accept;\n\
+         \t\tmeta l4proto {{ tcp, udp }} socket mark {fwmark:#x} meta mark set {fwmark:#x}\n\
+         \t}}\n\
+         }}\n"
+    )
+}
+
+pub fn nft_mark6_delete_cmd(mesh_if: &str) -> Cmd {
+    Cmd::new("nft", &["delete", "table", "ip6", &nft_mark_table(mesh_if)])
+}
+
+pub fn nft_mark6_list_cmd(mesh_if: &str) -> Cmd {
+    Cmd::new("nft", &["list", "table", "ip6", &nft_mark_table(mesh_if)])
+}
+
+/// The ip6tables fallback: the `raw` table, both inserted at the top. It
+/// gives a packet the mark of whatever socket it is for, meshd's or another.
+pub fn ip6tables_mark_rules(mesh_if: &str) -> Vec<IptRule> {
+    ["tcp", "udp"]
+        .iter()
+        .map(|proto| IptRule {
+            table: Some("raw"),
+            chain: "PREROUTING",
+            pos: Some(1),
+            spec: [
+                "-p",
+                proto,
+                "-m",
+                "socket",
+                "--nowildcard",
+                "--restore-skmark",
+            ]
+            .into_iter()
+            .chain(["-m", "comment", "--comment"])
+            .map(str::to_owned)
+            .chain([ipt_tag(mesh_if)])
+            .collect(),
+        })
+        .collect()
+}
+
+fn ip6tables_cmd(action: &str, rule: &IptRule) -> Cmd {
+    let mut cmd = iptables_cmd(action, rule);
+    cmd.prog = "ip6tables".to_owned();
+    cmd
+}
+
+/// Delete the ip6tables rules tagged for `mesh_if`. Returns whether one
+/// could not be deleted.
+fn remove_tagged_ip6tables(runner: &dyn Runner, mesh_if: &str) -> bool {
+    let list = Cmd::new("ip6tables", &["-w", "5", "-t", "raw", "-S", "PREROUTING"]);
+    let save = match runner.run(&list) {
+        Ok(o) if o.ok => o.stdout,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return true,
+        _ => return false,
+    };
+    let mut failed = false;
+    for mut del in stale_iptables_deletes(&save, Some("raw"), &ipt_tag(mesh_if)) {
+        del.prog = "ip6tables".to_owned();
+        if !runner.run(&del).ok().is_some_and(|o| o.ok) {
+            crate::errln!("meshd: could not remove an ip6tables rule: {del}");
+            failed = true;
+        }
+    }
+    failed
+}
+
 /// The iptables fallback (the `mangle` table), both inserted at the top.
 pub fn iptables_mark_rules(mesh_if: &str, port: u16, fwmark: u32) -> Vec<IptRule> {
     let tag = ipt_tag(mesh_if);
@@ -153,6 +244,8 @@ enum Backend {
 
 struct Inner {
     backend: Option<Backend>,
+    /// How the IPv6 rule is installed.
+    backend6: Option<Backend>,
     port: Option<u16>,
 }
 
@@ -189,6 +282,7 @@ impl Marks {
             proc_root: PathBuf::from("/proc"),
             inner: Mutex::new(Inner {
                 backend: None,
+                backend6: None,
                 port: None,
             }),
             repairs: AtomicU32::new(0),
@@ -329,12 +423,85 @@ impl Marks {
         }
     }
 
+    fn intact6(&self, backend: Backend) -> bool {
+        match backend {
+            Backend::Nft => self
+                .quiet(&nft_mark6_list_cmd(&self.mesh_if))
+                .is_some_and(|o| {
+                    o.stdout
+                        .lines()
+                        .any(|l| l.contains("socket mark") && l.contains("meta mark set"))
+                }),
+            Backend::Iptables => ip6tables_mark_rules(&self.mesh_if)
+                .iter()
+                .all(|r| self.quiet(&ip6tables_cmd("-C", r)).is_some()),
+        }
+    }
+
+    /// Run `cmd`; `Err`: why it did not work. Quiet, because the caller says
+    /// it once and this is tried again at every refresh.
+    fn try_run(&self, cmd: &Cmd) -> Result<(), String> {
+        match self.runner.run(cmd) {
+            Ok(o) if o.ok => Ok(()),
+            Ok(o) => Err(format!("`{cmd}` failed: {}", o.stderr.trim())),
+            Err(e) => Err(format!("cannot run `{}`: {e}", cmd.prog)),
+        }
+    }
+
+    /// Put in the IPv6 rule, or put it back.
+    pub fn ensure6(&self) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(b) = g.backend6 {
+            if self.intact6(b) {
+                return Ok(());
+            }
+            crate::errln!(
+                "meshd: WARNING: meshd's IPv6 mark rule was gone or damaged; installing it again"
+            );
+            self.repairs.fetch_add(1, Ordering::SeqCst);
+            g.backend6 = None;
+        }
+        let script = nft_mark6_script(&self.mesh_if, self.fwmark);
+        let Err(nft) = self.try_run(&Cmd::new("nft", &["-f", "-"]).stdin(script)) else {
+            g.backend6 = Some(Backend::Nft);
+            return Ok(());
+        };
+        // by tag first: a half-damaged set must not be doubled
+        remove_tagged_ip6tables(&*self.runner, &self.mesh_if);
+        for r in ip6tables_mark_rules(&self.mesh_if) {
+            if let Err(e) = self.try_run(&ip6tables_cmd("-I", &r)) {
+                remove_tagged_ip6tables(&*self.runner, &self.mesh_if);
+                return Err(format!("{nft}; {e}"));
+            }
+        }
+        g.backend6 = Some(Backend::Iptables);
+        Ok(())
+    }
+
+    /// Take the IPv6 rule out, if this run put it in. Returns whether it is
+    /// gone.
+    pub fn remove6(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let gone = match g.backend6 {
+            None => true,
+            Some(Backend::Nft) => {
+                self.try_run(&nft_mark6_delete_cmd(&self.mesh_if)).is_ok()
+                    || is_gone(&*self.runner, &nft_mark6_list_cmd(&self.mesh_if))
+            }
+            Some(Backend::Iptables) => !remove_tagged_ip6tables(&*self.runner, &self.mesh_if),
+        };
+        if gone {
+            g.backend6 = None;
+        }
+        gone
+    }
+
     /// Remove the rules and put the sysctl back. Returns whether everything
     /// is undone.
     pub fn remove(&self) -> bool {
+        let mut clean = self.remove6();
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let snap = self.state.snapshot();
-        let mut clean = true;
         if g.backend == Some(Backend::Nft) || snap.nft_marks {
             let gone = run_checked(&*self.runner, &nft_mark_delete_cmd(&self.mesh_if)).is_ok()
                 || is_gone(&*self.runner, &nft_mark_list_cmd(&self.mesh_if));
@@ -407,7 +574,18 @@ pub fn remove_stale_marks(runner: &dyn Runner, mesh_if: &str) {
         );
     }
     // the mangle rules are removed together with the forwarding ones, by tag
-    // (see `remove_stale_firewall`)
+    // (see `remove_stale_firewall`); the IPv6 rule is removed here
+    if runner
+        .run(&nft_mark6_delete_cmd(mesh_if))
+        .ok()
+        .is_some_and(|o| o.ok)
+    {
+        crate::errln!(
+            "meshd: removed a stale nft table `ip6 {}` from an earlier run",
+            nft_mark_table(mesh_if)
+        );
+    }
+    remove_tagged_ip6tables(runner, mesh_if);
 }
 
 #[cfg(test)]
@@ -628,6 +806,84 @@ mod tests {
         let s = state.snapshot();
         assert!(!s.nft_marks && !s.iptables_marks);
         assert!(!m.installed());
+    }
+
+    #[test]
+    fn the_ipv6_rule_goes_in_is_put_back_and_taken_out() {
+        let runner = Arc::new(FakeRunner::new());
+        let state = Arc::new(StateFile::memory());
+        let mut m = Marks::new(runner.clone(), "mesh0", 0xca6c, state);
+        m.proc_root = proc_with("0\n");
+        // nothing to take out: no command at all
+        assert!(m.remove6() && runner.lines().is_empty());
+        m.ensure6().unwrap();
+        assert_eq!(runner.lines(), vec!["nft -f - <stdin>"]);
+        let script = nft_mark6_script("mesh0", 0xca6c);
+        assert!(script.contains("priority -310;"), "{script}");
+        assert!(script.contains("socket mark 0xca6c meta mark set 0xca6c"));
+        runner.script(
+            "nft list table ip6 meshd-mark-mesh0",
+            Output::success(&script),
+        );
+        m.ensure6().unwrap();
+        assert_eq!(m.repairs(), 0);
+        runner.script(
+            "nft list table ip6 meshd-mark-mesh0",
+            Output::failure("Error: No such file or directory"),
+        );
+        m.ensure6().unwrap();
+        assert_eq!(m.repairs(), 1);
+        runner.clear();
+        assert!(m.remove());
+        assert!(runner
+            .lines()
+            .contains(&"nft delete table ip6 meshd-mark-mesh0".to_owned()));
+    }
+
+    #[test]
+    fn without_nft_the_ipv6_rule_is_ip6tables_and_without_both_an_error() {
+        let runner = Arc::new(FakeRunner::new());
+        let state = Arc::new(StateFile::memory());
+        let m = Marks::new(runner.clone(), "mesh0", 0xca6c, state);
+        runner.on(|c| (c.prog == "nft").then(|| Ok(Output::failure("no nft"))));
+        m.ensure6().unwrap();
+        for proto in ["tcp", "udp"] {
+            let want = format!(
+                "ip6tables -w 5 -t raw -I PREROUTING 1 -p {proto} -m socket --nowildcard \
+                 --restore-skmark -m comment --comment meshd:mesh0"
+            );
+            assert!(runner.lines().contains(&want), "{:?}", runner.lines());
+        }
+        assert!(m.remove6());
+
+        let runner = Arc::new(FakeRunner::new());
+        let state = Arc::new(StateFile::memory());
+        let m = Marks::new(runner.clone(), "mesh0", 0xca6c, state);
+        runner.on(|c| (c.prog != "ip").then(|| Ok(Output::failure("not here"))));
+        let e = m.ensure6().unwrap_err();
+        assert!(e.contains("not here"), "{e}");
+        runner.clear();
+        assert!(m.remove6() && runner.lines().is_empty());
+    }
+
+    #[test]
+    fn a_stale_ipv6_rule_is_removed_at_the_next_start() {
+        let runner = FakeRunner::new();
+        runner.script(
+            "ip6tables -w 5 -t raw -S PREROUTING",
+            Output::success(
+                "-P PREROUTING ACCEPT\n\
+                 -A PREROUTING -p udp -m socket --nowildcard --restore-skmark -m comment \
+                 --comment \"meshd:mesh0\"\n\
+                 -A PREROUTING -p udp -m comment --comment \"meshd:mesh1\"\n",
+            ),
+        );
+        remove_stale_marks(&runner, "mesh0");
+        let lines = runner.lines();
+        assert!(lines.contains(&"nft delete table ip6 meshd-mark-mesh0".to_owned()));
+        let gone: Vec<&String> = lines.iter().filter(|l| l.contains(" -D ")).collect();
+        assert_eq!(gone.len(), 1, "{lines:?}");
+        assert!(gone[0].starts_with("ip6tables -w 5 -t raw -D PREROUTING -p udp"));
     }
 
     #[test]

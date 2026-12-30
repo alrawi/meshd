@@ -1383,6 +1383,22 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     the connmark rules it is not needed and is not used. The blackhole alone,
     with the connmark rules in place and `rp_filter` at 1 and at 2, keeps the
     lighthouse session up in the end-to-end test.
+
+    **The same for IPv6, where only a firewall checks.** The kernel has no
+    reverse-path filter for IPv6, but firewalls do (firewalld's
+    `IPv6_rpfilter`, on by default: `fib saddr . mark . iif oif missing drop`,
+    ahead of connection tracking in some versions). With IPv6 refused, that
+    lookup for a reply to meshd's sockets ends at the refusal unless the reply
+    already carries the mark. So while the refusal is in, an nft table
+    `ip6 meshd-mark-<if>` (prerouting, priority -310) gives a packet for a
+    socket with meshd's mark that mark (`socket mark <fwmark> meta mark set
+    <fwmark>`); without `nft`, `ip6tables -t raw` rules tagged `meshd:<if>`
+    with `-m socket --nowildcard --restore-skmark`, which do the same for
+    whatever socket the packet is for. No conntrack entry and no port is
+    involved, so it serves the UDP socket, the TCP fallback and the name
+    lookup alike. It goes with the refusal, is put back at a refresh, and a
+    leftover is removed by the next start. If it cannot be installed (no
+    socket match in the kernel), meshd warns and goes on.
   - **macOS: interface binding.** The UDP socket is bound to the default
     interface's index (`IP_BOUND_IF`, via `socket2`), re-bound when the default
     interface changes (the 30 s refresh) and immediately after a

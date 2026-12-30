@@ -1000,6 +1000,13 @@ meshd does not change `rp_filter`. If the connmark rules cannot be installed
 uplink's) is 1, meshd does not install the exit route at all: it says so in the
 log and in `meshd status` (`exit: NOT ACTIVE (refused: ...)`), traffic goes out
 directly, and nothing is half-installed; with `exit_strict` it refuses to start.
+
+IPv6 has no `rp_filter` setting, but firewalls make the same check (firewalld's
+`IPv6_rpfilter`). While IPv6 is refused, meshd therefore also keeps a rule that
+marks what arrives for its own sockets, in an nft table
+`ip6 meshd-mark-mesh0` (or `ip6tables -t raw` rules tagged `meshd:mesh0`). If
+that cannot be installed, meshd logs a warning and goes on; behind such a
+firewall its packets then go over IPv4 or the relay.
 With a loose filter (`2`) and no way to install the rules the exit works, with a
 warning. One limit remains with `rp_filter = 1`: the first packet from a peer
 that this machine has never sent anything to (and so has no connection entry)
@@ -1771,6 +1778,7 @@ sudo ip rule del priority 5100                                      # mesh netwo
 sudo ip route flush table 51900
 sudo ip link del mesh0                                             # veth pair (no TUN)
 sudo nft delete table ip meshd-mark-mesh0                           # exit client
+sudo nft delete table ip6 meshd-mark-mesh0                          # exit client, IPv6
 sudo sysctl -w net.ipv4.conf.all.src_valid_mark=0                   # if it was 0 before
 sudo nft delete table ip meshd-mesh0                                # router
 sudo sysctl -w net.ipv4.ip_forward=0                                # if it was 0 before

@@ -8,6 +8,8 @@
 # 2 an IPv6 address that changes is learned; 3 a node with no IPv4 at all
 # joins the mesh through the lighthouse's IPv6 address; 4 a node whose IPv4
 # way to the lighthouse is dead, and UDP with it, reaches it by TCP over IPv6.
+# Beside 1 and 4, A uses B as its exit node behind a firewall that checks the
+# reverse path as firewalld's does: meshd's own IPv6 packets still arrive.
 # Skipped on a machine without IPv6.
 set -u
 
@@ -82,8 +84,9 @@ ip netns exec "$P-lh" "$MESHD" lighthouse run --dir "$WORK/lh" >"$WORK/lighthous
 PID[lh]=$!
 
 start_node() {
-  ip netns exec "$P-$1" "$MESHD" up --dir "$WORK/$1" >>"$WORK/$1.log" 2>&1 &
-  PID[$1]=$!
+  local n=$1; shift
+  ip netns exec "$P-$n" "$MESHD" up --dir "$WORK/$n" "$@" >>"$WORK/$n.log" 2>&1 &
+  PID[$n]=$!
 }
 stop_node() { kill -TERM "${PID[$1]}"; wait "${PID[$1]}" 2>/dev/null; unset "PID[$1]"; }
 status_of() { nsx "$1" "$MESHD" status --dir "$WORK/$1" 2>/dev/null; }
@@ -95,7 +98,8 @@ for n in a b; do
   joining=$!
   eventually "request from $n is pending" 30 bash -c "grep -q 'Verification code' '$WORK/join-$n.log'"
   sleep 2
-  "$MESHD" approve "$n" --code "$(join_code "$n")" --dir "$WORK/lh" >"$WORK/approve-$n.log" 2>&1
+  as=(); [ "$n" = b ] && as=(--exit)
+  "$MESHD" approve "$n" "${as[@]}" --code "$(join_code "$n")" --dir "$WORK/lh" >"$WORK/approve-$n.log" 2>&1
   if wait "$joining"; then pass "$n joined"; else fail "$n joined"; exit 1; fi
   sed -i "s|^runtime_dir.*|runtime_dir = \"$WORK/run-$n\"|" "$WORK/$n/config.toml"
 done
@@ -120,6 +124,52 @@ eventually "A reaches B directly over IPv6" 60 direct_at a b 2001:db8:1::3 "$B"
 eventually "B reaches A directly over IPv6" 30 direct_at b a 2001:db8:1::2 "$A"
 eventually "A pings B" 10 nsx a ping -c3 -W1 "$B"
 
+# A uses B as its exit node. What A hears from others over IPv6 now has to
+# pass a reverse-path check that meets the refusal unless it carries meshd's
+# mark. (On one /64 the check passes by the link's own route, so A gets a /128
+# and reaches the others by its default route.)
+exit_on() {
+  ip -n "$P-a" route add default via 203.0.113.1
+  ip -n "$P-a" addr del 2001:db8:1::2/64 dev eth0
+  ip -n "$P-a" addr add 2001:db8:1::2/128 dev eth0 nodad
+  ip -n "$P-a" -6 route add default dev eth0
+  nsx a nft -f - <<'NFT'
+table inet m6fw {
+  chain pre {
+    type filter hook prerouting priority -290;
+    icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+    meta nfproto ipv6 fib saddr . mark . iif oif missing counter drop
+  }
+}
+NFT
+  start_node a --exit-node b
+}
+exit_off() {
+  stop_node a
+  nsx a nft delete table inet m6fw
+  ip -n "$P-a" -6 route del default dev eth0
+  ip -n "$P-a" addr del 2001:db8:1::2/128 dev eth0
+  ip -n "$P-a" addr add 2001:db8:1::2/64 dev eth0 nodad
+  ip -n "$P-a" route del default via 203.0.113.1
+}
+exit_refuses() { status_of a | grep -q '^ipv6: refused'; }
+marked() { nsx a nft list ruleset | grep -q 'socket mark'; }
+none_dropped() { nsx a nft list table inet m6fw | grep -q 'counter packets 0 '; }
+
+stop_node a
+exit_on
+eventually "A, with B as its exit node, refuses IPv6 and marks what is for meshd" 60 \
+  eval 'exit_refuses && marked'
+eventually "... and still reaches B directly over IPv6, past the firewall's check" 60 direct_at a b 2001:db8:1::3 "$B"
+sleep 5
+if none_dropped; then pass "... and that check has dropped nothing"; else fail "... and that check has dropped nothing"; fi
+nsx a nft delete table ip6 meshd-mark-mesh0
+eventually "... the mark rule comes back when it is removed" 90 marked
+exit_off
+if nsx a nft list ruleset | grep -q meshd; then fail "nothing of meshd's is left in A's firewall"; else pass "nothing of meshd's is left in A's firewall"; fi
+start_node a
+eventually "A without the exit node is direct to B again" 60 direct_at a b 2001:db8:1::3 "$B"
+
 ip -n "$P-b" addr add 2001:db8:1::33/64 dev eth0 nodad
 ip -n "$P-b" addr del 2001:db8:1::3/64 dev eth0
 eventually "B's new IPv6 address is learned, and the path is direct to it" 90 direct_at a b 2001:db8:1::33 "$B"
@@ -143,6 +193,14 @@ start_node a
 tcp_up() { status_of a | grep -q '^lighthouse: \[2001:db8:1::1\]:443 up (tcp)'; }
 eventually "A, with its IPv4 way dead and no UDP, reaches the lighthouse by TCP over IPv6" 90 tcp_up
 eventually "... and is in the mesh: it pings B" 30 nsx a ping -c1 -W1 "$B"
+
+stop_node a
+exit_on
+eventually "the same by TCP with an exit node in use: IPv6 refused" 90 exit_refuses
+sleep 20
+eventually "... and the connection to the lighthouse stands" 30 eval 'tcp_up && nsx a ping -c1 -W1 "$B"'
+if none_dropped; then pass "... and the check has dropped nothing"; else fail "... and the check has dropped nothing"; fi
+exit_off
 
 echo
 echo "$PASSES passed, $FAILS failed"
