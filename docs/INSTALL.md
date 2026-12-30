@@ -1105,8 +1105,10 @@ get "network unreachable" at once and use IPv4. `meshd status` says
   tried whether meshd's own packets still get through the translator: if the
   mesh goes silent there with an exit node, switch the exit node off.
 - A normal stop removes it. **After a crash or `kill -9` it stays** until meshd
-  starts again (the service does that by itself), so IPv6 does not leak in
-  between; `meshd-setup --uninstall` removes it too. By hand:
+  starts again (the service does that by itself). That start takes it out and
+  puts it back once the exit node is up again, and until then IPv6 goes out
+  directly, as IPv4 does (with `exit_strict` both stay closed).
+  `meshd-setup --uninstall` removes it too. By hand:
   `sudo ip -6 rule del priority 31902; sudo ip -6 rule del priority 31900`
   (Linux), `sudo route -n delete -inet6 -net 2000::/3 ::1;
   sudo route -n delete -inet6 -net 64:ff9b::/32 ::1` (macOS).
@@ -1342,6 +1344,10 @@ computers; one that cannot be reached meanwhile can be done later.
 `curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh -s -- --upgrade`
 installs the latest release on this machine, restarts what runs, and does
 nothing else.
+
+**Before going back to 0.9 from a newer release**, stop meshd normally, or run
+`sudo meshd remove-device` if it was killed: 0.9 does not know the refusal of
+IPv6 that a killed newer meshd leaves behind, and IPv6 would stay dead.
 
 **From 0.8 or earlier, use that command**, not `meshd-setup --upgrade`: the
 `meshd-setup` of 0.8 brings the new program but not the daily renewal timer of
@@ -1644,7 +1650,7 @@ meshd's NAT lives in the pf anchor `com.apple/meshd`, which Apple's stock
 
 ```sh
 sudo pfctl -s info | head -1                  # Status: Enabled while meshd runs
-sudo pfctl -a com.apple/meshd -s nat          # nat on en0 from 10.77.0.0/24 to any -> (en0)
+sudo pfctl -a com.apple/meshd -s nat          # nat on en0 from 10.77.0.0/24 to any -> (en0:0)
 sysctl net.inet.ip.forwarding                 # 1
 ```
 
@@ -1709,6 +1715,9 @@ sudo ip rule del priority 31899 not fwmark 0xcabc lookup 51900 suppress_prefixle
 sudo ip rule del priority 31900 not fwmark 0xcabc lookup main suppress_prefixlength 0
 sudo ip rule del priority 31901 not fwmark 0xcabc lookup 51900
 sudo ip rule del priority 31902 not fwmark 0xcabc blackhole         # exit_strict
+sudo ip -6 rule del priority 31902                                  # IPv6 refusal
+sudo ip -6 rule del priority 31900
+sudo ip rule del priority 5100                                      # mesh network's rule
 sudo ip route flush table 51900
 sudo ip link del mesh0                                             # veth pair (no TUN)
 sudo nft delete table ip meshd-mark-mesh0                           # exit client
@@ -1717,6 +1726,8 @@ sudo nft delete table ip meshd-mesh0                                # router
 sudo sysctl -w net.ipv4.ip_forward=0                                # if it was 0 before
 sudo pfctl -a com.apple/meshd -F all; sudo sysctl -w net.inet.ip.forwarding=0   # macOS router
 sudo route -n delete -ifscope en0 -net default                      # macOS exit client
+sudo route -n delete -inet6 -net 2000::/3 ::1                       # macOS exit client
+sudo route -n delete -inet6 -net 64:ff9b::/32 ::1
 ```
 
 With `exit_strict` the machine is blocked after a crash until you do this (or
