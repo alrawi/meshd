@@ -72,6 +72,9 @@ pub struct Want {
     /// `exit_strict`: while no exit route is up, IPv4 traffic that would use
     /// it is dropped (Linux only).
     pub blackhole: bool,
+    /// An exit node is in use, whether or not its route can be in right now
+    /// (macOS: there may be no IPv4 network at the moment).
+    pub exit_chosen: bool,
 }
 
 /// What a backend found installed (and effective) after a sync.
@@ -1428,8 +1431,13 @@ impl MacNet {
     }
 
     /// [`block_ipv6`](MacNet::block_ipv6), and what to say about it.
-    fn sync_block6(&self, mine: &mut Mine, have: &mut Installed) {
-        let wanted = EXIT_HALVES.iter().all(|h| mine.routes.contains(h));
+    ///
+    /// Between two networks (`waiting`: an exit node is in use, and IPv4 has
+    /// no network to go to it through) it stays: IPv6 is often back seconds
+    /// before IPv4, and would go out directly.
+    fn sync_block6(&self, mine: &mut Mine, waiting: bool, have: &mut Installed) {
+        let wanted =
+            EXIT_HALVES.iter().all(|h| mine.routes.contains(h)) || (waiting && mine.block6);
         let done = self.block_ipv6(mine, wanted);
         have.ipv6_blocked = wanted && done;
         have.ipv6_open = wanted && !done && self.has_ipv6();
@@ -1656,7 +1664,7 @@ impl MacNet {
         }
         crate::errln!("meshd: cannot read the routing table: {why}");
         let mut have = self.installed(mine, want.exit, refused, Vec::new());
-        self.sync_block6(mine, &mut have);
+        self.sync_block6(mine, want.exit_chosen && !want.exit, &mut have);
         have
     }
 
@@ -2006,7 +2014,9 @@ impl RouteNet for MacNet {
             }
         });
         let mut have = self.installed(&mut all, want.exit, refused, skipped);
-        self.sync_block6(&mut all, &mut have);
+        let waiting = want.exit_chosen
+            && (!want.exit || macos_primary(&table.defaults, &self.mesh_if).is_none());
+        self.sync_block6(&mut all, waiting, &mut have);
         have
     }
 
@@ -2138,6 +2148,10 @@ struct Inner {
 const IPV6_OPEN: &str = "IPv6 could NOT be blocked: IPv6 traffic keeps going out directly \
                          while the exit node is in use (see \"IPv6 and exit nodes\" in \
                          INSTALL.md)";
+
+const IPV6_WAITING: &str = "IPv6 stays refused while IPv4 has no network to reach the exit \
+                            node through (to have IPv6 without the exit node, take \
+                            `exit_node` out of config.toml and restart meshd)";
 
 /// The [`Hooks`] implementation of the platform layer.
 pub struct OsRoutes {
@@ -2352,7 +2366,8 @@ impl Inner {
             self.waiting_logged = true;
             crate::errln!(
                 "meshd: exit: waiting for network (the UDP socket is not bound to a default \
-                 interface yet); the exit route goes in once it is"
+                 interface yet); the exit route goes in once it is, and until then nothing \
+                 goes through the exit node"
             );
         }
         if can_exit {
@@ -2362,10 +2377,19 @@ impl Inner {
             subnets,
             exit: self.exit.is_some() && can_exit,
             blackhole: strict && can_exit,
+            exit_chosen: self.exit.is_some(),
         };
         let before = std::mem::take(&mut self.have.mesh_route);
         let was_open = self.have.ipv6_open;
+        let was_waiting = self.ipv6_waiting();
         self.have = self.net.sync(&want);
+        if self.ipv6_waiting() != was_waiting {
+            if !was_waiting {
+                crate::errln!("meshd: exit: {IPV6_WAITING}");
+            } else if !self.have.ipv6_blocked {
+                crate::errln!("meshd: exit: IPv6 is not refused any more");
+            }
+        }
         if self.have.ipv6_open && !was_open {
             crate::errln!("meshd: WARNING: {IPV6_OPEN}");
         }
@@ -2377,6 +2401,12 @@ impl Inner {
         }
         self.note_exit_transition();
         self.publish(board);
+    }
+
+    /// IPv6 is refused for an exit node that nothing goes through right now,
+    /// for lack of an IPv4 network (not `exit_strict`'s doing).
+    fn ipv6_waiting(&self) -> bool {
+        self.have.ipv6_blocked && !self.have.exit && !self.have.blackhole
     }
 
     fn note_exit_transition(&mut self) {
@@ -2413,8 +2443,13 @@ impl Inner {
                             .map_or(String::new(), |why| format!(" (refused: {why})"))
                     );
                 } else if let Some(why) = &self.have.refused {
+                    let what = if self.have.ipv6_blocked {
+                        "IPv4 traffic"
+                    } else {
+                        "traffic"
+                    };
                     crate::errln!(
-                        "meshd: EXIT NODE NOT ACTIVE (refused: {why}): traffic is going out \
+                        "meshd: EXIT NODE NOT ACTIVE (refused: {why}): {what} is going out \
                          DIRECTLY, not through the tunnel"
                     );
                 } else if !self.bound {
@@ -2468,6 +2503,8 @@ impl Inner {
         if self.have.ipv6_blocked {
             lines.push(if self.have.exit && self.exit.is_some() {
                 "ipv6: refused while the exit node is in use".to_owned()
+            } else if self.ipv6_waiting() {
+                format!("ipv6: {IPV6_WAITING}")
             } else {
                 "ipv6: refused (exit_strict)".to_owned()
             });
@@ -3025,6 +3062,7 @@ mod tests {
             subnets: subnets.iter().map(|s| cidr(s)).collect(),
             exit,
             blackhole,
+            exit_chosen: exit,
         }
     }
 
@@ -5069,6 +5107,53 @@ mod tests {
         assert!(k.block6.lock().unwrap().is_none() && !recorded(&sp).mac_block6);
         net.sync(&exit_want());
         assert!(net.remove_all() && k.block6.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn macos_keeps_refusing_ipv6_while_there_is_no_ipv4_network() {
+        let k = mac_kernel();
+        let (net, _) = mac_on(&k, Arc::new(StateFile::memory()));
+        let os = OsRoutes::new(
+            Arc::new(net),
+            ExitConfig {
+                configured: Some("c".into()),
+                strict: false,
+                needs_bound: true,
+            },
+            Arc::new(StatusBoard::new()),
+        );
+        os.set_bound(true);
+        os.on_exit_changed(Some(&exit_info()));
+        assert!(os.installed().exit && k.block6.lock().unwrap().is_some());
+        // the default route is gone and nobody has noticed yet
+        k.set_defaults(&[]);
+        os.refresh();
+        assert!(
+            k.block6.lock().unwrap().is_some(),
+            "opened before unbinding"
+        );
+        os.set_bound(false);
+        os.refresh();
+        assert!(!os.installed().exit && k.block6.lock().unwrap().is_some());
+        let lines = os.status_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("ipv6: IPv6 stays refused")),
+            "{lines:?}"
+        );
+        // IPv4 is back
+        k.set_defaults(&[("192.168.1.1", false, "en0")]);
+        os.set_bound(true);
+        assert!(os.installed().exit && k.block6.lock().unwrap().is_some());
+        // given up while there is no network: given back
+        k.set_defaults(&[]);
+        os.set_bound(false);
+        os.on_exit_changed(None);
+        assert!(k.block6.lock().unwrap().is_none());
+        // and a start without IPv4 refuses nothing
+        os.on_exit_changed(Some(&exit_info()));
+        assert!(k.block6.lock().unwrap().is_none());
     }
 
     #[test]

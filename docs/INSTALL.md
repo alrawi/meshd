@@ -1077,6 +1077,11 @@ get "network unreachable" at once and use IPv4. `meshd status` says
 `ipv6: refused while the exit node is in use`.
 
 - Link-local addresses and your LAN's own IPv6 prefix go on working.
+- macOS: between two networks (another Wi-Fi, waking up) IPv6 often comes
+  before IPv4. It stays refused until IPv4 is back and the exit with it. On a
+  network that gives no IPv4 at all, meshd gives the exit node up after about
+  5 minutes, and IPv6 with it goes out directly. To have IPv6 at once, take
+  `exit_node` out of `config.toml` and restart meshd.
 - What depends on IPv6 alone stops: a site with no IPv4 address, a resolver
   that is only a global IPv6 address, an incoming SSH session over IPv6.
 - Linux: two `ip -6 rule` entries. A machine that routes IPv6 for others

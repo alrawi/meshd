@@ -1318,7 +1318,11 @@ that a restart wakes no resting node.
   `rule_priority` and `not fwmark .. unreachable` at `rule_priority + 2`, in the
   IPv6 rules; link-local and specific routes (the LAN) go on, meshd's marked
   sockets pass. macOS: a reject route for `2000::/3`, deleted only if it looks
-  as meshd adds it. It is put back at every refresh, removed at stop and by the
+  as meshd adds it, and it stays in while an exit node is in use and there is
+  no IPv4 default route to reach it through (between two networks IPv6 is often
+  back first). That ends when the engine gives the exit node up, about five
+  minutes after the lighthouse last listed it. It is put back at every refresh,
+  removed at stop and by the
   next start, and `meshd remove-device` (run by the uninstaller) removes it on
   a machine where meshd is not started again. After `kill -9` it stays: closed
   is the safe side.

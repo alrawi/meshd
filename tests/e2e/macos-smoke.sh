@@ -632,6 +632,13 @@ if exit_up "network changes" 120; then
   eventually "... and leaves the old one" 10 no_scoped
   route -n delete default >/dev/null; route -n add default "$REAL_GW"
   eventually "... and back again" 20 moved "$DEFAULT_IF" "$REAL_GW"
+  # no IPv4 network at all for a moment, as between two Wi-Fi networks
+  route -n delete default >/dev/null
+  eventually "without an IPv4 default route the exit route is out" 20 no_halves
+  sleep 3
+  ok "... and IPv6 is still refused" v6_refused
+  route -n add default "$REAL_GW"
+  eventually "... and the exit is back with the route" 20 moved "$DEFAULT_IF" "$REAL_GW"
   ok "nothing is left on feth7" bash -c "! netstat -rn -f inet | awk '\$1 == \"default\" && \$4 == \"feth7\"' | grep -q ."
   netstat -rn -f inet | grep -E '^(default|0/1|128)'
   stop_up
