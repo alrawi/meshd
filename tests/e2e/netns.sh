@@ -1071,7 +1071,8 @@ nsx inet nft add rule ip mute i udp dport 53 drop
 start_node a --exit-node c
 LEAKED=0
 for _ in $(seq 1 30); do
-  ip netns exec "$P-a" curl -s --max-time 0.2 "http://$WEB_IP:$WEB_PORT/" >/dev/null 2>&1 && LEAKED=1
+  # (NAT1's address: out directly; C's is the exit, which may be up by then)
+  [ "$(nsx a curl -s --max-time 0.2 "http://$WEB_IP:$WEB_PORT/")" = 198.51.100.2 ] && LEAKED=1
   sleep 0.1
 done
 ok "N2: strict, restart after kill -9 with a mute resolver: nothing got out during the start" test "$LEAKED" = 0
