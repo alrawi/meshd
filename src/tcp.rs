@@ -687,9 +687,18 @@ impl TcpServer {
         for c in conns {
             c.shut();
         }
+        // The connection of our own does not arrive when the listen address
+        // has gone from the machine, and accept(2) then never returns: such a
+        // thread is left behind, and ends with the process.
         let threads: Vec<_> = lock(&self.accept_threads).drain(..).collect();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !threads.iter().all(thread::JoinHandle::is_finished) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         for t in threads {
-            let _ = t.join();
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -1485,6 +1494,25 @@ mod tests {
 
     fn d(n: usize, fill: u8) -> Vec<u8> {
         vec![fill; n]
+    }
+
+    #[test]
+    fn a_listen_address_that_has_gone_does_not_hold_up_the_stop() {
+        let server = TcpServer::start(
+            &["127.0.0.1:0".parse().unwrap()],
+            Arc::new(Obfs::new(&[7; 32])),
+            Arc::default(),
+            TcpLimits::default(),
+            |_| {},
+        )
+        .unwrap();
+        // as after the address has gone: the wake-up connection reaches nobody
+        *lock(&server.addrs) = vec!["127.0.0.1:9".parse().unwrap()];
+        // (the accept thread is in accept(2) by then)
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        server.shutdown();
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
