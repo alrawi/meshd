@@ -98,6 +98,7 @@ if [ "$OS" = Darwin ]; then
   default_gw() { route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }'; }
   set_default() { route -n delete default >/dev/null 2>&1; route -n add default "$1" >/dev/null 2>&1; }
   ping_uplink() { ping -b "$DEFAULT_IF" -c1 -t1 "$1"; }
+  my_ip() { ipconfig getifaddr "$DEFAULT_IF" 2>/dev/null; }
   route_snapshot() {
     netstat -rn -f inet | awk '$1 == "default" || $1 ~ /^(0|128\.0|128)\/1$/ || $1 ~ /^10\.(77|99)/ || $4 ~ /^utun/ { print $1, $2, $3, $4 }' | sort
   }
@@ -105,6 +106,7 @@ if [ "$OS" = Darwin ]; then
     ifconfig feth7 create && ifconfig feth8 create && ifconfig feth7 peer feth8 &&
       ifconfig feth7 inet 10.200.0.1/24 up && ifconfig feth8 up || return 1
     NET2=1
+    : >"$WORK/default-taken"
     route -n delete default >/dev/null && route -n add default 10.200.0.2 >/dev/null
   }
   first_network() {
@@ -130,17 +132,22 @@ if [ "$OS" = Darwin ]; then
     route -n add -net "$1" -interface "$VPN_IF" >/dev/null
   }
   vpn_gives() { route -n delete -net "$1" -interface "$VPN_IF" >/dev/null 2>&1; }
-  vpn_takes_default() { route -n delete default >/dev/null && route -n add default -interface "$VPN_IF" >/dev/null; }
+  vpn_takes_default() {
+    : >"$WORK/default-taken"
+    route -n delete default >/dev/null && route -n add default -interface "$VPN_IF" >/dev/null
+  }
   vpn_gives_default() { route -n delete default >/dev/null 2>&1; restore_default; }
 else
   default_gw() { ip -4 route show default | awk '{ print $3; exit }'; }
   set_default() { ip route replace default via "$1" dev "$DEFAULT_IF"; }
   ping_uplink() { ping -I "$DEFAULT_IF" -c1 -W1 "$1"; }
+  my_ip() { ip -4 -o addr show dev "$DEFAULT_IF" | awk '{ sub("/.*", "", $4); print $4; exit }'; }
   route_snapshot() { ip -4 route show table main | sed 's/ *$//' | sort; }
   other_network() {
     ip link add meshd-net2 type veth peer name meshd-net2p && ip link set meshd-net2p up && ip addr add 10.200.0.1/24 dev meshd-net2 &&
       ip link set meshd-net2 up || return 1
     NET2=1
+    : >"$WORK/default-taken"
     ip route replace default via 10.200.0.2 dev meshd-net2
   }
   first_network() {
@@ -150,12 +157,20 @@ else
     NET2=""
   }
 fi
-# the default route as it was when the script began, whatever took it since
+# Put back the default route found at the start, if this script took it and what
+# is there now is none or its own. A computer that has moved to another network
+# meanwhile keeps that network's.
 restore_default() {
   local gw
   gw=$(cat "$WORK/default-route" 2>/dev/null)
-  [ -n "$gw" ] && [ "$(default_gw)" != "$gw" ] || return 0
-  set_default "$gw"
+  [ -n "$gw" ] && [ -e "$WORK/default-taken" ] || return 0
+  case "$(default_gw)" in
+    "$gw") rm -f "$WORK/default-taken"; return 0 ;;
+    "" | 10.200.0.2) ;;
+    *) return 0 ;;
+  esac
+  [ "$(my_ip)" = "$IP" ] || return 0
+  set_default "$gw" && rm -f "$WORK/default-taken"
 }
 default_as_found() { [ "$(default_gw)" = "$(cat "$WORK/default-route")" ]; }
 vpn_down() {
@@ -223,7 +238,7 @@ dump() {
 finish() {
   if ((FAILS > 0)); then dump; fi
   echo
-  echo "$PASSES passed, $FAILS failed"
+  echo "$PASSES passed, $FAILS failed in $SECONDS s"
   ((FAILS == 0)) && exit 0
   exit 1
 }
@@ -246,7 +261,6 @@ cleanup() {
   restore_default
   # (a script's own, such as the uninstall)
   if declare -F at_exit >/dev/null; then at_exit; fi
-  [ -n "$UP_PID" ] && kill -TERM "$UP_PID" 2>/dev/null
   [ -n "$JOIN_PID" ] && kill "$JOIN_PID" 2>/dev/null
   [ -n "$ECHO_PID" ] && kill "$ECHO_PID" 2>/dev/null
   [ ${#PLAYER_PIDS[@]} -gt 0 ] && kill "${PLAYER_PIDS[@]}" 2>/dev/null
@@ -254,7 +268,15 @@ cleanup() {
   disarm_watchdog
   vpn_down
   restore_default
+  # (one signal only: a second one makes meshd leave at once, half cleaned up)
   end_process "$UP_PID" 30
+  # a meshd that was killed left forwarding, NAT and names: its next start puts
+  # them back
+  if [ -s "$WORK/run/state" ]; then
+    start_up
+    for _ in $(seq 1 50); do is_up && break; sleep 0.2; done
+    end_process "$UP_PID" 30
+  fi
   # (the lighthouse before its address goes: without it, it cannot end)
   end_process "$LH_PID" 10
   if grep -q '# meshd-peers$' /etc/hosts; then
@@ -274,18 +296,27 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 # A limit of its own, below the CI step's: a step that is cut off leaves no
 # summary, no diagnostics and no clean-up.
-DEADLINE=${DEADLINE:-600}
+DEADLINE=${DEADLINE:-780} # (about 560 s when all is well; the CI step has 15 min)
 # (a trap runs with the redirections of what it interrupts: back to the real ones)
 trap 'exec 1>&7 2>&8; fail "the script is over its own limit of ${DEADLINE}s"; finish' USR1
-( sleep "$DEADLINE" && kill -USR1 $$ ) >/dev/null 2>&1 &
+# sleep this long, a second at a time, or until the script is gone (status 1)
+while_script_lives() { # seconds
+  local i
+  for ((i = 0; i < $1; i++)); do
+    sleep 1 || exit 0 # (the sleep is killed: disarmed)
+    kill -0 $$ 2>/dev/null || return 1
+  done
+}
+( while_script_lives "$DEADLINE" && kill -USR1 $$ ) >/dev/null 2>&1 &
 TIMER=$!
 
 # while an exit node is on, this machine is cut off from the internet
 arm_watchdog() { # seconds
-  ( sleep "$1" || exit 0
+  # (it acts when the time is up, or at once if the script has been killed)
+  ( while_script_lives "$1"
     echo "WATCHDOG: taking meshd out" >>"$WORK/watchdog.log"
-    pkill -KILL -f "$MESHD up --dir $WORK/nodes/mac"
-    if [ "$OS" = Darwin ]; then
+    # (only what was this run's: with no meshd of it left, its routes are gone)
+    if pkill -KILL -f "$MESHD up --dir $WORK/nodes/mac" && [ "$OS" = Darwin ]; then
       route -n delete -net 0.0.0.0/1; route -n delete -net 128.0.0.0/1
       route -n delete -ifscope "$DEFAULT_IF" -net default
     fi
@@ -376,8 +407,12 @@ start_up() { # [args...]
   # (one log per start: the earlier ones are shown if something fails)
   if [ -f "$WORK/up.log" ]; then UPS=$((UPS + 1)); mv "$WORK/up.log" "$WORK/up-$UPS.log"; fi
   : >"$WORK/up.log"
+  # (a process group of its own: Ctrl-C and a closed terminal reach this script
+  # only, which then stops meshd with one signal)
+  set -m
   "$MESHD" up --dir "$WORK/nodes/mac" "$@" >>"$WORK/up.log" 2>&1 &
   UP_PID=$!
+  set +m
 }
 stop_up() {
   [ -n "$UP_PID" ] || return 0

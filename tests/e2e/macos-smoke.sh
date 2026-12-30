@@ -64,7 +64,21 @@ GW_IF=""
 WATCHDOG=""
 CAPTURES=""
 OLD_PID=""
-REAL_GW=$(route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }')
+default_gw() { route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }'; }
+REAL_GW=$(default_gw)
+# the gateway that the network changes make up
+FAKE_GW=${REAL_GW%.*}.250
+# Put the default route back, if what is there is none or one this script made.
+# (`add` alone fails while another one is there.)
+restore_gw() {
+  [ -n "$REAL_GW" ] || return 0
+  case "$(default_gw)" in
+    "" | 10.200.0.2 | "$FAKE_GW") ;;
+    *) return 0 ;;
+  esac
+  route -n delete default >/dev/null 2>&1
+  route -n add default "$REAL_GW" >/dev/null 2>&1
+}
 
 pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
@@ -95,7 +109,8 @@ dump() {
 
 cleanup() {
   local rc=$?
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' HUP INT TERM
   [ -n "$UP_PID" ] && kill -TERM "$UP_PID" 2>/dev/null
   [ -n "$GW_PID" ] && kill -TERM "$GW_PID" 2>/dev/null
   [ -n "$LH_PID" ] && kill -TERM "$LH_PID" 2>/dev/null
@@ -110,13 +125,18 @@ cleanup() {
   if grep -q '# meshd-smoke$' /etc/hosts; then
     route -n delete -ifscope "$DEFAULT_IF" -net default >/dev/null 2>&1
     ifconfig feth7 destroy >/dev/null 2>&1; ifconfig feth8 destroy >/dev/null 2>&1
-    [ -n "$REAL_GW" ] && route -n add default "$REAL_GW" >/dev/null 2>&1
+    restore_gw
     sed -i.smoke '/# meshd-smoke$/d' /etc/hosts
   fi
+  # what a meshd that was killed left: its names and routes, IPv6 refused too
+  [ ! -d "$WORK/node" ] || "$MESHD" remove-device --dir "$WORK/node" >/dev/null 2>&1
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # the utun interface that carries $1 (an IPv4 address), if any
 iface_with_ip() {
@@ -377,7 +397,7 @@ arm_watchdog() { # seconds
     route -n delete -net 0.0.0.0/1 >/dev/null 2>&1
     route -n delete -net 128.0.0.0/1 >/dev/null 2>&1
     route -n delete -ifscope "$DEFAULT_IF" -net default >/dev/null 2>&1
-    route -n add default "$REAL_GW" >/dev/null 2>&1 ) >>"$WORK/watchdog.log" 2>&1 &
+    restore_gw ) >>"$WORK/watchdog.log" 2>&1 &
   WATCHDOG=$!
 }
 disarm_watchdog() {
@@ -770,6 +790,6 @@ wait "$UP_PID" 2>/dev/null; UP_PID=""
 chmod 700 "$WORK/run"
 
 echo
-echo "$PASSES passed, $FAILS failed"
+echo "$PASSES passed, $FAILS failed in $SECONDS s"
 if ((FAILS > 0)); then dump; exit 1; fi
 exit 0

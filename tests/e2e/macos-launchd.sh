@@ -34,15 +34,20 @@ kill_tree() { # pid
   kill "$1" 2>/dev/null
 }
 installing=""
+installer_started=""
 # (the library's clean-up calls this, whatever ended the script)
 at_exit() {
   [ -z "$installing" ] || kill_tree "$installing"
-  if [ -e "$PLIST" ] || [ -e "$NODE_DIR" ]; then
+  # (whenever it was started: the program is in place before /etc/meshd is)
+  if [ -n "$installer_started" ]; then
     installer --uninstall --yes >>"$WORK/uninstall.log" 2>&1
     launchctl bootout system/com.meshd >/dev/null 2>&1
     rm -rf "$PLIST" "$NODE_DIR"
     [ -n "$LOG_WAS" ] || rm -f /var/log/meshd.log
   fi
+  # (the lighthouse before its address goes: without it, it cannot end)
+  end_process "$LH_PID" 10
+  LH_PID=""
   del_address "$LHIP2" >/dev/null 2>&1
 }
 
@@ -91,6 +96,7 @@ timed() { # description limit cmd...
 
 info "install as a computer, with the real launchd"
 (umask 077; echo "$JOIN" >"$WORK/join.txt")
+installer_started=1
 installer --role node --name mac --join-string-file "$WORK/join.txt" --binary "$MESHD" \
   --packaging "$ROOT/packaging" --yes >"$WORK/install.log" 2>&1 &
 installing=$!

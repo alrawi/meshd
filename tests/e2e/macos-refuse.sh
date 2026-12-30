@@ -10,5 +10,12 @@ for f in /etc/meshd /Library/LaunchDaemons/com.meshd.plist /usr/local/bin/meshd 
 done
 if pgrep -x meshd >/dev/null 2>&1; then
   echo "not run: a meshd is running on this computer, and this test would cut its mesh" >&2
+  cat >&2 <<'MSG'
+If it is left over from a run of these tests that was killed (`pgrep -fl meshd`
+shows directories under /tmp/meshd-), end it and what else stayed:
+  sudo pkill -f /tmp/meshd-; sudo pkill -f examples/player
+  sudo sed -i.bak '/# meshd-peers$/d' /etc/hosts
+  sudo ifconfig <default interface> -alias 198.18.77.1
+MSG
   exit 2
 fi

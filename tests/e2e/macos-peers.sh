@@ -277,7 +277,8 @@ if [ "$OS" = Darwin ]; then
   mkdir -p "$WORK/hangbin"
   cat >"$WORK/hangbin/route" <<SH
 #!/bin/sh
-if [ -e "$WORK/hang" ] && mkdir "$WORK/hung" 2>/dev/null; then echo \$\$ >"$WORK/hung/pid"; exec sleep 60; fi
+if [ -e "$WORK/hang" ] && mkdir "$WORK/hung" 2>/dev/null; then echo \$\$ >"$WORK/hung/pid"
+  i=0; while [ \$i -lt 60 ] && kill -0 $$ 2>/dev/null; do sleep 1; i=\$((i + 1)); done; fi
 exec $(command -v route) "\$@"
 SH
   chmod +x "$WORK/hangbin/route"
@@ -308,6 +309,7 @@ SH
   UP_PID=""
   ok "the second SIGTERM ends it ($((SECONDS - START)) s), with status 143" test "$RC" -eq 143
   kill "$(cat "$WORK/hung/pid" 2>/dev/null)" 2>/dev/null
+  rm -f "$WORK/hung/pid"
   rm -f "$WORK/hang"
   disarm_watchdog
   ok "after the forced exit the routes are as before" test "$(route_snapshot)" = "$ROUTES_BEFORE"
@@ -521,14 +523,14 @@ start_up
 eventually "a peer is reached" 30 ping1 "$PEER"
 probes peer "ping $MAC"
 if eventually "(setup) the lighthouse session is up before" 20 lighthouse_up && other_network; then
-  arm_watchdog 90
+  arm_watchdog 130
   # macOS: the socket follows the default route to the other network, where the
   # lighthouse is out of reach, and both are asserted. In a Linux trial the
   # lighthouse is a local address, reached whatever the default route: there is
   # nothing to wait for, so just stay as long as a session needs to die (35 s).
   if [ "$OS" = Darwin ]; then
     eventually "meshd sends through the other interface" 10 sends_through feth7
-    eventually "... and loses the lighthouse there" 60 lighthouse_away
+    eventually "... and loses the lighthouse there" 90 lighthouse_away # (50 to 56 s on the runner)
   else
     sleep 40
   fi
