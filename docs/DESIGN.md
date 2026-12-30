@@ -432,7 +432,8 @@ on the command line, and in a lighthouse's advertisement). Padding never
 takes a datagram past **1472** bytes. For a bucket size that does not divide
 1472 the datagrams that are longer than the last multiple of `N` are sent as
 1472 bytes, a bucket of their own (with `N = 256` the buckets are 256, 512,
-768, 1024, 1280 and 1472).
+768, 1024, 1280 and 1472). On an IPv6 path the limit is **1452** bytes, for
+the padding inside a RELAY too.
 
 *Constant size* is the largest datagram the tunnel MTU (1300) allows on the
 link: **1368 bytes** to another node (a full-MTU IP packet: 1300 + 1 message

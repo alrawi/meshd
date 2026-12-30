@@ -121,10 +121,11 @@ Padding is the sender's choice and the receiver accepts any amount. meshd sends:
 
 `pad_data` = N or mtu does not apply to handshake datagrams.
 
-A link of 1500 bytes carries 1452 bytes in one datagram over IPv6. Random padding
-(control messages, `pad_data` = 0) stops there, on any path. *Padding to a
-multiple of N, `mtu` and the padding of a RELAY still reach 1472 over IPv6; this
-is being changed.*
+A link of 1500 bytes carries 1452 bytes in one datagram over IPv6. No padding of
+meshd's takes a datagram past that on an IPv6 path: random padding stops there on
+any path, and padding to a multiple of N, `mtu` and the padding inside a RELAY
+stop there where the leg they are sent on is IPv6. A receiver accepts up to 1472
+on either.
 
 ## 3. Packets
 

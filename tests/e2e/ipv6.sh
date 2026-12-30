@@ -78,7 +78,7 @@ for n in lh a b; do
   ip -n "$P-$n" link set eth0 up
 done
 
-"$MESHD" lighthouse init --dir "$WORK/lh" --network 10.77.0.0/24 --endpoint lh.meshd.test:443 --tcp-port 443 >"$WORK/init.out" 2>&1
+"$MESHD" lighthouse init --dir "$WORK/lh" --network 10.77.0.0/24 --endpoint lh.meshd.test:443 --tcp-port 443 --pad-data 1472 >"$WORK/init.out" 2>&1
 JOIN=$(grep -o 'meshd://[^ ]*' "$WORK/init.out" | head -1)
 ip netns exec "$P-lh" "$MESHD" lighthouse run --dir "$WORK/lh" >"$WORK/lighthouse.log" 2>&1 &
 PID[lh]=$!
@@ -112,6 +112,20 @@ table ip m6test {
   chain out { type filter hook output priority 0; ip daddr 203.0.113.3 drop; }
 }
 NFT
+# pad_data asks for 1472-byte datagrams; over IPv6 none may be longer than 1452
+# (1460 with the UDP header), relayed ones included
+for n in lh a b; do
+  nsx "$n" nft -f - <<'NFT'
+table inet m6size {
+  chain in {
+    type filter hook input priority 10;
+    meta nfproto ipv6 udp length > 1460 counter comment "over"
+    meta nfproto ipv6 udp length 1460 counter comment "full"
+  }
+}
+NFT
+done
+counted() { nsx "$1" nft list table inet m6size | grep "\"$2\"" | grep -o 'packets [0-9]*' | awk '{print $2}'; }
 start_node a
 start_node b
 
@@ -123,6 +137,12 @@ direct_at() {
 eventually "A reaches B directly over IPv6" 60 direct_at a b 2001:db8:1::3 "$B"
 eventually "B reaches A directly over IPv6" 30 direct_at b a 2001:db8:1::2 "$A"
 eventually "A pings B" 10 nsx a ping -c3 -W1 "$B"
+if [ "$(counted a full)" -gt 0 ] && [ "$(counted b full)" -gt 0 ] &&
+  [ "$(counted a over)$(counted b over)$(counted lh over)" = 000 ]; then
+  pass "datagrams over IPv6 are padded to 1452 bytes and none is longer"
+else
+  fail "datagrams over IPv6 are padded to 1452 bytes and none is longer (over: $(counted a over) $(counted b over) $(counted lh over))"
+fi
 
 # A uses B as its exit node. What A hears from others over IPv6 now has to
 # pass a reverse-path check that meets the refusal unless it carries meshd's

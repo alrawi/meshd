@@ -43,7 +43,7 @@ use crate::hs::{
 };
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind};
+use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind, MAX_DATAGRAM6, OVERHEAD};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::peers;
 use crate::platform::cmd::{Cmd, Runner as _, SystemRunner};
@@ -1751,7 +1751,10 @@ impl Engine {
         let (pad, kind) = if kind == PacketKind::Handshake {
             (0, kind)
         } else {
-            let pad = self.pad.effective().0.relay_pad(kind, inner.len());
+            let mut pad = self.pad.effective().0.relay_pad(kind, inner.len());
+            if self.lh.addr.is_some_and(|a| a.is_ipv6()) {
+                pad = crate::pad::relay_pad_within(pad, inner.len(), MAX_DATAGRAM6);
+            }
             (pad, PacketKind::Sized)
         };
         self.send_lighthouse(
@@ -5064,10 +5067,11 @@ impl Shared {
                 Link::Peer
             };
             let epoch = out.reply_key.filter(|(a, _)| *a == to).map(|(_, e)| e);
-            let Some(datagram) =
-                self.obfs
-                    .seal_under(epoch, kind, &pkt, pad.policy(kind, link), now_ts())
-            else {
+            let mut policy = pad.policy(kind, link);
+            if to.is_ipv6() {
+                policy = policy.within(kind, OVERHEAD + pkt.len(), MAX_DATAGRAM6);
+            }
+            let Some(datagram) = self.obfs.seal_under(epoch, kind, &pkt, policy, now_ts()) else {
                 if let Some(line) = self.drops.oversize(pkt.len()) {
                     crate::errln!("{line}");
                 }

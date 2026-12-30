@@ -36,8 +36,10 @@ use crate::endpoint::{endpoint6_allowed, endpoint_allowed};
 use crate::error::{Error, Result};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF_OPEN_PER_SOURCE};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
-use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind, PadPolicy, OVERHEAD};
-use crate::pad::{Link, PadData};
+use crate::obfs::{
+    kind_of_message, now_ts, Drops, Obfs, PacketKind, PadPolicy, MAX_DATAGRAM6, OVERHEAD,
+};
+use crate::pad::{relay_pad_within, Link, PadData};
 use crate::platform::sys;
 use crate::secrets::{self, SecretSet};
 use crate::session::{ReadFailure, Responder, Session, TrustAnchor};
@@ -77,6 +79,11 @@ struct PathId {
 }
 
 impl PathId {
+    /// Does it go in datagrams of its own over IPv6?
+    fn over_ipv6(&self) -> bool {
+        !self.is_tcp() && self.addr.is_ipv6()
+    }
+
     fn udp(addr: impl Into<SocketAddr>) -> PathId {
         PathId {
             addr: addr.into(),
@@ -1985,6 +1992,11 @@ impl Core {
             }
             (_, p) => p,
         };
+        let pad = if to.over_ipv6() {
+            pad.within(kind, base, MAX_DATAGRAM6)
+        } else {
+            pad
+        };
         let epoch = self.send_epoch.or(self.cur_epoch);
         if let Some(datagram) = self.obfs.seal_under(epoch, kind, packet, pad, now_ts()) {
             transmit(
@@ -3673,6 +3685,13 @@ impl Core {
             pad
         } else {
             0
+        };
+        // (as far as the leg to the destination carries it)
+        let over_ipv6 = |rec: &NodeRec| rec.route.observed.over_ipv6();
+        let pad = if self.nodes.get(&dst).is_some_and(over_ipv6) {
+            relay_pad_within(pad, inner.len(), MAX_DATAGRAM6)
+        } else {
+            pad
         };
         // The sender's own padding is mirrored as it is; the lighthouse's
         // `pad_data` on top of it is paid for from the sender's budget.
