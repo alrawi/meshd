@@ -127,8 +127,17 @@ timed "... and the peer reaches this machine" 15 heard peer "reply ping $MAC"
 
 info "the lighthouse moves to another address behind the name"
 kill -TERM "$LH_PID"; wait "$LH_PID" 2>/dev/null; LH_PID=""
-ok "a second address" add_address "$LHIP2"
-ok "(control) the second address answers a socket bound to $DEFAULT_IF" python3 -I "$HERE/macos_echo.py" "$DEFAULT_IF" "$LHIP2"
+second=""
+for a in "$LHIP2" 198.19.2.1 203.0.113.77; do
+  if add_address "$a" && python3 -I "$HERE/macos_echo.py" "$DEFAULT_IF" "$a"; then second=$a; break; fi
+  del_address "$a" >/dev/null 2>&1
+  echo "setup: $a does not answer a socket bound to $DEFAULT_IF"
+done
+if [ -z "$second" ]; then
+  fail "setup: no second address of this machine answers a socket bound to $DEFAULT_IF: the move to another address cannot be checked"
+else
+pass "(control) $second answers a socket bound to $DEFAULT_IF"
+LHIP2=$second
 LHIP=$LHIP2
 : >"$WORK/lighthouse.log"
 start_lighthouse
@@ -140,6 +149,7 @@ timed "... and so does the other computer" 120 peer_status_has "^lighthouse: .*$
 echo "from the move to both back: $((SECONDS - moved_at)) s"
 eventually "the peer is reached" 60 ping1 "$PEER"
 LHIP=198.18.77.1
+fi
 
 info "uninstall"
 if installer --uninstall --yes >"$WORK/uninstall.log" 2>&1; then pass "the uninstaller ends well"

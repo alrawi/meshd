@@ -355,6 +355,11 @@ eventually "the revoked router is cut off during the grace" 15 router_gone
 eventually "the others have the new secret" 30 status_has '^mesh secret: epoch 3'
 eventually "... and are reached" 20 ping1 "$PEER"
 stop_up
+# Two rotations that only this computer misses. The grace must be long enough
+# for the lighthouse to hand the new secret to the computers that are online
+# (it sends it after a moment, several times): with less they miss it too, and
+# the check below would fail for them, not for this computer. The sleep lets
+# each grace end, so that the secret this computer holds is accepted no more.
 for _ in 1 2; do
   sleep 11
   "$MESHD" lighthouse rotate-secret --grace 8s --force --dir "$WORK/lh" >/dev/null 2>&1 || fail "rotate-secret"
@@ -380,7 +385,10 @@ eventually "a peer is reached" 30 ping1 "$PEER"
 probes peer "ping $MAC"
 if other_network; then
   arm_watchdog 90
-  # (a Linux trial cannot lose a lighthouse that is this machine)
+  # macOS: the socket follows the default route to the other network, where the
+  # lighthouse is out of reach, and that is asserted. In a Linux trial the
+  # lighthouse is a local address, reached whatever the default route: there is
+  # nothing to wait for, so just stay as long as a session needs to die (35 s).
   if [ "$OS" = Darwin ]; then eventually "meshd loses the lighthouse on the other network" 60 lighthouse_away; else sleep 40; fi
   first_network
   disarm_watchdog
