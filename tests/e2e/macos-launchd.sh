@@ -45,6 +45,25 @@ start_lighthouse
 enroll peer
 PEER=$(mesh_ip peer)
 start_player peer
+# (the player's own status: meshd's is in the default runtime directory)
+peer_status_has() { grep -q -- "$1" "$WORK/run-peer/status" 2>/dev/null; }
+# what meshd under launchd says, for a failed check
+said() {
+  echo "---- status"; status
+  echo "---- /var/log/meshd.log"; tail -n 60 /var/log/meshd.log
+  echo "---- the name"; dscacheutil -q host -a name "$NAME"
+  python3 -I -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$NAME"
+}
+# wait long enough to know how long it takes; it passes within `limit` seconds
+timed() { # description limit cmd...
+  local d=$1 limit=$2 start=$SECONDS; shift 2
+  while ! "$@" >/dev/null 2>&1; do
+    if ((SECONDS - start > 400)); then fail "$d (not after 400 s)"; said; return 1; fi
+    sleep 1
+  done
+  local took=$((SECONDS - start))
+  if ((took <= limit)); then pass "$d ($took s)"; else fail "$d (took $took s, more than $limit)"; said; fi
+}
 
 info "install as a computer, with the real launchd"
 FORWARDING=$(sysctl -n net.inet.ip.forwarding)
@@ -80,13 +99,18 @@ kill -TERM "$LH_PID"; wait "$LH_PID" 2>/dev/null; LH_PID=""
 PORT=$((PORT + 5)); TCPPORT=$((PORT + 1))
 : >"$WORK/lighthouse.log"
 start_lighthouse
+# the other computer is told first: what is timed is this Mac
+stop_player peer
+ok "the other computer takes the new port" "$MESHD" lighthouse-address "$NAME:$PORT" --dir "$WORK/nodes/peer"
+start_player peer
+eventually "... and is connected there" 30 peer_status_has "^lighthouse: .*:$PORT up"
 if installer --lighthouse "$NAME:$PORT" --yes >"$WORK/moved.log" 2>&1; then pass "the installer takes the new port"
 else fail "the installer did not take the new port"; cat "$WORK/moved.log"; fi
 ok "... and writes it" grep -q "^lighthouse = \"$NAME:$PORT\"" "$NODE_DIR/config.toml"
 eventually "launchd runs meshd" 30 test -n "$(service_pid)"
-eventually "status shows the lighthouse at the new port" 40 status_has "^lighthouse: .*:$PORT up"
+timed "status shows the lighthouse at the new port" 40 status_has "^lighthouse: .*:$PORT up"
 forget peer
-eventually "the peer reaches this machine" 60 heard peer "reply ping $MAC"
+timed "... and the peer reaches this machine" 15 heard peer "reply ping $MAC"
 
 info "the lighthouse moves to another address behind the name"
 kill -TERM "$LH_PID"; wait "$LH_PID" 2>/dev/null; LH_PID=""
@@ -95,7 +119,11 @@ LHIP=$LHIP2
 : >"$WORK/lighthouse.log"
 start_lighthouse
 point_name "$LHIP2"
-eventually "this machine comes back by itself" 150 status_has "^lighthouse: .*$LHIP2:$PORT up"
+moved_at=$SECONDS
+# (35 s of silence before a session is given up, then the name is looked up)
+timed "this machine comes back by itself" 120 status_has "^lighthouse: .*$LHIP2:$PORT up"
+timed "... and so does the other computer" 120 peer_status_has "^lighthouse: .*$LHIP2:$PORT up"
+echo "from the move to both back: $((SECONDS - moved_at)) s"
 eventually "the peer is reached" 60 ping1 "$PEER"
 LHIP=198.18.77.1
 

@@ -284,6 +284,8 @@ configure() { # name line...: put settings at the top of a config.toml
 }
 
 start_player() { # name
+  # (its engine writes a status file too: not where meshd's own is)
+  configure "$1" "runtime_dir = \"$WORK/run-$1\""
   "$PLAYER" "$WORK/nodes/$1" "$IP" >>"$WORK/player-$1.log" 2>&1 &
   PLAYER_PIDS+=($!)
   PLAYERS+=("$1")
