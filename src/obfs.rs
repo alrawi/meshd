@@ -49,6 +49,8 @@ pub const OVERHEAD: usize = NONCE_LEN + INNER_HEADER_LEN + TAG_LEN;
 /// The largest datagram sent or accepted: what fits a 1500-byte path (IPv4
 /// and UDP headers take 28).
 pub const MAX_DATAGRAM: usize = 1472;
+/// What a link of 1500 bytes carries in one datagram over IPv6.
+pub const MAX_DATAGRAM6: usize = 1452;
 /// The largest packet that can be wrapped.
 pub const MAX_PACKET: usize = MAX_DATAGRAM - OVERHEAD;
 /// Handshake-class datagrams (HS1, HS2, HS3, enrollment, and those wrapped
@@ -200,7 +202,11 @@ impl PadPolicy {
                     + rand::thread_rng().gen_range(0..=usize::from(extra));
                 total.min(MAX_DATAGRAM).saturating_sub(base)
             }
-            PadPolicy::Random(max) => rand::thread_rng().gen_range(0..=usize::from(max).min(room)),
+            // (random padding alone never makes a datagram too long for IPv6)
+            PadPolicy::Random(max) => {
+                let room = MAX_DATAGRAM6.checked_sub(base).unwrap_or(room);
+                rand::thread_rng().gen_range(0..=usize::from(max).min(room))
+            }
             PadPolicy::To(len) => usize::from(len).min(MAX_DATAGRAM).saturating_sub(base),
             PadPolicy::Bucket(0) => 0,
             PadPolicy::Bucket(n) => {
@@ -1838,12 +1844,15 @@ mod tests {
         assert_eq!(d.invalid(), 1);
     }
 
-    /// The most serials a CRL can hold and still be sent: found with the
-    /// real encoders, a CRL of `n` serials in a CRL message in a DATA
-    /// packet, sealed (with the largest control padding it may be given).
+    /// The most serials a CRL is given: found with the real encoders, a CRL
+    /// of `n` serials in a CRL message in a DATA packet, sealed (with the
+    /// largest control padding it may be given). It fits a datagram over
+    /// IPv6; the 166 of earlier releases still fit one over IPv4.
     #[test]
-    fn max_crl_serials_is_the_largest_list_that_seals() {
-        let seals = |n: usize| {
+    fn max_crl_serials_is_the_largest_list_that_fits_an_ipv6_datagram() {
+        // 1500 less the IPv6 and UDP headers
+        const IPV6: usize = 1452;
+        let length = |n: usize| {
             let crl = crate::cert::Crl::new(1, (1..=n as u64).collect())
                 .encode()
                 .unwrap();
@@ -1857,10 +1866,15 @@ mod tests {
             .unwrap();
             obfs()
                 .seal(PacketKind::Control, &wire, PadPolicy::Auto { pad_data: 0 })
-                .is_some_and(|d| d.len() <= MAX_DATAGRAM)
+                .map(|d| d.len())
         };
-        assert!(seals(crate::cert::MAX_CRL_SERIALS));
-        assert!(!seals(crate::cert::MAX_CRL_SERIALS + 1));
+        // (the length without the padding a control packet is given)
+        let fits =
+            |n: usize, limit: usize| (0..50).all(|_| length(n).is_some_and(|len| len <= limit));
+        assert!(fits(crate::cert::MAX_CRL_SERIALS, IPV6));
+        assert!(!fits(crate::cert::MAX_CRL_SERIALS + 1, IPV6));
+        assert!(fits(166, MAX_DATAGRAM));
+        assert!(length(167).is_none_or(|len| len > MAX_DATAGRAM));
     }
 
     // ----- secret rotation: the key ring -----

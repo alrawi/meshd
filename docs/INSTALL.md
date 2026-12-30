@@ -1807,7 +1807,7 @@ restart meshd): that is the point of the option.
   `meshd status` shows the same drop counters. Check `mesh.secrets` against
   `meshd lighthouse join-string` on the VPS.
 - `meshd revoke` says the revocation list would not fit: a revocation list
-  travels in one datagram and holds at most 166 certificates. Revoked
+  travels in one datagram and holds at most 163 certificates. Revoked
   certificates that have expired are dropped from it automatically; until
   some expire, or if the mesh really has that many live revocations, start a
   new mesh with `meshd lighthouse init`.

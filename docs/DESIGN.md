@@ -766,8 +766,10 @@ sender passes 1000 packets a second. With padding off none of this exists.
 Revoking the certificate ends it.
 
 - A revocation list is one CRL message in one DATA datagram, never
-  fragmented: at most **166 serials** (`MAX_CRL_SERIALS`; 76 + 8 per serial
-  bytes inside the message). `meshd revoke` drops serials of certificates
+  fragmented: at most **163 serials** (`MAX_CRL_SERIALS`; 76 + 8 per serial
+  bytes inside the message), so that it fits a datagram over IPv6, 1452 bytes;
+  a longer list of 0.9 or older (up to 166) is read and sent over IPv4 and TCP
+  as before. `meshd revoke` drops serials of certificates
   that expired more than a day ago (their `not_after` is known from
   `revoked/`) and refuses, changing nothing, if the list would still be
   longer. A sender that cannot fit a packet in a datagram counts it
@@ -2247,7 +2249,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 - **Cookie exchange** (stateless, before the lighthouse or a node does any
   Diffie-Hellman for an HS1), against spoofing secret-holders; see Open
   questions.
-- **CRL fragmentation**, if a mesh ever needs more than 166 live revocations
+- **CRL fragmentation**, if a mesh ever needs more than 163 live revocations
   (today `revoke` refuses, see "Padding and overhead").
 - **IPv6** (overlay and underlay), see Open questions.
 
