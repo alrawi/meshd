@@ -656,8 +656,9 @@ first). Everything below runs as root on the VPS.
    address, give the endpoint's name an AAAA record beside the A record and
    open the port for IPv6 too (`ufw` and `firewalld` rules cover both). Nodes
    use IPv4 where they can and IPv6 where they cannot. `--endpoint` also
-   takes an address in brackets, `[2001:db8::1]:443`. The TCP and HTTPS
-   fallbacks use IPv4.
+   takes an address in brackets, `[2001:db8::1]:443`. The TCP fallback listens
+   on both and computers use either; so does the HTTPS fallback where your web
+   server listens on IPv6 (Caddy does).
 
    **Optional TCP fallback.** For nodes on networks that block UDP, the
    lighthouse can also listen on a TCP port (443 by default for nodes):
@@ -1812,7 +1813,7 @@ restart meshd): that is the point of the option.
   `meshd status` shows the same drop counters. Check `mesh.secrets` against
   `meshd lighthouse join-string` on the VPS.
 - `meshd revoke` says the revocation list would not fit: a revocation list
-  travels in one datagram and holds at most 166 certificates. Revoked
+  travels in one datagram and holds at most 163 certificates. Revoked
   certificates that have expired are dropped from it automatically; until
   some expire, or if the mesh really has that many live revocations, start a
   new mesh with `meshd lighthouse init`.

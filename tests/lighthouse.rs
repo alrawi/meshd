@@ -1519,3 +1519,33 @@ fn a_node_reaches_the_lighthouse_over_ipv6() {
         }
     }
 }
+
+/// Nothing from type 29 on goes over a session before the node has used it:
+/// 0.8 and 0.9 would not take such a session into use.
+#[test]
+fn a_peer6_waits_for_the_node_to_use_its_new_session() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "x", &[], false);
+    let connect = || {
+        let at = s.lh.local_addr();
+        Raw::connect(at, &s.secret, &cert, &key, &s.ca_pub, Kind::Lighthouse)
+            .expect("handshake with the lighthouse")
+    };
+    let mut old = connect();
+    assert!(matches!(old.recv(WAIT), Some(Message::Ping(_))));
+    let (mut y, cy) = s.client("y");
+    old.send(&Message::Register6(Vec::new()));
+    y.send(&Message::Register6(eps6(&["[2001:db8::7]:4000"])));
+    assert_eq!(next_peer6(&mut old, cy.ip), eps6(&["[2001:db8::7]:4000"]));
+
+    // a renewal: the lighthouse's first packet, and nothing from x yet
+    let mut new = connect();
+    assert!(matches!(new.recv(WAIT), Some(Message::Ping(_))));
+    y.send(&Message::Register6(eps6(&["[2001:db8::8]:4000"])));
+    assert_eq!(next_peer6(&mut old, cy.ip), eps6(&["[2001:db8::8]:4000"]));
+    let got = new.recv_all(SHORT);
+    assert!(
+        !got.iter().any(|m| matches!(m, Message::Peer6 { .. })),
+        "{got:?}"
+    );
+}

@@ -6,7 +6,7 @@ mod common;
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -83,6 +83,73 @@ fn a_tcp_node_and_a_udp_node_exchange_identical_packets_through_the_relay() {
     let s = mesh.lh().stats();
     assert_eq!(s.tcp_connections, 1, "{s:?}");
     assert!(s.tcp_authenticated >= 1);
+}
+
+/// TCP is listened on over IPv6 wherever UDP is, and a node whose lighthouse
+/// address is an IPv6 one falls back to it there.
+#[test]
+fn a_tcp_node_reaches_an_ipv6_lighthouse_address() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    }
+    let mesh = Mesh::with_tcp_opts(|o| o.listen6 = Some("[::1]:0".parse().unwrap()));
+    let udp6 = mesh.lh().local_addr6().unwrap();
+    let tcp6 = SocketAddr::new(udp6.ip(), mesh.tcp_addr().port());
+    assert!(mesh.lh().tcp_addrs().contains(&tcp6));
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(udp6.to_string()),
+            lighthouse_tcp: Some(tcp6.to_string()),
+            ..NodeCfg::tcp()
+        },
+    );
+    let b = mesh.node("b", NodeCfg::default());
+    mesh.wait_peers(&[&a, &b]);
+    wait_until("a is up over tcp", WAIT, || up(&a));
+    assert_eq!(via(&a), Some(Transport::Tcp));
+    assert_eq!(a.status().lighthouse_addr, Some(tcp6));
+    exchange(&a, &b, 1);
+}
+
+/// A connection that leads nowhere over the lighthouse's IPv4 address is
+/// tried over its IPv6 one.
+#[test]
+fn the_other_address_of_the_lighthouse_is_tried() {
+    use meshd::tcp_client::{ClientTiming, TcpClient};
+    let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    };
+    // (nothing listens on this port over IPv4)
+    let port = listener.local_addr().unwrap().port();
+    let timing = ClientTiming {
+        backoff_min: Duration::from_millis(100),
+        ..ClientTiming::default()
+    };
+    let key = meshd::obfs::Obfs::new(&[7; 32]);
+    let client = TcpClient::start(timing, move || Some(key.newest_stream_key()), |_| {}).unwrap();
+    client.set_other(Some((
+        std::net::Ipv4Addr::LOCALHOST,
+        std::net::Ipv6Addr::LOCALHOST,
+    )));
+    client.set_target(Some(SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        port,
+    ))));
+    client.set_wanted(true);
+    listener.set_nonblocking(true).unwrap();
+    let mut held = Vec::new();
+    wait_until("a connection over IPv6", WAIT, || {
+        held.extend(listener.accept().ok());
+        !held.is_empty()
+    });
+    let there = Some(listener.local_addr().unwrap());
+    wait_until("it says where it is connected", WAIT, || {
+        client.peer() == there
+    });
+    client.shutdown();
 }
 
 #[test]
@@ -1324,10 +1391,7 @@ fn the_stream_has_no_structure_a_passive_observer_without_the_secret_can_see() {
             .unwrap(),
         );
         *client_slot.lock().unwrap() = Some(client.clone());
-        client.set_target(Some(match tap.addr {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        }));
+        client.set_target(Some(tap.addr));
         client.set_wanted(true);
         wait_until("an answer", WAIT, || answered.load(Ordering::Relaxed) > 0);
         client.shutdown();

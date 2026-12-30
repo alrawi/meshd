@@ -708,6 +708,13 @@ impl Status {
             );
         }
         let _ = writeln!(s, "certificate: {}", self.cert.validity(self.updated));
+        if self.updated > self.cert.not_after {
+            let _ = writeln!(
+                s,
+                "cut off: this computer's certificate has ended, so the others no longer talk \
+                 to it"
+            );
+        }
         if let Some(st) = &self.stealth {
             let _ = writeln!(s, "stealth: {st}");
         }
@@ -1097,6 +1104,8 @@ struct Peer {
     sessions: Vec<u32>,
     /// From `peers.cache`; the lighthouse has not listed it.
     remembered: bool,
+    /// The newest certificate held for it has ended.
+    ended: bool,
 }
 
 /// A PING sent straight to one address (not through the relay): a PONG proves
@@ -1133,6 +1142,7 @@ impl Peer {
             pings: VecDeque::new(),
             sessions: Vec::new(),
             remembered: false,
+            ended: false,
         }
     }
 
@@ -1203,13 +1213,15 @@ struct LhState {
     waiting_since: Instant,
     last_hint: Option<Instant>,
     /// Where the TCP connection goes (see [`Engine::update_tcp_addr`]).
-    tcp_addr: Option<SocketAddrV4>,
+    tcp_addr: Option<SocketAddr>,
     /// The resolved TCP endpoint when it is on another host than the
     /// lighthouse.
-    tcp_named: Option<SocketAddrV4>,
+    tcp_named: Option<SocketAddr>,
     /// The plain stream's address while the HTTPS fallback is known and the
     /// plain one is somewhere else.
-    tcp_plain: Option<SocketAddrV4>,
+    tcp_plain: Option<SocketAddr>,
+    /// The `not_after` of the certificate the lighthouse showed last.
+    ends: Option<u64>,
     /// The first frame of the current TCP connection (an HS1) has been
     /// queued: nothing else may go before it.
     tcp_hello: bool,
@@ -1479,6 +1491,7 @@ impl Engine {
                 tcp_addr: None,
                 tcp_named: None,
                 tcp_plain: None,
+                ends: None,
                 tcp_hello: false,
                 tcp_sess: None,
                 heard_at: None,
@@ -1572,7 +1585,7 @@ impl Engine {
             .map(|a| a.ip())
             .into_iter()
             .chain(self.lh.addr6.map(|a| IpAddr::V6(*a.ip())))
-            .chain(self.lh.tcp_addr.map(|a| IpAddr::V4(*a.ip())))
+            .chain(self.lh.tcp_addr.map(|a| a.ip()))
             .filter(|ip| !(self.allow_loopback && ip.is_loopback()))
             .collect();
         match e {
@@ -1882,11 +1895,7 @@ impl Engine {
             Some(web) => Some(web.port),
             None => spec.same_host.then_some(spec.port),
         };
-        // (the TCP fallback is IPv4 only)
-        let on = |port| match self.lh.addr {
-            Some(SocketAddr::V4(a)) => Some(SocketAddrV4::new(*a.ip(), port)),
-            _ => None,
-        };
+        let on = |port| self.lh.addr.map(|a| SocketAddr::new(a.ip(), port));
         let plain = match spec.same_host {
             true => on(spec.port),
             false => self.lh.tcp_named,
@@ -1965,7 +1974,16 @@ impl Engine {
             .map(|t| format!("{}:{}", t.host, t.port))
     }
 
-    fn lh_tcp_resolved(&mut self, addr: Option<SocketAddrV4>) {
+    /// The lighthouse's two addresses, when both are known: a TCP connection
+    /// to the one is tried at the other if it leads nowhere.
+    fn tcp_other(&self) -> Option<(Ipv4Addr, Ipv6Addr)> {
+        match (self.lh.addr, self.lh.addr6) {
+            (Some(SocketAddr::V4(a)), Some(b)) => Some((*a.ip(), *b.ip())),
+            _ => None,
+        }
+    }
+
+    fn lh_tcp_resolved(&mut self, addr: Option<SocketAddr>) {
         if self.tcp.as_ref().is_some_and(|t| !t.same_host) && addr.is_some() {
             self.lh.tcp_named = addr;
             self.update_tcp_addr();
@@ -2622,6 +2640,7 @@ impl Engine {
             return;
         };
         if target == Target::Lighthouse {
+            self.lh.ends = Some(ident.cert.not_after);
             self.heard_lighthouse(path, now);
             self.lh.heard_at = Some(now);
             if path == NetPath::LhTcp {
@@ -2740,8 +2759,13 @@ impl Engine {
             // own copy when dropped)
             zeroize::Zeroize::zeroize(&mut plain);
         }
-        let Ok(msg) = decoded else {
-            return;
+        let msg = match decoded {
+            Ok(msg) => msg,
+            // (what this program does not know may be the first to arrive on
+            // a session: it counts like the PING that was sent before it, or
+            // the packets that wait for the handshake would wait for good)
+            Err(_) if confirms => Message::Pong(0),
+            Err(_) => return,
         };
         // neither keeps a session alive
         if matches!(msg, Message::Report(_) | Message::Repair { .. }) {
@@ -3549,6 +3573,24 @@ impl Engine {
 
     // ----- removal -----
 
+    fn drop_lighthouse(&mut self, now: Instant) {
+        let dead: Vec<u32> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.target == Target::Lighthouse)
+            .map(|(i, _)| *i)
+            .collect();
+        for i in dead {
+            self.remove_session(i);
+        }
+        self.lh.sess = None;
+        self.lh.waiting_since = now;
+        self.lh.last_rx = None;
+        self.lh.next_attempt = now;
+        // the fallback clock starts now
+        self.ctl.session_lost(now);
+    }
+
     fn remove_session(&mut self, idx: u32) {
         let Some(s) = self.sessions.remove(&idx) else {
             return;
@@ -3760,6 +3802,7 @@ impl Engine {
             crate::errln!("meshd: the previous mesh secret has expired and is no longer accepted");
             out.secrets = Some((self.secrets.clone(), true));
         }
+        self.tick_certificates(now_unix(), now);
         self.half_direct.purge(now);
         self.half_relayed.purge(now);
         self.ctl.tick(now, self.lh.sess.is_some());
@@ -3771,6 +3814,58 @@ impl Engine {
         self.tick_exit(now);
         self.tick_peers(now, out);
         self.coding_tick(now);
+    }
+
+    // ----- certificates that end -----
+
+    /// A session ends with the certificate: one that the newest certificate
+    /// held for the other end has outlived (`unix`, the clock a handshake
+    /// goes by) is closed. The computer stays known, so that a clock that was
+    /// wrong for a while undoes nothing, but its routes go, except those of
+    /// the exit node in use: its traffic waits rather than go out directly.
+    fn tick_certificates(&mut self, unix: u64, now: Instant) {
+        let changed: Vec<Ipv4Addr> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| (p.cert.not_after < unix) != p.ended)
+            .map(|(ip, _)| *ip)
+            .collect();
+        for ip in changed {
+            if let Some(p) = self.peers.get_mut(&ip) {
+                p.ended = !p.ended;
+                self.dirty = true;
+                if p.ended {
+                    crate::errln!(
+                        "meshd: the certificate of {} ended on {}: nothing goes to it or is \
+                         taken from it until it has a new one",
+                        p.cert.name,
+                        crate::cert::format_date(p.cert.not_after)
+                    );
+                    p.queue.clear();
+                    if let Some(hs) = p.hs.take() {
+                        self.inits.remove(&hs);
+                    }
+                }
+            }
+        }
+        // (an older certificate of its, still valid, does not bring it back)
+        let ended: Vec<Ipv4Addr> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.ended && !p.sessions.is_empty())
+            .map(|(ip, _)| *ip)
+            .collect();
+        for ip in ended {
+            self.drop_peer_sessions(ip);
+        }
+        if self.lh.ends.is_some_and(|end| end < unix) {
+            self.lh.ends = None;
+            crate::errln!(
+                "meshd: the lighthouse's certificate has ended: its session is closed until it \
+                 shows a new one"
+            );
+            self.drop_lighthouse(now);
+        }
     }
 
     // ----- remembered computers -----
@@ -4034,22 +4129,8 @@ impl Engine {
         if let Some(last) = self.lh.last_rx.filter(|_| !self.quiet()) {
             if now.saturating_duration_since(last) >= self.timing.lighthouse_dead_after {
                 crate::errln!("meshd: lighthouse silent; reconnecting");
-                let dead: Vec<u32> = self
-                    .sessions
-                    .iter()
-                    .filter(|(_, s)| s.target == Target::Lighthouse)
-                    .map(|(i, _)| *i)
-                    .collect();
-                for i in dead {
-                    self.remove_session(i);
-                }
-                self.lh.sess = None;
-                self.lh.waiting_since = now;
-                self.lh.last_rx = None;
-                self.lh.next_attempt = now;
-                // the fallback clock starts now, and a stream that carried
-                // the silence is not trusted either
-                self.ctl.session_lost(now);
+                self.drop_lighthouse(now);
+                // a stream that carried the silence is not trusted either
                 out.tcp_reset = self.ctl.tcp_is_up();
             }
         }
@@ -4176,7 +4257,8 @@ impl Engine {
             let chosen = self.chosen_exit(ip);
             let prune = self.peers.get(&ip).is_some_and(|p| {
                 // (a resting node is not told who is still there; the chosen
-                // exit node goes only when it is revoked)
+                // exit node goes only when it is revoked, not even when its
+                // certificate ends)
                 !quiet
                     && !chosen
                     && !(p.remembered && self.lh.sess.is_none())
@@ -4565,6 +4647,7 @@ impl Engine {
             crl: self.crl.clone(),
             pad: self.pad.effective().0,
             target,
+            other: self.tcp_other(),
             web,
             fwmark: None,
             bound_if: None,
@@ -4632,7 +4715,8 @@ impl Engine {
                 .peers
                 .iter()
                 .filter(|(ip, p)| {
-                    !p.remembered || self.best_session(**ip).is_some() || self.chosen_exit(**ip)
+                    self.chosen_exit(**ip)
+                        || !p.ended && (!p.remembered || self.best_session(**ip).is_some())
                 })
                 .map(|(_, p)| &p.cert)
                 .collect();
@@ -4752,7 +4836,7 @@ impl Engine {
             prefix: self.policy.prefix,
             relay_only: self.relay_only,
             lighthouse_addr: if doorbell || self.ctl.active() == Some(Transport::Tcp) {
-                self.lh.tcp_addr.map(SocketAddr::V4).or(self.lh.addr)
+                self.lh.tcp_addr.or(self.lh.addr)
             } else {
                 self.lh.addr
             },
@@ -4891,7 +4975,7 @@ impl Shared {
                 r,
                 e.pad.effective().0,
                 (e.lh.addr, e.lh.addr6.map(SocketAddr::V6)),
-                (e.ctl.tcp_wanted(), e.lh.tcp_addr),
+                (e.ctl.tcp_wanted(), e.lh.tcp_addr, e.tcp_other()),
                 e.web_route(),
                 e.quiet(),
                 e.coding.wake_timer(),
@@ -4902,6 +4986,7 @@ impl Shared {
         }
         if let Some(c) = &self.tcp {
             c.set_silent(silent);
+            c.set_other(tcp_want.2);
             c.set_route(tcp_want.1, web);
             c.set_wanted(tcp_want.0);
             if out.net_changed {
@@ -5252,6 +5337,13 @@ impl Shared {
     fn status(&self) -> Status {
         let mut status = lock(&self.state).status(Instant::now());
         status.web_error = self.tcp.as_ref().and_then(TcpClient::web_error);
+        if status.lighthouse_transport == Some(Transport::Tcp) {
+            status.lighthouse_addr = self
+                .tcp
+                .as_ref()
+                .and_then(TcpClient::peer)
+                .or(status.lighthouse_addr);
+        }
         status
     }
 
@@ -5558,10 +5650,7 @@ fn exit_status_line(line: String, status: &Status, send_error: Option<&str>) -> 
 }
 
 fn write_status(sh: &Shared, ensured: &mut bool) {
-    let status = {
-        let e = lock(&sh.state);
-        e.status(Instant::now())
-    };
+    let status = sh.status();
     let send_error = sh
         .lh_send_error
         .lock()
@@ -5834,10 +5923,7 @@ fn resolver_loop(
             remember.update(&host, a);
         }
         // the TCP endpoint, when it is on another host than the lighthouse
-        let tcp_addr = tcp_host
-            .as_deref()
-            .and_then(|h| resolver(h))
-            .and_then(v4_of);
+        let tcp_addr = tcp_host.as_deref().and_then(|h| resolver(h));
         let addr6 = v6.then(|| resolve6(&host)).flatten();
         let Some(sh) = sh.upgrade() else {
             return;
@@ -6010,10 +6096,7 @@ impl Node {
             _ => None,
         };
         engine.update_tcp_addr();
-        if let Some(a) = engine
-            .tcp_name()
-            .and_then(|n| n.parse::<SocketAddrV4>().ok())
-        {
+        if let Some(a) = engine.tcp_name().and_then(|n| n.parse::<SocketAddr>().ok()) {
             engine.lh_tcp_resolved(Some(a));
         }
         let tcp_name = engine.tcp_name();
@@ -6641,9 +6724,26 @@ mod tests {
     impl FakeLh {
         /// The engine's HS1 to the lighthouse, answered and completed.
         pub(super) fn connect(w: &World, e: &mut Engine, now: Instant) -> FakeLh {
-            let lh = w.party_kind("lh", 1, Kind::Lighthouse, |_| {});
             let mut out = Out::default();
             e.lh_resolved(now, Some(LH_ADDR), &mut out);
+            let mut f = FakeLh::answer(w, e, now, &out, 7777);
+            // the first packet from the lighthouse confirms the session
+            let ping = f.seal(&Message::Ping(7));
+            feed(e, now, NetPath::Direct(LH_ADDR), &ping);
+            assert!(e.lh_usable(), "lighthouse session is up");
+            f
+        }
+
+        /// The HS1 in `out` answered and the handshake completed; nothing
+        /// has been sent on the session yet.
+        pub(super) fn answer(
+            w: &World,
+            e: &mut Engine,
+            now: Instant,
+            out: &Out,
+            resp_idx: u32,
+        ) -> FakeLh {
+            let lh = w.party_kind("lh", 1, Kind::Lighthouse, |_| {});
             let (init_idx, msg1) = out
                 .udp
                 .iter()
@@ -6655,7 +6755,6 @@ mod tests {
             let mut r = Responder::new(&lh.key, lh.cert.encode().unwrap()).unwrap();
             r.read_msg1(&msg1).unwrap();
             let m2 = r.write_msg2().unwrap();
-            let resp_idx = 7777;
             let hs2 = Packet::Hs2 {
                 resp_idx,
                 init_idx,
@@ -6676,16 +6775,11 @@ mod tests {
                 .read_msg3(&msg3, &w.anchor(), |_| Ok(()))
                 .map_err(ReadFailure::into_error)
                 .unwrap();
-            let mut f = FakeLh {
+            FakeLh {
                 sess,
                 remote_idx: init_idx,
                 local_idx: resp_idx,
-            };
-            // the first packet from the lighthouse confirms the session
-            let ping = f.seal(&Message::Ping(7));
-            feed(e, now, NetPath::Direct(LH_ADDR), &ping);
-            assert!(e.lh_usable(), "lighthouse session is up");
-            f
+            }
         }
 
         pub(super) fn seal(&mut self, m: &Message) -> Vec<u8> {
@@ -6868,6 +6962,204 @@ mod tests {
                 },
             )
         }
+    }
+
+    /// A peer x with a session to the node, over the relay.
+    pub(super) fn with_peer(n: &mut Net, now: Instant) -> (Remote, RemoteSess) {
+        let cert = n.x.cert.encode().unwrap();
+        n.f.e.on_peer_msg(now, vec![], &cert);
+        let party = Party {
+            cert: n.x.cert.clone(),
+            key: n.x.key,
+        };
+        let mut x = Remote::new(party, 555);
+        let w = n.lh.relay_to_engine(n.x.ip(), x.hs1());
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
+        let hs2 = hs2_of(&sent(&out, Some(&mut n.lh))).expect("HS2");
+        let (hs3, sess) = x.hs3(&n.w, hs2);
+        let w = n.lh.relay_to_engine(n.x.ip(), hs3);
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
+        (x, sess)
+    }
+
+    // ----- a message of a newer release, first on a session -----
+
+    /// A message of a type this program does not know, sealed for the engine.
+    fn unknown(sess: &mut Session, receiver_idx: u32) -> Vec<u8> {
+        let (counter, ciphertext) = sess.seal(&[200, 1, 2, 3]).unwrap();
+        Packet::Data {
+            receiver_idx,
+            counter,
+            ciphertext,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// What the engine sent to `x` through the relay.
+    fn relayed(n: &mut Net, out: &Out) -> Vec<Vec<u8>> {
+        let ip = n.x.cert.ip;
+        sent(out, Some(&mut n.lh))
+            .into_iter()
+            .filter_map(|s| match s {
+                Sent::Relayed(to, p) if to == ip => Some(p.encode().unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `x` answers the HS1 in `out`; its session with `engine`, on which
+    /// nothing has been sent.
+    fn x_answers(n: &mut Net, now: Instant, out: &Out, idx: u32) -> RemoteSess {
+        let mut x = Answerer::new(clone_party(&n.x), idx);
+        let hs2 = x.hs2(&relayed(n, out)[0]);
+        let w = n.lh.relay_to_engine(n.x.cert.ip, hs2);
+        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
+        let hs3 = relayed(n, &out).remove(0);
+        x.accept(&n.w, &hs3)
+    }
+
+    #[test]
+    fn a_session_is_taken_into_use_whatever_arrives_on_it_first() {
+        let mut n = net();
+        n.f.e.timing.rekey_after = Duration::from_secs(5);
+        let x = n.x.cert.ip;
+        let cert = n.x.cert.encode().unwrap();
+        let start = n.w.at(100);
+        n.f.e.on_peer_msg(start, vec![], &cert);
+        let pkt = ip_packet(n.f.e.policy.ip, x);
+        let mut out = Out::default();
+        n.f.e.on_device_packet(start, &pkt, &mut out);
+        let mut xs = x_answers(&mut n, start, &out, 900);
+        assert_eq!(n.f.e.peers[&x].queue.len(), 1);
+        // the PING that x sent first is lost
+        let late = unknown(&mut xs.s, xs.remote_idx);
+        let late = n.lh.relay_to_engine(x, late);
+        let out = feed(&mut n.f.e, start, NetPath::Direct(LH_ADDR), &late);
+        let want = Some(Message::Ip(pkt.clone()));
+        assert!(relayed(&mut n, &out).iter().any(|w| xs.open(w) == want));
+
+        // the same at a renewal: the new session is the one in use
+        let later = n.w.at(9000);
+        let ping = xs.seal(&Message::Ping(1));
+        let ping = n.lh.relay_to_engine(x, ping);
+        feed(&mut n.f.e, later, NetPath::Direct(LH_ADDR), &ping);
+        let out = tick(&mut n.f.e, later);
+        let mut ys = x_answers(&mut n, later, &out, 901);
+        let late = unknown(&mut ys.s, ys.remote_idx);
+        let late = n.lh.relay_to_engine(x, late);
+        feed(&mut n.f.e, later, NetPath::Direct(LH_ADDR), &late);
+        assert_eq!(n.f.e.best_session(x), Some(ys.remote_idx));
+    }
+
+    #[test]
+    fn a_new_lighthouse_session_is_taken_whatever_arrives_on_it_first() {
+        let mut n = net();
+        n.f.e.timing.rekey_after = Duration::from_secs(5);
+        let now = n.w.at(9000);
+        let out = tick(&mut n.f.e, now);
+        let mut new = FakeLh::answer(&n.w, &mut n.f.e, now, &out, 7778);
+        let old = n.f.e.lh.sess;
+        let late = unknown(&mut new.sess, new.remote_idx);
+        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &late);
+        assert_ne!(n.f.e.lh.sess, old);
+    }
+
+    // ----- certificates that end -----
+
+    /// [`net_with`], where `x`'s certificate is as `edit` leaves it and ends
+    /// in a while.
+    fn net_ending(edit_cfg: impl FnOnce(&mut Config), edit: impl FnOnce(&mut Cert)) -> Net {
+        let mut n = net_with(edit_cfg, |_| {});
+        n.x.cert.not_after = now_unix() + 1000;
+        edit(&mut n.x.cert);
+        n.x.cert.sign(&n.w.ca).unwrap();
+        n
+    }
+
+    /// The end of `x`'s certificate, with the clock just past it.
+    fn past(n: &Net) -> u64 {
+        n.x.cert.not_after + 1
+    }
+
+    fn certificates(n: &mut Net, unix: u64, now: Instant) {
+        n.f.e.tick_certificates(unix, now);
+        n.f.e.finish(now);
+    }
+
+    #[test]
+    fn a_session_ends_with_the_certificate_and_a_right_clock_brings_the_peer_back() {
+        let route = (Ipv4Addr::new(192, 168, 7, 0), 24);
+        let mut n = net_ending(|_| {}, |c| c.routes = vec![route]);
+        let now = n.w.at(100);
+        with_peer(&mut n, now);
+        n.f.e.finish(now);
+        assert_eq!(n.f.e.table.routes.len(), 1);
+        certificates(&mut n, now_unix(), now);
+        assert_eq!(n.f.e.peers[&n.x.ip()].sessions.len(), 1);
+
+        let end = past(&n);
+        certificates(&mut n, end, now);
+        let p = &n.f.e.peers[&n.x.ip()];
+        assert!(p.sessions.is_empty() && p.direct.is_none() && p.queue.is_empty());
+        assert!(n.f.e.table.routes.is_empty());
+
+        // (the clock was wrong for a while)
+        certificates(&mut n, now_unix(), now);
+        assert_eq!(n.f.e.table.routes.len(), 1);
+    }
+
+    #[test]
+    fn a_certificate_renewed_in_time_cuts_nothing() {
+        let mut n = net_ending(|_| {}, |_| {});
+        let now = n.w.at(100);
+        with_peer(&mut n, now);
+        let old_end = n.x.cert.not_after;
+        n.x.cert.serial += 100;
+        n.x.cert.not_after = old_end + 1000;
+        n.x.cert.sign(&n.w.ca).unwrap();
+        let renewed = n.x.cert.encode().unwrap();
+        n.f.e.on_peer_msg(now, vec![], &renewed);
+        certificates(&mut n, old_end + 1, now);
+        assert_eq!(n.f.e.peers[&n.x.ip()].sessions.len(), 1);
+    }
+
+    #[test]
+    fn the_exit_node_in_use_stays_when_its_certificate_ends() {
+        let mut n = net_ending(|c| c.exit_node = Some("x".into()), |c| c.exit = true);
+        let now = n.w.at(100);
+        with_peer(&mut n, now);
+        n.f.e.finish(now);
+        assert!(n.f.e.table.exit.is_some());
+        let end = past(&n);
+        certificates(&mut n, end, now);
+        assert!(n.f.e.peers[&n.x.ip()].sessions.is_empty());
+        assert_eq!(n.f.e.table.exit.as_ref().map(|e| e.ip), Some(n.x.ip()));
+    }
+
+    #[test]
+    fn the_lighthouse_session_ends_with_its_certificate() {
+        let mut n = net();
+        let now = n.w.at(100);
+        // (noted at the handshake)
+        assert_eq!(n.f.e.lh.ends, Some(u64::MAX));
+        let end = now_unix() + 1000;
+        n.f.e.lh.ends = Some(end);
+        certificates(&mut n, end, now);
+        assert!(n.f.e.lh_usable());
+        certificates(&mut n, end + 1, now);
+        assert!(!n.f.e.lh_usable() && n.f.e.lh.sess.is_none());
+    }
+
+    #[test]
+    fn the_status_of_a_computer_says_that_its_certificate_has_ended() {
+        let n = net();
+        let mut status = n.f.e.status(n.w.at(100));
+        assert!(!status.render().contains("cut off"));
+        status.cert.not_after = status.updated - 1;
+        assert!(status
+            .render()
+            .contains("cut off: this computer's certificate has ended"));
     }
 
     // ----- CRL -----
@@ -9219,24 +9511,6 @@ mod stealth_tests {
         assert_eq!(out.segments, Some(None));
         assert!(n.f.e.stealth.as_ref().unwrap().resting());
         (bell, ring_in, nonce)
-    }
-
-    /// A peer x with a session to the node, over the relay.
-    fn with_peer(n: &mut Net, now: Instant) -> (Remote, RemoteSess) {
-        let cert = n.x.cert.encode().unwrap();
-        n.f.e.on_peer_msg(now, vec![], &cert);
-        let party = Party {
-            cert: n.x.cert.clone(),
-            key: n.x.key,
-        };
-        let mut x = Remote::new(party, 555);
-        let w = n.lh.relay_to_engine(n.x.ip(), x.hs1());
-        let out = feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
-        let hs2 = hs2_of(&sent(&out, Some(&mut n.lh))).expect("HS2");
-        let (hs3, sess) = x.hs3(&n.w, hs2);
-        let w = n.lh.relay_to_engine(n.x.ip(), hs3);
-        feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w);
-        (x, sess)
     }
 
     /// A node at rest forgets whom the lighthouse no longer lists, at once,

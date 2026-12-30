@@ -1772,7 +1772,9 @@ fn revoke_matching(
         .collect();
     serials.retain(|s| !expired.contains(s));
     let mut crl = Crl::new(0, serials);
-    if crl.serials.len() > MAX_CRL_SERIALS {
+    // (a longer list of an earlier release may be published again as it is)
+    let published = existing.as_ref().is_some_and(|e| e.serials == crl.serials);
+    if crl.serials.len() > MAX_CRL_SERIALS && !published {
         return Err(Error::state(format!(
             "cannot revoke {name:?}: the revocation list would hold {} certificates, and at \
              most {MAX_CRL_SERIALS} fit in one datagram (expired certificates are dropped \

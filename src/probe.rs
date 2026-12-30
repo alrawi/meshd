@@ -2,7 +2,7 @@
 //! beside the engine's: what a `stealth` profile probes with (see
 //! [`crate::stealth`]), dialled exactly like the doorbell it measures for.
 
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -29,7 +29,9 @@ pub struct Dialer {
     pub ca_pub: [u8; 32],
     pub crl: Option<Crl>,
     pub pad: PadData,
-    pub target: SocketAddrV4,
+    pub target: SocketAddr,
+    /// See [`TcpClient::set_other`].
+    pub other: Option<(Ipv4Addr, Ipv6Addr)>,
     pub web: Option<WebRoute>,
     pub fwmark: Option<u32>,
     pub bound_if: Option<u32>,
@@ -74,6 +76,7 @@ impl LhStream {
         client.set_cover(move || cover.cover_datagram());
         client.set_silent(silent);
         client.set_socket_opts(d.fwmark, d.bound_if);
+        client.set_other(d.other);
         client.set_route(Some(d.target), d.web.clone());
         client.set_wanted(true);
 

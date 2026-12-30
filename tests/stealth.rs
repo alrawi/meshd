@@ -86,7 +86,8 @@ fn dialer(mesh: &Mesh, id: &Ident, target: SocketAddrV4) -> Dialer {
         ca_pub: mesh.ca_pub,
         crl: None,
         pad: PadData::default(),
-        target,
+        target: target.into(),
+        other: None,
         web: None,
         fwmark: None,
         bound_if: None,
@@ -1037,7 +1038,7 @@ fn tcp_datagrams(mesh: &Mesh) -> (TcpClient, Receiver<ClientEvent>, Arc<Obfs>) {
     let SocketAddr::V4(target) = mesh.tcp_addr() else {
         panic!("not IPv4");
     };
-    client.set_route(Some(target), None);
+    client.set_route(Some(target.into()), None);
     client.set_wanted(true);
     assert!(matches!(rx.recv_timeout(WAIT), Ok(ClientEvent::Up(_))));
     (client, rx, obfs)
@@ -1461,22 +1462,6 @@ fn an_endpoint_only_the_node_refuses_is_not_sent_at_every_check_in() {
             ..sleeper(4 * SEC)
         },
     );
-    assert_eq!(lists_sent(&mesh, &a, 10), 0);
-}
-
-/// A peer whose certificate has run out while its session goes on: a node
-/// that has not got it already refuses it.
-#[test]
-fn a_peer_with_an_expired_certificate_is_not_sent_at_every_check_in() {
-    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| t.peer_fresh = 3 * SEC);
-    let (mut cert, key) = issue(&mesh.ca_dir, "b", &[], false);
-    cert.not_after = meshd::cert::now_unix() + 4;
-    cert.sign(&ca::load_ca_key(&mesh.ca_dir).unwrap()).unwrap();
-    let _b = mesh.node_with("b", cert, key, &mesh.ca_pub, NodeCfg::default());
-    wait_until("b online", WAIT, || mesh.lh().stats().nodes_online == 1);
-    std::thread::sleep(6 * SEC);
-    assert_eq!(mesh.lh().stats().nodes_online, 1, "b goes on");
-    let a = mesh.node("a", sleeper(4 * SEC));
     assert_eq!(lists_sent(&mesh, &a, 10), 0);
 }
 

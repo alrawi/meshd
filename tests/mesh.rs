@@ -1642,3 +1642,36 @@ fn a_node_reaches_the_mesh_through_an_ipv6_lighthouse_address() {
         spy.send(&meshd::wire::Message::Ping(1));
     }
 }
+
+/// A certificate that ends takes its sessions with it, at both nodes and at
+/// the lighthouse, although nobody revoked it.
+#[test]
+fn nothing_is_delivered_to_or_from_a_computer_whose_certificate_has_ended() {
+    let mesh = Mesh::new();
+    let mut t = fast_timing();
+    t.rekey_after = Duration::from_secs(1); // 1 h in the program
+    let cfg = || NodeCfg {
+        timing: Some(t.clone()),
+        ..NodeCfg::default()
+    };
+    let (mut cert, key) = issue(&mesh.ca_dir, "b", &[], false);
+    let end = meshd::cert::now_unix() + 8;
+    cert.not_after = end;
+    cert.sign(&meshd::ca::load_ca_key(&mesh.ca_dir).unwrap())
+        .unwrap();
+    let a = mesh.node("a", cfg());
+    let b = mesh.node_with("b", cert, key, &mesh.ca_pub, cfg());
+    mesh.wait_peers(&[&a, &b]);
+    deliver_eventually(&a.os, &b.os, &packet(a.ip(), b.ip(), 1), WAIT);
+    wait_until("the certificate to end", Duration::from_secs(20), || {
+        meshd::cert::now_unix() > end + 1
+    });
+    wait_until("the lighthouse to drop b", WAIT, || {
+        mesh.lh().stats().nodes_online == 1
+    });
+    for (i, (from, to)) in [(&a, &b), (&b, &a)].into_iter().enumerate() {
+        let p = packet(from.ip(), to.ip(), 2 + i as u32);
+        assert!(!try_deliver(&from.os, &to.os, &p, Duration::from_secs(2)));
+    }
+    assert!(a.status().peer("b").is_none_or(|p| p.sessions == 0));
+}

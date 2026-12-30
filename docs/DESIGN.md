@@ -136,6 +136,15 @@ compromised daemon can at most have a due certificate renewed that would
 otherwise have run out; `revoke` stops that. A node before 0.9 never asks; its
 old certificate stays valid to its end.
 
+**A session ends with the certificate.** A certificate is checked at the
+handshake, and again for as long as the session lasts: when the newest
+certificate an end holds for the other has passed its `not_after` (same clock,
+no tolerance), it closes every session with it, at the node and at the
+lighthouse. A node keeps the peer's entry, so that a clock that was wrong for
+a while undoes nothing, but drops its routes; the exit node in use keeps its
+route, and traffic for it waits. So a revocation serial may be dropped from
+the list once the certificate has ended.
+
 All CA mutations (`init`, enrollment writes, `deny`, `approve`, `revoke`, `renew`) hold an
 exclusive lock on `ca.lock` in the state directory, so concurrent commands
 cannot issue the same serial or address or overwrite each other's CRL. Files and
@@ -258,11 +267,23 @@ lighthouse's IPv6 address if it has one. Its source is what the lighthouse
 tells others in `PEER6`, which only a node that has sent `REGISTER6` is sent.
 `REGISTER6` never moves the session. meshd 0.9 and older ignore both types.
 
+Nothing from type 29 on is sent over a session before a packet of the other
+side has arrived on it: 0.8 and 0.9 do not take a session into use if the
+first message on it is one they do not know. Since 1.0 an unreadable first
+message confirms a session like the PING.
+
 `REGISTER6` carries the node's own IPv6 addresses (not link-local ones) with
 the port of its IPv6 socket. A node adds what `PEER6` lists to the addresses
 it tries for a peer; `PEER` replaces the IPv4 ones only and `PEER6` the IPv6
 ones only. Paths are proven and kept as over IPv4. `peers.cache` holds IPv4
 addresses only.
+
+The TCP fallback listens on IPv6 too: for each `listen_tcp` entry on all
+addresses (or on the one UDP is on), the same port at the address UDP has over
+IPv6, IPv6 only. Its limits per source count an IPv6 /64 as one, as everything
+here does. A node whose TCP or HTTPS connection to the lighthouse's IPv4
+address leads nowhere tries the IPv6 one, and back; where there is a plain
+stream beside HTTPS, both are tried at one address first.
 
 ## Obfuscation
 
@@ -591,8 +612,10 @@ sender passes 1000 packets a second. With padding off none of this exists.
 Revoking the certificate ends it.
 
 - A revocation list is one CRL message in one DATA datagram, never
-  fragmented: at most **166 serials** (`MAX_CRL_SERIALS`; 76 + 8 per serial
-  bytes inside the message). `meshd revoke` drops serials of certificates
+  fragmented: at most **163 serials** (`MAX_CRL_SERIALS`; 76 + 8 per serial
+  bytes inside the message), so that it fits a datagram over IPv6, 1452 bytes;
+  a longer list of 0.9 or older (up to 166) is read and sent over IPv4 and TCP
+  as before. `meshd revoke` drops serials of certificates
   that expired more than a day ago (their `not_after` is known from
   `revoked/`) and refuses, changing nothing, if the list would still be
   longer. A sender that cannot fit a packet in a datagram counts it
@@ -2040,7 +2063,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 - **Cookie exchange** (stateless, before the lighthouse or a node does any
   Diffie-Hellman for an HS1), against spoofing secret-holders; see Open
   questions.
-- **CRL fragmentation**, if a mesh ever needs more than 166 live revocations
+- **CRL fragmentation**, if a mesh ever needs more than 163 live revocations
   (today `revoke` refuses, see "Padding and overhead").
 - **IPv6** (overlay and underlay), see Open questions.
 
@@ -2116,7 +2139,8 @@ path, and then sends the stream of "TCP fallback"
   server has the new one.
 - All connections come from 127.0.0.1, so the per-address limits use the last
   `X-Forwarded-For` entry, which Caddy sets. It is believed only on this listener.
-  Without one, or with anything but an IPv4 address, the request is refused.
+  Without one, or with anything but an address, the request is refused. IPv6
+  addresses count per /64.
 - **A local user of the server can connect to the listener directly and forge that
   entry.** What this gets them is what a stranger gets: they still need the path
   to be upgraded and the mesh secret to be answered. The waiting room of

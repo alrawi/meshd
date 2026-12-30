@@ -6,7 +6,7 @@
 //! the loopback port, and a `mesh.toml` whose values go into a Caddyfile and
 //! onto a command line. Nothing is interpreted beyond what is listed.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddrV4};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -133,7 +133,7 @@ pub struct Head {
     /// `Sec-WebSocket-Key`.
     pub key: String,
     /// The last `X-Forwarded-For` entry: whom the web server was talking to.
-    pub client: Ipv4Addr,
+    pub client: IpAddr,
 }
 
 /// Lower-case `domain` if it is a host name that can go into a Caddyfile, a
@@ -296,10 +296,8 @@ pub fn parse_request(head: &[u8], paths: &[String]) -> Option<Head> {
     }
     // 16 random bytes in base64
     let key = key.filter(|k| k.len() == 24 && STANDARD.decode(k).is_ok_and(|b| b.len() == 16))?;
-    let client = match forwarded?.parse::<IpAddr>().ok()? {
-        IpAddr::V4(a) => a,
-        IpAddr::V6(a) => a.to_ipv4_mapped()?,
-    };
+    // (an IPv4 address written as IPv6 is the IPv4 one)
+    let client = forwarded?.parse::<IpAddr>().ok()?.to_canonical();
     (upgrade && connection && version).then(|| Head {
         key: key.to_owned(),
         client,
@@ -351,7 +349,7 @@ mod tests {
         request(&line(), &h)
     }
 
-    fn client(head: &[u8]) -> Option<Ipv4Addr> {
+    fn client(head: &[u8]) -> Option<IpAddr> {
         parse_request(head, &paths()).map(|h| h.client)
     }
 
@@ -359,7 +357,7 @@ mod tests {
     fn the_expected_upgrade_is_accepted() {
         let h = parse_request(&request(&line(), &GOOD), &paths()).unwrap();
         assert_eq!(h.key, "dGhlIHNhbXBsZSBub25jZQ==");
-        assert_eq!(h.client, Ipv4Addr::new(203, 0, 113, 9));
+        assert_eq!(h.client, IpAddr::from([203, 0, 113, 9]));
         // header names and these values are case-insensitive, and Connection
         // is a list
         let h = request(
@@ -431,7 +429,9 @@ mod tests {
 
     #[test]
     fn only_the_last_forwarded_address_counts() {
-        let want = Some(Ipv4Addr::new(198, 51, 100, 2));
+        let v6 = with(5, "X-Forwarded-For: 2001:db8::1");
+        assert_eq!(client(&v6), "2001:db8::1".parse().ok());
+        let want = Some(IpAddr::from([198, 51, 100, 2]));
         // what a client put there comes first; the web server's own is last
         assert_eq!(
             client(&with(5, "X-Forwarded-For: 10.0.0.1, 1.2.3.4,198.51.100.2")),
@@ -450,7 +450,8 @@ mod tests {
             "X-Forwarded-For: 198.51.100.2, unknown",
             "X-Forwarded-For: 198.51.100.2:4711",
             // the mesh runs over IPv4: an IPv6 visitor is not a node
-            "X-Forwarded-For: 2001:db8::1",
+            "X-Forwarded-For: [2001:db8::1]",
+            "X-Forwarded-For: 2001:db8::1%eth0",
         ] {
             assert_eq!(client(&with(5, bad)), None, "{bad}");
         }

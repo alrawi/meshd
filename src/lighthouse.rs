@@ -666,6 +666,25 @@ fn set_error(cell: &Mutex<Option<String>>, error: Option<String>) {
     *cell.lock().unwrap_or_else(PoisonError::into_inner) = error;
 }
 
+/// The plain stream over IPv6 too: on every entry of `listen` that is for
+/// all addresses, or for the one UDP is on, the same port at the address UDP
+/// has over IPv6 (`udp`: the two). Failing this takes nothing from IPv4.
+fn listen_tcp6(server: &TcpServer, listen: &[SocketAddrV4], udp: (Ipv4Addr, Ipv6Addr)) {
+    // (they were bound in order, and the port may have been left to us)
+    for (a, bound) in listen.iter().zip(server.local_addrs()) {
+        if !a.ip().is_unspecified() && *a.ip() != udp.0 {
+            continue;
+        }
+        let a6 = SocketAddrV6::new(udp.1, bound.port(), 0, 0);
+        if let Err(e) = server.listen6(a6) {
+            crate::errln!(
+                "meshd: lighthouse: the TCP fallback is not available over IPv6: cannot listen \
+                 on TCP {a6}: {e}"
+            );
+        }
+    }
+}
+
 /// Bind whichever of the two listeners is still wanted; what is left in
 /// `plain` and `web` failed. `first` tries say so.
 fn bind_missing(
@@ -673,12 +692,16 @@ fn bind_missing(
     side: &TcpSide,
     plain: &mut Option<Vec<SocketAddrV4>>,
     web: &mut Option<SocketAddrV4>,
+    udp6: Option<(Ipv4Addr, Ipv6Addr)>,
     every: Duration,
     first: bool,
 ) {
     if let Some(listen) = plain.as_deref() {
         match server.listen(listen) {
             Ok(()) => {
+                if let Some(udp) = udp6 {
+                    listen_tcp6(server, listen, udp);
+                }
                 if !first {
                     crate::errln!(
                         "meshd: lighthouse: the TCP fallback is available now: listening on {:?}",
@@ -1398,6 +1421,10 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         }
         None => None,
     };
+    let udp6 = sock6.as_ref().and_then(|s| match s.local_addr() {
+        Ok(SocketAddr::V6(a)) => Some((*opts.listen.ip(), *a.ip())),
+        _ => None,
+    });
     let ctr = Arc::new(Counters::default());
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = sync_channel::<EnrollJob>(64);
@@ -1483,6 +1510,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
             &tcp_side,
             &mut plain,
             &mut web,
+            udp6,
             opts.tcp_bind_retry,
             true,
         );
@@ -1499,7 +1527,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
                             continue;
                         }
                         last = Instant::now();
-                        bind_missing(&server, &side, &mut plain, &mut web, every, false);
+                        bind_missing(&server, &side, &mut plain, &mut web, udp6, every, false);
                     }
                 })?;
             *tcp_side
@@ -2812,7 +2840,17 @@ impl Core {
         let Some(rec) = self.nodes.get(&ip) else {
             return false;
         };
-        let (idx, to) = (rec.route.current, rec.route.observed);
+        let (mut idx, mut to) = (rec.route.current, rec.route.observed);
+        // Nothing from type 29 on goes over a session before a packet of the
+        // node has arrived on it: 0.8 and 0.9 would not take it into use.
+        // (The session before it still carries what the node is to hear.)
+        let heard = |i: u32| self.sessions.get(&i).is_some_and(|s| s.heard);
+        if matches!(msg, Message::Peer6 { .. }) && !heard(idx) {
+            match rec.route.alt {
+                Some((path, before)) if heard(before) => (idx, to) = (before, path),
+                _ => return false,
+            }
+        }
         self.send_on(idx, to, msg)
     }
 
@@ -3801,6 +3839,7 @@ impl Core {
             self.remove_session(i);
         }
         self.ring(now);
+        self.drop_ended(now);
         self.check_crl(now);
         if self.refused.get().is_some() {
             return;
@@ -3871,6 +3910,33 @@ impl Core {
                 false
             }
         }
+    }
+
+    /// A session ends with the certificate: a node whose newest certificate
+    /// has ended is gone, like a revoked one, until it shows a new one.
+    fn drop_ended(&mut self, now: Instant) {
+        let skew = self.cert_skew.as_ref();
+        let unix = now_unix() + skew.map_or(0, |s| s.load(Ordering::SeqCst));
+        let ended: Vec<(Ipv4Addr, String, u64)> = self
+            .nodes
+            .iter()
+            .filter(|(_, r)| r.cert.not_after < unix)
+            .map(|(ip, r)| (*ip, r.cert.name.clone(), r.cert.not_after))
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        for (ip, name, end) in ended {
+            crate::errln!(
+                "meshd: lighthouse: the certificate of {name} ({ip}) ended on {}: its sessions \
+                 are closed",
+                crate::cert::format_date(end)
+            );
+            self.sessions.retain(|_, s| s.ip != ip);
+            self.nodes.remove(&ip);
+            self.close_conns_of(ip);
+        }
+        self.update_online(now);
     }
 
     /// Forget every node and session whose certificate is revoked.
