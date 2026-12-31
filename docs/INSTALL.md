@@ -1129,6 +1129,18 @@ stopped, with `sudo route -n delete -ifscope en0 -net default`. While the exit
 is in, `meshd status` adds `BUT ...` to `exit: ACTIVE` if the lighthouse is not
 answering or sends to it fail.
 
+**Routes of the local network go round the exit.** A route with a next hop in
+the main table is more specific than the exit route and wins over it. The
+network you are on can hand such routes out (DHCP option 121, an IPv6 router
+advertisement: "TunnelVision", CVE-2024-3661), and so can another VPN or you
+yourself. meshd does not stop it. It looks at every refresh (30 s): while such a
+route to a public address is there, `meshd status` names it, the log says it,
+and neither says that all traffic goes through the exit node. Named are every
+route with a next hop to a public destination, a public IPv4 network wider than
+/16 and a public IPv6 one wider than /64 that claim to be on the link. A public
+network of ordinary size on the link cannot be told from the local network's own.
+On Linux `exit_strict` does not stop these routes either.
+
 **What goes around the exit on macOS.** New connections go into the tunnel.
 Programs that bind their socket to the network interface itself, as some VPN
 clients do, always go out directly with your own address. For TCP connections

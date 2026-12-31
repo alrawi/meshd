@@ -868,6 +868,12 @@ eventually "another's two halves win over the exit: status says so" 25 status_ha
 ok "... and does not say the exit is ACTIVE" test -z "$(status_of a | grep '^exit: ACTIVE')"
 for half in 0.0.0.0/1 128.0.0.0/1; do ip -n "$P-a" route del "$half" via 10.1.0.1 dev a-n1; done
 eventually "... gone with them" 25 status_has a '^exit: ACTIVE'
+# a route that leaves out the address meshd asks the kernel about
+ip -n "$P-a" route add 100.128.0.0/16 via 10.1.0.1 dev a-n1
+eventually "a route of the LAN to a public network is named" 25 status_has a '^warning: exit: these routes of this network go round .*100\.128\.0\.0/16 via 10\.1\.0\.1'
+ok "... and status does not say \"all\"" test -z "$(status_of a | grep '^exit: ACTIVE (all')"
+ip -n "$P-a" route del 100.128.0.0/16 via 10.1.0.1 dev a-n1
+eventually "... gone with it" 25 status_has a '^exit: ACTIVE (all'
 if [ "$HAVE_V6" = 1 ]; then
   ip -n "$P-a" -6 route add 2000::/3 via "$V6_NEAR" dev a-n1
   ok "IPv6: a route of 2000::/3 through the uplink does not get around the refusal" refused6

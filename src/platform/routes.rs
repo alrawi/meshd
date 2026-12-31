@@ -113,6 +113,9 @@ pub struct Installed {
     pub bypass4: Option<String>,
     /// The same for IPv6 while it is refused.
     pub bypass6: Option<String>,
+    /// Routes of the local network (or of anything else that is not meshd)
+    /// that take some public addresses past the exit node, named.
+    pub around: Option<String>,
     /// IPv6 is left open on purpose: IPv4 itself goes through this
     /// translator, which needs IPv6 to carry it (Linux, clatd).
     pub clat: Option<String>,
@@ -137,6 +140,118 @@ const PROBE_FIRST_HOLD: Duration = Duration::from_secs(2);
 /// internet leads.
 const PROBE4: &str = "192.0.2.1";
 const PROBE6: &str = "2001:db8::1";
+
+/// Is some address of `net/p` one of the public internet?
+fn public4(net: Ipv4Addr, p: u8) -> bool {
+    const NOT: [(Ipv4Addr, u8); 8] = [
+        (Ipv4Addr::new(0, 0, 0, 0), 8),
+        (Ipv4Addr::new(10, 0, 0, 0), 8),
+        (Ipv4Addr::new(100, 64, 0, 0), 10),
+        (Ipv4Addr::new(127, 0, 0, 0), 8),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(172, 16, 0, 0), 12),
+        (Ipv4Addr::new(192, 168, 0, 0), 16),
+        // multicast and what is reserved
+        (Ipv4Addr::new(224, 0, 0, 0), 3),
+    ];
+    !NOT.iter().any(|&(n, l)| p >= l && net_contains(n, l, net))
+}
+
+/// The same for IPv6: `2000::/3`, and what NAT64 leads to it by.
+fn public6(net: Ipv6Addr, p: u8) -> bool {
+    let first = net.segments();
+    let global = (first[0] ^ 0x2000) >> (16 - u32::from(p.min(3))).min(15) == 0 || p == 0;
+    global || (p >= 96 && first[..6] == [0x64, 0xff9b, 0, 0, 0, 0])
+}
+
+/// The routes of `ip route show table main` that take public addresses past
+/// the exit node: those with a next hop, and those that call a large piece of
+/// the public internet a local network. (IPv6 routes shorter than /16 lose to
+/// the refusal's rules.)
+fn linux_around(text: &str, mesh_if: &str, v6: bool) -> Vec<String> {
+    // a route over several next hops goes on in indented lines
+    let mut routes: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match routes.last_mut() {
+            Some(last) if line.starts_with(char::is_whitespace) => *last += line,
+            _ => routes.push(line.to_owned()),
+        }
+    }
+    let round = |route: &String| {
+        let words: Vec<&str> = route.split_whitespace().collect();
+        let dest = *words.first()?;
+        let (addr, len) = match dest.split_once('/') {
+            Some((a, l)) => (a, Some(l.parse::<u8>().ok()?)),
+            None => (dest, None),
+        };
+        let after = |key: &str| words.iter().skip_while(|w| **w != key).nth(1).copied();
+        let next_hop = words.contains(&"via");
+        let (public, p) = if v6 {
+            let p = len.unwrap_or(128);
+            let public = public6(addr.parse().ok()?, p) && p >= 16;
+            (public && (next_hop || p < 64), p)
+        } else {
+            let p = len.unwrap_or(32);
+            (public4(addr.parse().ok()?, p) && (next_hop || p < 16), p)
+        };
+        let dev = after("dev");
+        (public && p > 0 && dev != Some(mesh_if)).then(|| {
+            let via = if words.contains(&"via") {
+                // (`via inet6 fe80::1`)
+                match after("via") {
+                    Some("inet6") => format!(" via {}", after("inet6").unwrap_or("?")),
+                    hop => format!(" via {}", hop.unwrap_or("?")),
+                }
+            } else {
+                String::new()
+            };
+            format!("{dest}{via} dev {}", dev.unwrap_or("?"))
+        })
+    };
+    routes.iter().filter_map(round).collect()
+}
+
+/// The same from `netstat -rn`: the routes with a gateway (flag `G`) that
+/// are neither bound to an interface (`I`), copies of another (`W`) nor
+/// refusals (`R`, `B`).
+fn macos_around(text: &str, mesh_if: &str, v6: bool) -> Vec<String> {
+    let round = |line: &str| {
+        let mut w = line.split_whitespace();
+        let (dest, gateway, flags, iface) = (w.next()?, w.next()?, w.next()?, w.next()?);
+        if !flags.contains('G') || flags.contains(['I', 'W', 'R', 'B']) || iface == mesh_if {
+            return None;
+        }
+        let public = if v6 {
+            let (addr, len) = dest.split_once('/').unwrap_or((dest, "128"));
+            let len = len.parse().ok()?;
+            len > 0 && public6(addr.split('%').next()?.parse().ok()?, len)
+        } else {
+            let r = parse_macos_routes(line);
+            let r = r.first()?;
+            r.prefix > 0 && public4(r.net, r.prefix)
+        };
+        public.then(|| format!("{dest} via {gateway} dev {iface}"))
+    };
+    text.lines().filter_map(round).collect()
+}
+
+/// A few of the `routes`, and how many more there are.
+fn name_routes(routes: &[String]) -> Option<String> {
+    const SHOWN: usize = 4;
+    let more = routes.len().saturating_sub(SHOWN);
+    let mut text = routes[..routes.len() - more].join(", ");
+    if more > 0 {
+        text += &format!(" and {more} more");
+    }
+    (!routes.is_empty()).then_some(text)
+}
+
+fn exit_around(routes: &str) -> String {
+    format!(
+        "warning: exit: these routes of this network go round the exit node, and what they cover \
+         leaves DIRECTLY: {routes}"
+    )
+}
 
 /// The two halves of a network.
 fn halves((net, p): (Ipv4Addr, u8)) -> Option<[(Ipv4Addr, u8); 2]> {
@@ -1372,6 +1487,20 @@ impl RouteNet for LinuxNet {
         if have.ipv6_carried {
             have.bypass6 = self.leads_to("-6", PROBE6).filter(|i| *i != self.mesh_if);
         }
+        // ---- nor do routes of the local network lead round it?
+        if have.exit || have.blackhole {
+            let mut around = Vec::new();
+            for (family, v6) in [("-4", false), ("-6", true)] {
+                if v6 && !(have.ipv6_blocked || have.ipv6_carried) {
+                    continue;
+                }
+                let args = [family, "route", "show", "table", "main"];
+                if let Some(o) = self.quiet(&Cmd::new("ip", &args)) {
+                    around.extend(linux_around(&o.stdout, &self.mesh_if, v6));
+                }
+            }
+            have.around = name_routes(&around);
+        }
         // ---- no exit route any more: the connmark rules can go
         if !exit_routes {
             self.marks.remove();
@@ -2030,6 +2159,19 @@ impl MacNet {
         if have.ipv6_blocked {
             have.bypass6 = self.leads_to(true, PROBE6);
         }
+        if have.exit {
+            let mut around = Vec::new();
+            for (family, v6) in [("inet", false), ("inet6", true)] {
+                if v6 && !have.ipv6_blocked {
+                    continue;
+                }
+                let cmd = Cmd::new("netstat", &["-rn", "-f", family]);
+                if let Ok(o) = self.runner.run(&cmd) {
+                    around.extend(macos_around(&o.stdout, &self.mesh_if, v6));
+                }
+            }
+            have.around = name_routes(&around);
+        }
     }
 
     /// The exit route failed its check a moment ago on this very uplink:
@@ -2325,6 +2467,7 @@ impl MacNet {
             ipv6_open: false,
             bypass4: None,
             bypass6: None,
+            around: None,
             clat: None,
             contested: contested(mine),
             exit_contested: EXIT_HALVES
@@ -3197,6 +3340,7 @@ impl Inner {
         let was_open = self.have.ipv6_open;
         let was_waiting = self.ipv6_waiting();
         let before6 = self.have.bypass6.clone();
+        let around = self.have.around.clone();
         let clat = self.have.clat.is_some();
         let was_carried = self.have.ipv6_carried;
         let fought = self.have.contested.is_some();
@@ -3211,6 +3355,12 @@ impl Inner {
             .filter(|_| self.have.bypass6 != before6)
         {
             crate::errln!("meshd: {}", ipv6_bypassed(other));
+        }
+        if self.have.around != around {
+            match &self.have.around {
+                Some(routes) => crate::errln!("meshd: {}", exit_around(routes)),
+                None => crate::errln!("meshd: exit: no route goes round the exit node any more"),
+            }
         }
         if let Some(dev) = self.have.clat.as_deref().filter(|_| !clat) {
             crate::errln!("meshd: WARNING: {}", ipv6_translated(dev));
@@ -3263,7 +3413,12 @@ impl Inner {
         self.exit_state = now;
         match now {
             ExitState::Active => {
-                crate::errln!("meshd: EXIT NODE ACTIVE: all IPv4 traffic now goes through {name}");
+                let what = if self.have.around.is_none() {
+                    "all IPv4 traffic"
+                } else {
+                    "IPv4 traffic (not all: see above)"
+                };
+                crate::errln!("meshd: EXIT NODE ACTIVE: {what} now goes through {name}");
                 if self.have.ipv6_blocked && self.have.bypass6.is_none() {
                     crate::errln!(
                         "meshd: exit: IPv6 beyond the local networks is refused while the exit \
@@ -3321,7 +3476,11 @@ impl Inner {
             } else if let Some(other) = &self.have.bypass4 {
                 exit_bypassed(other)
             } else if self.have.exit && self.exit.is_some() {
-                format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
+                if self.have.around.is_none() {
+                    format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
+                } else {
+                    format!("exit: ACTIVE (through {name}), BUT NOT for all traffic")
+                }
             } else if self.have.stuck {
                 let why = self.have.refused.as_ref();
                 format!(
@@ -3340,6 +3499,7 @@ impl Inner {
                 "exit: NOT ACTIVE (traffic is going out directly)".to_owned()
             });
         }
+        lines.extend(self.have.around.as_deref().map(exit_around));
         lines.extend(self.have.mesh_route.clone());
         lines.extend(self.have.contested.clone());
         for (n, p, why) in &self.refused {
@@ -4702,6 +4862,69 @@ mod tests {
     }
 
     #[test]
+    fn routes_that_go_round_the_exit_are_found() {
+        let v4 = "default via 192.168.1.1 dev wlan0 proto dhcp\n\
+                  0.0.0.0/1 via 192.168.1.1 dev wlan0\n\
+                  8.8.8.8 via 192.168.1.1 dev wlan0\n\
+                  100.64.0.0/10 via 192.168.1.1 dev wlan0\n\
+                  10.0.0.0/8 via 192.168.1.1 dev wlan0\n\
+                  192.168.1.0/24 dev wlan0 proto kernel scope link\n\
+                  203.0.113.0/24 dev eth0 proto kernel scope link\n\
+                  128.0.0.0/2 dev wlan0 scope link\n\
+                  198.51.100.0/24 proto static\n\tnexthop via 192.168.1.2 dev wlan0 weight 1\n\
+                  unreachable 9.9.9.9\n\
+                  1.1.1.0/24 via 10.77.0.3 dev mesh0\n";
+        assert_eq!(
+            linux_around(v4, "mesh0", false),
+            [
+                "0.0.0.0/1 via 192.168.1.1 dev wlan0",
+                "8.8.8.8 via 192.168.1.1 dev wlan0",
+                "128.0.0.0/2 dev wlan0",
+                "198.51.100.0/24 via 192.168.1.2 dev wlan0",
+            ]
+        );
+        let v6 = "2001:db9::/32 dev wlan0 proto ra metric 600\n\
+                  2a00:1450::1 via fe80::1 dev wlan0\n\
+                  2001:db8:1::/64 dev wlan0 proto ra\n\
+                  2000::/3 via fe80::1 dev wlan0\n\
+                  fd00::/8 via fe80::1 dev wlan0\n\
+                  fe80::/64 dev wlan0 proto kernel\n\
+                  default via fe80::1 dev wlan0\n";
+        assert_eq!(
+            linux_around(v6, "mesh0", true),
+            [
+                "2001:db9::/32 dev wlan0",
+                "2a00:1450::1 via fe80::1 dev wlan0",
+            ]
+        );
+        let mac = "Destination Gateway Flags Netif\n\
+                   default 192.168.1.1 UGScg en0\n\
+                   8.8.8.8/32 192.168.1.1 UGSc en0\n\
+                   9.9.9.9 192.168.1.1 UGHWIig en0\n\
+                   17 192.168.1.1 UGSc en0\n\
+                   192.168.1 link#6 UCS en0\n\
+                   10 192.168.1.1 UGSc en0\n\
+                   0/1 utun4 USc utun4\n";
+        assert_eq!(
+            macos_around(mac, "utun4", false),
+            [
+                "8.8.8.8/32 via 192.168.1.1 dev en0",
+                "17 via 192.168.1.1 dev en0"
+            ]
+        );
+        let mac6 = "2000::/3 ::1 UGRSc lo0\n\
+                    2a00:1450::/32 fe80::1%en0 UGc en0\n\
+                    2001:db8::/64 link#6 UC en0\n";
+        assert_eq!(
+            macos_around(mac6, "utun4", true),
+            ["2a00:1450::/32 via fe80::1%en0 dev en0"]
+        );
+        let many: Vec<String> = (1..7).map(|i| i.to_string()).collect();
+        assert_eq!(name_routes(&many).as_deref(), Some("1, 2, 3, 4 and 2 more"));
+        assert_eq!(name_routes(&[]), None);
+    }
+
+    #[test]
     fn linux_says_when_other_routes_win_over_the_exit() {
         let (net, k, _, _) = linux6();
         let have = net.sync(&want(&[], true, false));
@@ -5251,6 +5474,7 @@ mod tests {
                 ipv6_carried: false,
                 bypass4: None,
                 bypass6: None,
+                around: None,
                 clat: None,
                 contested: None,
                 exit_contested: false,

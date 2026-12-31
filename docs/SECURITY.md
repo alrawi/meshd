@@ -99,6 +99,12 @@ through the mesh. A Mac does not have this rule yet.
   goes out directly. Traffic does go out directly if the exit never came up,
   after a restart or stop of meshd, or when it is no longer allowed
   (`exit_strict = true`, Linux, blocks that while meshd runs).
+- With an exit node, a hostile local network: a route it hands out (DHCP, IPv6
+  router advertisement) wins over the exit route, `exit_strict` included, and
+  that traffic leaves past the tunnel, where the network sees and can answer it.
+  meshd names such routes in `meshd status` and the log at its next refresh; it
+  does not remove or block them, and a route that looks like the local network
+  itself is not noticed.
 - A firewall rule of your own for `mesh0` that is written for IPv4 only: the
   mesh carries IPv6 too (`ipv6 = false` switches it off).
 - Revocation reaching a computer that cannot reach the lighthouse. Until it gets
