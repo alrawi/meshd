@@ -5110,6 +5110,7 @@ impl Engine {
                 c.drop_obfs_replayed = self.drops.replayed();
                 c.drop_obfs_replay_full = self.drops.replay_full();
                 c.drop_oversize = self.drops.oversize_count();
+                c.handshakes_limited += self.drops.limited().0;
                 c.rx_previous_key = self.drops.previous_key();
                 c.half_open = (self.half_direct.len() + self.half_relayed.len()) as u64;
                 c.limiter_entries = (self.hs1_ip.len() + self.hs1_relayed.len()) as u64;
@@ -5657,7 +5658,7 @@ fn udp_loop(sh: Arc<Shared>, v6: bool) {
                 // Verified before anything else: a datagram without a valid
                 // tag never takes the engine lock, reaches a limiter or a
                 // table, or gets a reply.
-                match sh.obfs.open_at(&buf[..n], now_unix()) {
+                match sh.obfs.open_from(&buf[..n], now_unix(), src.ip()) {
                     Ok(o) => {
                         if o.previous {
                             sh.drops.count_previous_key();
@@ -6422,7 +6423,14 @@ impl Node {
                 repair_wake: Condvar::new(),
                 sock,
                 sock6,
-                obfs: Obfs::with_secrets(&secrets),
+                obfs: {
+                    let obfs = Obfs::with_secrets(&secrets);
+                    // (a relayed first message comes inside the lighthouse
+                    // session, not as a datagram of this layer: it is never
+                    // remembered here, and has a limit of its own per peer)
+                    obfs.limit_sources(timing.hs1_direct_per_ip);
+                    obfs
+                },
                 drops,
                 device,
                 hooks: hooks.clone(),

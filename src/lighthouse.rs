@@ -830,12 +830,12 @@ impl LighthouseHandle {
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         Stats {
             enroll_accepted: get(&c.enroll_accepted),
-            enroll_limited: get(&c.enroll_limited),
+            enroll_limited: get(&c.enroll_limited) + self.drops.limited().1,
             enroll_queue_full: get(&c.enroll_queue_full),
             enroll_errors: get(&c.enroll_errors),
             handshakes_ok: get(&c.handshakes_ok),
             handshakes_rejected: get(&c.handshakes_rejected),
-            handshakes_limited: get(&c.handshakes_limited),
+            handshakes_limited: get(&c.handshakes_limited) + self.drops.limited().0,
             registers: get(&c.registers),
             registers_limited: get(&c.registers_limited),
             peer_pushes: get(&c.peer_pushes),
@@ -1402,6 +1402,8 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
         .or(ca::load_mesh(&dir)?.pad_data)
         .unwrap_or_default();
     let obfs = Arc::new(Obfs::with_secrets(&secrets));
+    // before a datagram is remembered against replay, not after
+    obfs.limit_sources(opts.timing.handshake_per_ip);
     let drops = Arc::new(Drops::default());
     let crl = ca::load_crl(&dir)?;
     let crl_msg = crl.as_ref().map(Crl::encode).transpose()?;
@@ -1688,7 +1690,7 @@ fn udp_reader(
     let mut buf = vec![0u8; 4096];
     while !stop.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
-            Ok((n, src)) => match obfs.open_at(&buf[..n], now_unix()) {
+            Ok((n, src)) => match obfs.open_from(&buf[..n], now_unix(), src.ip()) {
                 Ok(o) => {
                     if o.previous {
                         drops.count_previous_key();

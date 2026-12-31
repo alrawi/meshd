@@ -65,6 +65,19 @@ pub fn source_key(ip: impl Into<IpAddr>) -> IpAddr {
     }
 }
 
+/// The /48 an IPv6 source lies in: a line or a server often has a whole one,
+/// and so as many sources as it likes.
+pub fn wide_key(ip: impl Into<IpAddr>) -> Option<IpAddr> {
+    match ip.into() {
+        IpAddr::V6(a) => {
+            let mut o = a.octets();
+            o[6..].fill(0);
+            Some(IpAddr::V6(Ipv6Addr::from(o)))
+        }
+        IpAddr::V4(_) => None,
+    }
+}
+
 #[derive(Debug)]
 pub struct IpLimiter {
     limit: Limit,

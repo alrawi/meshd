@@ -1179,7 +1179,7 @@ fn first_frame(
         read_to(inner, stream, &mut buf, head + c.len, deadline, None)
             .map_err(|_: Stop| FirstFailure::Stopped)?;
         let frame = &buf[head..head + c.len];
-        match inner.obfs.open_at(frame, now_unix()) {
+        match inner.obfs.open_from(frame, now_unix(), peer.ip()) {
             Ok(o) if is_ts_checked(&o.packet) => {
                 if o.previous {
                     inner.drops.count_previous_key();
@@ -1360,7 +1360,7 @@ fn read_loop(
             match reader.next_frame() {
                 Ok(Some(frame)) => {
                     let n = frame.len();
-                    match inner.obfs.open_at(&frame, now_unix()) {
+                    match inner.obfs.open_from(&frame, now_unix(), conn.peer.ip()) {
                         Ok(o) => {
                             if o.previous {
                                 inner.drops.count_previous_key();

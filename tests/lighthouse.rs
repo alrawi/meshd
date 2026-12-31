@@ -1558,3 +1558,27 @@ fn a_peer6_waits_for_the_node_to_use_its_new_session() {
         "{got:?}"
     );
 }
+
+/// After a restart every computer behind one address calls at once: thirty
+/// are within what one source may send and hold.
+#[test]
+fn thirty_computers_behind_one_address_all_start_at_once() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    let idents: Vec<_> = (0..30)
+        .map(|i| issue(&ca_dir, &format!("n{i}"), &[], false))
+        .collect();
+    std::thread::scope(|s| {
+        for (cert, key) in &idents {
+            let (addr, secret, ca_pub) = (lh.local_addr(), &secret, &ca_pub);
+            s.spawn(move || {
+                Raw::connect(addr, secret, cert, key, ca_pub, Kind::Lighthouse)
+                    .expect("a handshake with the lighthouse");
+            });
+        }
+    });
+    assert_eq!(lh.stats().handshakes_limited, 0);
+}

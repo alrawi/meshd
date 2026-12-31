@@ -421,8 +421,15 @@ the last moment the datagram could pass the `ts` check, so one datagram is
 never accepted twice. The cache holds at most 65 536 nonces (a few MB); when
 it is full, *new* HS1s and enrollment requests are dropped and counted
 (`obfs_replay_full`) rather than evicting live entries, which would reopen
-the replay. Only secret-holders can fill it, and they are already bounded by
-the HS1 and enrollment limits. There is one cache per socket, shared by every
+the replay. Only secret-holders can add to it, and no one source can fill it:
+before a nonce is remembered its source (an IPv4 address, an IPv6 /64; over
+HTTPS the forwarded one) is asked for a limit with the numbers of the HS1
+limit, and may hold at most 2048 entries, an IPv6 /48 at most 8192 in all. A
+datagram refused there is not remembered (counted among the limited); a repeat
+is a repeat whatever the limit says. What is left: many sources, or addresses
+made up in the UDP header, can still fill it. A first message relayed by the
+lighthouse is not a datagram of this layer and never enters the cache; the
+relay has limits of its own. There is one cache per socket, shared by every
 thread that reads it (on the lighthouse that includes the enrollment path,
 which is fed from the same socket loop). meshd's own retransmissions (HS1
 retries, repeated HS3, `join` polls) are sealed afresh every time, so they

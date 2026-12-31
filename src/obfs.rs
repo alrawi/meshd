@@ -21,7 +21,8 @@
 //! allocates nothing until the tag has verified, and then no more than the
 //! datagram's own length.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ use rand::Rng;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
+use crate::limiter::{source_key, wide_key, IpLimiter, Limit};
 use crate::secrets::SecretSet;
 use crate::wire::{PKT_ENROLL_REQUEST, PKT_HS1, PKT_HS2, PKT_HS3};
 
@@ -278,6 +280,9 @@ pub enum Reject {
     /// Authentic and fresh, but the replay cache is full, so it is refused
     /// rather than risk accepting a replay later.
     ReplayFull,
+    /// Authentic and fresh, but its source has sent too many of late, or
+    /// holds its share of the replay cache: nothing is remembered.
+    Limited { enroll: bool },
 }
 
 /// Is `ts` within [`TS_WINDOW_SECS`] of `now` (Unix seconds)? Wraps like the
@@ -307,6 +312,8 @@ pub struct Drops {
     stale: AtomicU64,
     replayed: AtomicU64,
     replay_full: AtomicU64,
+    limited_hs: AtomicU64,
+    limited_enroll: AtomicU64,
     /// Datagrams from a peer that speaks the previous wire version.
     other_version: AtomicU64,
     version_log: Mutex<std::collections::HashMap<std::net::IpAddr, Instant>>,
@@ -332,6 +339,8 @@ impl Drops {
             Reject::Stale { .. } => &self.stale,
             Reject::Replayed => &self.replayed,
             Reject::ReplayFull => &self.replay_full,
+            Reject::Limited { enroll: false } => &self.limited_hs,
+            Reject::Limited { enroll: true } => &self.limited_enroll,
             Reject::OtherVersion => &self.other_version,
         };
         c.fetch_add(1, Ordering::Relaxed);
@@ -462,6 +471,15 @@ impl Drops {
 
     /// Authentic, fresh HS1 / enrollment requests refused because the replay
     /// cache was full.
+    /// Handshakes and enrollment requests refused for their source's limit
+    /// or share of the replay cache.
+    pub fn limited(&self) -> (u64, u64) {
+        (
+            self.limited_hs.load(Ordering::Relaxed),
+            self.limited_enroll.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn replay_full(&self) -> u64 {
         self.replay_full.load(Ordering::Relaxed)
     }
@@ -482,7 +500,18 @@ pub enum Replay {
     Seen,
     /// Not seen, but there is no room to remember it.
     Full,
+    /// Not seen, and not remembered: its source is past its limit or share.
+    Limited,
 }
+
+/// Nonces one source (an IPv4 address, an IPv6 /64) may hold at once, so that
+/// none can fill the cache. Thirty computers behind one address, all joining
+/// or starting together, stay well below.
+pub const REPLAY_SOURCE_SHARE: usize = REPLAY_CAPACITY / 32;
+/// The same for an IPv6 /48 in all.
+pub const REPLAY_NET_SHARE: usize = REPLAY_CAPACITY / 8;
+/// Sources whose rate is followed at once.
+const REPLAY_SOURCES: usize = 4096;
 
 /// The nonces of accepted datagrams that must not be accepted again, for a
 /// fixed time and in a fixed amount of memory. Entries expire by age and are
@@ -492,8 +521,14 @@ pub struct ReplayCache {
     capacity: usize,
     ttl: Duration,
     seen: HashSet<[u8; NONCE_LEN]>,
-    /// Insertion order, which is also expiry order (time only moves forward).
-    order: VecDeque<(Instant, [u8; NONCE_LEN])>,
+    /// Insertion order, which is also expiry order (time only moves forward),
+    /// with the keys each entry is counted under.
+    order: VecDeque<(Instant, [u8; NONCE_LEN], [Option<IpAddr>; 2])>,
+    /// How many entries each source, and each IPv6 /48, holds.
+    held: HashMap<IpAddr, usize>,
+    held_net: HashMap<IpAddr, usize>,
+    /// How fast a source may add entries.
+    rate: Option<IpLimiter>,
 }
 
 impl ReplayCache {
@@ -503,30 +538,77 @@ impl ReplayCache {
             ttl,
             seen: HashSet::new(),
             order: VecDeque::new(),
+            held: HashMap::new(),
+            held_net: HashMap::new(),
+            rate: None,
         }
+    }
+
+    /// Let each source add entries no faster than `limit`.
+    pub fn limit_sources(&mut self, limit: Limit) {
+        self.rate = Some(IpLimiter::new(limit, REPLAY_SOURCES));
     }
 
     /// Look `nonce` up at `now` and remember it if it is new and there is
     /// room.
     pub fn check(&mut self, nonce: &[u8; NONCE_LEN], now: Instant) -> Replay {
+        self.check_from(nonce, None, now)
+    }
+
+    /// [`ReplayCache::check`] for a datagram from `source`, which is asked
+    /// for its limit and share before anything is remembered. A repeat is a
+    /// repeat whatever they say.
+    pub fn check_from(
+        &mut self,
+        nonce: &[u8; NONCE_LEN],
+        source: Option<IpAddr>,
+        now: Instant,
+    ) -> Replay {
         self.expire(now);
         if self.seen.contains(nonce) {
             return Replay::Seen;
+        }
+        let keys = [source.map(source_key), source.and_then(wide_key)];
+        if let Some(src) = keys[0] {
+            let full = |held: &HashMap<IpAddr, usize>, key: Option<IpAddr>, share| {
+                key.is_some_and(|k| held.get(&k).copied().unwrap_or(0) >= share)
+            };
+            if full(&self.held, keys[0], REPLAY_SOURCE_SHARE)
+                || full(&self.held_net, keys[1], REPLAY_NET_SHARE)
+                || self.rate.as_mut().is_some_and(|r| !r.allow(src, now))
+            {
+                return Replay::Limited;
+            }
         }
         if self.seen.len() >= self.capacity {
             return Replay::Full;
         }
         self.seen.insert(*nonce);
-        self.order.push_back((now, *nonce));
+        self.order.push_back((now, *nonce, keys));
+        if let Some(k) = keys[0] {
+            *self.held.entry(k).or_insert(0) += 1;
+        }
+        if let Some(k) = keys[1] {
+            *self.held_net.entry(k).or_insert(0) += 1;
+        }
         Replay::Fresh
     }
 
     fn expire(&mut self, now: Instant) {
-        while let Some((at, nonce)) = self.order.front() {
+        while let Some((at, nonce, keys)) = self.order.front() {
             if now.saturating_duration_since(*at) < self.ttl {
                 break;
             }
             self.seen.remove(nonce);
+            for (held, key) in [&mut self.held, &mut self.held_net].into_iter().zip(keys) {
+                let Some(k) = key else { continue };
+                if let Some(n) = held.get_mut(k) {
+                    *n -= 1;
+                    if *n == 0 {
+                        held.remove(k);
+                    }
+                }
+            }
             self.order.pop_front();
         }
     }
@@ -977,6 +1059,31 @@ impl Obfs {
     /// [`Obfs::open_at`] with the monotonic clock of the replay cache given
     /// (tests).
     pub fn open_at_mono(&self, datagram: &[u8], now: u64, mono: Instant) -> Result<Opened, Reject> {
+        self.open_replay(datagram, now, None, mono)
+    }
+
+    /// [`Obfs::open_at`] for a datagram from `source` on a side that answers
+    /// whoever calls: see [`ReplayCache::check_from`].
+    pub fn open_from(&self, datagram: &[u8], now: u64, source: IpAddr) -> Result<Opened, Reject> {
+        self.open_replay(datagram, now, Some(source), Instant::now())
+    }
+
+    /// Let each source of [`Obfs::open_from`] be remembered no faster than
+    /// `limit` (shared by clones).
+    pub fn limit_sources(&self, limit: Limit) {
+        self.replay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .limit_sources(limit);
+    }
+
+    fn open_replay(
+        &self,
+        datagram: &[u8],
+        now: u64,
+        source: Option<IpAddr>,
+        mono: Instant,
+    ) -> Result<Opened, Reject> {
         let Some(o) = self.open_counting(datagram, now).0 else {
             return Err(if self.is_previous_version(datagram) {
                 Reject::OtherVersion
@@ -1000,11 +1107,14 @@ impl Obfs {
             .replay
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .check(&nonce, mono);
+            .check_from(&nonce, source, mono);
         match verdict {
             Replay::Fresh => Ok(o),
             Replay::Seen => Err(Reject::Replayed),
             Replay::Full => Err(Reject::ReplayFull),
+            Replay::Limited => Err(Reject::Limited {
+                enroll: o.packet.first() == Some(&PKT_ENROLL_REQUEST),
+            }),
         }
     }
 }
@@ -1023,6 +1133,104 @@ pub fn now_ts() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One source past its rate or share is refused, another is still taken,
+    /// a repeat stays a repeat, and time gives the share back.
+    #[test]
+    fn one_source_cannot_fill_the_replay_cache() {
+        let t0 = Instant::now();
+        let nonce = |i: usize| {
+            let mut n = [0u8; NONCE_LEN];
+            n[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            n
+        };
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let (a, b) = (ip("198.51.100.1"), ip("198.51.100.2"));
+        let mut c = ReplayCache::new(REPLAY_CAPACITY, REPLAY_TTL);
+        for i in 0..REPLAY_SOURCE_SHARE {
+            assert_eq!(c.check_from(&nonce(i), a, t0), Replay::Fresh);
+        }
+        let next = REPLAY_SOURCE_SHARE;
+        assert_eq!(c.check_from(&nonce(next), a, t0), Replay::Limited);
+        assert_eq!(c.len(), REPLAY_SOURCE_SHARE, "nothing was let go or added");
+        assert_eq!(c.check_from(&nonce(0), a, t0), Replay::Seen);
+        assert_eq!(c.check_from(&nonce(next), b, t0), Replay::Fresh);
+        // not before the entries expire, then all of it
+        let almost = t0 + REPLAY_TTL - Duration::from_secs(1);
+        assert_eq!(c.check_from(&nonce(next + 1), a, almost), Replay::Limited);
+        assert_eq!(
+            c.check_from(&nonce(next + 1), a, t0 + REPLAY_TTL),
+            Replay::Fresh
+        );
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn the_sources_of_one_ipv6_48_share_a_cap() {
+        let t0 = Instant::now();
+        let mut c = ReplayCache::new(REPLAY_CAPACITY, REPLAY_TTL);
+        let nonce = |i: usize| {
+            let mut n = [0u8; NONCE_LEN];
+            n[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            n
+        };
+        let in48 = |net: u16| IpAddr::from([0x2001, 0xdb8, 1, net, 0, 0, 0, 1]);
+        for i in 0..REPLAY_NET_SHARE {
+            // a /64 of its own for every half share
+            let src = in48((i / (REPLAY_SOURCE_SHARE / 2)) as u16);
+            assert_eq!(c.check_from(&nonce(i), Some(src), t0), Replay::Fresh, "{i}");
+        }
+        let fresh = Some(in48(999));
+        assert_eq!(
+            c.check_from(&nonce(REPLAY_NET_SHARE), fresh, t0),
+            Replay::Limited
+        );
+        let other = Some(IpAddr::from([0x2001, 0xdb8, 2, 0, 0, 0, 0, 1]));
+        assert_eq!(
+            c.check_from(&nonce(REPLAY_NET_SHARE), other, t0),
+            Replay::Fresh
+        );
+    }
+
+    /// The limit is asked before the nonce is remembered; thirty computers
+    /// behind one address, all starting at once, are within it.
+    #[test]
+    fn a_source_past_its_rate_leaves_nothing_in_the_cache() {
+        let (o, t0, now) = (obfs(), Instant::now(), 1_800_000_000);
+        let limit = crate::lighthouse::Timing::default().handshake_per_ip;
+        o.limit_sources(limit);
+        let hs1 = Packet::Hs1 {
+            init_idx: 1,
+            msg: vec![1; 32],
+        }
+        .encode()
+        .unwrap();
+        let fresh = || {
+            o.seal_at(
+                PacketKind::Handshake,
+                &hs1,
+                PadPolicy::Auto { pad_data: 0 },
+                now as u32,
+            )
+            .unwrap()
+        };
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        let from = |d: &[u8], src, at| o.open_replay(d, now, Some(src), at).map(|_| ());
+        for _ in 0..30 {
+            from(&fresh(), a, t0).unwrap();
+        }
+        for _ in 30..limit.burst as usize {
+            from(&fresh(), a, t0).unwrap();
+        }
+        let refused = fresh();
+        let limited = Err(Reject::Limited { enroll: false });
+        assert_eq!(from(&refused, a, t0), limited);
+        // it was not remembered: once the source may again, it is taken once
+        let later = t0 + Duration::from_secs(1);
+        assert_eq!(from(&refused, a, later), Ok(()));
+        assert_eq!(from(&refused, a, later), Err(Reject::Replayed));
+        assert_eq!(from(&fresh(), "198.51.100.2".parse().unwrap(), t0), Ok(()));
+    }
     use crate::wire::{Message, Packet, AEAD_TAG_LEN};
     use rand::{rngs::StdRng, RngCore, SeedableRng};
 
