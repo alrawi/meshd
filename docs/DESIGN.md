@@ -1169,7 +1169,10 @@ endpoints and the last proven direct address. It is written when its content
 changed, first 10 s after the start, then at most every 5 minutes, and at a
 clean stop. A file that does not parse is ignored whole. A certificate in it
 counts only if it verifies against the CA and the saved revocation list, and a
-newer list removes entries.
+newer list removes entries. The clock is left out of that: an ended certificate
+keeps its computer's name and address (no connection is made with it), so that
+whoever sets the clock cannot take them; such entries give way first when the
+list is full.
 
 With no lighthouse session for 5 s, the remembered peers are put in the peer
 table with those addresses; handshakes and PINGs then go to them as to any
@@ -1314,8 +1317,8 @@ that a restart wakes no resting node.
   that takes the halves or goes ahead of the rule is not fought; status then
   says the mesh is not reachable. On macOS meshd also watches the routing
   table (`PF_ROUTE`) and looks again within 2 to 3 seconds of a change to a
-  network or default route, so the socket follows the default route without
-  waiting for the refresh.
+  network or default route, or to a static route for one address, so the socket
+  follows the default route without waiting for the refresh.
 
 **Names (0.9).** While `meshd up` runs, `/etc/hosts` holds a block between
 `# meshd <interface> begin` and `# meshd <interface> end` (on macOS, where the
@@ -1428,7 +1431,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     `rule_priority`; a start otherwise removes the stale rules and table of a
     dead run. Two meshes on one host need distinct `runtime_dir`, `interface`,
     `route_table`, `fwmark` and `rule_priority` (the nft table and the iptables
-    comment tag carry the interface name); only one of them can have an exit,
+    comment tag carry the interface name), and different mesh networks (the
+    member rules of one would take the other's); only one of them can have an exit,
     since each one's table rule would take the other's tunnel packets.
 
     **Reverse-path filtering and the connmark rules.** With the exit route in,
@@ -1578,7 +1582,10 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     com.apple/meshd -f -`: first the translation rule `nat on <egress if> from
     <mesh net> to any -> (<egress if>)`, then `pass in quick on <utun> inet from
     <mesh net> to any keep state` (stateful, so replies are allowed back) and
-    `block drop in quick on ! <utun> inet from any to <mesh net>`; then `pfctl
+    `block drop in quick on ! <utun> inet from any to <mesh net>` (where this
+    Mac has an address inside the mesh range on another interface, the block is
+    to a table of the range without it, loaded again when it changes: the Mac
+    is not cut off from that network); then `pfctl
     -E`, whose token is kept and released with `pfctl -X <token>` on shutdown,
     after the anchor is flushed. The egress interface is the default route's. A
     subnet router has a `nat` rule more for every other interface that one of

@@ -30,8 +30,9 @@ A network you are on can also hand out addresses of the mesh's own range
 (`10.77.0.0/24` unless you chose another; it is no secret). The address of a
 computer of the mesh that this one knows stays that computer's: what is sent to
 it goes into the mesh, whatever that network says. A computer is known once the
-two have been in touch, and until it is revoked. Every other address of that
-network is as it was.
+two have been in touch, and until it is revoked, also after its certificate has
+ended: a clock that somebody else sets changes nothing about it. Every other
+address of that network is as it was. All of this holds while meshd runs.
 
 - **Linux** also takes nothing from that network in such a computer's name, but
   for a DHCP server's answer (UDP from port 67 to port 68) where one there has
@@ -104,9 +105,10 @@ through the mesh. A Mac does not have this rule yet.
 - Someone with root on one of your computers.
 - A local network inside the mesh range, for the computers this one has not been
   in touch with yet (one that has just joined knows none): whoever holds such an
-  address there answers for it. A `.mesh` name is there only for a known
-  computer. Nor is IPv6 guarded that way, but to use that takes the mesh's `fd..`
-  prefix, which nobody gets without the join string.
+  address there answers for it. Any other `.mesh` name, and every one while
+  meshd does not run, is asked of the network's name server, which can answer
+  what it likes. Nor is IPv6 guarded that way, but to use that takes the mesh's
+  `fd..` prefix, which nobody gets without the join string.
 - A route of a local network that is narrower than a subnet route you use
   through the mesh takes that traffic on macOS (`meshd status` says so), as the
   same network at a café does on either system.
@@ -116,7 +118,10 @@ through the mesh. A Mac does not have this rule yet.
 - A revoked certificate on a computer whose clock is set back: a certificate
   leaves the revocation list a day after it has ended, and a computer that then
   believes an earlier date takes it again. That needs the revoked computer's
-  key and control of the other's clock.
+  key and control of the other's clock. A computer that was off from before a
+  revocation until the certificate had left the list also keeps that computer's
+  name and address (it makes no connection with it); deleting `peers.cache`
+  while meshd is stopped ends that.
 - With an exit node: IPv6 goes through it only from a Linux client through a
   Linux exit node that has IPv6 of its own; otherwise it is refused while the
   exit is in use. DNS is not managed: a name server on your own network is asked

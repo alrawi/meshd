@@ -801,8 +801,9 @@ SIGINT makes it give up the cleanup after a short best effort and exit at once
 per runtime directory (`/run/meshd`): a second `meshd up` is refused, because
 two daemons would delete each other's rules. To run two meshes on one host, give
 each its own `runtime_dir`, `interface`, `route_table`, `fwmark` and
-`rule_priority` (see [An exit node](#an-exit-node)); only one of them can use an
-exit node.
+`rule_priority` (see [An exit node](#an-exit-node)), and different mesh
+networks: where two overlap, one gets what is meant for computers of the other
+(on Linux `meshd status` says so). Only one of them can use an exit node.
 
 The interface is called `mesh0` (where there is no TUN, with a peer `mesh0p`).
 To use another name, set `interface = "..."` in
@@ -1035,7 +1036,7 @@ a day per idle peer in each direction. Handshake and enrollment packets are
 always padded into one common length range, and when `pad_data` is off
 keepalives and other control messages get 0 to 63 random bytes. Padding never
 takes a datagram past 1472 bytes. See DESIGN.md, "Padding and overhead". Two meshes on one host need distinct `runtime_dir`, `interface`,
-`route_table`, `fwmark` and `rule_priority`. A second mesh can have subnet
+`route_table`, `fwmark` and `rule_priority`, and different mesh networks. A second mesh can have subnet
 routes or be a router, but not use an exit node as well: each one's table rule
 would catch the other's tunnel packets.
 
@@ -1308,7 +1309,8 @@ a block in `/etc/hosts` between `# meshd mesh0 begin` and `# meshd mesh0 end`
 the rest of the file is left as it is. The names come from the computers'
 certificates, so they cannot be made up by anyone without the CA key. A computer
 that has not been online since this one joined is not known yet; after that its
-name stays (from `peers.cache`) until it is revoked or its certificate runs out.
+name stays (from `peers.cache`) until it is revoked, or a newer certificate has
+its name or address.
 The lighthouse has no name.
 
 A name that a line of your own in `/etc/hosts` already defines is left to that
@@ -1535,6 +1537,10 @@ nothing else.
 **Before going back to 0.9 from a newer release**, stop meshd normally, or run
 `sudo meshd remove-device` if it was killed: 0.9 does not know the refusal of
 IPv6 that a killed newer meshd leaves behind, and IPv6 would stay dead.
+Nor do 0.9 and 0.8 know the policy rule for the known computers of the mesh
+(priority 5099, `... lookup 51900 suppress_prefixlength 0`) that 1.0 or newer
+leaves when killed on Linux. That one does no harm there; `remove-device` of the
+newer release, or a start and stop of it, removes it.
 
 Also take out of a computer's `config.toml` what 0.9 and 0.8 cannot read, or
 they do not start: an `ipv6 = false` line, and an IPv6 address of the lighthouse
@@ -1851,7 +1857,8 @@ sysctl net.inet.ip.forwarding                 # 1
 The anchor also holds the filter rules: a stateful `pass in quick on <utun>
 inet from <mesh network>` for traffic that comes from the mesh, and a
 `block drop in quick on ! <utun> inet from any to <mesh network>` for new
-connections into the mesh from elsewhere. Both are `quick`, and they are read
+connections into the mesh from elsewhere (this Mac's own address on a local
+network inside the mesh range is left out of it). Both are `quick`, and they are read
 where the `anchor "com.apple/*"` line stands: a rule of your own that keeps the
 mesh from a service of this Mac works only if it is `block ... quick` and
 stands before that line. If another tool (a VPN client, an "Internet Sharing" setup, a hand-written
