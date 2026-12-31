@@ -889,35 +889,38 @@ cannot reach mesh machines through it, even if it adds a route to the mesh
 network via the router.
 
 **Between the router's other networks** (Linux). Forwarding is a setting of the
-whole machine. Where meshd switched it on itself, the interfaces that existed
-at that moment and did not forward still do not forward to each other: a new
-connection that comes in on one of them and would leave by another is dropped,
-unless a firewall rule redirected it there (DNAT). What leads to this
-computer's own guests only is never closed: a bridge with nothing but virtual
-ports or none (`docker0`, `lxcbr0`, `virbr0`) and, outside a container, a
-`veth` without a default route, so Docker, LXC or a virtual machine host work
-whether they were started before meshd or after it. A tunnel or TAP device of
-its own, of another VPN for one, counts as a network card. Interfaces that
-appear after meshd's start are not named until meshd is started again. Where
-forwarding was already on when meshd started, it adds no such rule: the machine forwarded before. To make a router of its own out of
-a machine on which meshd runs, stop meshd, switch forwarding on, and start it
-again. On macOS there is no such rule: a
-Mac that is a router forwards between all of its networks.
+whole machine. Where meshd switched it on itself, a new connection that comes in
+on a network card leaves only by the same card or into the mesh, unless a
+firewall rule redirected it there (DNAT), so a stranger on one of the router's
+links gets nowhere through it, containers included. Containers, virtual
+machines and other VPNs on the router get out as before, whether started before
+meshd or after it. `meshd status` says when something was dropped. Where
+forwarding was already on when meshd started, meshd adds no such rule. To make
+the machine forward between its own networks, put `net.ipv4.ip_forward = 1`
+into a file in `/etc/sysctl.d`, or stop meshd, switch forwarding on and start it
+again. On macOS there is no such rule: a Mac that is a router forwards between
+all of its networks.
 
 While meshd is stopped, forwarding is off again if it was off before meshd
-started. Containers or virtual machines whose host counted on it (they were
-started after meshd and found it on) have no network then, until meshd, `sysctl
--w net.ipv4.ip_forward=1` or a restart of Docker switches it on. To be
-independent of the order, put `net.ipv4.ip_forward = 1` into a file in
-`/etc/sysctl.d`; meshd then adds no rule between your networks either.
+started. Containers or virtual machines whose host counted on it have no network
+then, until meshd, `sysctl -w net.ipv4.ip_forward=1` or a restart of Docker
+switches it on; the file in `/etc/sysctl.d` makes them independent of that.
 
 **The mesh address is reached through the mesh only** (Linux). On every
 computer meshd drops, before anything else looks at it, what arrives on another
 interface for its mesh address, or claims to come from the mesh network: an nft
 table `inet meshd-in-mesh0`, or iptables chains of that name. So a service that
 listens on the mesh address answers members, not the local network. This
-computer's own containers and network namespaces may use the address: a bridge
-with only virtual ports, and a `veth` outside a container, are let by.
+computer's own containers and network namespaces may use the address (a bridge
+with only virtual ports, and a `veth` outside a container), but not send in the
+name of a member.
+
+**A mesh network that holds your local network** (a mesh made with
+`--network 192.168.0.0/16` while the computer is on 192.168.1.0/24, say) is best
+avoided: computers of the mesh that have an address in the local network cannot
+be reached from there, and the local network can send in their names. meshd
+still lets the local network reach the computer (not on its mesh address), and
+`meshd status` says that the two overlap.
 
 A Mac that is no router needs no such rule: as tested on macOS 26.7.3 (other
 versions may differ), a packet for its mesh address that arrives on another

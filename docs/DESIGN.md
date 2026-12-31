@@ -1545,7 +1545,16 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     (`ip saddr <mesh net> oifname != "<mesh if>" masquerade`) and a `forward`
     chain: `iifname "<mesh if>" accept`, `oifname "<mesh if>" ct state
     established,related accept`, `oifname "<mesh if>" counter drop`; removed
-    with `nft delete table ip meshd-<if>`. If `nft` is missing or fails, `iptables`
+    with `nft delete table ip meshd-<if>`. Where meshd switched forwarding on,
+    the `forward` chain also closes the network cards off (no guest, no tunnel,
+    no bridge port; a VLAN, a bond, a bridge with a card in it, in a container
+    every `veth`): after `ct state established,related accept` and `ct status
+    dnat accept`, one `iifname "<card>" oifname != "<card>" counter drop` a
+    card, and before it a rule that notes the pair of interfaces in a set, for
+    `meshd status`. The question is where a packet comes *in*, so what appears
+    behind the cards later (a container bridge, a VPN's tunnel) needs no rule,
+    and gets out. A card that appears later is named at the next refresh. If
+    `nft` is missing or fails, `iptables`
     rules tagged `--comment meshd:<if>` are used: the same three rules *inserted* at
     the top of FORWARD (`-I FORWARD 1..3`, so a distribution's or Docker's
     earlier accept cannot pre-empt the drop), plus a MASQUERADE rule in `nat`
@@ -1571,6 +1580,17 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     -P FORWARD DROP`) wins over meshd's accept. meshd looks for it at the start
     of a forwarding node and at every refresh, warns (log and `meshd status`)
     and points to INSTALL.md. It never modifies another table or chain.
+- What reaches this computer from outside the mesh (Linux, every node): table
+  `inet meshd-in-<if>`, `prerouting` at priority -300, or chains of that name
+  in `raw`. It drops what is for the mesh address or claims to come from the
+  mesh network; the order, with the exceptions for guests and for a local
+  network that lies inside the mesh network, is written once, at the top of
+  `src/platform/guard.rs`. It is in before the address is put on the interface
+  and goes after the address is gone, and it follows interfaces, addresses and
+  routes as they change (a new address within a quarter of a second). The other
+  rules need no exception of that kind: the policy rule for the mesh network
+  looks in `main`, where the narrower route of a local network wins, and only
+  public routes can go round an exit node.
 - **Crash recovery and the state file.** `<runtime_dir>/state` (TOML) records
   what a run has changed: the original forwarding and `src_valid_mark` values
   (only if meshd changed them), the nft tables, iptables rules and pf anchor

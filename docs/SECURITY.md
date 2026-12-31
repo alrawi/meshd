@@ -103,7 +103,9 @@ through the mesh. A Mac does not have this rule yet.
   for it on a Mac that is no router and relies on macOS, which, as tested on
   macOS 26.7.3, takes no packet for that address from another link (IPv4 and
   IPv6). On a Mac that is a router, a pf rule of meshd's drops them over IPv4;
-  over IPv6 it is macOS alone (see INSTALL.md). Linux has meshd's own rule.
+  over IPv6 it is macOS alone (see INSTALL.md). Linux has meshd's own rule;
+  where the mesh network holds a computer's local network, that network is let
+  in, and whoever is on it can send as a member with an address in it.
 - With an exit node, a hostile local network: a route it hands out (DHCP, IPv6
   router advertisement) wins over the exit route, `exit_strict` included, and
   that traffic leaves past the tunnel, where the network sees and can answer it.
