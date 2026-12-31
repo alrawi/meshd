@@ -1398,6 +1398,14 @@ pub fn macos_scoped_cmd(action: &str, route: &Gateway) -> Cmd {
     Cmd::with_args("route", a)
 }
 
+// (for fuzz/ only: a way in to what has none; not in any build of meshd)
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_macos_parsers(text: &str, route: &Gateway, net: &str) {
+    let _ = macos_scoped_is_ours(text, route);
+    let _ = macos_block6_of(text, net);
+}
+
 /// Does the output of `route -n get -ifscope <if> default` show `route` as
 /// meshd adds it? A lookup that finds no scoped default answers with the
 /// unscoped one, which has neither flag.

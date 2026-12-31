@@ -1,0 +1,134 @@
+# Security
+
+What meshd protects, what it does not, and what to do when something is lost.
+The wire details are in [PROTOCOL.md](PROTOCOL.md).
+
+meshd has had no review by an independent outside party.
+
+## What the protection rests on
+
+- **The CA key** (on the lighthouse, `ca.key`) signs every certificate and the
+  revocation list. Whoever has it *is* the mesh.
+- **A computer's own key** (`node.key`) and certificate say who it is. All
+  traffic between two computers is encrypted and authenticated between those
+  two (Noise XX), also when the lighthouse relays it.
+- **The mesh secret**, one for everybody, wraps every datagram so that it looks
+  like random bytes, and keeps meshd silent towards anyone without it. It is
+  not what keeps a member out or traffic private.
+
+## Against whom
+
+**Somebody on the way** (the café's router, a provider). Cannot read or change
+what you send, pose as a computer of the mesh, or usefully replay what they
+recorded. They do see which addresses talk to each other, when and how much,
+and they can slow, drop or block it. Packet sizes are hidden only with
+`pad_data`. A network that blocks all unrecognised traffic blocks meshd's UDP;
+the HTTPS fallback looks much like a browser, but is no promise against a
+determined censor, and your domain name is visible in it.
+
+**A stranger who scans your server.** Gets no answer on the UDP port. With the
+TCP fallback the port is seen to be open, but nothing is sent before a valid
+first message. With the HTTPS fallback they see your web server and its
+ordinary answers. None of this stops someone from flooding the server.
+
+**Someone who holds the join string** but is no member (it leaked). Can
+recognise the mesh's traffic, get the lighthouse's certificate (its name and the
+mesh network), and ask to join, also under a name you are about to use. They
+join only if you approve them: always compare the verification code and pass it
+(`meshd approve NAME --code ...`). Then rotate the secret.
+
+**A member of the mesh that turned hostile.** It cannot pose as another member,
+read what two others send each other, or give itself routes or the exit role:
+those are in the certificate. But **meshd has no rules between members**: it can
+reach every service every other member offers on its mesh address, as on a
+shared LAN, so keep passwords and firewalls on those services. It learns the
+names and addresses of the others, and it can load them and the lighthouse with
+traffic. If it is your exit node or a subnet router, it sees what you send
+through it, as any router does. Revoke it.
+
+**A stolen laptop.** The keys are files that only root can read, **without a
+password**. Whoever can read the disk is that computer until you revoke it:
+encrypt your disks.
+
+**A server that was broken into.** Two cases.
+
+- *Only the lighthouse program misbehaves.* With the packaged systemd service
+  it cannot read `ca.key` or change what was issued. It can see who talks to
+  whom, stop relaying, list false requests to join (another reason to compare
+  the code) and confuse computers with a false mesh secret. It cannot read
+  relayed traffic. But it runs as root, and the service's limits are not a wall
+  against an intruder who can run code in it: after a real break-in, assume the
+  next case.
+- *Root on the server* (the intruder, or the provider itself). **The whole mesh
+  is lost**: `ca.key` lies there so that certificates can be renewed. The
+  intruder can issue a certificate for any name and address, stand between any
+  two computers and read and change their traffic, and give themselves routes
+  that pull your traffic to them. There is no way to replace the CA key of a
+  running mesh: make a new one.
+
+## What meshd does not protect against
+
+- Someone with root on one of your computers.
+- Anything an exit node's destination or provider sees: from there on, traffic
+  is as unprotected as it would be from that machine.
+- Hiding that you use a server, or traffic analysis by someone who watches it.
+- With an exit node: IPv6 is not carried (it is refused while the exit is in
+  use), and DNS is not managed: a name server on your own network is asked
+  directly. An exit that was in use and falls silent stays chosen, and nothing
+  goes out directly. Traffic does go out directly if the exit never came up,
+  after a restart or stop of meshd, or when it is no longer allowed
+  (`exit_strict = true`, Linux, blocks that while meshd runs).
+- Revocation reaching a computer that cannot reach the lighthouse. Until it gets
+  the new list it still trusts the old certificate.
+- Flooding and other ways of simply stopping it.
+
+## Which key lies where
+
+| what | where | if somebody else gets it | if you lose it |
+| --- | --- | --- | --- |
+| `ca.key` | lighthouse, `/var/lib/meshd` | the mesh is theirs: new mesh | nothing can be approved, renewed or revoked: restore, or new mesh |
+| `lighthouse.key` | same | they can pose as your lighthouse if they also get its traffic: treat as `ca.key` | restore, or new mesh |
+| mesh secret | lighthouse and every member, `secrets/`; in every join string | they can recognise and knock: rotate | members ask again with `meshd rekey` |
+| `node.key`, `node.cert` | each member, `/etc/meshd` | they are that computer: revoke | join again |
+| backup file and its password | where you put it | the file alone: they can guess the password at their leisure. Both: new mesh | make a new backup now |
+
+A certificate lasts 730 days (the lighthouse's 3650) and is renewed by itself
+while the computer connects. The backup password needs at least 12 characters;
+use a long random one, since it is all that protects `ca.key` in the file.
+
+## What to do
+
+**A computer is lost or stolen.** On the server:
+
+1. `sudo meshd revoke NAME --rotate-secret`. With `--grace 0` the old secret
+   stops at once; computers that are off just then need `meshd rekey` later.
+2. `meshd lighthouse join-string` gives the new string for computers you add.
+3. Make a new backup.
+4. Change whatever else was on that computer: passwords, other keys.
+
+A computer that cannot reach the lighthouse learns of the revocation only when
+it next does.
+
+**The join string leaked.** `sudo meshd lighthouse rotate-secret`, then look at
+`meshd pending` and `meshd deny` what you do not know.
+
+**The server is gone, but not in other hands.** Restore the backup on a new one
+([INSTALL.md](INSTALL.md#backup-and-restore)). Revoke again whatever you revoked
+after the backup was made. Without a backup: a new mesh, as below.
+
+**The server or `ca.key` is in other hands.**
+
+1. Stop meshd on every computer at once (`sudo systemctl stop meshd`; on a Mac,
+   unload the launchd job). Switch the old lighthouse off if you still can.
+2. On a clean server, `meshd lighthouse init`. Do **not** restore a backup of
+   the old mesh: it holds the same CA key.
+3. On every computer, move `/etc/meshd` away, then `meshd join` with the new
+   join string, and approve it with its code.
+4. Change the passwords that crossed the old mesh.
+
+## Reporting a fault
+
+Please report a security fault privately: on the repository's **Security** tab,
+**Report a vulnerability**. If that button is not there, open an issue that says
+only that you have a security report, without details, and ask how to send it.
+Say which version (`meshd --version`), what you did and what happened.

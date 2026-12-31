@@ -146,14 +146,18 @@ pub fn check_domain(domain: &str) -> Result<String> {
             && !l.starts_with('-')
             && !l.ends_with('-')
     };
-    let labels: Vec<&str> = domain.split('.').collect();
-    if domain.len() <= 253
-        && labels.len() >= 2
-        && labels.iter().all(|l| label(l))
-        && labels
-            .last()
-            .is_some_and(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
-    {
+    // the length first, and the labels one by one: nothing is collected
+    let fits = domain.len() <= 253 && {
+        let mut labels = 0;
+        let mut last = "";
+        domain.split('.').all(|l| {
+            labels += 1;
+            last = l;
+            label(l)
+        }) && labels >= 2
+            && last.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    if fits {
         Ok(domain.to_ascii_lowercase())
     } else {
         Err(Error::invalid(format!(
@@ -497,6 +501,37 @@ mod tests {
             format!("{}.org{p}", "a.".repeat(200)),
         ] {
             assert!(WebAddr::parse(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    // At the edges of the two length and label rules, the answer and the words.
+    #[test]
+    fn a_domain_at_the_edges() {
+        let of = |n: usize| {
+            let head = "a".repeat(63);
+            let last = "a".repeat(n - 3 * 64);
+            format!("{head}.{head}.{head}.{last}")
+        };
+        assert_eq!((of(253).len(), of(254).len()), (253, 254));
+        for good in [of(253), "a.b".to_string(), "1.b2".to_string()] {
+            assert_eq!(check_domain(&good).unwrap(), good);
+        }
+        let many = ".".repeat(5000);
+        for bad in [
+            of(254).as_str(),
+            "",
+            ".",
+            "a",
+            "a.",
+            ".a",
+            "a..b",
+            "a.1",
+            "a.b.123",
+            many.as_str(),
+        ] {
+            let said = check_domain(bad).unwrap_err().to_string();
+            let want = format!("{bad:?} is not a domain name such as example.org");
+            assert!(said.ends_with(&want), "{said}");
         }
     }
 

@@ -35,6 +35,10 @@ brotli-decompressor = "6"
 # The web's root certificates, built in: no dependence on what the machine has.
 webpki-root-certs = "1"
 
+# fuzz/ builds the crate with --cfg fuzzing, which opens a few parsers to it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [dev-dependencies]
 # The test server's side of certificate compression.
 brotli = "9"

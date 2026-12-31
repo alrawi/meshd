@@ -52,9 +52,10 @@ management.
 **IPv6 is not tunnelled.** An exit node carries IPv4 only. While one is in use
 meshd refuses IPv6 beyond the local networks, so that programs fall back to IPv4
 and nothing leaves with the machine's real address (see
-[docs/INSTALL.md](docs/INSTALL.md#ipv6-and-exit-nodes)). If the exit node is not
-available the client fails open and says so (`exit_strict = true` blocks IPv4
-instead, on Linux).
+[docs/INSTALL.md](docs/INSTALL.md#ipv6-and-exit-nodes)). An exit node in use that
+falls silent stays chosen: nothing goes out directly. If it cannot be used at all
+(never came up, after a restart while it is away, no longer allowed) the client
+fails open and says so (`exit_strict = true` blocks IPv4 instead, on Linux).
 
 ## Install and set up (the wizard)
 
@@ -380,6 +381,11 @@ price of about N/2 bytes per datagram; `"mtu"` hides them entirely, costs nothin
 transfers of full-size packets, but 8 to 15 times the traffic for small
 packets and about 47 MB a day per idle peer. `meshd status` shows the value in
 use and where it came from. See DESIGN.md, "Padding and overhead".
+
+## Security
+
+What meshd protects and what it does not, where the keys are, what to do after
+a loss and how to report a fault: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## License
 

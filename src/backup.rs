@@ -275,6 +275,17 @@ fn decode(plain: &[u8]) -> Result<(u64, Vec<Entry>)> {
     Ok((created, entries))
 }
 
+// (for fuzz/ only: a way in to what has none; not in any build of meshd)
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_decode(plain: &[u8]) -> Option<(u64, Vec<(String, u32, Vec<u8>)>)> {
+    let (created, entries) = decode(plain).ok()?;
+    let entries = entries
+        .into_iter()
+        .map(|e| (e.name, e.mode, e.data.to_vec()));
+    Some((created, entries.collect()))
+}
+
 /// Write the state directory `dir` to the new file `file` (mode 0600) and
 /// read it back. Returns what was left out (see [`collect`]).
 pub fn backup(dir: &Path, file: &Path, password: &str) -> Result<Vec<String>> {

@@ -1,0 +1,68 @@
+# `cargo deny check`: known faults in dependencies, their licences, one copy of
+# each cryptography crate, and nothing from anywhere but crates.io.
+
+[graph]
+# the targets meshd is released for
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+# every advisory fails, unmaintained and unsound ones included; an exception
+# goes here with its reason
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# those of THIRD_PARTY.md, and two of crates that only take part in the build:
+# ISC (libloading, under bindgen) and Unicode-3.0 (a macro's table)
+allow = [
+    "ISC",
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# (two releases of syn are a matter of build time, not of safety)
+multiple-versions = "warn"
+wildcards = "deny"
+# one TLS and one implementation of each primitive: a second copy of these
+# fails, whoever brings it in
+deny = [
+    { crate = "aead", deny-multiple-versions = true },
+    { crate = "aes", deny-multiple-versions = true },
+    { crate = "aes-gcm", deny-multiple-versions = true },
+    { crate = "blake2", deny-multiple-versions = true },
+    { crate = "chacha20", deny-multiple-versions = true },
+    { crate = "chacha20poly1305", deny-multiple-versions = true },
+    { crate = "curve25519-dalek", deny-multiple-versions = true },
+    { crate = "ed25519-dalek", deny-multiple-versions = true },
+    { crate = "poly1305", deny-multiple-versions = true },
+    { crate = "sha2", deny-multiple-versions = true },
+    { crate = "subtle", deny-multiple-versions = true },
+    { crate = "zeroize", deny-multiple-versions = true },
+    { crate = "boring", deny-multiple-versions = true },
+    { crate = "boring-sys", deny-multiple-versions = true },
+    # another TLS or cryptography library
+    { crate = "openssl-sys" },
+    { crate = "ring" },
+    { crate = "aws-lc-sys" },
+    { crate = "rustls" },
+    { crate = "native-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -107,6 +107,13 @@ fn parse_link_mac(text: &str) -> Option<[u8; 6]> {
     parts.next().is_none().then_some(m)
 }
 
+// (for fuzz/ only: a way in to what has none; not in any build of meshd)
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_parse_link_mac(text: &str) -> Option<[u8; 6]> {
+    parse_link_mac(text)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Existing {
     Absent,
