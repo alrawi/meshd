@@ -3401,7 +3401,8 @@ impl Engine {
     }
 
     /// What the peer takes: as said on its newest session, or, while that is
-    /// too new for it to have said anything, on an earlier one.
+    /// too new for it to have said anything, on an earlier one; with no
+    /// session that has been heard, as it said last.
     fn peer_caps(&self, ip: Ipv4Addr, now: Instant) -> u32 {
         let Some(p) = self.peers.get(&ip) else {
             return 0;
@@ -3412,10 +3413,10 @@ impl Engine {
                 return caps;
             }
             if s.heard && now.saturating_duration_since(s.created) >= CAPS_GRACE {
-                break;
+                return 0;
             }
         }
-        0
+        p.caps
     }
 
     /// Inbound IP packet from an authenticated peer.
@@ -3859,6 +3860,25 @@ impl Engine {
         (!self.quiet() && p.last_rx.is_none_or(old) && (unlisted || failed)).then_some(exit)
     }
 
+    /// Whether the exit node carries IPv6 it says on a session, and until it
+    /// has, IPv6 is refused here, so no IPv6 traffic would open one: an exit
+    /// node never heard from is called.
+    fn call_exit(&mut self, now: Instant, out: &mut Out) {
+        if self.policy.prefix6.is_none() || self.quiet() {
+            return;
+        }
+        let Some(ip) = self.table.exit.as_ref().map(|e| e.ip) else {
+            return;
+        };
+        let new = self
+            .peers
+            .get(&ip)
+            .is_some_and(|p| p.last_rx.is_none() && !p.ended);
+        if new && self.best_session(ip).is_none() {
+            self.ensure_handshake(ip, now, out);
+        }
+    }
+
     fn tick_exit(&mut self, now: Instant) {
         let silent = self.silent_exit(now).map(|e| e.name.clone());
         if silent.is_some() == self.exit_silent {
@@ -4008,6 +4028,7 @@ impl Engine {
         self.tick_lighthouse(now, out);
         self.tick_stealth(now, out);
         self.tick_remembered(now, out);
+        self.call_exit(now, out);
         self.tick_exit(now);
         self.tick_peers(now, out);
         self.coding_tick(now);
@@ -8679,6 +8700,42 @@ mod tests {
         let [exit, other] = calls;
         assert!(exit.iter().any(|ms| *ms > 180_000), "{exit:?}");
         assert!(other.is_empty(), "{other:?}");
+    }
+
+    /// An exit node is called without traffic, to hear whether it carries
+    /// IPv6: one that never answers no more often than any other computer
+    /// that is wanted all the time.
+    #[test]
+    fn a_silent_exit_node_is_called_no_more_often_than_another_computer() {
+        let exit = |c: &mut Config| c.exit_node = Some("x".into());
+        let mut n = net_ending(exit, |c| c.exit = true);
+        n.f.e.policy.prefix6 = Some([0xfd, 1, 2, 3, 4, 5]);
+        let at = n.w.at(10);
+        let (x, y) = ("198.51.100.3:4000", "198.51.100.4:4000");
+        for (party, addr) in [(&n.x, x), (&n.y, y)] {
+            let cert = party.cert.encode().unwrap();
+            n.f.e.on_peer_msg(at, vec![sa4(addr)], &cert);
+        }
+        n.f.e.finish(at);
+        assert!(n.f.e.table.exit.is_some());
+        let (me, to) = (n.f.e.policy.ip, n.y.ip());
+        let mut calls = [0, 0];
+        for ms in (100..200_000).step_by(100) {
+            let mut wanted = Out::default();
+            n.f.e
+                .on_device_packet(n.w.at(ms), &ip_packet(me, to), &mut wanted);
+            let ticked = tick(&mut n.f.e, n.w.at(ms));
+            for out in [&wanted, &ticked] {
+                for s in sent(out, None) {
+                    if let Sent::Direct(a, Packet::Hs1 { .. }) = s {
+                        calls[0] += u32::from(a == sa(x));
+                        calls[1] += u32::from(a == sa(y));
+                    }
+                }
+            }
+        }
+        let [exit, other] = calls;
+        assert!(exit > 100 && exit <= other + 5, "{exit} {other}");
     }
 
     /// An address that now belongs to another computer keeps one name, though

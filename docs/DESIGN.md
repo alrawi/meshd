@@ -299,7 +299,9 @@ IPv6 table of peers is the IPv4 one read through the address.
 Whether a peer takes IPv6 it says itself (`CAPS`), as older releases drop such
 packets: until it has, none is sent to it and it has no AAAA name. The message
 is sent without an answer, again with the PINGs; the newest session that has
-had one speaks. A packet for a peer that has not been heard yet is dropped, so
+had one speaks, and with no session the last word stays. A client calls a
+chosen exit node that it has never heard, as no IPv6 traffic would (it is
+refused until the exit node has said that it carries it). A packet for a peer that has not been heard yet is dropped, so
 a first connection over IPv6 may take one retry.
 
 The interface gets the address with a /128 and the /48 as a route. It stays

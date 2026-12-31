@@ -138,3 +138,22 @@ fn an_exit_node_carries_ipv6_once_the_system_says_it_can() {
         x.os.recv_timeout(Duration::from_millis(300)).is_none()
     });
 }
+
+#[test]
+fn an_exit_node_is_asked_before_there_is_any_traffic_for_it() {
+    let m = Mesh::new();
+    let exit = NodeCfg {
+        exit: true,
+        ..NodeCfg::default()
+    };
+    let x = m.node("x", exit);
+    x.handle.set_carries6(true);
+    let via = NodeCfg {
+        exit_node: Some("x".to_owned()),
+        ..NodeCfg::default()
+    };
+    let a = m.node("a", via);
+    let far: Ipv6Addr = "2001:db8:9::1".parse().unwrap();
+    // nothing but IPv6 to the internet: nothing else would call the exit node
+    deliver_eventually(&a.os, &x.os, &packet6(addr6(&m, &a), far, 1), WAIT);
+}

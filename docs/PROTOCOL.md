@@ -543,7 +543,7 @@ arrives on a session, and again with the PINGs it sends that peer (never before 
 packet of the peer has arrived on the session). There is no answer. It says what
 holds for the sender now: the latest one on the newest session counts; while
 that session is less than 10 s old and none has come on it, the one of an earlier
-session. A peer that never sends one takes no IPv6 (0.8, 0.9, and `ipv6 =
+session; with no session, the last one. A peer that never sends one takes no IPv6 (0.8, 0.9, and `ipv6 =
 false`), and nothing else changes towards it.
 
 ## 7. Lighthouse, relay and paths

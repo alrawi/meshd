@@ -255,7 +255,7 @@ stop_node b
 # an interface of B's that forwards by itself
 ip -n "$P-b" link add own0 type veth peer name own1
 nsx b sh -c 'echo 1 >/proc/sys/net/ipv6/conf/own0/forwarding'
-sed -i '1i refresh_secs = 5' "$WORK/b/config.toml"
+sed -i 's/^refresh_secs.*/refresh_secs = 5/' "$WORK/b/config.toml"
 start_node b
 start_node a --exit-node b
 eventually "A, with an exit node that has no IPv6 way out, refuses IPv6" 90 exit_refuses
