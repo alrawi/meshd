@@ -143,6 +143,66 @@ eventually "the lighthouse session is up" 30 lighthouse_up
 IF=$(route_iface "$PEER")
 eventually "ping of a peer is answered again" 30 ping1 "$PEER"
 
+# ---- a local network with a computer's address ------------------------------
+# A café hands this Mac an address inside the mesh range, and somebody there
+# has a peer's address too. Played on a feth pair: before meshd, that one
+# answers; with meshd the peer does, and every other address of that network is
+# as it was.
+info "a local network that holds a peer's address"
+stop_up
+CAFE=10.77.0.1
+cafe_pings() { grep -c "^echo $1\$" "$WORK/cafe.log"; }
+on_cafe() { [ "$(route_iface "$1")" = feth5 ]; }
+in_mesh() { case "$(route_iface "$PEER")" in utun*) return 0 ;; *) return 1 ;; esac; }
+CAFE_PID=""
+if ifconfig feth5 create && ifconfig feth6 create && ifconfig feth5 peer feth6 &&
+  ifconfig feth5 inet 10.77.0.50/26 up && ifconfig feth6 up; then
+  python3 -I "$HERE/macos_cafe.py" feth6 "$(ifconfig feth6 | awk '$1 == "ether" { print $2 }')" \
+    "$CAFE" "$PEER" >"$WORK/cafe.log" 2>&1 &
+  CAFE_PID=$!
+  CAPTURES=$CAFE_PID
+  eventually "(setup) the played network is there" 10 grep -q ready "$WORK/cafe.log"
+  eventually "(before) without meshd the one there answers for the peer" 20 ping1 "$PEER"
+  ok "(before) ... it was that one" test "$(cafe_pings "$PEER")" -gt 0
+  start_up
+  eventually "meshd up is up beside that network" 20 is_up
+  eventually "the lighthouse session is up" 30 lighthouse_up
+  eventually "the peer's address is routed into the tunnel" 30 in_mesh
+  eventually "... and answers" 30 ping1 "$PEER"
+  BEFORE=$(cafe_pings "$PEER")
+  ok "... the peer itself" ping1 "$PEER"
+  ok "... and nothing of it reaches that network" test "$(cafe_pings "$PEER")" = "$BEFORE"
+  ok "(control) another address of that network is answered there" ping1 "$CAFE"
+  ok "(control) ... by the one there" test "$(cafe_pings "$CAFE")" -gt 0
+  eventually "status says which addresses are held" 40 status_has "network of feth5 .*$PEER (peer)"
+  # what a router's route, back after a change of Wi-Fi, does
+  route -n delete -host "$PEER" >/dev/null 2>&1
+  route -n add -host "$PEER" "$CAFE" >/dev/null 2>&1
+  ok "(control) a router's route for the peer's address is in" on_cafe "$PEER"
+  eventually "... and meshd takes the address back" 45 in_mesh
+  ok "... and the peer answers" ping1 "$PEER"
+  # the router itself has the peer's address: no route, and it is said
+  route -n add -ifscope feth5 default "$PEER" >/dev/null 2>&1
+  eventually "a router with the peer's address is left reachable" 45 on_cafe "$PEER"
+  ok "... and status says it" status_has "goes to the router and not to peer"
+  route -n delete -ifscope feth5 default >/dev/null 2>&1
+  eventually "... and without it the address is the peer's again" 45 in_mesh
+  kill "$CAFE_PID" 2>/dev/null
+  wait "$CAFE_PID" 2>/dev/null
+  CAPTURES=""
+  stop_up
+  ok "after the stop no route for the peer's address is left" test -z "$(netstat -rn -f inet | awk -v p="$PEER" '($1 == p || $1 == p "/32") && $4 ~ /^utun/')"
+else
+  fail "(setup) no third feth pair"
+fi
+ifconfig feth5 destroy 2>/dev/null
+ifconfig feth6 destroy 2>/dev/null
+start_up
+eventually "meshd up is up again" 20 is_up
+eventually "the lighthouse session is up" 30 lighthouse_up
+IF=$(route_iface "$PEER")
+eventually "ping of a peer is answered without that network" 30 ping1 "$PEER"
+
 # ---- a subnet route, there and back -----------------------------------------
 info "a subnet route through a played router"
 eventually "a host behind the router answers ping" 30 ping1 10.99.0.7

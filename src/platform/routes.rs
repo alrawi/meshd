@@ -51,6 +51,7 @@ use crate::cert::{format_cidr, net_contains};
 use crate::error::{Error, Result};
 use crate::node::{ExitInfo, Hooks, RouteEntry};
 use crate::platform::cmd::{failure_text, Cmd, Output, Runner};
+use crate::platform::ifaddrs::list_interfaces;
 use crate::platform::marks::Marks;
 use crate::platform::net::{
     macos_ipv6_interface, macos_primary, parse_linux_default, parse_macos_defaults,
@@ -2025,6 +2026,8 @@ struct Mine {
     block6: bool,
     /// Routes through the mesh interface.
     routes: BTreeSet<(Ipv4Addr, u8)>,
+    /// Those of them that are there for a known computer of the mesh only.
+    members: BTreeSet<(Ipv4Addr, u8)>,
     /// The scoped default on the uplink, if it is meshd's.
     scoped: Option<Gateway>,
     /// The last reading failed and nothing was changed for it.
@@ -2103,6 +2106,38 @@ pub struct MacNet {
     retry: AtomicBool,
     /// [`PROBE_HOLD`], replaceable in tests.
     probe_hold: Duration,
+    /// The addresses of this machine's interfaces, replaceable in tests.
+    local: Box<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
+}
+
+/// Another VPN's interface: a route it has for one address stays.
+fn is_vpn(iface: &str) -> bool {
+    ["utun", "ipsec", "tun", "tap"]
+        .iter()
+        .any(|p| iface.starts_with(p))
+}
+
+/// `route -n delete -host <ip>`: whatever leads to that one address.
+fn macos_forget_cmd(ip: Ipv4Addr) -> Cmd {
+    Cmd::new("route", &["-n", "delete", "-host", &ip.to_string()])
+}
+
+/// `10.77.0.3 (studio), 10.77.0.4 (nas)`: the known computers in `net/p`.
+fn held_names(
+    members: &BTreeMap<Ipv4Addr, String>,
+    routed: &BTreeSet<(Ipv4Addr, u8)>,
+    net: (Ipv4Addr, u8),
+) -> String {
+    let held: Vec<String> = members
+        .iter()
+        .filter(|(ip, _)| routed.contains(&(**ip, 32)) && net_contains(net.0, net.1, **ip))
+        .map(|(ip, name)| format!("{ip} ({name})"))
+        .collect();
+    match held.len() {
+        0 => "none".to_owned(),
+        1..=8 => held.join(", "),
+        more => format!("{} and {} more", held[..8].join(", "), more - 8),
+    }
 }
 
 fn fought_over(times: &[Instant]) -> bool {
@@ -2606,6 +2641,7 @@ impl MacNet {
                 .routes
                 .iter()
                 .filter(|r| !split.is_some_and(|h| h.contains(r)))
+                .filter(|r| !mine.members.contains(r))
                 .filter(|r| !EXIT_HALVES.contains(r) && Some(**r) != base)
                 .copied()
                 .collect(),
@@ -2641,7 +2677,93 @@ impl MacNet {
             foreign: Mutex::new(BTreeMap::new()),
             retry: AtomicBool::new(false),
             probe_hold: PROBE_HOLD,
+            local: Box::new(|| {
+                let all = list_interfaces().unwrap_or_default();
+                all.iter().map(|e| e.ip).collect()
+            }),
         }
+    }
+
+    /// The route for each known computer of the mesh: it goes in whatever a
+    /// local network has for that one address (a router's route, or an ARP
+    /// entry). All of them are added before one look at the table.
+    fn take_members(
+        &self,
+        mine: &mut BTreeSet<(Ipv4Addr, u8)>,
+        table: &Table,
+        members: &BTreeSet<(Ipv4Addr, u8)>,
+        skipped: &mut Vec<(String, String)>,
+    ) {
+        let mut missing = Vec::new();
+        for &r in members.difference(mine) {
+            match table.holder(r) {
+                Some(other) if other != self.mesh_if && is_vpn(other) => skipped.push((
+                    cidr_text(r.0, r.1),
+                    format!("another VPN has a route for this address of the mesh through {other}"),
+                )),
+                holder => missing.push((r, holder.filter(|i| *i != self.mesh_if))),
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        // record first: a crash right after an `add` must leave a note
+        let mut next = mine.clone();
+        next.extend(missing.iter().map(|m| m.0));
+        if !self.record(&next) {
+            return;
+        }
+        let add = |r: (Ipv4Addr, u8)| {
+            let out = self
+                .runner
+                .run(&macos_route_cmd("add", r.0, r.1, &self.mesh_if));
+            out.as_ref().is_ok_and(route_said_ok)
+        };
+        let mut said_ok = BTreeSet::new();
+        for &(r, holder) in &missing {
+            if let Some(other) = holder {
+                crate::errln!(
+                    "meshd: removing the route for {} through {other}: it is an address of a \
+                     computer of the mesh",
+                    r.0
+                );
+                let _ = self.runner.run(&macos_forget_cmd(r.0));
+            }
+            if add(r) {
+                said_ok.insert(r);
+            }
+        }
+        let mut after = self.table().ok();
+        let ours = |after: &Option<Table>, said_ok: &BTreeSet<_>, r| match after {
+            Some(t) => t.holder(r) == Some(self.mesh_if.as_str()),
+            None => said_ok.contains(&r),
+        };
+        // an entry that `netstat` does not count as a route was in the way
+        let again: Vec<(Ipv4Addr, u8)> = missing
+            .iter()
+            .map(|m| m.0)
+            .filter(|r| !ours(&after, &said_ok, *r))
+            .collect();
+        if !again.is_empty() {
+            for &r in &again {
+                let _ = self.runner.run(&macos_forget_cmd(r.0));
+                if add(r) {
+                    said_ok.insert(r);
+                }
+            }
+            after = self.table().ok();
+        }
+        for (r, _) in missing {
+            if ours(&after, &said_ok, r) {
+                mine.insert(r);
+            } else {
+                skipped.push((
+                    cidr_text(r.0, r.1),
+                    "the route for this computer of the mesh could not be added".to_owned(),
+                ));
+            }
+        }
+        self.record(mine);
     }
 
     fn table6(&self) -> Option<Vec<(Ipv6Addr, u8, String)>> {
@@ -2900,6 +3022,32 @@ impl RouteNet for MacNet {
             wanted.extend(&split);
         }
         let mesh: Vec<(Ipv4Addr, u8)> = base.into_iter().chain(split.clone()).collect();
+        // a known computer's address is that computer's: a route of its own,
+        // more specific than anything a local network has
+        let mut members = BTreeSet::new();
+        let local = if want.members.is_empty() {
+            Vec::new()
+        } else {
+            (self.local)()
+        };
+        for (&ip, name) in &want.members {
+            let router = table
+                .defaults
+                .iter()
+                .any(|d| d.route.ip == Some(ip) && d.route.iface != self.mesh_if);
+            if router {
+                // (a route into the tunnel would take this Mac off the net)
+                skipped.push((
+                    cidr_text(ip, 32),
+                    format!(
+                        "the local router has the address of {name}: what is sent to {ip} goes \
+                         to the router and not to {name}"
+                    ),
+                ));
+            } else if !local.contains(&ip) && wanted.insert((ip, 32)) {
+                members.insert((ip, 32));
+            }
+        }
         let mut repaired = std::mem::take(&mut all.repaired);
         let mine = &mut all.routes;
         let mut foreign = lock_set(&self.foreign);
@@ -2911,6 +3059,8 @@ impl RouteNet for MacNet {
             match table.holder(r) {
                 // said in one line, below
                 Some(_) if mesh.contains(&r) => {}
+                // said when it is taken back
+                Some(other) if members.contains(&r) && !is_vpn(other) => {}
                 None => {
                     let times = repaired.entry(r).or_default();
                     times.retain(|t| t.elapsed() < FIGHT_WINDOW);
@@ -2951,7 +3101,11 @@ impl RouteNet for MacNet {
                     );
                 }
             };
+        self.take_members(mine, &table, &members, &mut skipped);
         for &r in wanted.difference(&mine.clone()) {
+            if members.contains(&r) {
+                continue;
+            }
             if let Some(other) = table.holder(r).filter(|i| *i != self.mesh_if) {
                 note(&mut foreign, r, other);
                 continue;
@@ -3060,26 +3214,68 @@ impl RouteNet for MacNet {
             )),
             (None, Some(((n, p), other))) => {
                 let net = cidr_text(n, p);
-                Some(
-                    if !split.is_empty() && split.iter().all(|h| all.routes.contains(h)) {
-                        format!(
-                            "mesh route: {net} leads through {other} (another VPN?); meshd \
+                Some(if !is_vpn(&other) && !members.is_empty() {
+                    format!(
+                        "warning: {net} leads through {other} (a local network with the \
+                             same range): it has the addresses there. Held for the computers of \
+                             the mesh, whatever is there: {}. An address of a computer not yet \
+                             known here may be answered by somebody else",
+                        held_names(&want.members, &all.routes, (n, p))
+                    )
+                } else if !split.is_empty() && split.iter().all(|h| all.routes.contains(h)) {
+                    format!(
+                        "mesh route: {net} leads through {other} (another VPN?); meshd \
                              reaches the mesh by its two halves through {}",
-                            self.mesh_if
-                        )
-                    } else {
-                        format!(
-                            "warning: {net} leads through {other} (another VPN, or a local \
+                        self.mesh_if
+                    )
+                } else {
+                    format!(
+                        "warning: {net} leads through {other} (another VPN, or a local \
                              network with the same range): the mesh is NOT reachable from this \
                              computer"
-                        )
-                    },
-                )
+                    )
+                })
             }
             (None, None) => None,
         };
+        // networks of the mesh range here, and routes that take a part of a
+        // subnet route's traffic
+        let lan = |r: &&MacRoute| r.iface != self.mesh_if && !is_vpn(&r.iface) && r.iface != "lo0";
+        let inside =
+            |r: &MacRoute, (n, p): (Ipv4Addr, u8)| r.prefix > p && net_contains(n, p, r.net);
+        let mut lines: Vec<String> = all.mesh_route.take().into_iter().collect();
+        if let Some(b) = base {
+            for r in table.routes.iter().filter(lan) {
+                if r.prefix < 32 && inside(r, b) {
+                    lines.push(format!(
+                        "warning: a network of {} ({}) lies inside the mesh network ({}). Held \
+                         for the computers of the mesh, whatever is there: {}. An address of a \
+                         computer not yet known here may be answered by somebody else",
+                        r.iface,
+                        cidr_text(r.net, r.prefix),
+                        cidr_text(b.0, b.1),
+                        held_names(&want.members, &all.routes, (r.net, r.prefix))
+                    ));
+                }
+            }
+        }
+        let narrower = want.subnets.iter().find(|s| {
+            let taken = table.routes.iter().filter(lan).any(|r| inside(r, **s));
+            s.1 > 0 && taken
+        });
+        if let Some(&(n, p)) = narrower {
+            lines.push(format!(
+                "warning: the local network has a narrower route inside {}, which takes that \
+                 traffic from the mesh",
+                cidr_text(n, p)
+            ));
+        }
         let line6 = self.keep_mesh6(&mut all);
-        all.mesh_route = mesh_line(all.mesh_route.take(), line6);
+        all.mesh_route = mesh_line((!lines.is_empty()).then(|| lines.join("\n")), line6);
+        all.members = members
+            .into_iter()
+            .filter(|r| !want.subnets.contains(r))
+            .collect();
         let mut have = self.installed(&mut all, want.exit, refused, skipped);
         let waiting = want.exit_chosen
             && (!want.exit || macos_primary(&table.defaults, &self.mesh_if).is_none());
@@ -6152,6 +6348,9 @@ mod tests {
         stolen: Arc<Mutex<[Option<String>; 2]>>,
         /// IPv6 routes of the mesh network, and the interface of each.
         routes6: Routes,
+        /// Neighbour entries that stand in the way of a route `add`, and
+        /// that `netstat` leaves out of the routes.
+        neighbours: Arc<Mutex<BTreeSet<String>>>,
     }
 
     fn refusal(what: &str) -> Option<std::io::Result<Output>> {
@@ -6285,9 +6484,18 @@ mod tests {
                     self.routes6.lock().unwrap().remove(*net);
                     Some(Ok(Output::success("delete net\n")))
                 }
+                ["-n", "delete", "-host", ip] => {
+                    let key = format!("{ip}/32");
+                    let cached = self.neighbours.lock().unwrap().remove(&key);
+                    let routed = self.routes.lock().unwrap().remove(&key).is_some();
+                    if cached || routed {
+                        return Some(Ok(Output::success("delete host\n")));
+                    }
+                    refusal("not in table")
+                }
                 ["-n", "add", "-net", net, "-interface", ifc] => {
                     let mut r = self.routes.lock().unwrap();
-                    if r.contains_key(*net) {
+                    if r.contains_key(*net) || self.neighbours.lock().unwrap().contains(*net) {
                         return refusal("File exists");
                     }
                     r.insert((*net).to_owned(), (*ifc).to_owned());
@@ -6387,6 +6595,7 @@ mod tests {
         let mut net = MacNet::new(runner.clone(), "utun4", state);
         // most tests look again at once; one checks the wait
         net.probe_hold = Duration::ZERO;
+        net.local = Box::new(|| vec![ip("10.77.0.50")]);
         let kk = k.clone();
         net.probe = Box::new(move |iface| {
             if let Some(e) = kk.probe_errors.lock().unwrap().pop() {
@@ -7059,6 +7268,110 @@ mod tests {
 
     fn mesh_routes(k: &MacKernel) -> [Option<String>; 3] {
         [MESH, HALF_A, HALF_B].map(|r| k.holder(r))
+    }
+
+    fn known(members: &[(u8, &str)]) -> Want {
+        Want {
+            members: members
+                .iter()
+                .map(|&(d, name)| (Ipv4Addr::new(10, 77, 0, d), name.to_owned()))
+                .collect(),
+            ..want(&[], false, false)
+        }
+    }
+
+    #[test]
+    fn macos_gives_each_known_computer_a_route_of_its_own() {
+        let k = mac_kernel();
+        let (net, runner, sp) = mac_mesh(&k);
+        let count = |what: &str| runner.lines().iter().filter(|l| l.contains(what)).count();
+        let many: Vec<(u8, &str)> = (60..110).map(|d| (d, "n")).collect();
+        let have = net.sync(&known(&many));
+        assert!((60..110).all(|d| k.holder(&format!("10.77.0.{d}/32")).as_deref() == Some("utun4")));
+        // not reported as accepted routes, but recorded
+        assert!(have.subnets.is_empty() && have.skipped.is_empty());
+        assert_eq!(recorded(&sp).mac_routes.len(), 53);
+        // (the three of the mesh network are looked at one by one)
+        assert!(
+            count("netstat -rn -f inet") < 20,
+            "{}",
+            count("netstat -rn -f inet")
+        );
+        let before = runner.lines().len();
+        net.sync(&known(&[]));
+        let idle = runner.lines().len() - before;
+        net.sync(&known(&many));
+        let before = runner.lines().len();
+        net.sync(&known(&many));
+        let with = runner.lines().len() - before;
+        net.sync(&known(&[]));
+        let before = runner.lines().len();
+        net.sync(&known(&[]));
+        assert_eq!(with, runner.lines().len() - before, "{idle}");
+        // revoked: gone; and the rest goes at stop
+        assert_eq!(k.holder("10.77.0.60/32"), None);
+        net.sync(&known(&[(3, "b")]));
+        assert_eq!(k.holder("10.77.0.3/32").as_deref(), Some("utun4"));
+        assert!(net.remove_all());
+        assert_eq!(k.holder("10.77.0.3/32"), None);
+    }
+
+    #[test]
+    fn macos_takes_a_known_computers_address_back_from_a_local_network() {
+        let k = mac_kernel();
+        k.hold("10.77.0.3/32", "en0");
+        k.neighbours
+            .lock()
+            .unwrap()
+            .insert("10.77.0.4/32".to_owned());
+        k.hold("10.77.0.5/32", "utun7");
+        k.hold("10.77.0.0/26", "en0");
+        let (net, _, _) = mac_mesh(&k);
+        let all = [(3, "b"), (4, "c"), (5, "d"), (50, "mine")];
+        let have = net.sync(&known(&all));
+        let holder = |d: u8| k.holder(&format!("10.77.0.{d}/32"));
+        assert_eq!(holder(3).as_deref(), Some("utun4"), "a router's route");
+        assert_eq!(holder(4).as_deref(), Some("utun4"), "a neighbour entry");
+        assert_eq!(holder(5).as_deref(), Some("utun7"), "another VPN's");
+        assert_eq!(holder(50), None, "this Mac's own address");
+        assert_eq!(have.skipped.len(), 1, "{:?}", have.skipped);
+        assert!(have.skipped[0].1.contains("through utun7"));
+        let line = have.mesh_route.unwrap();
+        assert!(line.contains("a network of en0 (10.77.0.0/26)"), "{line}");
+        assert!(line.contains("10.77.0.3 (b), 10.77.0.4 (c)."), "{line}");
+        // the router's route comes back when the Wi-Fi changes
+        k.routes
+            .lock()
+            .unwrap()
+            .insert("10.77.0.3/32".into(), "en0".into());
+        net.sync(&known(&all));
+        assert_eq!(holder(3).as_deref(), Some("utun4"));
+        // the local router has a computer's address: no route, and said
+        k.set_defaults(&[("10.77.0.3", false, "en0")]);
+        let have = net.sync(&known(&all));
+        assert_eq!(holder(3), None);
+        assert!(
+            have.skipped
+                .iter()
+                .any(|(r, why)| r == "10.77.0.3/32"
+                    && why.contains("goes to the router and not to b")),
+            "{:?}",
+            have.skipped
+        );
+    }
+
+    #[test]
+    fn macos_says_when_a_narrower_local_route_takes_a_part_of_a_subnet_route() {
+        let k = mac_kernel();
+        let (net, _, _) = mac_mesh(&k);
+        let routes = want(&["192.168.50.0/24"], false, false);
+        assert_eq!(net.sync(&routes).mesh_route, None);
+        k.hold("192.168.50.7/32", "en0");
+        let line = net.sync(&routes).mesh_route.unwrap();
+        assert!(
+            line.contains("narrower route inside 192.168.50.0/24"),
+            "{line}"
+        );
     }
 
     #[test]

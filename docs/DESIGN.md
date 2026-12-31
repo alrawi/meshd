@@ -1301,6 +1301,9 @@ that a restart wakes no resting node.
     the one above (`to <mesh network> lookup <table>
     suppress_prefixlength 0`, 5099) looks there first. A lookup for one card
     (a DHCP client's) passes over those routes.
+    On macOS each known computer has a host route through the interface; a
+    router's route or a neighbour entry for that address is removed for it,
+    but not where the default router has the address.
   - macOS: beside the mesh network's route meshd always has its two halves
     (`/25`, `/25` for a `/24`) through its interface. They are more specific,
     so they win when the whole route is taken over or removed. None are added

@@ -27,13 +27,20 @@ the HTTPS fallback looks much like a browser, but is no promise against a
 determined censor, and your domain name is visible in it.
 
 A network you are on can also hand out addresses of the mesh's own range
-(`10.77.0.0/24` unless you chose another; it is no secret). On Linux, the
-address of a computer of the mesh that this one knows stays that computer's:
-what is sent to it goes into the mesh, and nothing from that network is taken in
-its name, but for a DHCP server's answer (UDP from port 67 to port 68) where the
-router itself has the address. What only goes *through* such a router goes on.
-A computer is known once the two have been in touch, and until it is revoked.
-Every other address of that network is as it was.
+(`10.77.0.0/24` unless you chose another; it is no secret). The address of a
+computer of the mesh that this one knows stays that computer's: what is sent to
+it goes into the mesh, whatever that network says. A computer is known once the
+two have been in touch, and until it is revoked. Every other address of that
+network is as it was.
+
+- **Linux** also takes nothing from that network in such a computer's name, but
+  for a DHCP server's answer (UDP from port 67 to port 68) where one there has
+  the address. What only goes *through* a router with that address goes on.
+- **macOS** has no such rule: a datagram from that network can reach the Mac's
+  local address in a computer's name (an answer to it goes to that computer).
+  And where the Mac's router itself has a computer's address, meshd puts in no
+  route, which would take the Mac off the internet: what is sent there goes to
+  the router and not to that computer, and `meshd status` says so.
 
 **A stranger who scans your server.** Gets no answer on the UDP port. With the
 TCP fallback the port is seen to be open, but nothing is sent before a valid
@@ -100,6 +107,9 @@ through the mesh. A Mac does not have this rule yet.
   address there answers for it. A `.mesh` name is there only for a known
   computer. Nor is IPv6 guarded that way, but to use that takes the mesh's `fd..`
   prefix, which nobody gets without the join string.
+- A route of a local network that is narrower than a subnet route you use
+  through the mesh takes that traffic on macOS (`meshd status` says so), as the
+  same network at a café does on either system.
 - Anything an exit node's destination or provider sees: from there on, traffic
   is as unprotected as it would be from that machine.
 - Hiding that you use a server, or traffic analysis by someone who watches it.

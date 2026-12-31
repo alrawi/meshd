@@ -920,7 +920,8 @@ name of a member.
 avoided: an address that both have belongs to the computer of the mesh, if this
 one knows it (the two have been in touch), and to whoever has it on the local
 network otherwise. The local machine with a known computer's address cannot be
-reached from here; where that is the router, what goes through it still goes on.
+reached from here; where that is the router, what goes through it still goes on
+(a Mac then leaves that one address to the router).
 meshd lets the rest of the local network reach the computer (not on its mesh
 address), and `meshd status` names the addresses it holds for the mesh.
 
