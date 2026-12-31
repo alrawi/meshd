@@ -1362,20 +1362,18 @@ impl State {
         }
     }
 
-    /// The interfaces of the IPv6 default routes.
+    /// The interfaces of the IPv6 default routes. A route that says
+    /// `unreachable default` or the like is not a way out.
     fn uplinks6(&self) -> Vec<String> {
-        self.devs6(&["-6", "route", "show", "default"])
-    }
-
-    /// The interfaces that `ip` names in the routes it shows for `args`.
-    fn devs6(&self, args: &[&str]) -> Vec<String> {
-        let cmd = Cmd::new("ip", args);
+        let cmd = Cmd::new("ip", &["-6", "route", "show", "default"]);
         let text = self.run_quiet(&cmd).map(|o| o.stdout).unwrap_or_default();
-        let words: Vec<&str> = text.split_whitespace().collect();
-        let mut devs: Vec<String> = words
-            .windows(2)
-            .filter(|w| w[0] == "dev" && w[1] != self.mesh_if && !w[1].contains('/'))
-            .map(|w| w[1].to_owned())
+        let mut devs: Vec<String> = text
+            .lines()
+            // (`nexthop`: the lines of a route over several)
+            .filter(|l| ["default", "nexthop"].contains(&l.split_whitespace().next().unwrap_or("")))
+            .filter_map(|l| l.split_whitespace().skip_while(|w| *w != "dev").nth(1))
+            .filter(|d| *d != "lo" && *d != self.mesh_if && !d.contains('/'))
+            .map(str::to_owned)
             .collect();
         devs.sort();
         devs.dedup();
@@ -2243,6 +2241,37 @@ mod tests {
             ["eth0", "eth1", "eth3", "default", "eth4"].map(ra),
             ["1", "1", "0", "1", "1"]
         );
+    }
+
+    #[test]
+    fn a_default_route_that_refuses_is_not_a_way_out_for_ipv6() {
+        for routes in [
+            "unreachable default dev lo metric 1024\n",
+            "blackhole default dev lo\nprohibit default dev lo\n",
+            "default dev lo\n",
+        ] {
+            let uplinks = Arc::new(Mutex::new(routes.to_owned()));
+            let f = tmpfile("1\n");
+            let fw = start_with(
+                routes6(&uplinks),
+                Os::Linux,
+                "mesh0",
+                NET,
+                &FixedNet(None),
+                f,
+            )
+            .unwrap();
+            let conf = conf6("0", &[("eth0", "1")]);
+            fw.carry_ipv6(PREFIX6, conf.clone());
+            assert!(!fw.carries_ipv6(), "{routes}");
+            assert_eq!(get(&conf, "all/forwarding"), "0");
+            // a route over two interfaces is one
+            *uplinks.lock().unwrap() =
+                "default metric 1024\n\tnexthop via fe80::1 dev eth0 weight 1\n".to_owned();
+            fw.refresh(&FixedNet(None));
+            assert!(fw.carries_ipv6());
+            fw.stop();
+        }
     }
 
     #[test]
