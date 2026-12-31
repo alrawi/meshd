@@ -242,15 +242,15 @@ fn own_guests(
         .collect()
 }
 
-/// Is meshd itself inside a container?
-fn in_container() -> bool {
-    [
-        "/run/systemd/container",
-        "/run/.containerenv",
-        "/.dockerenv",
-    ]
-    .iter()
-    .any(|p| Path::new(p).exists())
+/// Is meshd itself inside a container? `root` is `/`.
+fn in_container(root: &Path) -> bool {
+    let marked = ["run/systemd/container", "run/.containerenv", ".dockerenv"]
+        .iter()
+        .any(|p| root.join(p).exists());
+    // LXC without systemd writes no file: it tells the first process
+    marked
+        || std::fs::read(root.join("proc/1/environ"))
+            .is_ok_and(|env| env.split(|&b| b == 0).any(|v| v.starts_with(b"container=")))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -303,7 +303,7 @@ impl Guard {
             board,
             sys_net: "/sys/class/net".into(),
             procfs: "/proc".into(),
-            container: in_container(),
+            container: in_container(Path::new("/")),
             inner: Mutex::new(Inner::default()),
             repairs: AtomicU32::new(0),
         }
@@ -504,6 +504,18 @@ mod tests {
                 "-s fd12:3456:789a::/48 -j DROP",
             ]
         );
+    }
+
+    #[test]
+    fn a_container_without_systemd_is_one() {
+        let root = tmp();
+        assert!(!in_container(&root));
+        std::fs::create_dir_all(root.join("proc/1")).unwrap();
+        std::fs::write(root.join("proc/1/environ"), "PATH=/bin\0container_uuid=1\0").unwrap();
+        assert!(!in_container(&root));
+        std::fs::write(root.join("proc/1/environ"), "PATH=/bin\0container=lxc\0").unwrap();
+        assert!(in_container(&root));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn tmp() -> PathBuf {
