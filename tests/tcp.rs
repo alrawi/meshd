@@ -1677,3 +1677,39 @@ fn a_request_for_somebody_else_leaves_the_tcp_connection_alone() {
     assert_eq!(st.tcp_violations, 0, "{st:?}");
     client.shutdown();
 }
+
+/// With the one enrollment place taken, a second
+/// join over TCP is
+/// refused a place, and a node still gets in.
+#[test]
+fn waiting_joins_take_no_place_of_a_node() {
+    use meshd::tcp::TcpLimits;
+    let m = Mesh::with_tcp_limits(TcpLimits {
+        max_enroll: 1,
+        ..TcpLimits::default()
+    });
+    let s = ca::make_join_string_tcp(
+        &m.lh_addr.to_string(),
+        &m.ca_pub,
+        &m.secret,
+        1,
+        Some(&m.tcp_addr().port().to_string()),
+    );
+    let mut joins = Vec::new();
+    for name in ["one", "two"] {
+        let mut o = JoinOpts::new(&s, name, m.tmp.join(name));
+        o.poll_interval = Duration::from_millis(100);
+        o.timeout = Duration::from_secs(4);
+        o.transport = Some(TransportMode::Tcp);
+        joins.push(std::thread::spawn(move || enroll::join(&o, |_| {})));
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    let n = m.node("a", NodeCfg::tcp());
+    wait_until("the node is up over TCP", WAIT, || {
+        n.handle.lighthouse_connected()
+    });
+    assert!(m.lh().stats().tcp_rejected_cap > 0, "no join was refused");
+    for j in joins {
+        let _ = j.join();
+    }
+}

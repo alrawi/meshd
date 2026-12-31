@@ -1560,7 +1560,8 @@ fn a_peer6_waits_for_the_node_to_use_its_new_session() {
 }
 
 /// After a restart every computer behind one address calls at once: thirty
-/// are within what one source may send and hold.
+/// are within what one source may send and hold. (It guards against a limit
+/// that is too tight, and passes without one too.)
 #[test]
 fn thirty_computers_behind_one_address_all_start_at_once() {
     let tmp = TempDir::new();
@@ -1581,6 +1582,44 @@ fn thirty_computers_behind_one_address_all_start_at_once() {
         }
     });
     assert_eq!(lh.stats().handshakes_limited, 0);
+}
+
+/// The lighthouse asks the limit before it remembers: what is refused for its source's limit is
+/// not remembered, so the same datagram again is limited and no repeat.
+#[test]
+fn the_lighthouse_asks_the_limit_before_it_remembers() {
+    use meshd::obfs::Obfs;
+    use std::net::UdpSocket;
+    let tmp = TempDir::new();
+    let dir = tmp.join("lh");
+    init_ca(&dir);
+    let mut timing = fast_lh_timing();
+    timing.handshake_per_ip = Limit {
+        burst: 1.0,
+        per_sec: 0.01,
+    };
+    let lh = start_lighthouse(&dir, 0, timing);
+    let obfs = Obfs::new(&secret_of(&dir));
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let hs1 = || {
+        let kp = meshd::session::generate_static_keypair().unwrap();
+        let mut i = meshd::session::Initiator::new(&kp.private, vec![1]).unwrap();
+        let p = Packet::Hs1 {
+            init_idx: 7,
+            msg: i.write_msg1().unwrap(),
+        };
+        seal_as(&obfs, PacketKind::Handshake, &p.encode().unwrap()).unwrap()
+    };
+    send_to(&sock, &hs1(), lh.local_addr());
+    let second = hs1();
+    send_to(&sock, &second, lh.local_addr());
+    send_to(&sock, &second, lh.local_addr());
+    wait_until("both are counted", WAIT, || {
+        let s = lh.stats();
+        s.handshakes_limited + s.obfs_replayed >= 2
+    });
+    let s = lh.stats();
+    assert_eq!((s.handshakes_limited, s.obfs_replayed), (2, 0));
 }
 
 /// Two daemons on one state directory would push against each other.
