@@ -1,0 +1,671 @@
+//! Linux, every computer of the mesh: nothing reaches the mesh address, or
+//! speaks from the mesh network, except through the mesh interface.
+//!
+//! Linux takes a packet for any of its addresses on any interface. Without
+//! this, whoever is on the same link reaches what listens on the mesh address
+//! only, and can send packets in a member's name (CVE-2019-14899 and what
+//! `wg-quick` has had a rule against since 2019); and a router forwards a
+//! stranger's IPv6 packet into the mesh with its own address as the source.
+//!
+//! So, before connection tracking (`raw` priority), what comes in neither on
+//! the mesh interface nor on `lo` and is *for* our mesh address, or *from* the
+//! mesh network, is dropped: an nft table `inet meshd-in-<interface>`, or
+//! without nft a chain of that name in the `raw` table of iptables and
+//! ip6tables.
+//!
+//! This computer's own containers and network namespaces go on using its mesh
+//! address: what comes from a bridge that leads to nothing but virtual
+//! interfaces, or from a `veth` outside a container, is left alone, as long as
+//! no default route goes through it. The list is looked at again as interfaces
+//! and routes change.
+
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::platform::cmd::{Cmd, Runner};
+use crate::platform::state::{StateFile, StatusBoard};
+
+/// What the rules are about.
+#[derive(Clone, Copy, Debug)]
+pub struct Protected {
+    pub ip: Ipv4Addr,
+    /// The mesh network: address and prefix length.
+    pub net: (Ipv4Addr, u8),
+    /// Our IPv6 mesh address and the mesh's /48, on a machine that has IPv6.
+    pub v6: Option<(Ipv6Addr, Ipv6Addr)>,
+}
+
+/// The name of the nft table and of the iptables chain.
+pub fn guard_name(mesh_if: &str) -> String {
+    format!("meshd-in-{mesh_if}")
+}
+
+/// The nft script (replacing a table that is already there, atomically).
+pub fn nft_guard_script(mesh_if: &str, p: &Protected, own: &[String]) -> String {
+    let t = guard_name(mesh_if);
+    let through: Vec<String> = ["lo", mesh_if]
+        .into_iter()
+        .chain(own.iter().map(String::as_str))
+        .map(|i| format!("\"{i}\""))
+        .collect();
+    let mut drops = format!(
+        "\t\tip daddr {} drop\n\t\tip saddr {}/{} drop\n",
+        p.ip, p.net.0, p.net.1
+    );
+    if let Some((ip, prefix)) = p.v6 {
+        drops += &format!("\t\tip6 daddr {ip} drop\n\t\tip6 saddr {prefix}/48 drop\n");
+    }
+    format!(
+        "add table inet {t}\n\
+         delete table inet {t}\n\
+         table inet {t} {{\n\
+         \tchain prerouting {{\n\
+         \t\ttype filter hook prerouting priority -300; policy accept;\n\
+         \t\tiifname {{ {} }} accept\n\
+         {drops}\
+         \t}}\n\
+         }}\n",
+        through.join(", ")
+    )
+}
+
+fn nft_list(mesh_if: &str) -> Cmd {
+    Cmd::new("nft", &["list", "table", "inet", &guard_name(mesh_if)])
+}
+
+fn nft_delete(mesh_if: &str) -> Cmd {
+    Cmd::new("nft", &["delete", "table", "inet", &guard_name(mesh_if)])
+}
+
+fn ipt(prog: &str, args: &[&str]) -> Cmd {
+    let mut a = vec!["-w", "5", "-t", "raw"];
+    a.extend(args);
+    Cmd::new(prog, &a)
+}
+
+/// The rules of the chain for one family, in order.
+fn chain_rules(mesh_if: &str, ip: &str, net: &str, own: &[String]) -> Vec<Vec<String>> {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    ["lo", mesh_if]
+        .into_iter()
+        .chain(own.iter().map(String::as_str))
+        .map(|i| s(&["-i", i, "-j", "RETURN"]))
+        .chain([s(&["-d", ip, "-j", "DROP"]), s(&["-s", net, "-j", "DROP"])])
+        .collect()
+}
+
+/// The program and the chain's rules for each family.
+fn families(mesh_if: &str, p: &Protected, own: &[String]) -> Vec<(&'static str, Vec<Vec<String>>)> {
+    let net = format!("{}/{}", p.net.0, p.net.1);
+    let mut v = vec![(
+        "iptables",
+        chain_rules(mesh_if, &p.ip.to_string(), &net, own),
+    )];
+    if let Some((ip, prefix)) = p.v6 {
+        v.push((
+            "ip6tables",
+            chain_rules(mesh_if, &ip.to_string(), &format!("{prefix}/48"), own),
+        ));
+    }
+    v
+}
+
+fn ran(runner: &dyn Runner, cmd: &Cmd) -> std::result::Result<String, String> {
+    match runner.run(cmd) {
+        Ok(o) if o.ok => Ok(o.stdout),
+        Ok(o) => Err(format!("`{cmd}` failed: {}", o.stderr.trim())),
+        Err(e) => Err(format!("cannot run `{}`: {e}", cmd.prog)),
+    }
+}
+
+/// Take the chain out of one family's `raw` table. Returns whether nothing of
+/// it is left.
+fn remove_chain(runner: &dyn Runner, prog: &str, mesh_if: &str) -> bool {
+    let chain = guard_name(mesh_if);
+    let list = ipt(prog, &["-S", &chain]);
+    // (no chain, or no such program: nothing to take out)
+    if ran(runner, &list).is_err() {
+        return true;
+    }
+    let jump = ipt(prog, &["-D", "PREROUTING", "-j", &chain]);
+    // (more than one if something doubled it)
+    for _ in 0..8 {
+        if ran(runner, &jump).is_err() {
+            break;
+        }
+    }
+    let _ = ran(runner, &ipt(prog, &["-F", &chain]));
+    ran(runner, &ipt(prog, &["-X", &chain])).is_ok()
+}
+
+fn install_chain(
+    runner: &dyn Runner,
+    prog: &str,
+    mesh_if: &str,
+    rules: &[Vec<String>],
+) -> std::result::Result<(), String> {
+    let chain = guard_name(mesh_if);
+    remove_chain(runner, prog, mesh_if);
+    ran(runner, &ipt(prog, &["-N", &chain]))?;
+    for rule in rules {
+        let mut a = vec!["-A", chain.as_str()];
+        a.extend(rule.iter().map(String::as_str));
+        ran(runner, &ipt(prog, &a))?;
+    }
+    ran(runner, &ipt(prog, &["-I", "PREROUTING", "1", "-j", &chain]))?;
+    Ok(())
+}
+
+/// Remove what an earlier run left for `mesh_if`, if anything.
+pub fn remove_stale_guard(runner: &dyn Runner, mesh_if: &str) {
+    if ran(runner, &nft_delete(mesh_if)).is_ok() {
+        crate::errln!(
+            "meshd: removed a stale nft table `inet {}` from an earlier run",
+            guard_name(mesh_if)
+        );
+    }
+    remove_chain(runner, "iptables", mesh_if);
+    remove_chain(runner, "ip6tables", mesh_if);
+}
+
+/// The interfaces that default routes of the main table go through.
+fn default_route_devs(procfs: &Path) -> BTreeSet<String> {
+    let read = |f: &str| std::fs::read_to_string(procfs.join("net").join(f)).unwrap_or_default();
+    let v4 = read("route");
+    let v4 = v4.lines().skip(1).filter_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask
+        (w.get(1) == Some(&"00000000") && w.get(7) == Some(&"00000000")).then(|| w[0].to_owned())
+    });
+    let v6 = read("ipv6_route");
+    let v6 = v6.lines().filter_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        // destination, prefix length, ..., interface last
+        let default = w.len() == 10 && w[0].bytes().all(|b| b == b'0') && w[1] == "00";
+        (default && w[9] != "lo").then(|| w[9].to_owned())
+    });
+    v4.chain(v6).collect()
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The `veth` interfaces, as `ip -o link show type veth` lists them.
+fn veth_names(listing: &str) -> BTreeSet<String> {
+    listing
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .map(|n| n.trim_end_matches(':').split('@').next().unwrap_or(n))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Where this computer's own guests are (see the module comment). `sys_net` is
+/// `/sys/class/net`.
+fn own_guests(
+    sys_net: &Path,
+    veths: &BTreeSet<String>,
+    defaults: &BTreeSet<String>,
+    container: bool,
+    mesh_if: &str,
+) -> Vec<String> {
+    let names = dir_names(sys_net);
+    let is = |name: &str, what: &str| sys_net.join(name).join(what).exists();
+    // what a bridge leads to: veth and TAP stay on this computer; a network
+    // card, a VLAN or a tunnel leads away from it
+    let stays = |port: &String| veths.contains(port) || is(port, "tun_flags");
+    names
+        .into_iter()
+        .filter(|n| n != mesh_if && n != "lo" && !defaults.contains(n))
+        // (a name that could not stand in the rules is no guest's)
+        .filter(|n| crate::config::validate_interface(n).is_ok())
+        .filter(|n| {
+            if is(n, "bridge") {
+                dir_names(&sys_net.join(n).join("brif")).iter().all(stays)
+            } else {
+                // (a port of a bridge: its packets come in on the bridge. In a
+                // container, the far end of a veth is the computer's link.)
+                !container && veths.contains(n) && !is(n, "master")
+            }
+        })
+        .collect()
+}
+
+/// Is meshd itself inside a container?
+fn in_container() -> bool {
+    [
+        "/run/systemd/container",
+        "/run/.containerenv",
+        "/.dockerenv",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Nft,
+    Iptables,
+}
+
+struct Installed {
+    backend: Backend,
+    own: Vec<String>,
+    /// How it was listed right after it went in.
+    listing: String,
+}
+
+#[derive(Default)]
+struct Inner {
+    installed: Option<Installed>,
+    failed: bool,
+}
+
+/// The rules of one meshd instance.
+pub struct Guard {
+    runner: Arc<dyn Runner>,
+    mesh_if: String,
+    protect: Protected,
+    state: Arc<StateFile>,
+    board: Arc<StatusBoard>,
+    /// `/sys/class/net` and `/proc`, replaceable in tests.
+    pub sys_net: PathBuf,
+    pub procfs: PathBuf,
+    pub container: bool,
+    inner: Mutex<Inner>,
+    repairs: AtomicU32,
+}
+
+impl Guard {
+    pub fn new(
+        runner: Arc<dyn Runner>,
+        mesh_if: &str,
+        protect: Protected,
+        state: Arc<StateFile>,
+        board: Arc<StatusBoard>,
+    ) -> Guard {
+        Guard {
+            runner,
+            mesh_if: mesh_if.to_owned(),
+            protect,
+            state,
+            board,
+            sys_net: "/sys/class/net".into(),
+            procfs: "/proc".into(),
+            container: in_container(),
+            inner: Mutex::new(Inner::default()),
+            repairs: AtomicU32::new(0),
+        }
+    }
+
+    /// How many times the rules had to be installed again.
+    pub fn repairs(&self) -> u32 {
+        self.repairs.load(Ordering::SeqCst)
+    }
+
+    fn guests(&self, veths: &BTreeSet<String>) -> Vec<String> {
+        own_guests(
+            &self.sys_net,
+            veths,
+            &default_route_devs(&self.procfs),
+            self.container,
+            &self.mesh_if,
+        )
+    }
+
+    fn veths(&self) -> BTreeSet<String> {
+        let cmd = Cmd::new("ip", &["-o", "link", "show", "type", "veth"]);
+        veth_names(&ran(&*self.runner, &cmd).unwrap_or_default())
+    }
+
+    fn listing(&self, backend: Backend) -> Option<String> {
+        match backend {
+            Backend::Nft => ran(&*self.runner, &nft_list(&self.mesh_if)).ok(),
+            Backend::Iptables => {
+                let chain = guard_name(&self.mesh_if);
+                let mut all = String::new();
+                for (prog, _) in families(&self.mesh_if, &self.protect, &[]) {
+                    let jump = ipt(prog, &["-C", "PREROUTING", "-j", &chain]);
+                    ran(&*self.runner, &jump).ok()?;
+                    all += &ran(&*self.runner, &ipt(prog, &["-S", &chain])).ok()?;
+                }
+                Some(all)
+            }
+        }
+    }
+
+    fn put_in(&self, own: &[String]) -> std::result::Result<Backend, String> {
+        self.state
+            .update(|c| c.guard = true)
+            .map_err(|e| e.to_string())?;
+        let script = nft_guard_script(&self.mesh_if, &self.protect, own);
+        let nft = Cmd::new("nft", &["-f", "-"]).stdin(script);
+        let Err(nft) = ran(&*self.runner, &nft) else {
+            // (a chain from before, if iptables did it then)
+            for (prog, _) in families(&self.mesh_if, &self.protect, &[]) {
+                remove_chain(&*self.runner, prog, &self.mesh_if);
+            }
+            return Ok(Backend::Nft);
+        };
+        let _ = ran(&*self.runner, &nft_delete(&self.mesh_if));
+        for (prog, rules) in families(&self.mesh_if, &self.protect, own) {
+            install_chain(&*self.runner, prog, &self.mesh_if, &rules)
+                .map_err(|e| format!("{nft}; {e}"))?;
+        }
+        Ok(Backend::Iptables)
+    }
+
+    fn install(&self, g: &mut Inner, own: Vec<String>) {
+        match self.put_in(&own) {
+            Ok(backend) => {
+                g.installed = Some(Installed {
+                    listing: self.listing(backend).unwrap_or_default(),
+                    backend,
+                    own,
+                });
+                g.failed = false;
+                self.board.set("guard", Vec::new());
+            }
+            Err(e) => {
+                g.installed = None;
+                if !g.failed {
+                    crate::errln!(
+                        "meshd: WARNING: nothing keeps the link from the mesh address: {e}"
+                    );
+                }
+                g.failed = true;
+                self.board.set(
+                    "guard",
+                    vec![format!(
+                        "warning: the mesh address can be reached from the local network: {e}"
+                    )],
+                );
+            }
+        }
+    }
+
+    /// Follow the interfaces and routes (cheap: nothing is done while they
+    /// stay as they were).
+    pub fn sync(&self) {
+        let own = self.guests(&self.veths());
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.installed.as_ref().is_none_or(|i| i.own != own) {
+            self.install(&mut g, own);
+        }
+    }
+
+    /// [`Guard::sync`], and put the rules back if something removed them.
+    pub fn refresh(&self) {
+        let own = self.guests(&self.veths());
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = &g.installed {
+            let intact = self.listing(i.backend).as_ref() == Some(&i.listing);
+            if intact && i.own == own {
+                return;
+            }
+            if !intact {
+                crate::errln!(
+                    "meshd: WARNING: the rules that keep the link from the mesh address were gone \
+                     or changed (something reloaded or flushed the firewall); installing them again"
+                );
+                self.repairs.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.install(&mut g, own);
+    }
+
+    /// [`Guard::remove`] on the way out of a hung process: no lock is waited
+    /// for.
+    pub fn remove_forced(&self) {
+        let _ = ran(&*self.runner, &nft_delete(&self.mesh_if));
+        for prog in ["iptables", "ip6tables"] {
+            remove_chain(&*self.runner, prog, &self.mesh_if);
+        }
+    }
+
+    /// Take the rules out. Returns whether they are gone.
+    pub fn remove(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = ran(&*self.runner, &nft_delete(&self.mesh_if));
+        let mut gone = ran(&*self.runner, &nft_list(&self.mesh_if)).is_err();
+        for prog in ["iptables", "ip6tables"] {
+            gone &= remove_chain(&*self.runner, prog, &self.mesh_if);
+        }
+        g.installed = None;
+        if gone {
+            let _ = self.state.update(|c| c.guard = false);
+        }
+        gone
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::cmd::{FakeRunner, Output};
+
+    fn protect(v6: bool) -> Protected {
+        Protected {
+            ip: Ipv4Addr::new(10, 77, 0, 2),
+            net: (Ipv4Addr::new(10, 77, 0, 0), 24),
+            v6: v6.then(|| {
+                (
+                    "fd12:3456:789a::a4d:2".parse().unwrap(),
+                    "fd12:3456:789a::".parse().unwrap(),
+                )
+            }),
+        }
+    }
+
+    #[test]
+    fn what_is_dropped_and_what_is_let_by() {
+        let script = nft_guard_script("mesh0", &protect(true), &["br-g".to_owned()]);
+        assert!(
+            script.contains("priority -300"),
+            "before connection tracking"
+        );
+        let chain: Vec<&str> = script
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.ends_with("accept") || l.ends_with("drop"))
+            .collect();
+        assert_eq!(
+            chain,
+            [
+                "iifname { \"lo\", \"mesh0\", \"br-g\" } accept",
+                "ip daddr 10.77.0.2 drop",
+                "ip saddr 10.77.0.0/24 drop",
+                "ip6 daddr fd12:3456:789a::a4d:2 drop",
+                "ip6 saddr fd12:3456:789a::/48 drop",
+            ]
+        );
+        assert!(!nft_guard_script("mesh0", &protect(false), &[]).contains("ip6"));
+        let rules = families("mesh0", &protect(true), &[]);
+        assert_eq!(rules[0].0, "iptables");
+        assert_eq!(rules[1].0, "ip6tables");
+        let text: Vec<String> = rules[1].1.iter().map(|r| r.join(" ")).collect();
+        assert_eq!(
+            text,
+            [
+                "-i lo -j RETURN",
+                "-i mesh0 -j RETURN",
+                "-d fd12:3456:789a::a4d:2 -j DROP",
+                "-s fd12:3456:789a::/48 -j DROP",
+            ]
+        );
+    }
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("meshd-guard-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn put(dir: &Path, file: &str) {
+        let f = dir.join(file);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "").unwrap();
+    }
+
+    /// A card, a LAN bridge over one, a bridge over a VLAN, a bridge of
+    /// containers, an empty one, a VM's bridge, veths.
+    fn interfaces() -> (PathBuf, BTreeSet<String>) {
+        let d = tmp();
+        for name in [
+            "lo", "mesh0", "eth0", "eth0.5", "br-lan", "brif/x", "br-vlan", "docker0", "br-empty",
+            "virbr0", "veth1", "veth2", "vnet0", "wg0", "veth-up", "veth-own",
+        ] {
+            std::fs::create_dir_all(d.join(name)).unwrap();
+        }
+        for (bridge, port) in [
+            ("br-lan", "eth0"),
+            ("br-lan", "veth1"),
+            ("br-vlan", "eth0.5"),
+            ("docker0", "veth2"),
+            ("virbr0", "vnet0"),
+        ] {
+            put(&d, &format!("{bridge}/bridge/id"));
+            put(&d, &format!("{bridge}/brif/{port}"));
+            put(&d, &format!("{port}/master"));
+        }
+        put(&d, "br-empty/bridge/id");
+        put(&d, "vnet0/tun_flags");
+        let veths = ["veth1", "veth2", "veth-up", "veth-own"];
+        (d, veths.iter().map(|v| (*v).to_owned()).collect())
+    }
+
+    #[test]
+    fn only_this_computers_own_guests_are_let_by() {
+        let (d, veths) = interfaces();
+        let defaults = BTreeSet::from(["veth-up".to_owned()]);
+        assert_eq!(
+            own_guests(&d, &veths, &defaults, false, "mesh0"),
+            ["br-empty", "docker0", "veth-own", "virbr0"]
+        );
+        // in a container the far end of a veth is the link
+        assert_eq!(
+            own_guests(&d, &veths, &defaults, true, "mesh0"),
+            ["br-empty", "docker0", "virbr0"]
+        );
+    }
+
+    #[test]
+    fn default_routes_and_veths_are_read() {
+        let d = tmp();
+        std::fs::create_dir_all(d.join("net")).unwrap();
+        std::fs::write(
+            d.join("net/route"),
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+             eth0\t00000000\t0101010A\t0003\t0\t0\t0\t00000000\n\
+             docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\n",
+        )
+        .unwrap();
+        let zero = "0".repeat(32);
+        std::fs::write(
+            d.join("net/ipv6_route"),
+            format!(
+                "{zero} 00 {zero} 00 {zero} 00000400 00000001 00000000 00000003 wlan0\n\
+                 {zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00200200 lo\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            default_route_devs(&d),
+            BTreeSet::from(["eth0".to_owned(), "wlan0".to_owned()])
+        );
+        let listing = "5: veth9a@if4: <BROADCAST> mtu 1500\n7: eth0@if8: <UP> mtu 1500\n";
+        assert_eq!(
+            veth_names(listing),
+            BTreeSet::from(["veth9a".to_owned(), "eth0".to_owned()])
+        );
+    }
+
+    fn guard(r: &Arc<FakeRunner>) -> Guard {
+        let mut g = Guard::new(
+            r.clone(),
+            "mesh0",
+            protect(true),
+            Arc::new(StateFile::memory()),
+            Arc::new(StatusBoard::new()),
+        );
+        (g.sys_net, g.procfs, g.container) = (tmp(), tmp(), false);
+        g
+    }
+
+    #[test]
+    fn put_back_when_gone_followed_when_a_bridge_appears_and_removed() {
+        let r = Arc::new(FakeRunner::new());
+        let listed = Arc::new(Mutex::new(Some("table inet meshd-in-mesh0 {}".to_owned())));
+        let l = listed.clone();
+        r.on(move |c| {
+            (c.to_string() == "nft list table inet meshd-in-mesh0").then(|| {
+                Ok(match &*l.lock().unwrap() {
+                    Some(t) => Output::success(t),
+                    None => Output::failure("No such file or directory"),
+                })
+            })
+        });
+        let g = guard(&r);
+        let loads = || {
+            r.lines()
+                .iter()
+                .filter(|l| *l == "nft -f - <stdin>")
+                .count()
+        };
+        g.sync();
+        assert_eq!(loads(), 1);
+        assert!(g.state.snapshot().guard);
+        g.sync();
+        g.refresh();
+        assert_eq!((loads(), g.repairs()), (1, 0));
+        *listed.lock().unwrap() = None;
+        g.refresh();
+        assert_eq!((loads(), g.repairs()), (2, 1));
+        put(&g.sys_net, "br0/bridge/id");
+        g.sync();
+        assert_eq!((loads(), g.repairs()), (3, 1));
+        assert!(g.remove());
+        assert!(!g.state.snapshot().guard);
+        assert!(r
+            .lines()
+            .contains(&"nft delete table inet meshd-in-mesh0".to_owned()));
+    }
+
+    #[test]
+    fn iptables_where_nft_does_not_work() {
+        let r = Arc::new(FakeRunner::new());
+        r.on(|c| (c.prog == "nft").then(|| Ok(Output::failure("no nf_tables"))));
+        let g = guard(&r);
+        g.sync();
+        let lines = r.lines();
+        for want in [
+            "iptables -w 5 -t raw -N meshd-in-mesh0",
+            "iptables -w 5 -t raw -A meshd-in-mesh0 -d 10.77.0.2 -j DROP",
+            "iptables -w 5 -t raw -I PREROUTING 1 -j meshd-in-mesh0",
+            "ip6tables -w 5 -t raw -A meshd-in-mesh0 -s fd12:3456:789a::/48 -j DROP",
+        ] {
+            assert!(lines.contains(&want.to_owned()), "{want}: {lines:?}");
+        }
+        assert!(g.board.lines().is_empty());
+    }
+
+    #[test]
+    fn a_machine_that_cannot_have_the_rules_is_told() {
+        let r = Arc::new(FakeRunner::new());
+        r.on(|_| Some(Ok(Output::failure("nothing works"))));
+        let g = guard(&r);
+        g.sync();
+        assert!(g.board.lines()[0].starts_with("warning: the mesh address can be reached"));
+    }
+}

@@ -22,7 +22,8 @@
 #
 # Phases: 1 mesh, routing in meshd's own table, subnet-route precedence, a
 # node killed (-9) and started again that a peer in use reaches within 5 s,
-# another VPN that takes the mesh network's route;
+# another VPN that takes the mesh network's route; the mesh address is reached
+# through the mesh only (not from the link, but from A's own containers);
 # 2 exit node (policy rules, IPv6 refused while it is in use, direct paths
 # while the exit is in use, firewall:
 # nothing initiated outside the mesh gets in, uplink flap, rules removed
@@ -162,7 +163,7 @@ cleanup() {
   if [ -f "$WORK/hang.pids" ]; then
     while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$WORK/hang.pids"
   fi
-  for ns in inet nat1 nat2 a b c lan e nat3; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
+  for ns in inet nat1 nat2 a b c lan e nat3 g; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
   [ "$NETNS_ETC_NEW" = 1 ] && rmdir /etc/netns 2>/dev/null
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
@@ -429,6 +430,7 @@ stop_node() { # name: SIGTERM (or $SIG), then check that it left no trace
   ok "after stopping $n its policy rules are as before" rules_unchanged "$n"
   ok "after stopping $n its routing table $TABLE is empty" table_empty "$n"
   ok "after stopping $n src_valid_mark is back at 0 and no connmark table is left" no_marks "$n"
+  ok "after stopping $n no table for what comes in is left" bash -c "! ip netns exec $P-$n nft list table inet meshd-in-mesh0 2>/dev/null"
   ok "after stopping $n there is no status or state file" bash -c "! ls $WORK/run/$n/status $WORK/run/$n/state"
 }
 
@@ -628,6 +630,83 @@ eventually "F1: and no longer once that rule is gone" 40 bash -c "! grep -q 'lea
 ip -n "$P-a" rule del priority 5270
 ip -n "$P-a" link del ts0
 eventually "A and B are direct again after F1" 60 direct_to a b
+
+# --- the link cannot reach the mesh address, nor speak in a member's name ---
+info "the mesh address is reached through the mesh only"
+ip netns exec "$P-a" python3 -m http.server 8090 --bind "$A_IP" --directory "$WORK/www" >"$LOG/mesh-web.log" 2>&1 &
+EXTRA_PIDS+=($!)
+on_mesh_ip() { nsx "$1" curl -s -o /dev/null --max-time 3 "http://$A_IP:8090/"; }
+eventually "B reaches what listens on A's mesh address" 20 on_mesh_ip b
+ok "A itself does" on_mesh_ip a
+# NAT1 is on A's link: it needs no more than a route to send there
+ip -n "$P-nat1" route add "$A_IP/32" via 10.1.0.2
+ok "from A's link it is not reached" bash -c "! ip netns exec $P-nat1 curl -s -o /dev/null --max-time 3 http://$A_IP:8090/"
+# ... nor does a packet "from B" arrive that does not come through the mesh
+ip -n "$P-nat1" addr add "$B_IP/32" dev lo
+UDP_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], 5140))
+s.settimeout(20)
+while True:
+    d, a = s.recvfrom(100)
+    print(a[0], d.decode(), flush=True)
+'
+SAY_PY='import socket,sys
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((sys.argv[1],0)); s.sendto(sys.argv[3].encode(),(sys.argv[2],5140))'
+ip netns exec "$P-a" python3 -c "$UDP_PY" "$A_IP" >"$LOG/a-udp.log" 2>&1 &
+EXTRA_PIDS+=($!)
+sleep 1
+nsx nat1 python3 -c "$SAY_PY" "$B_IP" "$A_IP" forged
+nsx b python3 -c "$SAY_PY" "$B_IP" "$A_IP" genuine
+eventually "what B sends arrives" 10 grep -q "^$B_IP genuine" "$LOG/a-udp.log"
+ok "what is sent in B's name from the link does not" bash -c "! grep -q forged '$LOG/a-udp.log'"
+ip -n "$P-nat1" addr del "$B_IP/32" dev lo
+# A's own containers go on using its mesh address: behind a bridge ...
+ip netns add "$P-g" && ip -n "$P-g" link set lo up
+ip -n "$P-a" link add br-g type bridge
+ip -n "$P-a" link add v-g type veth peer name eth0 netns "$P-g"
+ip -n "$P-a" link set v-g master br-g up
+ip -n "$P-a" link set br-g up
+ip -n "$P-a" addr add 172.30.0.1/24 dev br-g
+ip -n "$P-g" addr add 172.30.0.2/24 dev eth0
+ip -n "$P-g" link set eth0 up
+ip -n "$P-g" route add default via 172.30.0.1
+eventually "a container behind a bridge of A reaches A's mesh address" 15 on_mesh_ip g
+# ... and on a veth of its own, except where A is itself a container (the far
+# end of a veth is then its link, and cannot be told from a guest's)
+ip -n "$P-a" link add v-r type veth peer name eth1 netns "$P-g"
+ip -n "$P-a" addr add 172.31.0.1/24 dev v-r
+ip -n "$P-a" link set v-r up
+ip -n "$P-g" addr add 172.31.0.2/24 dev eth1
+ip -n "$P-g" link set eth1 up
+ip -n "$P-g" route replace default via 172.31.0.1
+if [ -e /run/systemd/container ] || [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+  echo "SKIP: a guest on a veth of its own: these tests run in a container"
+else
+  eventually "a namespace on a veth of A reaches A's mesh address" 15 on_mesh_ip g
+fi
+ip netns del "$P-g"
+ip -n "$P-a" link del br-g
+ip -n "$P-a" link del v-r 2>/dev/null
+# the table is put back when something removes it, and goes at stop
+guard_in() { nsx a nft list table inet meshd-in-mesh0 >/dev/null 2>&1; }
+ok "A has its table for what comes in" guard_in
+nsx a nft delete table inet meshd-in-mesh0
+eventually "it is put back after it was removed" 40 guard_in
+ok "... and it holds again" bash -c "! ip netns exec $P-nat1 curl -s -o /dev/null --max-time 3 http://$A_IP:8090/"
+stop_node a
+ok "the table goes at stop" bash -c "! ip netns exec $P-a nft list tables | grep -q meshd-in-"
+kill_guard_leftover() { kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset "PID[a]"; }
+start_node a
+eventually "A is connected again" 30 lh_up a
+kill_guard_leftover
+ok "a killed meshd leaves the table" guard_in
+nsx a "$MESHD" remove-device --dir "$WORK/nodes/a" >"$LOG/remove-device.log" 2>&1
+ok "... which remove-device takes out" bash -c "! ip netns exec $P-a nft list tables | grep -q meshd-in-"
+start_node a
+eventually "A and B are direct again" 60 direct_to a b
+ip -n "$P-nat1" route del "$A_IP/32"
 
 if [ "${HOLD_AFTER_PHASE1:-0}" = 1 ]; then echo "holding after phase 1 (kill the script to continue)"; sleep 3600 & wait $!; fi
 

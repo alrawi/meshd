@@ -148,6 +148,59 @@ case "$A6 $B6" in fd*' 'fd*) pass "both have an IPv6 mesh address" ;; *) fail "b
 eventually "A pings B at its IPv6 mesh address" 20 nsx a ping -6 -c3 -W1 "$B6"
 eventually "... and B pings A at its" 10 nsx b ping -6 -c3 -W1 "$A6"
 eventually "... also with packets as long as the interface takes" 10 nsx a ping -6 -c3 -W1 -M do -s "$(($(nsx a cat /sys/class/net/mesh0/mtu) - 48))" "$B6"
+# the link (lh is on it) cannot reach B's mesh address, nor speak into the mesh
+# in B's name through B as a router that forwards by a setting of its own
+ip -n "$P-lh" -6 route add "$B6/128" via 2001:db8:1::3
+ip -n "$P-lh" -6 route add "$A6/128" via 2001:db8:1::3
+if nsx lh ping -6 -c2 -W1 "$B6" >/dev/null 2>&1; then
+  fail "from B's link its IPv6 mesh address is not reached"
+else
+  pass "from B's link its IPv6 mesh address is not reached"
+fi
+ip netns exec "$P-a" python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], 5140))
+s.settimeout(20)
+while True:
+    print(s.recv(100).decode(), flush=True)
+' "$A6" >"$WORK/udp6.log" 2>&1 &
+listening=$!
+sleep 1
+# one UDP packet over IPv6 with a source of one's choice: src dst text
+say6() {
+  nsx "$1" python3 -c '
+import socket, struct, sys
+src, dst, data = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+S, D = (socket.inet_pton(socket.AF_INET6, x) for x in (src, dst))
+def check(b):
+    b += b"\0" * (len(b) % 2)
+    n = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while n >> 16:
+        n = (n >> 16) + (n & 0xffff)
+    return ~n & 0xffff
+u = struct.pack("!4H", 514, 5140, 8 + len(data), 0) + data
+c = check(S + D + struct.pack("!I3xB", len(u), 17) + u) or 0xffff
+u = u[:6] + struct.pack("!H", c) + u[8:]
+s = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_RAW)
+s.sendto(struct.pack("!IHBB", 6 << 28, len(u), 17, 64) + S + D + u, (dst, 0))
+' "$2" "$3" "$4"
+}
+was=$(nsx b cat /proc/sys/net/ipv6/conf/all/forwarding)
+nsx b sh -c 'echo 1 >/proc/sys/net/ipv6/conf/all/forwarding'
+say6 lh "$B6" "$A6" forged
+nsx b python3 -c 'import socket,sys
+s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM); s.bind((sys.argv[1],0)); s.sendto(b"genuine",(sys.argv[2],5140))' "$B6" "$A6"
+eventually "what B sends to A's IPv6 mesh address arrives" 10 grep -q genuine "$WORK/udp6.log"
+if grep -q forged "$WORK/udp6.log"; then
+  fail "what is sent in B's name from B's link does not"
+else
+  pass "what is sent in B's name from B's link does not"
+fi
+nsx b sh -c "echo $was >/proc/sys/net/ipv6/conf/all/forwarding"
+kill "$listening" 2>/dev/null
+ip -n "$P-lh" -6 route del "$B6/128"
+ip -n "$P-lh" -6 route del "$A6/128"
 named6() { [ "$(nsx "$1" getent ahostsv6 "$2.mesh" | awk 'NR==1{print $1}')" = "$3" ]; }
 eventually "b.mesh has that address on A" 30 named6 a b "$B6"
 if [ "$(counted a full)" -gt 0 ] && [ "$(counted b full)" -gt 0 ] &&

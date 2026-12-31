@@ -15,6 +15,7 @@ use crate::lighthouse::{self, LighthouseOpts};
 use crate::node::{bind_node_socket, initial_lighthouse, Bound, Node, NodeOpts, SocketOpts};
 use crate::platform::cmd::{self, Phase, Runner, SystemRunner};
 use crate::platform::devsel;
+use crate::platform::guard::{self, Guard, Protected};
 use crate::platform::hosts;
 use crate::platform::iface::{configure_interface, configure_ipv6, mesh_mtu};
 use crate::platform::ifaddrs::{list_interfaces, list_ipv6};
@@ -159,6 +160,12 @@ fn remove_leftovers_with(dir: &Path, os: Os, shared: Arc<dyn Runner>) -> Result<
     if os != Os::Linux {
         return Ok(());
     }
+    guard::remove_stale_guard(runner, &config.interface);
+    if let Some(p) = &prev {
+        if !p.interface.is_empty() && p.interface != config.interface {
+            guard::remove_stale_guard(runner, &p.interface);
+        }
+    }
     #[cfg(target_os = "linux")]
     let owner = crate::platform::veth::owner_of(runtime_dir);
     #[cfg(not(target_os = "linux"))]
@@ -233,6 +240,9 @@ fn recover(runner: &dyn Runner, os: Os, prev: &Changes) {
     }
     if os == Os::Linux {
         marks::recover(runner, Path::new("/proc"), prev, &prev.interface);
+        if prev.guard && !prev.interface.is_empty() {
+            guard::remove_stale_guard(runner, &prev.interface);
+        }
     }
     if os == Os::MacOs {
         release_saved_pf(runner, prev);
@@ -254,6 +264,7 @@ fn recover(runner: &dyn Runner, os: Os, prev: &Changes) {
 fn recover_unidentified(runner: &dyn Runner, os: Os, ifname: &str) {
     if os == Os::Linux {
         marks::remove_stale_marks(runner, ifname);
+        guard::remove_stale_guard(runner, ifname);
     }
     remove_stale_firewall(runner, os, ifname);
 }
@@ -534,6 +545,7 @@ fn run_node(
     )?;
     // IPv6 inside the mesh, where the machine does IPv6. A veth pair carries
     // IPv4 alone.
+    let cert_ca = config.ca_pub()?;
     let ipv6_inner = config.ipv6 && opened.kind() != "veth" && sys::has_ipv6() && {
         let ip = mesh6_addr(mesh6_prefix(&config.ca_pub()?), cert.ip);
         configure_ipv6(&*runner, os, &ifname, ip)
@@ -541,6 +553,38 @@ fn run_node(
             .is_ok()
     };
     let mesh_net = (network_of(cert.ip, cert.prefix), cert.prefix);
+    // nothing reaches the mesh address but through the mesh; in before any
+    // packet of the mesh is carried, out after the routes
+    let guard = if os == Os::Linux {
+        let v6 = sys::has_ipv6().then(|| {
+            let prefix = mesh6_prefix(&cert_ca);
+            let mut net = [0u8; 16];
+            net[..6].copy_from_slice(&prefix);
+            (mesh6_addr(prefix, cert.ip), std::net::Ipv6Addr::from(net))
+        });
+        let protect = Protected {
+            ip: cert.ip,
+            net: mesh_net,
+            v6,
+        };
+        let guard = Arc::new(Guard::new(
+            runner.clone(),
+            &ifname,
+            protect,
+            saved.clone(),
+            board.clone(),
+        ));
+        let (g, s) = (guard.clone(), saved.clone());
+        td.push("inbound guard", move || {
+            if !g.remove() {
+                s.mark_dirty();
+            }
+        });
+        guard.sync();
+        Some(guard)
+    } else {
+        None
+    };
 
     let mut local = enumerate(&ifname)?;
     let routes = OsRoutes::new(
@@ -584,11 +628,15 @@ fn run_node(
         let r = routes.clone();
         let f = forwarding.clone();
         let remove = opened.remover();
+        let g = guard.clone();
         shutdown.on_force(move || {
             cmd::set_phase(Phase::Stop);
             r.cleanup_forced();
             if let Some(f) = &f {
                 f.stop_forced();
+            }
+            if let Some(g) = &g {
+                g.remove_forced();
             }
             if let Some(remove) = &remove {
                 remove();
@@ -773,6 +821,10 @@ fn run_node(
         // looked at with every refresh, as other programs rewrite it
         if due || names_looked.elapsed() >= Duration::from_secs(1) {
             names_looked = Instant::now();
+            // a new bridge or default route, at once
+            if let Some(g) = &guard {
+                g.sync();
+            }
             let now = handle.names();
             if due || now != names {
                 names = now;
@@ -821,6 +873,9 @@ fn run_node(
             second,
             Instant::now(),
         );
+        if let Some(g) = &guard {
+            g.refresh();
+        }
         if let Some(fw) = &forwarding {
             fw.refresh(&*net);
             handle.set_carries6(fw.carries_ipv6());

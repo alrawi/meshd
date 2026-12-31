@@ -20,6 +20,7 @@
 
 pub mod cmd;
 pub mod devsel;
+pub mod guard;
 pub mod hosts;
 pub mod iface;
 pub mod ifaddrs;

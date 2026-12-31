@@ -886,8 +886,15 @@ the router itself). Its firewall rules accept traffic coming in from the mesh
 interface, accept replies going back into it, and drop everything else that is
 forwarded into the mesh, so a host on the router's LAN or on its internet side
 cannot reach mesh machines through it, even if it adds a route to the mesh
-network via the router. (Traffic to the router's own mesh address is not
-touched: protect services on the router itself with their own firewall.)
+network via the router.
+
+**The mesh address is reached through the mesh only** (Linux). On every
+computer meshd drops, before anything else looks at it, what arrives on another
+interface for its mesh address, or claims to come from the mesh network: an nft
+table `inet meshd-in-mesh0`, or iptables chains of that name. So a service that
+listens on the mesh address answers members, not the local network. This
+computer's own containers and network namespaces may use the address: a bridge
+with only virtual ports, and a `veth` outside a container, are let by.
 
 Every other machine installs the route automatically (`accept_routes = true`,
 the default) through the router, as soon as it sees the router's certificate.

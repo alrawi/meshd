@@ -78,6 +78,10 @@ encrypt your disks.
   that pull your traffic to them. There is no way to replace the CA key of a
   running mesh: make a new one.
 
+**Somebody on the same network as a computer** (Linux) does not reach its mesh
+address, nor send packets in a member's name: they are dropped unless they came
+through the mesh. A Mac does not have this rule yet.
+
 ## What meshd does not protect against
 
 - Someone with root on one of your computers.

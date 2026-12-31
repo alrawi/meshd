@@ -71,6 +71,10 @@ pub struct Changes {
     /// Linux: iptables `mangle` CONNMARK rules tagged `meshd:<interface>`
     /// were (about to be) installed.
     pub iptables_marks: bool,
+    /// Linux: the nft table `inet meshd-in-<interface>`, or iptables chains
+    /// of that name in `raw`, were (about to be) installed. (Older releases
+    /// ignore the field.)
+    pub guard: bool,
     /// macOS: rules were (about to be) loaded into the pf anchor.
     pub pf_anchor: bool,
     /// macOS: the `pfctl -E` token to release.
