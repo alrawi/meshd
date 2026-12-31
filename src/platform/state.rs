@@ -50,6 +50,9 @@ pub struct Changes {
     /// Linux, an exit node that carries IPv6: the value of
     /// `net.ipv6.conf.all.forwarding` before meshd enabled it.
     pub forwarding6_orig: Option<String>,
+    /// Interfaces that forwarded IPv6 by a setting of their own while `all`
+    /// did not: writing `all` back switches them off too.
+    pub forwarding6_devs: Vec<String>,
     /// The interfaces whose `accept_ra` meshd changed, with the old value.
     pub accept_ra: Vec<(String, String)>,
     /// The nft table `ip6 meshd-<interface>`, or ip6tables rules with the
@@ -138,11 +141,16 @@ impl Changes {
                 self.forwarding6_orig
             ));
         }
+        // (a VLAN's name has a dot; a path's part it must not be)
+        let part =
+            |dev: &str| !dev.is_empty() && !dev.contains(['/', '\\']) && !dev.starts_with('.');
         for (dev, value) in &self.accept_ra {
-            // (a VLAN's name has a dot; a path's part it must not be)
-            if dev.is_empty() || dev.contains(['/', '\\']) || dev.starts_with('.') || value != "1" {
+            if !part(dev) || value != "1" {
                 return Err(format!("accept_ra {dev:?} = {value:?} is not as written"));
             }
+        }
+        if let Some(dev) = self.forwarding6_devs.iter().find(|d| !part(d)) {
+            return Err(format!("forwarding6_devs holds {dev:?}"));
         }
         if !sysctl_ok(&self.src_valid_mark_orig) {
             return Err(format!(

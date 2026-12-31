@@ -574,6 +574,9 @@ fn run_node(
         td.push("forwarding", move || f.stop());
         forwarding = Some(fw);
     }
+    if let Some(fw) = &forwarding {
+        fw.nat_behind(&cert.routes, &*net);
+    }
     // A second signal while one of the steps above hangs: do what can be
     // done, without waiting for any lock the hung thread may hold. The
     // routes go first (a stranded machine is worse than a stray firewall).

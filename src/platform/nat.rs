@@ -305,8 +305,9 @@ pub fn stale_iptables_deletes(save: &str, table: Option<&'static str>, tag: &str
 }
 
 /// The rules for the pf anchor, in the order pf requires (translation rules
-/// before filter rules): NAT for the mesh network out of the egress
-/// interface; a stateful pass for what comes in from the mesh (its replies
+/// before filter rules): NAT for the mesh network out of each of the
+/// `egresses` (the default route's interface, and those that an advertised
+/// subnet lies behind: their hosts know no route to the mesh); a stateful pass for what comes in from the mesh (its replies
 /// match the state); and a block for *new* packets that arrive anywhere else
 /// for the mesh network, so that the LAN and the upstream network cannot
 /// open connections to mesh addresses through this node. (Replies to what
@@ -314,10 +315,14 @@ pub fn stale_iptables_deletes(save: &str, table: Option<&'static str>, tag: &str
 ///
 /// `(if:0)` is the interface's own address: a bare `(if)` takes its aliases
 /// in turn too, and replies to those may never come back.
-pub fn pf_rules(egress: &str, mesh_if: &str, mesh_net: (Ipv4Addr, u8)) -> String {
+pub fn pf_rules(egresses: &[&str], mesh_if: &str, mesh_net: (Ipv4Addr, u8)) -> String {
     let net = cidr(mesh_net);
+    let nat: String = egresses
+        .iter()
+        .map(|e| format!("nat on {e} inet from {net} to any -> ({e}:0)\n"))
+        .collect();
     format!(
-        "nat on {egress} inet from {net} to any -> ({egress}:0)\n\
+        "{nat}\
          pass in quick on {mesh_if} inet from {net} to any keep state\n\
          block drop in quick on ! {mesh_if} inet from any to {net}\n"
     )
@@ -397,6 +402,10 @@ struct State {
     restore_mac: Option<String>,
     nat: Nat,
     egress: Option<String>,
+    /// macOS, a subnet router: what we advertise, and the interfaces other
+    /// than `egress` that lies behind.
+    routes: Vec<(Ipv4Addr, u8)>,
+    behind: Vec<String>,
     pf_token: Option<String>,
     /// The drop-policy warning currently shown, if any.
     warned: Option<String>,
@@ -417,6 +426,8 @@ struct Six {
     nat: Nat,
     /// The value of `all/forwarding` to put back.
     restore_forwarding: Option<String>,
+    /// Interfaces that forwarded by their own setting before `all` did.
+    restore_devs: Vec<String>,
     /// Interfaces whose `accept_ra` we changed, with the value to put back.
     restore_ra: Vec<(String, String)>,
     /// Is IPv6 from the mesh forwarded to the internet now?
@@ -499,10 +510,39 @@ fn put_back(conf: &std::path::Path, dir: &str, name: &str, ours: &str, prev: &st
     }
 }
 
+/// The interfaces below `conf` that forward now (with `all` off: by a setting
+/// of their own, or one made for new interfaces in `default`).
+fn forwarding_devs(conf: &std::path::Path, mesh_if: &str) -> Vec<String> {
+    let mut devs: Vec<String> = std::fs::read_dir(conf)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|d| d != "all" && d != mesh_if)
+        .filter(|d| {
+            std::fs::read_to_string(conf.join(d).join("forwarding")).is_ok_and(|v| v.trim() == "1")
+        })
+        .collect();
+    devs.sort();
+    devs
+}
+
+/// Put `all/forwarding` back to `prev`. The kernel carries that write to every
+/// interface, so those of `devs` are switched on again after it.
+fn put_forwarding_back(conf: &std::path::Path, prev: &str, devs: &[String]) -> bool {
+    let mut ok = put_back(conf, "all", "forwarding", "1", prev);
+    let all = std::fs::read_to_string(conf.join("all").join("forwarding"));
+    if all.is_ok_and(|v| v.trim() == prev) {
+        for dev in devs {
+            ok &= put_back(conf, dev, "forwarding", "0", "1");
+        }
+    }
+    ok
+}
+
 /// [`restore_saved_forwarding`] for what an exit node did for IPv6.
 pub fn restore_saved_ipv6(conf: &std::path::Path, prev: &Changes) {
     if let Some(orig) = &prev.forwarding6_orig {
-        put_back(conf, "all", "forwarding", "1", orig);
+        put_forwarding_back(conf, orig, &prev.forwarding6_devs);
     }
     for (dev, orig) in &prev.accept_ra {
         put_back(conf, dev, "accept_ra", "2", orig);
@@ -667,6 +707,8 @@ impl Forwarding {
                 restore_mac: None,
                 nat: Nat::None,
                 egress: None,
+                routes: Vec::new(),
+                behind: Vec::new(),
                 pf_token: None,
                 warned: None,
                 repairs: 0,
@@ -703,6 +745,7 @@ impl Forwarding {
             conf,
             nat: Nat::None,
             restore_forwarding: None,
+            restore_devs: Vec::new(),
             restore_ra: Vec::new(),
             carries: false,
         });
@@ -713,6 +756,15 @@ impl Forwarding {
     /// Is IPv6 forwarded for the mesh?
     pub fn carries_ipv6(&self) -> bool {
         lock(&self.st).six.as_ref().is_some_and(|s| s.carries)
+    }
+
+    /// macOS, a subnet router: mesh traffic is also translated on every
+    /// interface that one of `routes` lies behind, looked up again at every
+    /// [`refresh`](Forwarding::refresh). (Linux masquerades on all.)
+    pub fn nat_behind(&self, routes: &[(Ipv4Addr, u8)], net: &dyn RouteNet) {
+        let mut st = lock(&self.st);
+        st.routes = routes.to_vec();
+        st.follow_egress(net);
     }
 
     /// How many times the firewall had to be installed again.
@@ -942,7 +994,14 @@ impl State {
     }
 
     fn load_pf(&self, egress: &str) -> Result<()> {
-        let rules = pf_rules(egress, &self.mesh_if, self.mesh_net);
+        let mut egresses = vec![egress];
+        egresses.extend(
+            self.behind
+                .iter()
+                .map(String::as_str)
+                .filter(|i| *i != egress),
+        );
+        let rules = pf_rules(&egresses, &self.mesh_if, self.mesh_net);
         self.run(&Cmd::new("pfctl", &["-a", PF_ANCHOR, "-f", "-"]).stdin(rules))
             .map(|_| ())
     }
@@ -1007,17 +1066,55 @@ impl State {
         self.sync6();
         self.check_other_firewalls();
         self.publish();
-        if self.nat != Nat::Pf {
+        self.follow_egress(net);
+    }
+
+    /// The interfaces that what we advertise lies behind.
+    fn interfaces_behind(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for &(n, p) in &self.routes {
+            // an address in the subnet (its first host)
+            let addr = u32::from(network_of(n, p)) | u32::from(p < 32);
+            let addr = Ipv4Addr::from(addr).to_string();
+            let cmd = Cmd::new("route", &["-n", "get", &addr]);
+            let text = self.run_quiet(&cmd).map(|o| o.stdout).unwrap_or_default();
+            let iface = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("interface:"))
+                .map(str::trim);
+            if let Some(i) = iface.filter(|i| *i != self.mesh_if && !i.starts_with("lo")) {
+                found.push(i.to_owned());
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// macOS: translate where mesh traffic leaves now.
+    fn follow_egress(&mut self, net: &dyn RouteNet) {
+        if self.stopped || self.nat != Nat::Pf {
             return;
         }
         let Ok(Some(gw)) = net.default_gateway() else {
             return;
         };
-        if self.egress.as_deref() != Some(gw.iface.as_str()) {
+        let mut behind = self.interfaces_behind();
+        behind.retain(|i| *i != gw.iface);
+        let moved = self.egress.as_deref() != Some(gw.iface.as_str());
+        if !moved && behind == self.behind {
+            return;
+        }
+        if moved {
             crate::errln!("meshd: egress interface is now {}; reloading NAT", gw.iface);
-            if self.load_pf(&gw.iface).is_ok() {
-                self.egress = Some(gw.iface);
-            }
+        } else {
+            crate::errln!("meshd: advertised networks lie behind {behind:?} now; reloading NAT");
+        }
+        let was = std::mem::replace(&mut self.behind, behind);
+        if self.load_pf(&gw.iface).is_ok() {
+            self.egress = Some(gw.iface);
+        } else {
+            self.behind = was;
         }
     }
 
@@ -1116,8 +1213,12 @@ impl State {
             }
         }
         if forwarding != "1" {
-            self.saved
-                .update(|c| c.forwarding6_orig = Some(forwarding.clone()))?;
+            let devs = forwarding_devs(&six.conf, &self.mesh_if);
+            self.saved.update(|c| {
+                c.forwarding6_orig = Some(forwarding.clone());
+                c.forwarding6_devs = devs.clone();
+            })?;
+            six.restore_devs = devs;
             std::fs::write(six.conf.join("all").join("forwarding"), "1")
                 .map_err(|e| Error::state(format!("cannot enable IPv6 forwarding: {e}")))?;
             six.restore_forwarding = Some(forwarding);
@@ -1184,7 +1285,7 @@ impl State {
         let mut failed = false;
         // forwarding off before the firewall goes
         if let Some(prev) = &six.restore_forwarding {
-            failed |= !put_back(&six.conf, "all", "forwarding", "1", prev);
+            failed |= !put_forwarding_back(&six.conf, prev, &six.restore_devs);
         }
         for (dev, prev) in &six.restore_ra {
             failed |= !put_back(&six.conf, dev, "accept_ra", "2", prev);
@@ -1360,7 +1461,7 @@ mod tests {
     #[test]
     fn pf_text_and_token() {
         assert_eq!(
-            pf_rules("en0", "utun4", NET),
+            pf_rules(&["en0"], "utun4", NET),
             "nat on en0 inet from 10.77.0.0/24 to any -> (en0:0)\n\
              pass in quick on utun4 inet from 10.77.0.0/24 to any keep state\n\
              block drop in quick on ! utun4 inet from any to 10.77.0.0/24\n"
@@ -1541,6 +1642,74 @@ mod tests {
             .contains(&"nft delete table ip6 meshd-mesh0".to_owned()));
         assert_eq!(get(&conf, "all/forwarding"), "0");
         assert_eq!(get(&conf, "eth0/accept_ra"), "1");
+    }
+
+    #[test]
+    fn interfaces_that_forwarded_ipv6_by_themselves_still_do_after_the_stop() {
+        let uplinks = Arc::new(Mutex::new("default via fe80::1 dev eth0\n".to_owned()));
+        let conf = conf6(
+            "0",
+            &[
+                ("eth0", "1"),
+                ("br0", "0"),
+                ("default", "0"),
+                ("mesh0", "0"),
+            ],
+        );
+        let set = |dev: &str, v: &str| fs::write(conf.join(dev).join("forwarding"), v).unwrap();
+        let on = |dev: &str| get(&conf, &format!("{dev}/forwarding"));
+        for (dev, v) in [
+            ("eth0", "0"),
+            ("br0", "1"),
+            ("default", "1"),
+            ("mesh0", "1"),
+        ] {
+            set(dev, v);
+        }
+        // what the kernel does with a write to `all`
+        let spread = |v: &str| ["eth0", "br0", "default"].map(|dev| set(dev, v));
+        let prev = Changes {
+            forwarding6_orig: Some("0".into()),
+            forwarding6_devs: vec!["br0".into(), "default".into(), "gone0".into()],
+            ..Changes::default()
+        };
+        let f = tmpfile("1\n");
+        let saved = Arc::new(StateFile::memory());
+        let fw = Forwarding::start_with(
+            routes6(&uplinks),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            saved.clone(),
+            Arc::new(StatusBoard::new()),
+            f,
+        )
+        .unwrap();
+        fw.carry_ipv6(PREFIX6, conf.clone());
+        assert!(fw.carries_ipv6());
+        assert_eq!(saved.snapshot().forwarding6_devs, ["br0", "default"]);
+        spread("1");
+        // the write of `all` at the stop switches every one of them off
+        spread("0");
+        fw.stop();
+        assert_eq!(
+            (on("all"), on("br0"), on("default"), on("eth0")),
+            ("0".into(), "1".into(), "1".into(), "0".into())
+        );
+        // the same after a kill
+        set("all", "1");
+        spread("0");
+        restore_saved_ipv6(&conf, &prev);
+        assert_eq!(
+            (on("all"), on("br0"), on("eth0")),
+            ("0".into(), "1".into(), "0".into())
+        );
+        let bad = Changes {
+            forwarding6_devs: vec!["../x".into()],
+            ..Changes::default()
+        };
+        assert!(bad.validate().is_err());
     }
 
     #[test]
@@ -1803,7 +1972,7 @@ mod tests {
         assert_eq!(load.to_string(), "pfctl -a com.apple/meshd -f - <stdin>");
         assert_eq!(
             load.stdin.as_deref(),
-            Some(pf_rules("en0", "utun4", NET).as_str())
+            Some(pf_rules(&["en0"], "utun4", NET).as_str())
         );
         let load_at = lines.iter().position(|l| l.contains(" -f -")).unwrap();
         let enable_at = lines.iter().position(|l| l == "pfctl -E").unwrap();
@@ -1819,6 +1988,58 @@ mod tests {
                 "sysctl -w net.inet.ip.forwarding=0",
             ]
         );
+    }
+
+    #[test]
+    fn macos_translates_on_every_interface_an_advertised_subnet_lies_behind() {
+        assert_eq!(
+            pf_rules(&["en0", "en7"], "utun4", NET),
+            "nat on en0 inet from 10.77.0.0/24 to any -> (en0:0)\n\
+             nat on en7 inet from 10.77.0.0/24 to any -> (en7:0)\n\
+             pass in quick on utun4 inet from 10.77.0.0/24 to any keep state\n\
+             block drop in quick on ! utun4 inet from any to 10.77.0.0/24\n"
+        );
+        let runner = Arc::new(FakeRunner::new());
+        runner.script("sysctl -n", Output::success("1\n"));
+        let shared = Arc::new(Mutex::new("en7".to_owned()));
+        let (at, sim) = (shared.clone(), pf_sim());
+        runner.on(move |c| match c.to_string().as_str() {
+            "route -n get 192.168.50.1" => Some(Ok(Output::success(&format!(
+                "   route to: 192.168.50.1\n  interface: {}\n",
+                at.lock().unwrap()
+            )))),
+            // through the default interface, and this computer's own
+            "route -n get 192.168.1.1" => Some(Ok(Output::success("  interface: en0\n"))),
+            "route -n get 10.9.9.9" => Some(Ok(Output::success("  interface: lo0\n"))),
+            _ => sim(c),
+        });
+        let fw = start_with(
+            runner.clone(),
+            Os::MacOs,
+            "utun4",
+            NET,
+            &en0(),
+            PathBuf::from("/nonexistent"),
+        )
+        .unwrap();
+        let routes = [
+            (Ipv4Addr::new(192, 168, 50, 0), 24),
+            (Ipv4Addr::new(192, 168, 1, 0), 24),
+            (Ipv4Addr::new(10, 9, 9, 9), 32),
+        ];
+        let loaded = || {
+            let log = runner.log.lock().unwrap();
+            let load = log.iter().rev().find(|c| c.stdin.is_some());
+            load.and_then(|c| c.stdin.clone())
+        };
+        fw.nat_behind(&routes, &en0());
+        assert_eq!(loaded(), Some(pf_rules(&["en0", "en7"], "utun4", NET)));
+        runner.clear();
+        fw.refresh(&en0());
+        assert_eq!(loaded(), None, "nothing moved");
+        *shared.lock().unwrap() = "en8".into();
+        fw.refresh(&en0());
+        assert_eq!(loaded(), Some(pf_rules(&["en0", "en8"], "utun4", NET)));
     }
 
     #[test]
@@ -1851,7 +2072,7 @@ mod tests {
         let load = runner.log.lock().unwrap().last().cloned().unwrap();
         assert_eq!(
             load.stdin.as_deref(),
-            Some(pf_rules("en1", "utun4", NET).as_str())
+            Some(pf_rules(&["en1"], "utun4", NET).as_str())
         );
         runner.clear();
         fw.stop();
@@ -2233,7 +2454,7 @@ table ip filter {\n\
             .expect("rules loaded again");
         assert_eq!(
             load.stdin.as_deref(),
-            Some(pf_rules("en0", "utun4", NET).as_str())
+            Some(pf_rules(&["en0"], "utun4", NET).as_str())
         );
     }
 

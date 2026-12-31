@@ -252,6 +252,9 @@ ip -n "$P-lh" addr add 2001:db8:99::1/128 dev lo nodad
 far=2001:db8:99::1
 nsx b sh -c 'echo 1 >/proc/sys/net/ipv6/conf/eth0/accept_ra; echo 0 >/proc/sys/net/ipv6/conf/all/forwarding'
 stop_node b
+# an interface of B's that forwards by itself
+ip -n "$P-b" link add own0 type veth peer name own1
+nsx b sh -c 'echo 1 >/proc/sys/net/ipv6/conf/own0/forwarding'
 sed -i '1i refresh_secs = 5' "$WORK/b/config.toml"
 start_node b
 start_node a --exit-node b
@@ -293,6 +296,11 @@ if [ "$(sysctl6 all/forwarding) $(sysctl6 eth0/accept_ra)" = "0 1" ]; then
   pass "B's IPv6 settings are as before once it stops"
 else
   fail "B's IPv6 settings are as before once it stops ($(sysctl6 all/forwarding) $(sysctl6 eth0/accept_ra))"
+fi
+if [ "$(sysctl6 own0/forwarding) $(sysctl6 own1/forwarding)" = "1 0" ]; then
+  pass "... and the interface that forwarded by itself still does"
+else
+  fail "... and the interface that forwarded by itself still does ($(sysctl6 own0/forwarding) $(sysctl6 own1/forwarding))"
 fi
 if nsx b nft list ruleset | grep -q meshd; then fail "... and its firewall is gone"; else pass "... and its firewall is gone"; fi
 stop_node a

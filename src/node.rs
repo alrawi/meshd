@@ -933,11 +933,11 @@ struct Out {
     segments: Option<Option<Duration>>,
 }
 
-/// Relayed data for a session we do not have starts a handshake with its
-/// sender at most this often.
 /// A session this old on which the peer has said nothing of itself is taken
 /// for one of a program that never does.
 const CAPS_GRACE: Duration = Duration::from_secs(10);
+/// Relayed data for a session we do not have starts a handshake with its
+/// sender at most this often.
 const UNKNOWN_SESSION_EVERY: Duration = Duration::from_secs(3);
 /// And not while our newest usable session is younger than this: what comes
 /// for another is then late, of one that it replaced. An older one may be

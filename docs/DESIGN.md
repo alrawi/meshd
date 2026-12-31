@@ -1533,8 +1533,11 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     <mesh net> to any keep state` (stateful, so replies are allowed back) and
     `block drop in quick on ! <utun> inet from any to <mesh net>`; then `pfctl
     -E`, whose token is kept and released with `pfctl -X <token>` on shutdown,
-    after the anchor is flushed. The egress interface is the default route's; if
-    it changes (Wi-Fi to Ethernet) the rule is reloaded at the next refresh.
+    after the anchor is flushed. The egress interface is the default route's. A
+    subnet router has a `nat` rule more for every other interface that one of
+    its advertised networks lies behind (`route -n get`): hosts there know no
+    route to the mesh. When these interfaces change (Wi-Fi to Ethernet) the
+    rules are reloaded at the next refresh.
   - Other firewalls: a forward hook with a drop policy outside meshd's own
     rules (an nft base chain with `hook forward`, `policy drop`, or `iptables
     -P FORWARD DROP`) wins over meshd's accept. meshd looks for it at the start
@@ -2757,7 +2760,7 @@ without the system's routes, firewall or interface.
 | Linux | macOS | not on macOS, and why |
 | --- | --- | --- |
 | netns 1: mesh, subnet route, a node killed and started again | peers direct and relayed, subnet route, restart and `kill -9` with traffic (10 s), `.mesh` names | hole punching through two NATs: one machine. Precedence within meshd's routing table: Linux only |
-| netns 2: exit node, both ends | played exit node: traffic there and back, nothing leaves the uplink, peers still reached, restart, `kill -9`, the exit route's halves deleted and put back, IPv6 refused while the exit is on (smoke test). The Mac as exit node: DNS and TCP through pf NAT. Over the Mac's exit node a played client gets the answer to its SYN only; no data is sent over that connection | "nothing from outside gets in": the pf rule is checked, no outside computer can send. A route covering the lighthouse, a peer or the gateway: unit test only (`os_routes_refuse_a_route_that_covers_the_lighthouse_a_peer_or_the_gateway`), the lighthouse here is this machine. A host on a second interface gets mesh source addresses: pf translates on the default interface only (from reading the code, not tested) |
+| netns 2: exit node, both ends | played exit node: traffic there and back, nothing leaves the uplink, peers still reached, restart, `kill -9`, the exit route's halves deleted and put back, IPv6 refused while the exit is on (smoke test). The Mac as exit node: DNS and TCP through pf NAT. Over the Mac's exit node a played client gets the answer to its SYN only; no data is sent over that connection | "nothing from outside gets in": the pf rule is checked, no outside computer can send. A route covering the lighthouse, a peer or the gateway: unit test only (`os_routes_refuse_a_route_that_covers_the_lighthouse_a_peer_or_the_gateway`), the lighthouse here is this machine. A subnet router with a network on a second interface: pf translates on every interface an advertised subnet lies behind, unit test only (`macos_translates_on_every_interface_an_advertised_subnet_lies_behind`) |
 | netns 2b: strict reverse-path filtering | none | Linux only |
 | netns 2c: rules removed behind meshd's back | pf anchor and a subnet route put back | |
 | netns 2d: foreign rules, two instances | second `meshd up` refused; an exit route another interface holds is left alone | rule priorities: Linux only. |
