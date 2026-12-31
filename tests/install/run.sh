@@ -2517,6 +2517,22 @@ a_nogrep "meshd rekey '<" "$ROOT/docs/INSTALL.md" "INSTALL.md"
 a_grep "meshd rekey -" "$SCRIPT" "(control) rekey is still named, with -"
 fi
 
+if want Z16; then
+new_test "Z16: --backup runs no program that others can replace"
+run_installer --role binary --yes
+a_rc 0 "installed"
+mark_user "$T/bin/meshd"
+: > "$FAKE_LOG"
+printf 'a long enough password\n' > "$T/pw"; chmod 600 "$T/pw"
+run_installer --backup "$T/b" --password-file "$T/pw"
+a_rc 1 "stops"
+a_out "can be replaced by others" "says why"
+a_nolog "meshd lighthouse backup" "and does not run it"
+mark_clear
+run_installer --backup "$T/b" --password-file "$T/pw"
+a_log "meshd lighthouse backup" "(control) with a safe one it is run"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

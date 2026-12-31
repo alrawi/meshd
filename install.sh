@@ -4076,6 +4076,9 @@ check_restarted() { # unit [how]
 need_program() { # COMMAND...
   choose_bin_dir
   PROG=$(installed_program) || die "meshd is not installed here" "install it first:  $CURL_CMD"
+  # it is run as root: never a file that others can replace
+  safe_path "$PROG" ||
+    die "$PROG can be replaced by others ($UNSAFE_AT: $UNSAFE_WHY), so it is not run as root" "install it again:  $CURL_CMD"
   "$PROG" "$@" --help >/dev/null 2>&1 ||
     die "the installed meshd cannot do this (it is older than 0.9)" "upgrade first:  $CURL_CMD -s -- --upgrade"
 }
