@@ -130,3 +130,42 @@ jobs:
           strip target/x86_64-unknown-linux-musl/release/meshd
       - name: Upgrade, ${{ matrix.order }}
         run: sudo env MESHD="$PWD/target/x86_64-unknown-linux-musl/release/meshd" tests/e2e/lxc_upgrade.sh ${{ matrix.order }}
+
+  # tests/e2e/lxc_upgrade09.sh: from the published 0.9.0, with nobody to answer
+  # a question, in both orders.
+  upgrade-from-090:
+    name: upgrade from 0.9.0 (${{ matrix.order }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [lighthouse-first, nodes-first]
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: upgrade-musl
+      # as release.yml builds it
+      - name: Build the binary as a release is built
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libclang-dev
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes --only-binary=:all: -r .github/zig-requirements.txt
+          PATH="$RUNNER_TEMP/zig/bin:$PATH" RUSTFLAGS="-C link-arg=-pie" \
+            cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          strip target/x86_64-unknown-linux-musl/release/meshd
+      - name: Upgrade, ${{ matrix.order }}
+        run: sudo env MESHD="$PWD/target/x86_64-unknown-linux-musl/release/meshd" tests/e2e/lxc_upgrade09.sh ${{ matrix.order }}
