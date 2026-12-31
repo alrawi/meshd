@@ -2676,8 +2676,8 @@ impl Core {
         }
         if let Some(rec) = self.nodes.get(&ip) {
             // An older certificate for the same address, with another key,
-            // is a stale identity.
-            if rec.cert.serial > ident.cert.serial && rec.cert.pubkey != ident.cert.pubkey {
+            // or one with the same serial, is a stale identity.
+            if rec.cert.serial >= ident.cert.serial && rec.cert.pubkey != ident.cert.pubkey {
                 bump(&self.ctr.handshakes_rejected);
                 return;
             }

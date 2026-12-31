@@ -1599,3 +1599,27 @@ fn a_second_lighthouse_on_the_same_directory_does_not_start() {
     assert!(said.contains("another lighthouse is running"), "{said}");
     drop(first);
 }
+
+/// Two certificates with one serial and two keys: the lighthouse stays with
+/// the one it has, so that the two cannot push each other out.
+#[test]
+fn a_second_key_with_the_same_serial_does_not_take_over() {
+    let mesh = Mesh::new();
+    let (cert, key) = issue(&mesh.ca_dir, "b", &[], false);
+    let kp = meshd::session::generate_static_keypair().unwrap();
+    let mut twin = cert.clone();
+    twin.pubkey = kp.public;
+    twin.sign(&meshd::ca::load_ca_key(&mesh.ca_dir).unwrap())
+        .unwrap();
+    let first = mesh.node_with("b", cert, key, &mesh.ca_pub, NodeCfg::default());
+    wait_until("b to reach the lighthouse", WAIT, || {
+        first.status().lighthouse == meshd::node::LighthouseState::Up
+    });
+    let second = mesh.node_with("twin", twin, kp.private, &mesh.ca_pub, NodeCfg::default());
+    wait_until("the second key to be refused", WAIT, || {
+        mesh.lh().stats().handshakes_rejected >= 1
+    });
+    assert_ne!(second.status().lighthouse, meshd::node::LighthouseState::Up);
+    assert_eq!(mesh.lh().stats().nodes_online, 1);
+    assert_eq!(first.status().lighthouse, meshd::node::LighthouseState::Up);
+}

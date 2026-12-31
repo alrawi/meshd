@@ -2410,7 +2410,7 @@ impl Engine {
     fn adopt_peer_cert(&mut self, ident: &PeerIdentity, now: Instant) -> bool {
         let cert = &ident.cert;
         match self.peers.get(&cert.ip) {
-            Some(p) if p.cert.serial > cert.serial && p.cert.pubkey != cert.pubkey => false,
+            Some(p) if p.cert.serial >= cert.serial && p.cert.pubkey != cert.pubkey => false,
             Some(_) => {
                 self.update_peer_cert(cert.clone());
                 true
@@ -3674,7 +3674,7 @@ impl Engine {
                 self.peers.insert(ip, Peer::new(cert, now));
                 self.dirty = true;
             }
-            Some(p) if p.cert.serial > cert.serial && p.cert.pubkey != cert.pubkey => return,
+            Some(p) if p.cert.serial >= cert.serial && p.cert.pubkey != cert.pubkey => return,
             Some(_) => self.update_peer_cert(cert),
         }
         let eps = self.usable(endpoints.into_iter().map(SocketAddr::V4));
@@ -9656,6 +9656,29 @@ mod tests {
         }
         assert_eq!(direct_restarts, MAX_HS_RESTARTS);
         assert_eq!(n.f.e.inits.len(), 1, "it goes on through the relay");
+    }
+
+    /// Two certificates with one serial (a state directory put back by
+    /// hand): the second key does not come in under the first one's entry.
+    #[test]
+    fn an_equal_serial_with_another_key_is_not_taken() {
+        let (w, mut f, _me, x) = direct_net(|_| {});
+        let twin = w.party("x", 3);
+        assert_eq!(twin.cert.serial, x.cert.serial);
+        let elsewhere = sa4("198.51.100.77:4000");
+        f.e.on_peer_msg(w.at(1), vec![elsewhere], &twin.cert.encode().unwrap());
+        assert_eq!(f.e.peers[&x.ip()].cert.pubkey, x.cert.pubkey);
+        assert!(!f.e.peers[&x.ip()].candidates().contains(&elsewhere.into()));
+        let mut rx = Remote::new(clone_party(&twin), 100);
+        let out = feed(&mut f.e, w.at(2), direct(X_ADDR), &rx.hs1());
+        let hs2 = hs2_of(&sent(&out, None)).unwrap();
+        let (hs3, _) = rx.hs3(&w, hs2);
+        feed(&mut f.e, w.at(3), direct(X_ADDR), &hs3);
+        assert_eq!(f.e.ctr.handshakes_completed, 0);
+        assert_eq!(f.e.ctr.handshakes_rejected, 1);
+        // the very same certificate goes on as before
+        f.e.on_peer_msg(w.at(4), vec![elsewhere], &x.cert.encode().unwrap());
+        assert!(f.e.peers[&x.ip()].candidates().contains(&elsewhere.into()));
     }
 
     #[derive(Default)]
