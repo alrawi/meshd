@@ -41,7 +41,7 @@
 //!   route.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -56,6 +56,7 @@ use crate::platform::net::{
     macos_ipv6_interface, macos_primary, parse_linux_default, parse_macos_defaults,
     parse_macos_routes, prefix_to_netmask, Gateway, MacDefault, MacRoute,
 };
+use crate::platform::resolved;
 use crate::platform::state::{Changes, StateFile, StatusBoard};
 use crate::routing::mesh6_addr;
 
@@ -116,6 +117,9 @@ pub struct Installed {
     /// Routes of the local network (or of anything else that is not meshd)
     /// that take some public addresses past the exit node, named.
     pub around: Option<String>,
+    /// Name servers that systemd-resolved asks by their link, past the exit
+    /// node, named (Linux; see [`crate::platform::resolved`]).
+    pub dns: Option<String>,
     /// IPv6 is left open on purpose: IPv4 itself goes through this
     /// translator, which needs IPv6 to carry it (Linux, clatd).
     pub clat: Option<String>,
@@ -233,6 +237,35 @@ fn macos_around(text: &str, mesh_if: &str, v6: bool) -> Vec<String> {
         public.then(|| format!("{dest} via {gateway} dev {iface}"))
     };
     text.lines().filter_map(round).collect()
+}
+
+/// Those of the servers that are public and that no line of `around` leads
+/// to; an IPv6 one only while the exit node carries IPv6 (else it is refused,
+/// by whatever link).
+fn name_servers(asked: &[(IpAddr, String)], around: &[String], v6: bool) -> Option<String> {
+    let public = |ip: &IpAddr| match ip {
+        IpAddr::V4(a) => public4(*a, 32),
+        IpAddr::V6(a) => v6 && public6(*a, 128),
+    };
+    let named = |ip: &IpAddr| {
+        let (bare, host) = (format!("{ip} "), format!("{ip}/32 "));
+        around
+            .iter()
+            .any(|r| r.starts_with(&bare) || r.starts_with(&host))
+    };
+    let found: Vec<String> = asked
+        .iter()
+        .filter(|(ip, _)| public(ip) && !named(ip))
+        .map(|(ip, dev)| format!("{ip} on {dev}"))
+        .collect();
+    name_routes(&found)
+}
+
+fn dns_beside(servers: &str) -> String {
+    format!(
+        "warning: exit: systemd-resolved asks these name servers by their link, past the exit \
+         node, with this computer's own address: {servers} (see INSTALL.md)"
+    )
 }
 
 /// A few of the `routes`, and how many more there are.
@@ -674,6 +707,8 @@ pub struct LinuxNet {
     pub state: Arc<StateFile>,
     /// `/proc`, replaceable in tests.
     pub proc_root: PathBuf,
+    /// `/`, where the resolver's files are read; replaceable in tests.
+    pub root: PathBuf,
     marks: Marks,
     /// Things already said, so that a refresh does not say them again.
     said: Mutex<BTreeSet<String>>,
@@ -711,6 +746,7 @@ impl LinuxNet {
             rule_priority,
             state,
             proc_root: PathBuf::from("/proc"),
+            root: PathBuf::from("/"),
             said: Mutex::new(BTreeSet::new()),
             no_rules6: AtomicBool::new(false),
             hold_strict: AtomicBool::new(false),
@@ -1498,6 +1534,12 @@ impl RouteNet for LinuxNet {
                 if let Some(o) = self.quiet(&Cmd::new("ip", &args)) {
                     around.extend(linux_around(&o.stdout, &self.mesh_if, v6));
                 }
+            }
+            // and no name server that is asked by its link? (not one that a
+            // route named above leads to anyway)
+            if have.exit {
+                let asked = resolved::servers_of_links(&self.root, &self.mesh_if);
+                have.dns = name_servers(&asked, &around, have.ipv6_carried);
             }
             have.around = name_routes(&around);
         }
@@ -2468,6 +2510,7 @@ impl MacNet {
             bypass4: None,
             bypass6: None,
             around: None,
+            dns: None,
             clat: None,
             contested: contested(mine),
             exit_contested: EXIT_HALVES
@@ -3341,6 +3384,7 @@ impl Inner {
         let was_waiting = self.ipv6_waiting();
         let before6 = self.have.bypass6.clone();
         let around = self.have.around.clone();
+        let dns = self.have.dns.clone();
         let clat = self.have.clat.is_some();
         let was_carried = self.have.ipv6_carried;
         let fought = self.have.contested.is_some();
@@ -3360,6 +3404,11 @@ impl Inner {
             match &self.have.around {
                 Some(routes) => crate::errln!("meshd: {}", exit_around(routes)),
                 None => crate::errln!("meshd: exit: no route goes round the exit node any more"),
+            }
+        }
+        if let Some(servers) = self.have.dns.as_deref() {
+            if dns.as_deref() != Some(servers) {
+                crate::errln!("meshd: {}", dns_beside(servers));
             }
         }
         if let Some(dev) = self.have.clat.as_deref().filter(|_| !clat) {
@@ -3413,7 +3462,7 @@ impl Inner {
         self.exit_state = now;
         match now {
             ExitState::Active => {
-                let what = if self.have.around.is_none() {
+                let what = if self.have.around.is_none() && self.have.dns.is_none() {
                     "all IPv4 traffic"
                 } else {
                     "IPv4 traffic (not all: see above)"
@@ -3476,7 +3525,7 @@ impl Inner {
             } else if let Some(other) = &self.have.bypass4 {
                 exit_bypassed(other)
             } else if self.have.exit && self.exit.is_some() {
-                if self.have.around.is_none() {
+                if self.have.around.is_none() && self.have.dns.is_none() {
                     format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
                 } else {
                     format!("exit: ACTIVE (through {name}), BUT NOT for all traffic")
@@ -3500,6 +3549,7 @@ impl Inner {
             });
         }
         lines.extend(self.have.around.as_deref().map(exit_around));
+        lines.extend(self.have.dns.as_deref().map(dns_beside));
         lines.extend(self.have.mesh_route.clone());
         lines.extend(self.have.contested.clone());
         for (n, p, why) in &self.refused {
@@ -4207,6 +4257,8 @@ mod tests {
             Arc::new(StateFile::memory()),
         );
         net.set_proc_root(proc.to_path_buf());
+        // not this machine's resolver
+        net.root = proc.to_path_buf();
         net.set_socket_port(41000);
         net
     }
@@ -5475,6 +5527,7 @@ mod tests {
                 bypass4: None,
                 bypass6: None,
                 around: None,
+                dns: None,
                 clat: None,
                 contested: None,
                 exit_contested: false,
@@ -5546,6 +5599,39 @@ mod tests {
             ip: ip("10.77.0.4"),
             ipv6: false,
         }
+    }
+
+    #[test]
+    fn a_link_s_name_server_that_goes_past_the_exit_is_named() {
+        let (net, _, _, proc) = linux_rp("2", "2");
+        let put = |file: &str, text: &str| {
+            let f = proc.join(file);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        };
+        put("etc/resolv.conf", "nameserver 127.0.0.53\n");
+        put("sys/class/net/eth0/ifindex", "2\n");
+        // (the private one is asked by the link too, but stays in the house)
+        put("run/systemd/netif/links/2", "DNS=192.168.1.1 1.1.1.1\n");
+        let os = OsRoutes::new(
+            Arc::new(net),
+            ExitConfig {
+                configured: Some("c".into()),
+                ..ExitConfig::default()
+            },
+            Arc::new(StatusBoard::new()),
+        );
+        os.on_exit_changed(None);
+        assert!(!os.status_lines().iter().any(|l| l.contains("1.1.1.1")));
+        os.on_exit_changed(Some(&exit_info()));
+        let lines = os.status_lines();
+        assert_eq!(
+            lines[0], "exit: ACTIVE (through c), BUT NOT for all traffic",
+            "{lines:?}"
+        );
+        let warned = "past the exit node, with this computer's own address: 1.1.1.1 on eth0 (see";
+        assert!(lines.iter().any(|l| l.contains(warned)), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("192.168.1.1")));
     }
 
     #[test]

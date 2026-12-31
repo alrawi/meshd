@@ -96,7 +96,9 @@ through the mesh. A Mac does not have this rule yet.
 - With an exit node: IPv6 goes through it only from a Linux client through a
   Linux exit node that has IPv6 of its own; otherwise it is refused while the
   exit is in use. DNS is not managed: a name server on your own network is asked
-  directly. An exit that was in use and falls silent stays chosen, and nothing
+  directly, and on Linux systemd-resolved asks a public one that belongs to a
+  link past the exit node too (`meshd status` warns; INSTALL.md says what to
+  set). An exit that was in use and falls silent stays chosen, and nothing
   goes out directly. Traffic does go out directly if the exit never came up,
   after a restart or stop of meshd, or when it is no longer allowed
   (`exit_strict = true`, Linux, blocks that while meshd runs).

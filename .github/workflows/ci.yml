@@ -87,9 +87,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y iproute2 nftables iputils-ping curl iptables conntrack python3 tcpdump faketime
           sudo -E env "PATH=$PATH" tests/e2e/netns.sh
-      # Where systemd-resolved sends the queries for a link's name server while
-      # an exit is in use (prints "Y9:" lines; the documents go by them).
-      - name: A link's name server and the exit rules
+      # systemd-resolved asks a link's name server past an exit node: the
+      # warning for it, and that what INSTALL.md says to set works.
+      - name: A link's name server and an exit node
         if: runner.os == 'Linux'
         run: |
           sudo tests/e2e/resolved-link.sh

@@ -881,10 +881,10 @@ and installs them again, with a warning in the log and a count in `meshd
 status`, if something (a firewall reload, `nft flush ruleset`) removed them. Hosts on the LAN need
 no route back, because their replies go to the router's own address.
 
-The router only forwards connections that are started from the mesh (or from
-the router itself). Its firewall rules accept traffic coming in from the mesh
-interface, accept replies going back into it, and drop everything else that is
-forwarded into the mesh, so a host on the router's LAN or on its internet side
+Into the mesh, the router forwards nothing that was not asked for from there.
+Its firewall rules accept traffic coming in from the mesh interface, accept
+replies going back into it, and drop everything else that is forwarded into the
+mesh, so a host on the router's LAN or on its internet side
 cannot reach mesh machines through it, even if it adds a route to the mesh
 network via the router.
 
@@ -1146,9 +1146,9 @@ advertisement: "TunnelVision", CVE-2024-3661), and so can another VPN or you
 yourself. meshd does not stop it. It looks at every refresh (30 s): while such a
 route to a public address is there, `meshd status` names it, the log says it,
 and neither says that all traffic goes through the exit node. Named are every
-route with a next hop to a public destination, a public IPv4 network wider than
-/16 and a public IPv6 one wider than /64 that claim to be on the link. A public
-network of ordinary size on the link cannot be told from the local network's own.
+route with a next hop to a public destination and, on Linux, a public IPv4
+network wider than /16 and a public IPv6 one wider than /64 that claim to be on
+the link. A public network of ordinary size on the link cannot be told from the local network's own.
 On Linux `exit_strict` does not stop these routes either.
 
 **What goes around the exit on macOS.** New connections go into the tunnel.
@@ -1169,9 +1169,38 @@ If you use the exit for privacy, restart or reconnect programs once `meshd
 status` says `exit: ACTIVE`; a program that binds to the interface or its
 address stays outside regardless while forwarding is off.
 
-Other limits: DNS is not managed, so lookups go wherever the
-machine's resolver is reachable (through the exit node, if the resolver is on
-the internet); the exit node needs its own working internet connection; and
+**Name lookups and the exit (Linux).** meshd changes no resolver settings, so
+a name server is asked wherever the machine's routes lead: one on your own
+network directly, one on the internet through the exit node. Two things break
+the second half:
+
+- **systemd-resolved** (Ubuntu and many others) asks a name server that belongs
+  to a link (from DHCP, netplan or NetworkManager) by that link, whatever the
+  routes say. A public one is then asked past the exit node, with this
+  computer's own address, and `meshd status` and the log warn and name it.
+- Whatever else binds its socket to the network card does the same, and meshd
+  cannot see it. On Ubuntu Server, networkd also adds a route to a DHCP name
+  server by the link; the status names that one as a route that goes round the
+  exit.
+
+Against it, give systemd-resolved a server of its own for every name, in
+`/etc/systemd/resolved.conf.d/exit.conf`, and then run `sudo systemctl restart
+systemd-resolved`:
+
+```ini
+[Resolve]
+DNS=9.9.9.9 149.112.112.112
+Domains=~.
+```
+
+Take any public server you trust, but not one that your network hands out
+itself (networkd's route would lead past the exit node again). The link's
+server is then asked only for the link's own domains, and everything else goes
+through the exit node while it is active. It stays set while the exit is off,
+so names that only your network's server knows, outside those domains, are no
+longer found. Remove the file to undo it.
+
+Other limits: the exit node needs its own working internet connection; and
 `net.ipv4.ip_forward` is turned on only while meshd runs, and turned off again
 only if it was off before and meshd was the one that enabled it.
 
@@ -1279,6 +1308,8 @@ The lighthouse has no name.
 A name that a line of your own in `/etc/hosts` already defines is left to that
 line (meshd logs it once). The block is put back if something rewrites the file
 (checked every `refresh_secs`), removed when meshd stops and by uninstalling.
+If another program holds a lock on the file just then, the names stay in it
+until the next start or `meshd remove-device`.
 To turn the names off, put `hosts = false` in
 `config.toml` and restart meshd (a release before 0.9 does not start with that
 line: remove it before going back). Containers and programs with their own name
