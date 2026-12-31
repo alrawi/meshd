@@ -221,7 +221,8 @@ sessions, messages, limits, and what may change. Here is why.
 - A handshake that fails at the Noise level changes nothing, so forged or stale
   packets cannot cancel a pending one or discard the packets queued behind it.
   A direct HS2 from the wrong party (a stale NAT mapping now held by another
-  node) restarts the handshake at once, up to three times, keeping the queue.
+  node) restarts the handshake at once, up to three times, keeping the queue; the
+  last time through the relay only, where no false answer can come from.
 - Both ends rekey, the responder later: two nodes that call each other at the
   same moment each hold the other's session as the newest, and neither is its
   initiator.

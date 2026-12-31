@@ -2673,6 +2673,10 @@ impl Engine {
                 // queue, a few times before giving up.
                 if let (Target::Peer(_), NetPath::Direct(_)) = (target, path) {
                     if restarts < MAX_HS_RESTARTS {
+                        // The last one goes where no false answer can come
+                        // from: through the relay only.
+                        let relayed =
+                            relayed || (restarts + 1 == MAX_HS_RESTARTS && self.lh_usable());
                         self.start_handshake_restart(target, restarts + 1, relayed, now, out);
                         return;
                     }
@@ -9610,6 +9614,37 @@ mod tests {
         assert_eq!(restarts, MAX_HS_RESTARTS as usize);
         assert_eq!(f.e.ctr.handshakes_rejected, MAX_HS_RESTARTS as u64 + 1);
         assert_eq!(f.e.ctr.handshakes_completed, 0);
+    }
+
+    /// Whoever answers falsely from a listed address cannot end a handshake
+    /// that the relay can carry: the last restart goes that way only.
+    #[test]
+    fn the_last_restart_after_false_answers_goes_through_the_relay_only() {
+        let mut n = net();
+        let now = n.w.at(0);
+        n.f.e
+            .on_peer_msg(now, vec![sa4(X_ADDR)], &n.x.cert.encode().unwrap());
+        let other = n.w.party("other", 9);
+        let mut out = Out::default();
+        let pkt = ip_packet(n.f.e.cert.ip, n.x.ip());
+        n.f.e.on_device_packet(now, &pkt, &mut out);
+        let mut direct_restarts = 0;
+        for round in 0..=MAX_HS_RESTARTS {
+            let s = sent(&out, Some(&mut n.lh));
+            let relayed = s
+                .iter()
+                .any(|x| matches!(x, Sent::Relayed(_, Packet::Hs1 { .. })));
+            assert!(relayed, "round {round}");
+            let Some((_, current)) = hs1_of(&s) else {
+                break;
+            };
+            let mut imp = Answerer::new(clone_party(&other), 600 + u32::from(round));
+            let hs2 = imp.hs2(&current);
+            direct_restarts += 1;
+            out = feed(&mut n.f.e, n.w.at(10), direct(X_ADDR), &hs2);
+        }
+        assert_eq!(direct_restarts, MAX_HS_RESTARTS);
+        assert_eq!(n.f.e.inits.len(), 1, "it goes on through the relay");
     }
 
     #[derive(Default)]
