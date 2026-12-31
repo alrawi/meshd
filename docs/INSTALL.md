@@ -275,7 +275,7 @@ never taken for meshd's.
   asks first (the answer is no unless you type `y`), and with `--yes` it refuses.
   A computer that cannot use UDP where it is then needs to connect once over UDP
   from another network, or a new join string (`sudo meshd lighthouse join-string`
-  on the server, `sudo meshd rekey '<string>'` there).
+  on the server, `sudo meshd rekey -` there, then paste it).
 - Turn it off: `sudo meshd-setup --web off`. Connected computers are told first,
   and those that did not confirm are named. meshd is turned off even if Caddy is
   gone or refuses the Caddyfile; the command then names the lines to delete.
@@ -452,7 +452,7 @@ pass options after `sh -s --`.
 | Option | Meaning |
 | --- | --- |
 | `--role lighthouse\|node\|binary` | what this machine is; `binary` installs the program only |
-| `--endpoint HOST[:PORT]` | lighthouse: the public address (IP or name) others will use |
+| `--endpoint HOST[:PORT]` | lighthouse: the public address (IP or name) others will use; IPv6 in brackets, `[2001:db8::1]:443` |
 | `--port PORT` | lighthouse: UDP port (default 443) |
 | `--tcp-port PORT\|off` | lighthouse: the TCP fallback's port, or off (not given: unchanged, and off for a new one unless you answer yes); node: the port to try |
 | `--network CIDR` | lighthouse: the mesh network (default `10.77.0.0/24`, prefix 8 to 30) |
@@ -460,9 +460,13 @@ pass options after `sh -s --`.
 | `--stealth on\|off` | node: [stealth mode](#stealth-mode-a-quiet-computer); on a joined computer it is enough by itself |
 | `--join-string-file PATH` | node: file holding the join string (not readable by others: `chmod 600`); on a joined node, the new one for `rekey` |
 | `--join-string -` | node: read the join string from stdin (not with `curl \| sh`, where stdin is the script: use the file) |
+| `--web DOMAIN\|off` | lighthouse: the [HTTPS fallback](#the-https-fallback-through-your-website) through your website |
+| `--path /PATH` | with `--web`: the path of a `reverse_proxy` line that you added by hand |
+| `--repair on\|off\|auto` | node: [repair of lost packets](#repair-of-lost-packets) |
 | `--service yes\|no` | install, enable and start the service (default yes) |
 | `--open-firewall yes\|no` | lighthouse: open the port in an active `ufw`/`firewalld` (default: ask; `no` when not asking) |
 | `--yes` | never ask; take every default; a missing required answer is an error that names the flag |
+| `--upgrade` | install the latest release, restart the services that run, and nothing else ([Upgrading](#upgrading)) |
 | `--uninstall` | stop and remove the services and the program; keep the state |
 | `--backup FILE`, `--restore FILE` | lighthouse: [back it up, or set up a new one](#backup-and-restore) from that file |
 | `--password-file FILE` | the password for those two, from its first line (not given: asked) |
@@ -487,6 +491,7 @@ you to re-run as root when there is none).
 | lighthouse state: CA, keys, mesh secret, issued certificates | `/var/lib/meshd` |
 | node state: key, certificate, `config.toml` | `/etc/meshd` |
 | lighthouse service (Linux) | `/etc/systemd/system/meshd-lighthouse.service`, the shipped unit with only the program path, port and state dir adapted; hardening unchanged, except `CAP_NET_BIND_SERVICE` while a port below 1024 is in use |
+| certificate renewal (Linux) | `/etc/systemd/system/meshd-renew.service` and `meshd-renew.timer` |
 | node service (Linux) | `/etc/systemd/system/meshd.service` |
 | node service (macOS) | `/Library/LaunchDaemons/com.meshd.plist` (root:wheel 0644), loaded with `launchctl bootstrap` |
 | the wizard itself | `meshd-setup` beside the program |
@@ -618,7 +623,7 @@ first). Everything below runs as root on the VPS.
 
 2. Run the daemon as a service. The unit hides `ca.key` from the daemon (the
    key is only read by `meshd approve` and `meshd revoke`, which you run by
-   hand) and lets it write only `pending/`, `ca.lock` and `secrets/` (the
+   hand, and by the daily [renewal](#certificates-and-their-renewal)) and lets it write only `pending/`, `ca.lock` and `secrets/` (the
    rest of `/var/lib/meshd` is read-only to it), so a bug in the lighthouse
    cannot leak or change the key, the revocation list or the issued
    certificates. The unit also runs `meshd lighthouse migrate` before each
@@ -821,6 +826,11 @@ sudo install -m 0644 -o root -g wheel packaging/com.meshd.plist /Library/LaunchD
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.meshd.plist
 tail -f /var/log/meshd.log
 ```
+
+Nothing rotates that file, so it only grows; a Mac where meshd cannot run is
+started again every 10 seconds and adds to it each time. To see its size:
+`ls -lh /var/log/meshd.log`. To empty it: `sudo sh -c ': > /var/log/meshd.log'`
+(do not delete or rename it: launchd holds it open). Uninstalling leaves it.
 
 Stop it with `sudo launchctl bootout system/com.meshd`. If `meshd` lives
 somewhere else than `/usr/local/bin` (Homebrew on Apple silicon uses
@@ -1378,7 +1388,9 @@ the same addresses, and what is revoked on one is still let in by the other.
 
 The restore needs a server without a lighthouse; where one was set up there by
 mistake, `sudo sh -c 'systemctl stop meshd-lighthouse; mv /var/lib/meshd
-/var/lib/meshd.old'` puts it aside. Where the backup names an IP address that is
+/root/meshd.old'` puts it aside (macOS: `/var/root/meshd.old`). Put it under
+root's home, which the service cannot see, not beside `/var/lib/meshd`: the copy
+holds the CA key, so delete it once the mesh works. Where the backup names an IP address that is
 not the new server's, the restore asks for the new one (with `--yes` it takes
 this server's address if that is a public one; `--endpoint HOST[:PORT]` says
 which).
@@ -1455,7 +1467,7 @@ that a renewal replaced, so its `revoke` leaves them valid. Before going back,
 on 0.8 after its certificate had been renewed, run `sudo meshd revoke NAME`
 again once the lighthouse is on 0.9.
 
-**0.5 to 0.9 work together** (the wire format is the same), so upgrade
+**0.5 to 1.0 work together** (the wire format is the same), so upgrade
 the lighthouse and the computers in any order. What 0.8.0 adds (stealth, repair of
 lost packets, a restarted computer reached again within seconds) works between
 machines that both run it. 0.7.0 fixes exit nodes on macOS:

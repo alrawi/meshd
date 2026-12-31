@@ -29,14 +29,15 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install cargo-deny
         run: command -v cargo-deny || cargo install cargo-deny --version 0.22.3 --locked
       - name: cargo deny
@@ -68,17 +69,18 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
       # a fixed nightly: a broken one must not stop a pull request
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2026-12-30
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
       - name: Install cargo-fuzz
@@ -92,7 +94,7 @@ jobs:
         run: fuzz/run.sh 75
       - name: Keep findings and logs
         if: success() || failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz
           path: |

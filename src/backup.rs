@@ -380,9 +380,17 @@ pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
         Err(e) => return Err(io_ctx(dir, e)),
     };
     if !empty {
+        // (under root's home, which the lighthouse service cannot see: what is
+        // put aside holds a CA key)
+        let aside = if cfg!(target_os = "macos") {
+            "/var/root/meshd.old"
+        } else {
+            "/root/meshd.old"
+        };
         return Err(state(format!(
             "{0} is not empty; a backup is only restored into an empty directory (to put it \
-             aside: sudo mv {0} {0}.old)",
+             aside: sudo mv {0} {aside}; that copy holds the CA key: delete it when the mesh \
+             works)",
             dir.display()
         )));
     }
@@ -605,6 +613,24 @@ mod tests {
         let third = tmp().join("third");
         restore(&third, &file, PASSWORD).unwrap();
         assert!(enroll(&third, "more", 7).serial > next.serial);
+    }
+
+    #[test]
+    fn what_is_to_be_put_aside_goes_under_roots_home() {
+        let e = restore(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            Path::new("unread"),
+            PASSWORD,
+        )
+        .unwrap_err()
+        .to_string();
+        let home = if cfg!(target_os = "macos") {
+            "/var/root"
+        } else {
+            "/root"
+        };
+        assert!(e.contains(&format!(" {home}/meshd.old")), "{e}");
+        assert!(e.contains("holds the CA key"), "{e}");
     }
 
     #[test]

@@ -331,7 +331,28 @@ valid_hostname() {
   case "$1" in ''|-*|.*|*.|*..*|*[!A-Za-z0-9.-]*) return 1 ;; esac
   [ "${#1}" -le 253 ]
 }
+# an IPv6 address, written in brackets where a port may follow
+valid_ipv6_bracketed() {
+  case "$1" in "["*:*:*"]") ;; *) return 1 ;; esac
+  v6b=${1#"["}; v6b=${v6b%"]"}
+  case "$v6b" in *[!0-9A-Fa-f:.]*) return 1 ;; esac
+  return 0
+}
+# HOST, HOST:PORT, [V6] or [V6]:PORT, into HP_HOST and HP_PORT (empty: none)
+split_hostport() {
+  HP_HOST=$1; HP_PORT=""
+  case "$1" in
+    "["*"]") ;;
+    "["*"]":*) HP_HOST=${1%:*}; HP_PORT=${1##*:} ;;
+    "["*|*:*:*) return 1 ;;
+    *:*) HP_HOST=${1%:*}; HP_PORT=${1##*:}; [ -n "$HP_PORT" ] || return 1 ;;
+  esac
+  [ -n "$HP_HOST" ]
+}
 valid_host() {
+  case "$1" in
+    "["*) valid_ipv6_bracketed "$1"; return ;;
+  esac
   case "$1" in
     *[!0-9.]*) valid_hostname "$1" ;;
     *) valid_ipv4 "$1" ;;
@@ -345,7 +366,8 @@ valid_cidr() {
   [ "$vc_len" -ge 8 ] && [ "$vc_len" -le 30 ]
 }
 valid_name() {
-  case "$1" in ''|*[!a-z0-9-]*) return 1 ;; esac
+  # (not "-" first: a command would read it as an option)
+  case "$1" in ''|-*|*[!a-z0-9-]*) return 1 ;; esac
   [ "${#1}" -le 32 ]
 }
 valid_yesno() { case "$1" in yes|no) return 0 ;; *) return 1 ;; esac; }
@@ -354,7 +376,8 @@ valid_join() {
     meshd://?*/?*) ;;
     *) return 1 ;;
   esac
-  case "$1" in *[!A-Za-z0-9._:/+=?\&-]*) return 1 ;; esac
+  # ("]" first and "-" last in the list: an IPv6 address comes in brackets)
+  case "$1" in *[!]A-Za-z0-9._:/+=?\&[-]*) return 1 ;; esac
   return 0
 }
 # directories that go into service files: a plain absolute path only.
@@ -685,15 +708,23 @@ detect_platform() {
 wget_clean() { WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget ${WGET_NOCONF:+"$WGET_NOCONF"} "$@"; }
 setup_fetch() {
   if have curl; then
-    fetch() { curl -q -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
+    fetch() { curl -q -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 30 --proto '=https' --tlsv1.2 -o "$2" "$1"; }
     final_url() { curl -q -fsSLI --max-time 15 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
   elif have wget; then
     # (BusyBox wget has no --no-config, and reads no wgetrc)
     : > "$tmp/wgetrc"
     WGET_NOCONF=""
     ! WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget --no-config --version >/dev/null 2>&1 || WGET_NOCONF=--no-config
-    fetch() { wget_clean -q -O "$2" "$1"; }
+    fetch() { wget_clean -T 30 -q -O "$2" "$1"; }
     final_url() { wget_clean -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
+    # BusyBox's wget may check no certificate at all (it has nothing to do it
+    # with), and says so only as a note while it goes on: whoever is on the way
+    # could answer. Asked once, before anything is taken from it.
+    case "$BASE_URL" in https://*)
+      wget_clean -T 30 --spider "$BASE_URL" > "$tmp/wget.probe" 2>&1 || true
+      ! grep -q 'certificate validation not implemented' "$tmp/wget.probe" ||
+        die "the only download tool here is a wget that does not check whom it talks to" "install curl, then run this again" ;;
+    esac
   else
     die "need curl or wget"
   fi
@@ -701,7 +732,7 @@ setup_fetch() {
   case "$BASE_URL $RAW_BASE" in
     *http://*)
       if have curl; then
-        fetch() { curl -q -fsSL -o "$2" "$1"; }
+        fetch() { curl -q -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 30 -o "$2" "$1"; }
         final_url() { curl -q -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "$1"; }
       fi ;;
   esac
@@ -780,7 +811,8 @@ If release $VERSION was published in the last few minutes, its binaries are stil
   ARCHIVE_BIN="$tmp/$fa_name/meshd"
   [ -f "$ARCHIVE_BIN" ] || die "archive does not contain $fa_name/meshd"
   chmod 0755 "$ARCHIVE_BIN"
-  "$ARCHIVE_BIN" --version >/dev/null 2>&1 || die "the downloaded binary does not run on this machine"
+  "$ARCHIVE_BIN" --version >/dev/null 2>&1 || die "the downloaded binary does not run on this machine" \
+    "if ${TMPDIR:-/tmp} is mounted noexec, give another directory:  TMPDIR=/var/tmp, then the same command"
   [ -n "$PKG_DIR" ] || PKG_DIR="$tmp/$fa_name/packaging"
   if [ -n "$KEEP" ]; then
     rm -rf "./$fa_name"
@@ -986,6 +1018,22 @@ offer_upgrade() { # INSTALLED
   fi
 }
 
+# A new program is in place and the services still run the old one: remembered
+# until they were restarted, so that a run that is stopped in between is made
+# good by the next one.
+upgrade_begins() { # OLD VERSION
+  [ -n "$1" ] && services_exist && [ "$UNSAFE_PLACE" = 0 ] || return 0
+  printf '%s\n' "$1" > "$tmp/upgrading"
+  ensure_root
+  put_file "$tmp/upgrading" "$BIN_DIR/.upgrading" || die "could not write $BIN_DIR/.upgrading"
+}
+upgrade_left() {
+  [ -z "$BIN_CHANGED_FROM" ] && test_p -e "$BIN_DIR/.upgrading" || return 0
+  BIN_CHANGED_FROM=$(head -n 1 "$BIN_DIR/.upgrading" 2>/dev/null) || BIN_CHANGED_FROM=""
+  [ -n "$BIN_CHANGED_FROM" ] || BIN_CHANGED_FROM=unknown
+  say "  an earlier upgrade was stopped before the services were restarted; going on with it"
+}
+
 step_binary() {
   head1 "1. The program"
   choose_bin_dir
@@ -998,7 +1046,7 @@ step_binary() {
     if in_place "$MESHD" && cmp -s "$LOCAL_BIN" "$MESHD"; then
       ok "meshd $sb_new is already installed in $BIN_DIR"
     else
-      [ -z "$sb_old" ] || cmp -s "$LOCAL_BIN" "$sb_prog" || BIN_CHANGED_FROM="$sb_old"
+      [ -z "$sb_old" ] || cmp -s "$LOCAL_BIN" "$sb_prog" || { upgrade_begins "$sb_old"; BIN_CHANGED_FROM="$sb_old"; }
       install_bin "$LOCAL_BIN"
       ok "installed meshd $sb_new to $MESHD"
       did "installed $MESHD"
@@ -1013,7 +1061,14 @@ step_binary() {
     { [ "$INTERACTIVE" = 1 ] || [ -n "$ROLE" ] || [ -n "$WEB_OPT" ]; }; then
     offer_upgrade "$sb_old"
   fi
+  sb_given=$VERSION
   resolve_version
+  # a release that was withdrawn must not take the machine back
+  if [ -z "$sb_given" ] && [ -n "$sb_old" ] && version_newer "$sb_old" "$VERSION"; then
+    say "  the newest release is $VERSION, older than what is installed (v$sb_old): kept."
+    say "  To go back all the same:  $CURL_CMD -s -- --version $VERSION --upgrade"
+    VERSION="v$sb_old"
+  fi
   if [ -n "$sb_old" ] && [ "$sb_old" = "${VERSION#v}" ] && [ -z "$KEEP" ] &&
     in_place "$MESHD" && [ "$(version_of "$MESHD")" = "$sb_old" ]; then
     ok "meshd $VERSION is already installed in $BIN_DIR"
@@ -1024,6 +1079,7 @@ step_binary() {
   # downloaded and checked again, never copied from where it could be changed
   fetch_archive
   hand_over "$@"
+  [ "$sb_old" = "${VERSION#v}" ] || upgrade_begins "$sb_old"
   install_bin "$ARCHIVE_BIN"
   if [ -z "$sb_old" ]; then
     ok "installed $("$MESHD" --version) to $MESHD"
@@ -1221,7 +1277,7 @@ tcp_read() {
 }
 # --listen-tcp / --no-tcp on the service's start line win over mesh.toml
 tcp_override() { # UNIT -> "off", the ports, or nothing
-  to_exec=$(sed -n 's/^ExecStart=//p' "$1" 2>/dev/null | tail -n 1)
+  to_exec=$(joined "$1" 2>/dev/null | sed -n 's/^ExecStart=//p' | tail -n 1)
   case " $to_exec " in *" --no-tcp "*) printf 'off'; return 0 ;; esac
   printf '%s\n' "$to_exec" | grep -oE -- '--listen-tcp[= ]+[^ ]+' | sed 's/.*://' | tr '\n' ' ' | sed 's/ $//'
 }
@@ -1575,6 +1631,12 @@ caddy_put() { # CONTENT FILE [validate]
   priv cp "$1" "$cp_new" || { priv rm -f "$cp_new"; return 1; }
   if [ -n "${3:-}" ] && ! caddy_validate "$cp_new"; then priv rm -f "$cp_new"; return 1; fi
   priv mv -f "$cp_new" "$2" || { priv rm -f "$cp_new"; return 1; }
+  cp "$1" "$tmp/web/put"  # what this run wrote last
+}
+# FILE is still what this run read, or wrote last: nobody edited it meanwhile.
+# Asked just before each write: this run waits for minutes in places.
+caddy_mine() { # FILE
+  if [ -f "$tmp/web/put" ]; then web_same "$tmp/web/put" "$1"; else web_same "$tmp/web/now" "$1"; fi
 }
 
 # The status the website gives for PATH, asked on this server with the domain
@@ -1635,7 +1697,11 @@ web_rollback() {
   else say "Putting everything back as it was..."; fi
   rb_cf=$(caddyfile_path)
   WEB_FIX=""; WEB_KEEP=""
-  if ! web_same "$tmp/web/Caddyfile" "$rb_cf"; then
+  rb_theirs=0
+  if ! web_same "$tmp/web/Caddyfile" "$rb_cf" && ! caddy_mine "$rb_cf"; then
+    rb_theirs=1
+    warn "$rb_cf was changed by somebody else meanwhile, so I left it alone. If it has lines under 'meshd: HTTPS fallback', delete them."
+  elif ! web_same "$tmp/web/Caddyfile" "$rb_cf"; then
     caddy_put "$tmp/web/Caddyfile" "$rb_cf"
     web_same "$tmp/web/Caddyfile" "$rb_cf" || web_keep "$tmp/web/Caddyfile" "$rb_cf"
   fi
@@ -1683,6 +1749,8 @@ web_rollback() {
   elif [ -n "$WEB_OLD" ] && ! web_old_answers; then
     bad "the files are as they were and your website answers, but the HTTPS fallback, which worked before, does not answer now"
     END_NEXT="sudo systemctl restart $LH_UNIT caddy"
+  elif [ "$rb_theirs" = 1 ]; then
+    warn "everything else is as it was before"
   elif [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
     ok "everything is as it was before; your website answers"
   else
@@ -1862,6 +1930,7 @@ web_on() { # DOMAIN[:PORT]
   case "$WEB_D" in *:*) WEB_P=${WEB_D#*:}; WEB_D=${WEB_D%%:*} ;; esac
   web_read || die "cannot read the setting from $STATE_DIR/mesh.toml; nothing was changed"
   mkdir -p "$tmp/web"
+  rm -f "$tmp/web/put"
   priv cat "$WEB_CF" > "$tmp/web/now" || die "cannot read $WEB_CF; nothing was changed"
   caddy_strip "$tmp/web/now" "$tmp/web/bare" || die "cannot read $WEB_CF; nothing was changed"
   wo_at_same=0
@@ -1982,7 +2051,7 @@ web_on() { # DOMAIN[:PORT]
       say "  Port $WEB_P goes to your website, so plain TCP on it stops. A computer that cannot"
       say "  use UDP where it is loses the mesh: it needs to connect once over UDP (on another"
       say "  network) to learn the new address, or a new join string afterwards"
-      say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey '<the string>')."
+      say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey -   and paste it)."
       [ "$INTERACTIVE" = 1 ] ||
         die "not turning off plain TCP without your word; nothing was changed" \
           "run it at a terminal without --yes and answer the question:  $SETUP_CMD --web $1"
@@ -2060,6 +2129,7 @@ web_on() { # DOMAIN[:PORT]
     fi
   fi
   if ! cmp -s "$tmp/web/first" "$tmp/web/now"; then
+    caddy_mine "$WEB_CF" || web_fail "$WEB_CF was changed while this ran; your change is kept, run this again"
     web_backup "$WEB_CF"
     caddy_put "$tmp/web/first" "$WEB_CF" validate || web_fail "Caddy does not accept the file with the new line"
     ok "added the line to $WEB_CF (your old file: $WEB_BACKUP)"
@@ -2114,12 +2184,17 @@ web_drop_old() { # who was connected, who of all had the old address
     [ -z "$WEB_UNHEARD" ] || warn "these have not taken the new address:$WEB_UNHEARD. Each needs to connect once over UDP, or a new join string"
   fi
   if cmp -s "$tmp/web/want" "$tmp/web/first"; then return 0; fi
+  if ! caddy_mine "$WEB_CF"; then
+    warn "$WEB_CF was changed meanwhile; the old line is still in it. Run this again later"
+    return 0
+  fi
   if caddy_put "$tmp/web/want" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1 &&
     { [ -z "$WEB_BEFORE" ] || poll 10 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE"; } &&
     poll 10 web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH"; then
     ok "took the old line out of $WEB_CF"
   else
-    caddy_put "$tmp/web/first" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1
+    ! caddy_mine "$WEB_CF" ||
+      { caddy_put "$tmp/web/first" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1; }
     warn "could not take the old line out of $WEB_CF; both lines are there. Run this again later"
   fi
 }
@@ -2162,7 +2237,7 @@ web_report() {
   if [ -n "$wp_was" ]; then
     say "  Not yet, and on plain TCP until now:$wp_was. Each needs meshd 0.7.0 or later and"
     say "  one connection over UDP (on another network), or a new join string"
-    say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey '<the string>')."
+    say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey -   and paste it)."
   fi
 }
 
@@ -2178,6 +2253,7 @@ web_off() {
   WEB_CF=$(caddyfile_path)
   web_read || die "cannot read the setting from $STATE_DIR/mesh.toml; nothing was changed"
   mkdir -p "$tmp/web"
+  rm -f "$tmp/web/put"
   : > "$tmp/web/now"
   ! test_p -e "$WEB_CF" || priv cat "$WEB_CF" > "$tmp/web/now" || die "cannot read $WEB_CF; nothing was changed"
   caddy_strip "$tmp/web/now" "$tmp/web/bare" || die "cannot read $WEB_CF; nothing was changed"
@@ -2219,6 +2295,7 @@ web_off_caddy() {
   if ! cmp -s "$tmp/web/bare" "$tmp/web/now"; then
     wc_why=""
     if ! have caddy; then wc_why="Caddy is not installed here"
+    elif ! caddy_mine "$WEB_CF"; then wc_why="it was changed while this ran"
     elif test_p -L "$WEB_CF"; then wc_why="it is a link"
     elif ! caddy_validate "$WEB_CF"; then wc_why="Caddy does not accept the file as it is now"
     fi
@@ -2268,6 +2345,7 @@ web_uninstall() {
   wu_cf=$(caddyfile_path)
   test_p -e "$wu_cf" || return 0
   mkdir -p "$tmp/web"
+  rm -f "$tmp/web/put"
   priv cat "$wu_cf" > "$tmp/web/now" 2>/dev/null || return 0
   grep -Fq -- "$WEB_MARK" "$tmp/web/now" || return 0
   caddy_strip "$tmp/web/now" "$tmp/web/bare" || return 0
@@ -2330,9 +2408,15 @@ put_file() {
 
 # Keep what the user added to the ExecStart line of an installed unit: their
 # flags (--pad-data, --relay-only, ...) and their --listen address. --dir is ours.
+# A service file as systemd reads it: comment lines are left out, also between
+# the parts of a line that goes on, and a line ending in a backslash is joined
+# with the next.
+joined() {
+  sed '/^[[:space:]]*[#;]/d' "$1" | sed -e :a -e '/\\$/{' -e '$!N' -e 's/\\\n/ /' -e ta -e '}'
+}
 merge_exec() { # NEW OLD SUBCOMMAND
   [ -f "$2" ] || return 0
-  OLD_EXEC=$(sed -n 's/^ExecStart=//p' "$2" | tail -n 1) SUB="$3" awk '
+  OLD_EXEC=$(joined "$2" | sed -n 's/^ExecStart=//p' | tail -n 1) SUB="$3" awk '
     BEGIN {
       n = split(ENVIRON["OLD_EXEC"], t, /[ \t]+/); start = 0; extra = ""; listen = ""
       for (i = 2; i <= n; i++) if (t[i] == ENVIRON["SUB"]) { start = i + 1; break }
@@ -2367,12 +2451,33 @@ merge_plist() { # NEW OLD
     f && /<\/array>/ { n = split(ENVIRON["EXTRA"], a, "\n"); for (i = 1; i <= n; i++) print "        <string>" a[i] "</string>"; f = 0 }
     { print }' "$1" > "$1.merged" && mv "$1.merged" "$1"
 }
-unit_port() { sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | tail -n 1; }
+unit_port() { [ ! -f "$1" ] || joined "$1" | sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' | tail -n 1; }
 # Do two service files differ in nothing but comment and blank lines?
 only_comments_differ() { # NEW OLD
   grep -vE '^[[:space:]]*(#|$)' "$1" > "$tmp/unit.new.bare" || return 1
   grep -vE '^[[:space:]]*(#|$)' "$2" > "$tmp/unit.old.bare" || return 1
   cmp -s "$tmp/unit.new.bare" "$tmp/unit.old.bare"
+}
+# Is this a lighthouse service file as an older release shipped it, with nothing
+# changed but what this installer changes itself (the program's and the state
+# directory's paths, the port, the capability) and what is carried over (the options on
+# the start line)? Then there is nothing of the owner's to ask about. Told by
+# the checksum of its lines without comments; anything else counts as edited.
+# (One sum: with those undone, the files of releases 0.3.0 to 0.9.0 are alike.)
+OLDER_LH_UNITS="
+fead624a8844108013a30365ca89fa900fead00085adb2c1f2da34de6b239dfd
+"
+older_shipped_unit() { # FILE
+  joined "$1" |
+    sed -e "s|$MESHD|/usr/local/bin/meshd|g" -e "s|$STATE_DIR|/var/lib/meshd|g" \
+      -e 's|^\(ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd\) .*$|\1 --listen 0.0.0.0:443|' \
+      -e 's|^CapabilityBoundingSet=$|CapabilityBoundingSet=CAP_NET_BIND_SERVICE|' |
+    grep -vE '^[[:space:]]*(#|$)' > "$tmp/unit.asshipped" || return 1
+  osu_sum=$(sha256 "$tmp/unit.asshipped")
+  case "$OLDER_LH_UNITS" in *"
+$osu_sum
+"*) return 0 ;; esac
+  return 1
 }
 # Install a service file. One that differs is kept as a backup; if it differs in
 # more than comments, that is shown and the user may keep theirs. Sets CHANGED.
@@ -2380,9 +2485,15 @@ put_unit() { # NEW DEST
   CHANGED=0
   check_unit_dir
   if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
-    if ! only_comments_differ "$1" "$2"; then
+    if only_comments_differ "$1" "$2"; then :
+    elif [ "$2" = "$UNIT_DIR/$LH_UNIT.service" ] && older_shipped_unit "$2"; then
+      say "  $2 is as an older release wrote it: replaced by this release's"
+    else
       say "  $2 is different from the one this release ships"
       say "  (your extra options on its start line are carried over):"
+      if grep -q '^ProtectProc=' "$1" && ! grep -q '^ProtectProc=' "$2"; then
+        say "  (new in this release: the lighthouse can no longer reach the system bus, systemd or other processes)"
+      fi
       diff -u "$2" "$1" 2>/dev/null | sed -n '3,$p' | grep '^[-+]' | sed 's/^/      /' || true
       if ! ask_yn "Replace it? (your file is kept as a backup)" y; then say "  kept your file"; return 0; fi
     fi
@@ -2802,7 +2913,7 @@ ask_endpoint_host() { # sets EP_HOST
     ask_line "Public address of this server (an IP, or a name like vps.example.com):" "$ep_def"
     if valid_host "$REPLY"; then EP_HOST="$REPLY"; return 0; fi
     case "$REPLY" in
-      *:*:*) say "  meshd needs an IPv4 address (or a name that has one); IPv6 is not supported" ;;
+      *:*:*) say "  write an IPv6 address in brackets, like [2001:db8::1]" ;;
       *) say "  that is not an IP address or a host name" ;;
     esac
   done
@@ -2812,15 +2923,13 @@ lh_questions() {
   EP_HOST=""
   # --endpoint HOST[:PORT]
   if [ -n "$ENDPOINT" ]; then
-    case "$ENDPOINT" in
-      *:*:*) die "--endpoint: meshd needs an IPv4 address or a host name; IPv6 is not supported" ;;
-    esac
-    case "$ENDPOINT" in
-      *:*) EP_HOST="${ENDPOINT%:*}"; ep_p="${ENDPOINT##*:}"
-           [ -z "$PORT" ] || [ "$PORT" = "$ep_p" ] || die "--endpoint and --port disagree ($ep_p vs $PORT)"
-           PORT="$ep_p" ;;
-      *) EP_HOST="$ENDPOINT" ;;
-    esac
+    split_hostport "$ENDPOINT" ||
+      die "--endpoint: not HOST[:PORT]: $ENDPOINT (an IPv6 address goes in brackets: [2001:db8::1]:443)"
+    EP_HOST=$HP_HOST
+    if [ -n "$HP_PORT" ]; then
+      [ -z "$PORT" ] || [ "$PORT" = "$HP_PORT" ] || die "--endpoint and --port disagree ($HP_PORT vs $PORT)"
+      PORT=$HP_PORT
+    fi
     valid_host "$EP_HOST" || die "--endpoint: '$EP_HOST' is not an IP address or host name"
   fi
   if [ -z "$EP_HOST" ]; then
@@ -3231,7 +3340,9 @@ lh_finish() {
 }
 
 # --- lighthouse: status, approve ------------------------------------------------------------
-pending_lines() { priv "$MESHD" pending --dir "$STATE_DIR" 2>/dev/null | grep -E '^[a-z0-9-]+ +code ' || true; }
+pending_lines() { priv "$MESHD" pending --dir "$STATE_DIR" 2>"$tmp/pending.err" | grep -E '^[a-z0-9-]+ +code ' || true; }
+# requests the program could not show, and why
+pending_left_out() { grep '^meshd: left out: ' "$tmp/pending.err" 2>/dev/null | sed 's/^/  /' || true; }
 
 lh_status() {
   ensure_root
@@ -3318,11 +3429,18 @@ lh_status() {
   else say ""; say "${C_R}Verdict: needs attention (see ✘ above).${C_0}"; fi
 }
 
+lh_approve_run() { # [--again]; what the program says is shown and kept
+  lar_rc=0
+  priv "$MESHD" approve --code "$ap_code" --dir "$STATE_DIR" ${1:+"$1"} -- "$ap_name" >"$tmp/approve.out" 2>&1 || lar_rc=$?
+  cat "$tmp/approve.out"
+  return "$lar_rc"
+}
 lh_approve() {
   ensure_root
   head1 "Approve a computer"
   lh_exists || { say "This machine is not a lighthouse."; return 0; }
   ap_list=$(pending_lines)
+  pending_left_out
   if [ -z "$ap_list" ]; then
     say "Nobody is waiting. On the new computer run the line below, choose 'node' and"
     say "paste the join string; it appears here within a few seconds."
@@ -3349,18 +3467,31 @@ EOF
   say "  code:    ${C_B}$ap_code${C_0}"
   say "  from:    $(printf '%s\n' "$ap_line" | sed -n 's/.* from \([^ ]*\).*/\1/p')"
   say ""
-  note "  Look at the screen of that computer. Does it show this exact code?"
+  say "  The same code must stand on the new computer's screen. If it does not,"
+  say "  somebody else is asking: answer no."
   if [ "$INTERACTIVE" = 1 ]; then
-    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny $ap_name)"; return 0; }
+    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny -- $ap_name)"; return 0; }
   fi
-  priv "$MESHD" approve "$ap_name" --code "$ap_code" --dir "$STATE_DIR" || die "approving failed (see the message above)"
+  ap_rc=0
+  lh_approve_run || ap_rc=$?
+  # (1.0 and later: a key that was revoked is let back in only if told so)
+  if [ "$ap_rc" != 0 ] && grep -q -- '--again' "$tmp/approve.out"; then
+    if [ "$INTERACTIVE" != 1 ] || [ "$YES" = 1 ]; then
+      die "not approved: this computer was revoked" \
+        "to let it back in:  sudo $MESHD approve --code $ap_code --again --dir $STATE_DIR -- $ap_name"
+    fi
+    ask_yn "This computer was revoked. Let it back in?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny -- $ap_name)"; return 0; }
+    ap_rc=0
+    lh_approve_run --again || ap_rc=$?
+  fi
+  [ "$ap_rc" = 0 ] || die "approving failed (see the message above)"
   ok "approved $ap_name; it finishes joining by itself within a few seconds"
 }
 
 # --- step: node -------------------------------------------------------------------------------
 default_name() {
-  dn=$( (hostname -s 2>/dev/null || hostname 2>/dev/null) | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | cut -c1-32)
-  dn=${dn#-}; dn=${dn%-}
+  dn=$( (hostname -s 2>/dev/null || hostname 2>/dev/null) | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | sed 's/^-*//' | cut -c1-32)
+  dn=${dn%-}
   [ -n "$dn" ] || dn=node
   printf '%s' "$dn"
 }
@@ -3408,6 +3539,7 @@ read_join_string() {
 }
 
 dns_ok() { # host
+  case "$1" in "["*) return 0 ;; esac  # an address: nothing to look up
   case "$1" in *[!0-9.]*) ;; *) return 0 ;; esac
   if have getent; then getent hosts "$1" >/dev/null 2>&1
   elif have dscacheutil; then dscacheutil -q host -a name "$1" 2>/dev/null | grep -q ip_address
@@ -3543,12 +3675,12 @@ do_node() {
         while :; do
           ask_line "Name for this computer (a-z, 0-9, -):" "$(default_name)"
           valid_name "$REPLY" && break
-          say "  use 1 to 32 characters: a-z, 0-9 and -"
+          say "  use 1 to 32 characters: a-z, 0-9 and -, not starting with -"
         done
         NAME="$REPLY"
       else NAME=$(default_name); fi
     fi
-    valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -)"
+    valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -; not starting with -)"
     if [ "$INTERACTIVE" = 1 ]; then
       say ""
       say "${C_B}This is what I will do:${C_0}"
@@ -3789,6 +3921,7 @@ do_uninstall() {
     break
   done
   for un_d in $un_dirs; do
+    ! test_p -e "$un_d/.upgrading" || priv rm -f "$un_d/.upgrading"
     for un_bin in "$un_d/meshd" "$un_d/meshd-setup"; do
       if test_p -e "$un_bin" || test_p -L "$un_bin"; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
     done
@@ -3994,6 +4127,9 @@ check_restarted() { # unit [how]
 need_program() { # COMMAND...
   choose_bin_dir
   PROG=$(installed_program) || die "meshd is not installed here" "install it first:  $CURL_CMD"
+  # it is run as root: never a file that others can replace
+  safe_path "$PROG" ||
+    die "$PROG can be replaced by others ($UNSAFE_AT: $UNSAFE_WHY), so it is not run as root" "install it again:  $CURL_CMD"
   "$PROG" "$@" --help >/dev/null 2>&1 ||
     die "the installed meshd cannot do this (it is older than 0.9)" "upgrade first:  $CURL_CMD -s -- --upgrade"
 }
@@ -4018,7 +4154,9 @@ restore_check() {
   [ "$OS" = Linux ] || die "a lighthouse needs an always-on Linux server with a public address"
   [ -r "$RESTORE_FILE" ] || [ -e "$RESTORE_FILE" ] || die "no such file: $RESTORE_FILE"
   ensure_root
-  ! lh_exists || die "this machine is a lighthouse already (keys in $STATE_DIR); a backup is restored on a server that has none. To put this one aside:  sudo sh -c 'systemctl stop $LH_UNIT; mv $STATE_DIR $STATE_DIR.old'"
+  # (under root's home, which the service cannot see: it holds a CA key)
+  rs_aside=/root/meshd.old; [ "$OS" != Darwin ] || rs_aside=/var/root/meshd.old
+  ! lh_exists || die "this machine is a lighthouse already (keys in $STATE_DIR); a backup is restored on a server that has none. To put this one aside:  sudo sh -c 'systemctl stop $LH_UNIT; mv $STATE_DIR $rs_aside'  That copy holds the CA key: delete it when the mesh works (sudo rm -r $rs_aside)"
 }
 do_restore() {
   need_program lighthouse restore
@@ -4050,8 +4188,9 @@ do_restore() {
 }
 # is this IPv4 address one of this machine's own?
 own_address() { # ADDRESS
-  case "$1" in 127.*) return 0 ;; esac
-  { ip -4 -o addr show 2>/dev/null || hostname -I 2>/dev/null; } | grep -qwF -- "$1"
+  case "$1" in 127.*|"[::1]") return 0 ;; esac
+  oa=${1#"["}; oa=${oa%"]"}
+  { ip -o addr show 2>/dev/null || hostname -I 2>/dev/null; } | grep -qwiF -- "$oa"
 }
 # A restored mesh.toml names the old server. A name can be pointed here; an IP
 # of another machine cannot, so it is replaced before anything starts.
@@ -4059,14 +4198,12 @@ restore_address() {
   rs_old=$(mesh_toml_value endpoint)
   rs_host="${rs_old%:*}"; rs_port="${rs_old##*:}"
   if [ -n "$ENDPOINT" ]; then
-    case "$ENDPOINT" in
-      *:*:*) die "--endpoint: meshd needs an IPv4 address or a host name; IPv6 is not supported" ;;
-      *:*) rs_host="${ENDPOINT%:*}"; rs_port="${ENDPOINT##*:}" ;;
-      *) rs_host="$ENDPOINT"; rs_port="${PORT:-$rs_port}" ;;
-    esac
+    split_hostport "$ENDPOINT" ||
+      die "--endpoint: not HOST[:PORT]: $ENDPOINT (an IPv6 address goes in brackets)"
+    rs_host=$HP_HOST; rs_port="${HP_PORT:-${PORT:-$rs_port}}"
     if ! valid_host "$rs_host" || ! valid_port "$rs_port"; then die "--endpoint: not HOST[:PORT]: $ENDPOINT"; fi
   else
-    valid_ipv4 "$rs_host" || return 0
+    valid_ipv4 "$rs_host" || valid_ipv6_bracketed "$rs_host" || return 0
     ! own_address "$rs_host" || return 0
     say "The backup says this lighthouse is at $rs_host, which is not an address of this server."
     if [ "$INTERACTIVE" = 1 ]; then
@@ -4114,6 +4251,10 @@ move_here() {
       die "UDP port $mh_port is already in use${mh_who:+ by $mh_who}; nothing was changed. Stop that program, or choose another port."
     fi
   fi
+  # asked before the first change: nothing waits between it and the restart
+  if [ "$mh_moves" = 1 ] && [ "$HAVE_SYSTEMD" = 1 ] && svc_active "$LH_UNIT"; then
+    firewall_step "$mh_port" udp
+  fi
   priv "$PROG" lighthouse endpoint "$MOVE_ADDR" --dir "$STATE_DIR" >/dev/null 2>&1 ||
     die "could not change the address in $STATE_DIR/mesh.toml"
   ok "new join strings give $MOVE_ADDR (it was $mh_old)"
@@ -4131,7 +4272,6 @@ move_here() {
     if [ "$HAVE_SYSTEMD" = 1 ]; then
       priv systemctl daemon-reload || die "systemctl daemon-reload failed"
       if svc_active "$LH_UNIT"; then
-        firewall_step "$mh_port" udp
         mark_start
         priv systemctl restart "$LH_UNIT" || warn "could not restart $LH_UNIT"
         stays_up "$LH_UNIT" || move_back
@@ -4139,6 +4279,13 @@ move_here() {
       fi
     fi
     say "  Your provider's firewall must let UDP $mh_port in."
+  elif [ "$HAVE_SYSTEMD" = 1 ] && [ "$(unit_port "$mh_unit")" = "$mh_port" ] && svc_active "$LH_UNIT" && ! port_state "$mh_port"; then
+    # an earlier move was stopped before the restart
+    priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+    mark_start
+    priv systemctl restart "$LH_UNIT" || warn "could not restart $LH_UNIT"
+    stays_up "$LH_UNIT" || die "$LH_UNIT does not stay running on UDP port $mh_port"
+    ok "$LH_UNIT is running on UDP port $mh_port"
   fi
   say "  Computers that have joined keep the old address. On each, unless it is a"
   say "  name that now points here with the same port:  sudo meshd-setup --lighthouse $MOVE_ADDR"
@@ -4209,7 +4356,7 @@ main() {
   case "$ROLE" in ''|lighthouse|node|binary) ;; *) die "--role must be lighthouse, node or binary" ;; esac
   [ -z "$SERVICE" ] || valid_yesno "$SERVICE" || die "--service must be yes or no"
   [ -z "$OPEN_FW" ] || valid_yesno "$OPEN_FW" || die "--open-firewall must be yes or no"
-  [ -z "$NAME" ] || valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -)"
+  [ -z "$NAME" ] || valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -; not starting with -)"
   [ -z "$PORT" ] || valid_port "$PORT" || die "not a valid port: $PORT"
   case "$TCP_OPT" in
     ''|off) ;;
@@ -4242,13 +4389,10 @@ main() {
     *) die "give one of --backup, --restore and --lighthouse" ;;
   esac
   if [ -n "$MOVE_ADDR" ]; then
-    case "$MOVE_ADDR" in
-      *:*:*|:*) die "--lighthouse takes HOST:PORT (an IPv4 address or a name, and a port)" ;;
-      *:*) if ! valid_host "${MOVE_ADDR%:*}" || ! valid_port "${MOVE_ADDR##*:}"; then
-        die "--lighthouse: not an address: $MOVE_ADDR"
-      fi ;;
-      *) die "--lighthouse takes HOST:PORT, like vps.example.com:443" ;;
-    esac
+    if ! split_hostport "$MOVE_ADDR" || [ -z "$HP_PORT" ]; then
+      die "--lighthouse takes HOST:PORT, like vps.example.com:443 or [2001:db8::1]:443"
+    fi
+    if ! valid_host "$HP_HOST" || ! valid_port "$HP_PORT"; then die "--lighthouse: not an address: $MOVE_ADDR"; fi
   fi
   if [ "$YES" = 1 ] && [ -z "$UNINSTALL$UPGRADE$WEB_OPT$STEALTH_OPT$REPAIR_OPT$BACKUP_FILE$RESTORE_FILE$MOVE_ADDR" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
     die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"
@@ -4292,11 +4436,13 @@ main() {
   say "${C_B}meshd installer${C_0}"
   SETUP_STARTED=1
   step_binary "$@"
+  upgrade_left
   install_helper
   link_programs
   secure_services
   if services_exist && can_be_root; then ensure_root; secure_files; fi
   restart_after_upgrade
+  ! test_p -e "$BIN_DIR/.upgrading" || priv rm -f "$BIN_DIR/.upgrading"
   renew_timer_step
 
   if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ]; then
