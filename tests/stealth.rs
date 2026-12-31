@@ -1618,9 +1618,12 @@ fn the_end_of_a_grace_makes_no_node_forget_another() {
         .collect();
     let refs: Vec<&TestNode> = nodes.iter().collect();
     mesh.wait_peers(&refs);
-    for n in &nodes {
-        rests(n);
-    }
+    // behind one address the lighthouse lets two measure the router at a
+    // time: the first two rest after some 13 s, the others after 27 s,
+    // and any of the four may be among these
+    wait_until("all four to rest", 4 * WAIT, || {
+        nodes.iter().all(|n| state(n).starts_with("resting"))
+    });
     std::thread::sleep(4 * SEC);
     ca::rotate_secret(&mesh.ca_dir, 6, false).unwrap();
     let start = Instant::now();
