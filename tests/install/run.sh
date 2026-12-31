@@ -2418,6 +2418,40 @@ a_grep "^ExecStart=$T/bin/meshd up .*--relay-only +--exit-node home\$" "$T/units
 a_nogrep "^ *--" "$T/units/meshd.service" "no part of the line left by itself"
 fi
 
+if want Z5; then
+new_test "Z5: a wget that checks no certificate is not used"
+# (the script always adds /usr/bin to its search path, so curl cannot be hidden
+# from a whole run: the function that picks the tool is run by itself)
+cat > "$T/wget" <<'EOW'
+#!/bin/sh
+echo "wget $*" >> "$WGET_LOG"
+[ -z "${QUIET_WGET:-}" ] && echo "wget: note: TLS certificate validation not implemented" >&2
+exit 0
+EOW
+chmod 755 "$T/wget"
+# shellcheck disable=SC2016
+{
+  echo 'set -u'
+  echo 'have() { case "$1" in curl) return 1 ;; *) command -v "$1" >/dev/null 2>&1 ;; esac; }'
+  echo 'die() { echo "$*"; exit 1; }'
+  sed -n '/^wget_clean() {/p; /^setup_fetch() {/,/^}/p' "$SCRIPT"
+  echo 'setup_fetch; echo chosen'
+} > "$T/pick.sh"
+pick() { # base url
+  RC=0; : > "$T/wget.log"
+  env PATH="$T:$BASEPATH" tmp="$T" WGET_LOG="$T/wget.log" BASE_URL="$1" RAW_BASE="$1/raw" sh "$T/pick.sh" > "$T/out" 2>&1 || RC=$?
+}
+pick https://releases.invalid
+a_rc 1 "stops"
+a_out "does not check whom it talks to" "says why"
+a_out "install curl" "and what to do"
+QUIET_WGET=1; export QUIET_WGET
+pick https://releases.invalid
+a_rc 0 "(control) a wget that says nothing of the kind is used"
+a_out "chosen" "(control) and the run goes on"
+unset QUIET_WGET
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

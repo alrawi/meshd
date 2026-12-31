@@ -694,6 +694,14 @@ setup_fetch() {
     ! WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget --no-config --version >/dev/null 2>&1 || WGET_NOCONF=--no-config
     fetch() { wget_clean -T 30 -q -O "$2" "$1"; }
     final_url() { wget_clean -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
+    # BusyBox's wget may check no certificate at all (it has nothing to do it
+    # with), and says so only as a note while it goes on: whoever is on the way
+    # could answer. Asked once, before anything is taken from it.
+    case "$BASE_URL" in https://*)
+      wget_clean -T 30 --spider "$BASE_URL" > "$tmp/wget.probe" 2>&1 || true
+      ! grep -q 'certificate validation not implemented' "$tmp/wget.probe" ||
+        die "the only download tool here is a wget that does not check whom it talks to" "install curl, then run this again" ;;
+    esac
   else
     die "need curl or wget"
   fi
