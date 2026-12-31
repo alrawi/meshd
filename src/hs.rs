@@ -50,8 +50,9 @@ pub struct HalfOpen<T> {
 
 /// A half-open handshake is let go after this many third messages that do not
 /// fit. Each costs Diffie-Hellman work, which only the first message is
-/// limited for. Somebody who can put wrong ones in the way of the right one
-/// can drop it just as well, so nothing is lost.
+/// limited for. The price: somebody with the join string who hears the packets
+/// and can send, but cannot hold any back (on the same Wi-Fi, say), can end a
+/// handshake this way; a new one is then started.
 pub const HS3_TRIES: u8 = 4;
 
 impl<T> HalfOpen<T> {

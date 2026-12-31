@@ -2047,7 +2047,8 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   traffic nor spend a node's CPU or fill its tables. Someone *with* the secret
   (a leaked join string, a compromised member) is still bounded by the caps:
   256 half-open handshakes (of which the sources of one IPv6 /48 hold at most
-  four shares), per-source HS1 limits (and, on a node, an overall one). A spoofing secret-holder can still defeat the per-IP limits, use up a
+  four shares: two /48s together can fill the lighthouse's table), per-source
+  HS1 limits (and, on a node, an overall one). A spoofing secret-holder can still defeat the per-IP limits, use up a
   node's direct pool (peers then reach it through the relay) and the overall
   HS1 budget, and reflect: an HS1 is padded into the common handshake range
   now, so the reflection is about 1:1 rather than 7:1. A stateless cookie exchange would
