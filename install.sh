@@ -685,14 +685,14 @@ detect_platform() {
 wget_clean() { WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget ${WGET_NOCONF:+"$WGET_NOCONF"} "$@"; }
 setup_fetch() {
   if have curl; then
-    fetch() { curl -q -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"; }
+    fetch() { curl -q -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 30 --proto '=https' --tlsv1.2 -o "$2" "$1"; }
     final_url() { curl -q -fsSLI --max-time 15 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$1"; }
   elif have wget; then
     # (BusyBox wget has no --no-config, and reads no wgetrc)
     : > "$tmp/wgetrc"
     WGET_NOCONF=""
     ! WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget --no-config --version >/dev/null 2>&1 || WGET_NOCONF=--no-config
-    fetch() { wget_clean -q -O "$2" "$1"; }
+    fetch() { wget_clean -T 30 -q -O "$2" "$1"; }
     final_url() { wget_clean -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
   else
     die "need curl or wget"
@@ -701,7 +701,7 @@ setup_fetch() {
   case "$BASE_URL $RAW_BASE" in
     *http://*)
       if have curl; then
-        fetch() { curl -q -fsSL -o "$2" "$1"; }
+        fetch() { curl -q -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 30 -o "$2" "$1"; }
         final_url() { curl -q -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "$1"; }
       fi ;;
   esac
@@ -986,6 +986,22 @@ offer_upgrade() { # INSTALLED
   fi
 }
 
+# A new program is in place and the services still run the old one: remembered
+# until they were restarted, so that a run that is stopped in between is made
+# good by the next one.
+upgrade_begins() { # OLD VERSION
+  [ -n "$1" ] && services_exist && [ "$UNSAFE_PLACE" = 0 ] || return 0
+  printf '%s\n' "$1" > "$tmp/upgrading"
+  ensure_root
+  put_file "$tmp/upgrading" "$BIN_DIR/.upgrading" || die "could not write $BIN_DIR/.upgrading"
+}
+upgrade_left() {
+  [ -z "$BIN_CHANGED_FROM" ] && test_p -e "$BIN_DIR/.upgrading" || return 0
+  BIN_CHANGED_FROM=$(head -n 1 "$BIN_DIR/.upgrading" 2>/dev/null) || BIN_CHANGED_FROM=""
+  [ -n "$BIN_CHANGED_FROM" ] || BIN_CHANGED_FROM=unknown
+  say "  an earlier upgrade was stopped before the services were restarted; going on with it"
+}
+
 step_binary() {
   head1 "1. The program"
   choose_bin_dir
@@ -998,7 +1014,7 @@ step_binary() {
     if in_place "$MESHD" && cmp -s "$LOCAL_BIN" "$MESHD"; then
       ok "meshd $sb_new is already installed in $BIN_DIR"
     else
-      [ -z "$sb_old" ] || cmp -s "$LOCAL_BIN" "$sb_prog" || BIN_CHANGED_FROM="$sb_old"
+      [ -z "$sb_old" ] || cmp -s "$LOCAL_BIN" "$sb_prog" || { upgrade_begins "$sb_old"; BIN_CHANGED_FROM="$sb_old"; }
       install_bin "$LOCAL_BIN"
       ok "installed meshd $sb_new to $MESHD"
       did "installed $MESHD"
@@ -1024,6 +1040,7 @@ step_binary() {
   # downloaded and checked again, never copied from where it could be changed
   fetch_archive
   hand_over "$@"
+  [ "$sb_old" = "${VERSION#v}" ] || upgrade_begins "$sb_old"
   install_bin "$ARCHIVE_BIN"
   if [ -z "$sb_old" ]; then
     ok "installed $("$MESHD" --version) to $MESHD"
@@ -3789,6 +3806,7 @@ do_uninstall() {
     break
   done
   for un_d in $un_dirs; do
+    ! test_p -e "$un_d/.upgrading" || priv rm -f "$un_d/.upgrading"
     for un_bin in "$un_d/meshd" "$un_d/meshd-setup"; do
       if test_p -e "$un_bin" || test_p -L "$un_bin"; then priv rm -f "$un_bin"; ok "removed $un_bin"; un_any=1; fi
     done
@@ -4292,11 +4310,13 @@ main() {
   say "${C_B}meshd installer${C_0}"
   SETUP_STARTED=1
   step_binary "$@"
+  upgrade_left
   install_helper
   link_programs
   secure_services
   if services_exist && can_be_root; then ensure_root; secure_files; fi
   restart_after_upgrade
+  ! test_p -e "$BIN_DIR/.upgrading" || priv rm -f "$BIN_DIR/.upgrading"
   renew_timer_step
 
   if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ]; then

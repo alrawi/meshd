@@ -7,7 +7,7 @@ ROOT/latest holds the latest tag (absent: no release yet), ROOT/dl/TAG/NAME the
 release assets, ROOT/raw/REF/install.sh the raw script. Requests are logged to
 ROOT/requests.log.
 """
-import http.server, os, socketserver, sys
+import http.server, os, socketserver, sys, time
 
 root, portfile = sys.argv[1], sys.argv[2]
 
@@ -38,6 +38,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(302, headers=[("Location", "/releases")])
         if p == "/releases" or p.startswith("/releases/tag/"):
             return self.reply(200, b"ok")
+        # "stall": a download is taken and then nothing comes
+        if p.startswith("/releases/download/") and os.path.exists(os.path.join(root, "stall")):
+            time.sleep(120)
+            return
         for prefix, sub in (("/releases/download/", "dl"), ("/raw/", "raw")):
             if p.startswith(prefix):
                 try:

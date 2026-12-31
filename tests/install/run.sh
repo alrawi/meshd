@@ -2325,6 +2325,46 @@ stop_bg "$LH_PID"
 REAL_MESHD="$REAL_BEFORE"
 fi
 
+# ---------------------------------------------------------------- stopped runs
+# a computer set up with v0.3.0 and running; v0.3.1 is then published
+node_on_old() {
+  start_release_server; make_release v0.3.0; make_release v0.3.1; echo v0.3.0 > "$T/srv/latest"
+  run_dl --role binary --yes
+  a_rc 0 "v0.3.0 installed"
+  mkdir -p "$T/node"; echo cert > "$T/node/node.cert"
+  sed "s|/usr/local/bin/meshd|$T/bin/meshd|" "$PKG/meshd.service" > "$T/units/meshd.service"
+  touch "$T/fake/active.meshd"
+  echo v0.3.1 > "$T/srv/latest"; : > "$FAKE_LOG"
+}
+
+if want Z1; then
+new_test "Z1: an upgrade stopped before the restart is finished by the next run"
+node_on_old
+# a unit changed by hand: the upgrade asks, and is stopped there
+sed 's/^TimeoutStopSec=30/TimeoutStopSec=60/' "$T/units/meshd.service" > "$T/u" && cp "$T/u" "$T/units/meshd.service"
+printf 'Replace it?\t%%CTRL-C%%\n' > "$T/script"
+env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY=/dev/tty python3 -I "$HERE/pty_run.py" "$T/out" "$T/script" -- sh "$SCRIPT" --dir "$T/bin" --upgrade || true
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "the new program is in place"
+a_nolog "systemctl restart" "and nothing was restarted yet"
+run_dl --upgrade --yes
+a_rc 0 "the same command again"
+a_out "an earlier upgrade was stopped" "says so"
+a_log "systemctl restart meshd" "and restarts the service"
+a_nofile "$T/bin/.upgrading" "nothing left to remember"
+: > "$FAKE_LOG"
+run_dl --upgrade --yes
+a_noout "an earlier upgrade" "once"
+a_nolog "systemctl restart" "no second restart"
+
+new_test "Z1: a server that says nothing does not keep the run waiting for ever"
+node_on_old
+touch "$T/srv/stall"
+began=$(date +%s)
+RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" timeout 90 sh "$SCRIPT" --dir "$T/bin" --upgrade --yes
+a_rc 1 "it gives up by itself"
+[ $(($(date +%s) - began)) -lt 80 ] && pass "within its own limit" || fail "within its own limit"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
