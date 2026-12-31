@@ -1737,6 +1737,10 @@ web_rollback() {
   fi
   if [ "$WEB_CADDY_WAS" = 0 ]; then
     priv systemctl stop caddy >/dev/null 2>&1
+  elif [ "$rb_theirs" = 1 ] && ! caddy_validate "$rb_cf"; then
+    # (what Caddy runs now it goes on running; a restart would end it)
+    rb_theirs=2
+    warn "Caddy does not accept that file as it is now. Your website runs on with what was there before; do not restart Caddy until the file is right."
   elif [ "$WEB_TOUCHED_CADDY" = 1 ]; then
     # (a reload that fails leaves what runs; restart only if that is not the old)
     if ! priv systemctl reload caddy >/dev/null 2>&1 && [ "$WEB_RELOADED" = 1 ]; then
@@ -1759,7 +1763,7 @@ web_rollback() {
     web_restart_lighthouse || warn "the lighthouse did not restart; run:  sudo systemctl restart $LH_UNIT"
   fi
   rb_site=1
-  if [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
+  if [ "$rb_theirs" != 2 ] && [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
     if ! poll 5 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE"; then
       priv systemctl restart caddy >/dev/null 2>&1
     fi
@@ -1779,7 +1783,7 @@ web_rollback() {
   elif [ -n "$WEB_OLD" ] && ! web_old_answers; then
     bad "the files are as they were and your website answers, but the HTTPS fallback, which worked before, does not answer now"
     END_NEXT="sudo systemctl restart $LH_UNIT caddy"
-  elif [ "$rb_theirs" = 1 ]; then
+  elif [ "$rb_theirs" != 0 ]; then
     warn "everything else is as it was before"
   elif [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
     ok "everything is as it was before; your website answers"

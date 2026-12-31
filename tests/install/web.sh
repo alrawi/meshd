@@ -649,6 +649,19 @@ a_grep "$owners_line" "$MESHD_CADDYFILE" "the owner's line is still there"
 a_out "changed by somebody else" "says so"
 a_noout "everything is as it was before" "and does not claim that all is as before"
 
+both "a rollback while the owner is half way through an edit leaves the website running"
+a_site
+# during the checks the lighthouse dies, and the owner then saves a file that is not finished
+# shellcheck disable=SC2016
+printf 'kill -9 $(cat "%s")\n(sleep 1; printf "other.example.org {\\n\\troot * /var/www/other\\n" >> "%s") >/dev/null 2>&1 &\n' \
+  "$T/fake/pid.meshd-lighthouse" "$MESHD_CADDYFILE" > "$T/fake/on-reload"
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_grep "other.example.org {" "$MESHD_CADDYFILE" "the owner's edit is still there"
+a_out "Caddy does not accept that file as it is now" "says so"
+sleep 1
+a_site
+
 both "an edit during the later waits is kept: the old line stays for now"
 web --web "$SITE" --yes
 a_rc 0 "on"
