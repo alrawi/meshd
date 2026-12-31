@@ -5295,7 +5295,7 @@ impl Shared {
             if to.is_ipv6() {
                 policy = policy.within(kind, OVERHEAD + pkt.len(), MAX_DATAGRAM6);
             }
-            let Some(datagram) = self.obfs.seal_under(epoch, kind, &pkt, policy, now_ts()) else {
+            let Some(datagram) = self.obfs.seal_out(epoch, kind, &pkt, policy, now_ts()) else {
                 if let Some(line) = self.drops.oversize(pkt.len()) {
                     crate::errln!("{line}");
                 }
@@ -5330,7 +5330,7 @@ impl Shared {
             let Some(c) = &self.tcp else {
                 continue;
             };
-            let Some(datagram) = self.obfs.seal_under(
+            let Some(datagram) = self.obfs.seal_out(
                 out.tcp_reply_epoch,
                 kind,
                 &pkt,
@@ -5406,6 +5406,8 @@ impl Shared {
                 drop(probes);
                 let me = self.me.clone();
                 let dialer = dialer.map(|mut d| {
+                    // the node's own layer: it knows what the node has sent
+                    d.obfs = Arc::new(self.obfs.clone());
                     d.fwmark = self.fwmark;
                     d.bound = self.bound();
                     d

@@ -352,7 +352,8 @@ What it does:
   answer, no error. A replay inside the 120 s window is refused by the replay
   cache (below); one outside it by the `ts` check. So a censor cannot confirm
   a meshd endpoint by replaying what it saw (the active probe used against
-  Shadowsocks).
+  Shadowsocks). A program also remembers the nonces of the requests it makes,
+  and does not answer one that is sent back to it.
 - **The silence looks filtered, not closed.** A host with no firewall answers
   a datagram to a closed UDP port with ICMP port-unreachable; meshd's port
   stays silent, so a scan reports it as `open|filtered`, unlike a closed port.

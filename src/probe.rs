@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::cert::{now_unix, Crl, Kind};
 use crate::error::Error;
 use crate::node::Bound;
-use crate::obfs::{kind_of_message, Obfs, PacketKind};
+use crate::obfs::{kind_of_message, now_ts, Obfs, PacketKind};
 use crate::pad::{Link, PadData};
 use crate::session::{Initiator, Session, TrustAnchor};
 use crate::stealth::{keepalive_period, ProbeResult};
@@ -214,7 +214,8 @@ impl LhStream {
 
 fn seal(obfs: &Obfs, pad: PadData, kind: PacketKind, pkt: &Packet) -> Result<Vec<u8>, String> {
     let bytes = pkt.encode().map_err(|e| e.to_string())?;
-    obfs.seal(kind, &bytes, pad.policy(kind, Link::Lighthouse))
+    let pad = pad.policy(kind, Link::Lighthouse);
+    obfs.seal_out(None, kind, &bytes, pad, now_ts())
         .ok_or_else(|| "packet too large".to_owned())
 }
 

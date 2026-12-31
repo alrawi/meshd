@@ -277,6 +277,9 @@ pub enum Reject {
     /// Authentic and inside the window, but the same datagram (the same
     /// nonce) was accepted before: a replay.
     Replayed,
+    /// Authentic and fresh, but not for this side to answer: a request it
+    /// made itself. Dropped without a word.
+    NotForUs,
     /// Authentic and fresh, but the replay cache is full, so it is refused
     /// rather than risk accepting a replay later.
     ReplayFull,
@@ -338,6 +341,7 @@ impl Drops {
             Reject::Invalid => &self.invalid,
             Reject::Stale { .. } => &self.stale,
             Reject::Replayed => &self.replayed,
+            Reject::NotForUs => return,
             Reject::ReplayFull => &self.replay_full,
             Reject::Limited { enroll: false } => &self.limited_hs,
             Reject::Limited { enroll: true } => &self.limited_enroll,
@@ -502,6 +506,8 @@ pub enum Replay {
     Full,
     /// Not seen, and not remembered: its source is past its limit or share.
     Limited,
+    /// One that this side made itself, see [`ReplayCache::own`].
+    Own,
 }
 
 /// Nonces one source (an IPv4 address, an IPv6 /64) may hold at once, so that
@@ -510,6 +516,9 @@ pub enum Replay {
 pub const REPLAY_SOURCE_SHARE: usize = REPLAY_CAPACITY / 32;
 /// The same for an IPv6 /48 in all.
 pub const REPLAY_NET_SHARE: usize = REPLAY_CAPACITY / 8;
+/// Nonces of one's own requests remembered at once, beside the others and
+/// taking nothing from their room. The oldest makes way.
+pub const REPLAY_OWN: usize = 16_384;
 /// Sources whose rate is followed at once.
 const REPLAY_SOURCES: usize = 4096;
 
@@ -529,6 +538,8 @@ pub struct ReplayCache {
     held_net: HashMap<IpAddr, usize>,
     /// How fast a source may add entries.
     rate: Option<IpLimiter>,
+    own: HashSet<[u8; NONCE_LEN]>,
+    own_order: VecDeque<(Instant, [u8; NONCE_LEN])>,
 }
 
 impl ReplayCache {
@@ -541,6 +552,8 @@ impl ReplayCache {
             held: HashMap::new(),
             held_net: HashMap::new(),
             rate: None,
+            own: HashSet::new(),
+            own_order: VecDeque::new(),
         }
     }
 
@@ -555,6 +568,19 @@ impl ReplayCache {
         self.check_from(nonce, None, now)
     }
 
+    /// Remember the nonce of a request this side has made: sent back to it,
+    /// by someone who holds no secret, it must not be answered.
+    pub fn own(&mut self, nonce: &[u8; NONCE_LEN], now: Instant) {
+        self.expire(now);
+        if self.own_order.len() >= REPLAY_OWN {
+            if let Some((_, oldest)) = self.own_order.pop_front() {
+                self.own.remove(&oldest);
+            }
+        }
+        self.own.insert(*nonce);
+        self.own_order.push_back((now, *nonce));
+    }
+
     /// [`ReplayCache::check`] for a datagram from `source`, which is asked
     /// for its limit and share before anything is remembered. A repeat is a
     /// repeat whatever they say.
@@ -567,6 +593,9 @@ impl ReplayCache {
         self.expire(now);
         if self.seen.contains(nonce) {
             return Replay::Seen;
+        }
+        if self.own.contains(nonce) {
+            return Replay::Own;
         }
         let keys = [source.map(source_key), source.and_then(wide_key)];
         if let Some(src) = keys[0] {
@@ -595,6 +624,13 @@ impl ReplayCache {
     }
 
     fn expire(&mut self, now: Instant) {
+        while let Some((at, nonce)) = self.own_order.front() {
+            if now.saturating_duration_since(*at) < self.ttl {
+                break;
+            }
+            self.own.remove(nonce);
+            self.own_order.pop_front();
+        }
         while let Some((at, nonce, keys)) = self.order.front() {
             if now.saturating_duration_since(*at) < self.ttl {
                 break;
@@ -978,6 +1014,28 @@ impl Obfs {
         Some(out)
     }
 
+    /// [`Obfs::seal_under`] for a datagram that goes out: the nonce of an
+    /// HS1 or enrollment request is remembered, so that this side answers
+    /// none of its own that is sent back to it.
+    pub fn seal_out(
+        &self,
+        epoch: Option<u32>,
+        kind: PacketKind,
+        packet: &[u8],
+        pad: PadPolicy,
+        ts: u32,
+    ) -> Option<Vec<u8>> {
+        let datagram = self.seal_under(epoch, kind, packet, pad, ts)?;
+        if is_ts_checked(packet) {
+            let nonce = datagram[..NONCE_LEN].try_into().ok()?;
+            self.replay
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .own(&nonce, Instant::now());
+        }
+        Some(datagram)
+    }
+
     /// A cover datagram for the first flight of a TCP connection: validly
     /// sealed, padded into the handshake length range (random per datagram),
     /// and carrying a one-byte packet of a type nothing uses (0xFE), which the receiver opens
@@ -1111,6 +1169,7 @@ impl Obfs {
         match verdict {
             Replay::Fresh => Ok(o),
             Replay::Seen => Err(Reject::Replayed),
+            Replay::Own => Err(Reject::NotForUs),
             Replay::Full => Err(Reject::ReplayFull),
             Replay::Limited => Err(Reject::Limited {
                 enroll: o.packet.first() == Some(&PKT_ENROLL_REQUEST),
@@ -1730,6 +1789,40 @@ mod tests {
     }
 
     // ----- replay cache -----
+
+    /// An HS1 sent back to whoever made it is not answered, by it or by a
+    /// clone of its layer; anyone else takes it. Its own nonces take no room
+    /// from those of others, and the oldest makes way.
+    #[test]
+    fn a_request_sent_back_to_its_maker_is_not_taken() {
+        let (a, b) = (obfs(), obfs());
+        let now = crate::cert::now_unix();
+        let hs1 = [PKT_HS1, 0, 0, 0, 1];
+        let kind = PacketKind::Handshake;
+        let d = a
+            .seal_out(None, kind, &hs1, PadPolicy::None, now_ts())
+            .unwrap();
+        assert_eq!(a.clone().open_at(&d, now), Err(Reject::NotForUs));
+        assert!(b.open_at(&d, now).is_ok());
+
+        let mut c = ReplayCache::new(2, Duration::from_secs(10));
+        let t0 = Instant::now();
+        let nonce = |n: usize| {
+            let mut x = [0u8; NONCE_LEN];
+            x[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            x
+        };
+        for n in 0..=REPLAY_OWN {
+            c.own(&nonce(n), t0);
+        }
+        assert_eq!(c.len(), 0);
+        assert_eq!(c.check(&nonce(1), t0), Replay::Own);
+        assert_eq!(c.check(&nonce(REPLAY_OWN), t0), Replay::Own);
+        // the oldest made way
+        assert_eq!(c.check(&nonce(0), t0), Replay::Fresh);
+        let later = t0 + Duration::from_secs(10);
+        assert_eq!(c.check(&nonce(1), later), Replay::Fresh);
+    }
 
     fn nonce(n: u32) -> [u8; NONCE_LEN] {
         let mut b = [0u8; NONCE_LEN];

@@ -72,6 +72,33 @@ fn nonces(datagrams: &[Vec<u8>]) -> HashSet<Vec<u8>> {
     datagrams.iter().map(|d| d[..24].to_vec()).collect()
 }
 
+/// A node's own HS1, which it sends to every address listed for a peer and
+/// somebody on the way can pick up: sent back to it, it is not answered, so
+/// that nobody learns from that what listens there.
+#[test]
+fn a_nodes_own_hs1_sent_back_to_it_is_not_answered() {
+    let mesh = Mesh::new();
+    // the "lighthouse" only takes what the node sends it
+    let hole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    hole.set_read_timeout(Some(WAIT)).unwrap();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(hole.local_addr().unwrap().to_string()),
+            ..NodeCfg::default()
+        },
+    );
+    let mut buf = [0u8; 4096];
+    let n = hole.recv(&mut buf).unwrap();
+    let stranger = [UdpSocket::bind("127.0.0.1:0").unwrap()];
+    stranger[0].set_nonblocking(true).unwrap();
+    assert_eq!(
+        replay_from(&stranger, &buf[..n], a.addr()),
+        0,
+        "answered its own HS1"
+    );
+}
+
 #[test]
 fn a_recorded_node_hs1_replayed_from_many_addresses_gets_no_answer_and_changes_no_state() {
     let mesh = Mesh::new();
