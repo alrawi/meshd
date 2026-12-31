@@ -706,6 +706,8 @@ detect_platform() {
 # Proxies come from the usual environment variables only. (An empty file, not
 # /dev/null, which GNU wget refuses as WGETRC.)
 wget_clean() { WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget ${WGET_NOCONF:+"$WGET_NOCONF"} "$@"; }
+# before the first download
+fetch_ready() { :; }
 setup_fetch() {
   if have curl; then
     fetch() { curl -q -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 30 --proto '=https' --tlsv1.2 -o "$2" "$1"; }
@@ -716,15 +718,22 @@ setup_fetch() {
     WGET_NOCONF=""
     ! WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget --no-config --version >/dev/null 2>&1 || WGET_NOCONF=--no-config
     fetch() { wget_clean -T 30 -q -O "$2" "$1"; }
-    final_url() { wget_clean -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
+    final_url() { wget_clean -T 15 -t 2 -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
     # BusyBox's wget may check no certificate at all (it has nothing to do it
     # with), and says so only as a note while it goes on: whoever is on the way
-    # could answer. Asked once, before anything is taken from it.
-    case "$BASE_URL" in https://*)
-      wget_clean -T 30 --spider "$BASE_URL" > "$tmp/wget.probe" 2>&1 || true
+    # could answer. Asked once, before the first download (a run that downloads
+    # nothing asks nothing); and the question has to get there: a connection
+    # that fails, which somebody on the way can see to, tells nothing.
+    fetch_ready() {
+      case "${WGET_ASKED:-}$BASE_URL" in https://*) ;; *) return 0 ;; esac
+      wget --help 2>&1 | grep -q BusyBox || return 0
+      fr_rc=0
+      wget_clean -T 30 --spider "$BASE_URL" > "$tmp/wget.probe" 2>&1 || fr_rc=$?
       ! grep -q 'certificate validation not implemented' "$tmp/wget.probe" ||
-        die "the only download tool here is a wget that does not check whom it talks to" "install curl, then run this again" ;;
-    esac
+        die "the only download tool here is a wget that does not check whom it talks to" "install curl, then run this again"
+      [ "$fr_rc" = 0 ] || die "could not reach $BASE_URL to see whether this wget checks certificates" "check the network and try again, or install curl"
+      WGET_ASKED=1
+    }
   else
     die "need curl or wget"
   fi
@@ -795,6 +804,7 @@ ARCHIVE_BIN=""
 # was given, PKG_DIR.
 fetch_archive() {
   [ -z "$ARCHIVE_BIN" ] || return 0
+  fetch_ready
   pick_target
   fa_name="meshd-$VERSION-$target"
   fa_url="$BASE_URL/releases/download/$VERSION/$fa_name.tar.gz"
@@ -812,7 +822,7 @@ If release $VERSION was published in the last few minutes, its binaries are stil
   [ -f "$ARCHIVE_BIN" ] || die "archive does not contain $fa_name/meshd"
   chmod 0755 "$ARCHIVE_BIN"
   "$ARCHIVE_BIN" --version >/dev/null 2>&1 || die "the downloaded binary does not run on this machine" \
-    "if ${TMPDIR:-/tmp} is mounted noexec, give another directory:  TMPDIR=/var/tmp, then the same command"
+    "if the temporary directory is mounted noexec: not as root, give another one with TMPDIR=DIR; as root, /tmp or /var/tmp must allow programs to run"
   [ -n "$PKG_DIR" ] || PKG_DIR="$tmp/$fa_name/packaging"
   if [ -n "$KEEP" ]; then
     rm -rf "./$fa_name"
@@ -941,6 +951,8 @@ whole_script() { # FILE: this script, complete
 # Piped in, there is nothing to copy: download it again, from the installed
 # release's tag if that release has this wizard, else from main.
 download_self() { # OUT
+  # (no copy, and no end of the run, where nothing can be downloaded safely)
+  (fetch_ready) >/dev/null 2>&1 || return 1
   ds_v=$(installed_version || true)
   for ds_ref in ${ds_v:+"v$ds_v"} main; do
     if fetch "$RAW_BASE/$ds_ref/install.sh" "$1" 2>/dev/null && whole_script "$1" &&
@@ -1027,8 +1039,26 @@ upgrade_begins() { # OLD VERSION
   ensure_root
   put_file "$tmp/upgrading" "$BIN_DIR/.upgrading" || die "could not write $BIN_DIR/.upgrading"
 }
+# UNIT's process was started from a file that has been replaced since (by hand,
+# or by a run with another --dir)
+runs_replaced() {
+  [ "$HAVE_SYSTEMD" = 1 ] && [ -f "$UNIT_DIR/$1.service" ] && svc_active "$1" || return 1
+  rr_pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null) || return 1
+  case "$rr_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+  rr_exe=$(readlink "$PROC_DIR/$rr_pid/exe" 2>/dev/null) ||
+    { can_be_root && rr_exe=$(priv readlink "$PROC_DIR/$rr_pid/exe" 2>/dev/null); } || return 1
+  case "$rr_exe" in *" (deleted)") return 0 ;; esac
+  return 1
+}
 upgrade_left() {
-  [ -z "$BIN_CHANGED_FROM" ] && test_p -e "$BIN_DIR/.upgrading" || return 0
+  [ -z "$BIN_CHANGED_FROM" ] || return 0
+  if ! test_p -e "$BIN_DIR/.upgrading"; then
+    if runs_replaced "$LH_UNIT" || runs_replaced "$NODE_UNIT"; then
+      BIN_CHANGED_FROM=unknown
+      say "  a service still runs a program that has been replaced; it is restarted now"
+    fi
+    return 0
+  fi
   BIN_CHANGED_FROM=$(head -n 1 "$BIN_DIR/.upgrading" 2>/dev/null) || BIN_CHANGED_FROM=""
   [ -n "$BIN_CHANGED_FROM" ] || BIN_CHANGED_FROM=unknown
   say "  an earlier upgrade was stopped before the services were restarted; going on with it"
@@ -1707,6 +1737,10 @@ web_rollback() {
   fi
   if [ "$WEB_CADDY_WAS" = 0 ]; then
     priv systemctl stop caddy >/dev/null 2>&1
+  elif [ "$rb_theirs" = 1 ] && ! caddy_validate "$rb_cf"; then
+    # (what Caddy runs now it goes on running; a restart would end it)
+    rb_theirs=2
+    warn "Caddy does not accept that file as it is now. Your website runs on with what was there before; do not restart Caddy until the file is right."
   elif [ "$WEB_TOUCHED_CADDY" = 1 ]; then
     # (a reload that fails leaves what runs; restart only if that is not the old)
     if ! priv systemctl reload caddy >/dev/null 2>&1 && [ "$WEB_RELOADED" = 1 ]; then
@@ -1729,7 +1763,7 @@ web_rollback() {
     web_restart_lighthouse || warn "the lighthouse did not restart; run:  sudo systemctl restart $LH_UNIT"
   fi
   rb_site=1
-  if [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
+  if [ "$rb_theirs" != 2 ] && [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
     if ! poll 5 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE"; then
       priv systemctl restart caddy >/dev/null 2>&1
     fi
@@ -1749,7 +1783,7 @@ web_rollback() {
   elif [ -n "$WEB_OLD" ] && ! web_old_answers; then
     bad "the files are as they were and your website answers, but the HTTPS fallback, which worked before, does not answer now"
     END_NEXT="sudo systemctl restart $LH_UNIT caddy"
-  elif [ "$rb_theirs" = 1 ]; then
+  elif [ "$rb_theirs" != 0 ]; then
     warn "everything else is as it was before"
   elif [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
     ok "everything is as it was before; your website answers"
@@ -2451,7 +2485,32 @@ merge_plist() { # NEW OLD
     f && /<\/array>/ { n = split(ENVIRON["EXTRA"], a, "\n"); for (i = 1; i <= n; i++) print "        <string>" a[i] "</string>"; f = 0 }
     { print }' "$1" > "$1.merged" && mv "$1.merged" "$1"
 }
-unit_port() { [ ! -f "$1" ] || joined "$1" | sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' | tail -n 1; }
+unit_port() { [ ! -f "$1" ] || joined "$1" | sed -n 's/^ExecStart=.*--listen[= ] *[^ ]*:\([0-9][0-9]*\).*/\1/p' | tail -n 1; }
+# FILE with the port of --listen changed from WAS to NEW, also where the start
+# line goes on over several lines
+listen_port() { # FILE WAS NEW
+  awk -v was="$2" -v new="$3" '
+    /^[ \t]*[#;]/ { print; next }
+    /^ExecStart=/ { inside = 1; listen = 0 }
+    inside {
+      out = ""; rest = $0
+      while (match(rest, /[^ \t]+/)) {
+        out = out substr(rest, 1, RSTART - 1); word = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        bare = word; tail = ""
+        if (sub(/\\$/, "", bare)) tail = "\\"
+        if (bare == "--listen") listen = 1
+        else if (bare != "" && (listen || bare ~ /^--listen=/)) {
+          if (bare ~ (":" was "$")) { sub(/[0-9]+$/, "", bare); word = bare new tail }
+          listen = 0
+        }
+        out = out word
+      }
+      if ($0 !~ /\\$/) inside = 0
+      $0 = out rest
+    }
+    { print }' "$1"
+}
 # Do two service files differ in nothing but comment and blank lines?
 only_comments_differ() { # NEW OLD
   grep -vE '^[[:space:]]*(#|$)' "$1" > "$tmp/unit.new.bare" || return 1
@@ -2530,6 +2589,12 @@ make_lh_unit() { # OUT
   tcp_ports
   # shellcheck disable=SC2086
   set_bind_cap "$1" "${mk_udp:-$PORT}" $TCP_LISTEN
+  # a drop-in may listen on a low port, which is not looked at here: where it
+  # has a start line of its own, the capability that is there stays
+  if grep -qs '^ExecStart=.' "$UNIT_DIR/$LH_UNIT.service.d/"*.conf &&
+    grep -qs '^CapabilityBoundingSet=CAP_NET_BIND_SERVICE$' "$UNIT_DIR/$LH_UNIT.service"; then
+    set_bind_cap "$1" 1
+  fi
 }
 
 make_node_unit() { # OUT
@@ -4251,23 +4316,25 @@ move_here() {
       die "UDP port $mh_port is already in use${mh_who:+ by $mh_who}; nothing was changed. Stop that program, or choose another port."
     fi
   fi
-  # asked before the first change: nothing waits between it and the restart
-  if [ "$mh_moves" = 1 ] && [ "$HAVE_SYSTEMD" = 1 ] && svc_active "$LH_UNIT"; then
-    firewall_step "$mh_port" udp
-  fi
-  priv "$PROG" lighthouse endpoint "$MOVE_ADDR" --dir "$STATE_DIR" >/dev/null 2>&1 ||
-    die "could not change the address in $STATE_DIR/mesh.toml"
-  ok "new join strings give $MOVE_ADDR (it was $mh_old)"
+  # the new service file is made and looked at, and everything that can fail or
+  # asks is done, before the first change
   if [ "$mh_moves" = 1 ]; then
-    sed -e "/^ExecStart=/s/\(--listen[= ][^ ]*\):$mh_was\$/\1:$mh_port/" \
-      -e "/^ExecStart=/s/\(--listen[= ][^ ]*\):$mh_was /\1:$mh_port /" "$mh_unit" > "$tmp/move.service"
+    listen_port "$mh_unit" "$mh_was" "$mh_port" > "$tmp/move.service"
+    [ "$(unit_port "$tmp/move.service")" = "$mh_port" ] ||
+      die "cannot change the port in $mh_unit; nothing was changed" "write --listen ADDRESS:PORT on the line that starts with ExecStart=, then run this again"
     # (a port below 1024 needs the capability, which the wizard leaves out otherwise)
     tcp_ports
     # shellcheck disable=SC2086
     set_bind_cap "$tmp/move.service" "$mh_port" $TCP_LISTEN
     check_unit_dir
+    if [ "$HAVE_SYSTEMD" = 1 ] && svc_active "$LH_UNIT"; then firewall_step "$mh_port" udp; fi
     mh_bak="$mh_unit.bak-$(date +%Y%m%d-%H%M%S)"
-    priv cp -p "$mh_unit" "$mh_bak" || die "could not back up $mh_unit"
+    priv cp -p "$mh_unit" "$mh_bak" || die "could not back up $mh_unit; nothing was changed"
+  fi
+  priv "$PROG" lighthouse endpoint "$MOVE_ADDR" --dir "$STATE_DIR" >/dev/null 2>&1 ||
+    die "could not change the address in $STATE_DIR/mesh.toml"
+  ok "new join strings give $MOVE_ADDR (it was $mh_old)"
+  if [ "$mh_moves" = 1 ]; then
     priv cp "$tmp/move.service" "$mh_unit" || die "could not write $mh_unit"
     if [ "$HAVE_SYSTEMD" = 1 ]; then
       priv systemctl daemon-reload || die "systemctl daemon-reload failed"
@@ -4336,6 +4403,15 @@ try_address() { # [OPTION...]
 }
 
 # --- main --------------------------------------------------------------------------------------------------
+# May a program be run from there? (The downloaded one is, once, for its version.)
+runs_from() { printf '#!/bin/sh\n' > "$1/run" && chmod 700 "$1/run" && "$1/run" 2>/dev/null; }
+# root's scratch directory, into tmp: /tmp, or /var/tmp where /tmp is noexec
+root_tmp() {
+  tmp=$(mktemp -d /tmp/meshd-install.XXXXXX) || die "cannot make a directory in /tmp"
+  ! runs_from "$tmp" || return 0
+  rm -rf "$tmp"
+  tmp=$(mktemp -d /var/tmp/meshd-install.XXXXXX) || die "cannot make a directory in /var/tmp"
+}
 main() {
   # directories and files made here are never writable by others
   umask 022
@@ -4399,7 +4475,7 @@ main() {
   fi
 
   # as root never under $TMPDIR: its owner could swap the directory out
-  if [ "$MY_UID" = 0 ]; then tmp=$(mktemp -d /tmp/meshd-install.XXXXXX)
+  if [ "$MY_UID" = 0 ]; then root_tmp
   else tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install); fi
   trap on_exit EXIT
   trap 'exit 130' INT TERM
@@ -4446,7 +4522,10 @@ main() {
   renew_timer_step
 
   if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ]; then
-    [ -n "$END_STATE" ] || say "meshd $("$MESHD" --version | awk 'NR==1{print $2}') is installed, and services that were running run it."
+    mn_v=$("$MESHD" --version | awk 'NR==1{print $2}')
+    if [ -n "$END_STATE" ]; then :
+    elif [ -n "$BIN_CHANGED_FROM" ]; then say "meshd $mn_v is installed, and services that were running run it."
+    else say "meshd $mn_v is installed. Nothing was replaced, so nothing was restarted."; fi
     print_summary
     mn_rc=0
     [ "$END_STATE" != failed ] || mn_rc=1

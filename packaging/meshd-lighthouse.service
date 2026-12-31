@@ -61,7 +61,11 @@ InaccessiblePaths=-/var/lib/meshd.old
 # invisible: the latter hides nothing from a process of root.) They make the box
 # harder to leave; they are not a wall (see docs/SECURITY.md). An older systemd
 # warns about a line it does not know and ignores it.
-InaccessiblePaths=-/run/dbus -/run/systemd/private
+InaccessiblePaths=-/run/dbus
+# Of /run/systemd, which has the sockets that start programs, only the resolver's
+# directory is left: /etc/resolv.conf points there on many systems.
+TemporaryFileSystem=/run/systemd:ro
+BindReadOnlyPaths=-/run/systemd/resolve
 ProtectProc=ptraceable
 SystemCallFilter=~@debug process_vm_readv process_vm_writev
 SystemCallErrorNumber=EPERM

@@ -2434,38 +2434,74 @@ a_grep "^ExecStart=$T/bin/meshd up .*--relay-only +--exit-node home\$" "$T/units
 a_nogrep "^ *--" "$T/units/meshd.service" "no part of the line left by itself"
 fi
 
-if want Z5; then
+if want Z5 || want Z21 || want Z24; then
 new_test "Z5: a wget that checks no certificate is not used"
 # (the script always adds /usr/bin to its search path, so curl cannot be hidden
-# from a whole run: the function that picks the tool is run by itself)
+# from a whole run: the functions that pick the tool are run by themselves)
 cat > "$T/wget" <<'EOW'
 #!/bin/sh
 echo "wget $*" >> "$WGET_LOG"
-[ -z "${QUIET_WGET:-}" ] && echo "wget: note: TLS certificate validation not implemented" >&2
+case "$*" in --help) echo "${WGET_IS:-BusyBox v1.36.1 multi-call binary.}"; exit 0 ;; esac
+case "${WGET_DOES:-note}" in
+  note) echo "wget: note: TLS certificate validation not implemented" >&2 ;;
+  reset) echo "wget: error getting response: Connection reset by peer" >&2; exit 1 ;;
+esac
 exit 0
 EOW
 chmod 755 "$T/wget"
 # shellcheck disable=SC2016
-{
+pick_script() { # what to do after setup_fetch
   echo 'set -u'
   echo 'have() { case "$1" in curl) return 1 ;; *) command -v "$1" >/dev/null 2>&1 ;; esac; }'
   echo 'die() { echo "$*"; exit 1; }'
+  echo 'fetch_ready() { :; }'
   sed -n '/^wget_clean() {/p; /^setup_fetch() {/,/^}/p' "$SCRIPT"
-  echo 'setup_fetch; echo chosen'
-} > "$T/pick.sh"
-pick() { # base url
-  RC=0; : > "$T/wget.log"
-  env PATH="$T:$BASEPATH" tmp="$T" WGET_LOG="$T/wget.log" BASE_URL="$1" RAW_BASE="$1/raw" sh "$T/pick.sh" > "$T/out" 2>&1 || RC=$?
+  echo "setup_fetch; $1; echo chosen"
 }
-pick https://releases.invalid
+pick_script fetch_ready > "$T/pick.sh"
+pick_script : > "$T/start.sh"
+pick() { # script, base url
+  RC=0; : > "$T/wget.log"
+  env PATH="$T:$BASEPATH" tmp="$T" WGET_LOG="$T/wget.log" BASE_URL="$2" RAW_BASE="$2/raw" sh "$T/$1" > "$T/out" 2>&1 || RC=$?
+}
+pick pick.sh https://releases.invalid
 a_rc 1 "stops"
 a_out "does not check whom it talks to" "says why"
 a_out "install curl" "and what to do"
-QUIET_WGET=1; export QUIET_WGET
-pick https://releases.invalid
+WGET_DOES=quiet; export WGET_DOES
+pick pick.sh https://releases.invalid
 a_rc 0 "(control) a wget that says nothing of the kind is used"
 a_out "chosen" "(control) and the run goes on"
-unset QUIET_WGET
+new_test "Z21: the question to BusyBox's wget has to get there"
+cp "$WORK/t$((TESTNO - 1))/wget" "$T/wget"; cp "$WORK/t$((TESTNO - 1))"/*.sh "$T/"
+WGET_DOES=reset; export WGET_DOES
+pick pick.sh https://releases.invalid
+a_rc 1 "a connection that was reset: stops"
+a_out "could not reach https://releases.invalid" "says why"
+a_noout "chosen" "and goes no further"
+new_test "Z24: only a download asks the network, and only BusyBox's wget is asked"
+cp "$WORK/t$((TESTNO - 1))/wget" "$T/wget"; cp "$WORK/t$((TESTNO - 1))"/*.sh "$T/"
+WGET_DOES=note
+pick start.sh https://releases.invalid
+a_rc 0 "picking the tool: no question yet"
+a_nogrep "spider" "$T/wget.log" "nothing asked of the network"
+pick pick.sh https://releases.invalid
+a_grep "spider" "$T/wget.log" "(control) before a download it is asked"
+WGET_IS="GNU Wget 1.21.4 built on linux-gnu."; WGET_DOES=reset; export WGET_IS
+pick pick.sh https://releases.invalid
+a_rc 0 "GNU wget: not asked at all"
+a_nogrep "spider" "$T/wget.log" "no question to the network"
+unset WGET_IS WGET_DOES
+# the download itself comes after the question
+{
+  echo 'ARCHIVE_BIN=""; VERSION=v1; BASE_URL=https://releases.invalid; tmp=/nonexistent'
+  echo 'fetch_ready() { echo asked; }; pick_target() { target=t; }; say() { :; }; die() { exit 1; }'
+  echo 'fetch() { echo fetched; return 1; }'
+  sed -n '/^fetch_archive() {/,/^}/p' "$SCRIPT"
+  echo 'fetch_archive'
+} > "$T/order.sh"
+sh "$T/order.sh" > "$T/out" 2>&1 || true
+[ "$(head -n 2 "$T/out" | tr '\n' ' ')" = "asked fetched " ] && pass "the question, then the download" || fail "the question, then the download" "$(cat "$T/out")"
 fi
 
 if want Z12; then
@@ -2555,7 +2591,7 @@ start_release_server; printf '#!/bin/sh\nexit 126\n' > "$T/no"; make_real_releas
 run_dl --role binary --yes
 a_rc 1 "stops"
 a_out "noexec" "names the likely cause"
-a_out "TMPDIR=/var/tmp" "and what to do"
+a_out "TMPDIR=DIR" "and what to do"
 fi
 
 # a request is waiting on a lighthouse of the test's own: its code in $CODE
@@ -2619,6 +2655,30 @@ a_log "--again" "run again with --again"
 certified laptop && pass "certificate issued" || fail "not approved" "$(tail -n 15 "$T/out")"
 stop_bg "$LH_PID"
 
+# the same with a lighthouse that has revoked the key: no stand-in for its words
+REAL_BEFORE_X6="$REAL_MESHD"; REAL_MESHD="${MESHD_NEW:-$ROOT/target/debug/meshd}"; export REAL_MESHD
+[ -x "$REAL_MESHD" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+new_test "X6: a key the lighthouse has really revoked: asked about, then --again"
+join_waiting laptop
+"$REAL_MESHD" approve laptop --dir "$T/lhd" >/dev/null 2>&1
+wait "$(cat "$T/jpid")" 2>/dev/null
+i=0; while [ "$i" -lt 100 ] && [ ! -f "$T/nx/node.cert" ]; do sleep 0.1; i=$((i + 1)); done
+a_file "$T/nx/node.cert" "joined once"
+"$REAL_MESHD" revoke laptop --dir "$T/lhd" >/dev/null 2>&1
+rm -f "$T/nx/node.cert"
+join_waiting laptop
+printf '1\ny\n\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "unless you approve it with --again" "the program refuses it"
+a_out "Let it back in? [y/N]" "asked, and Enter means no"
+certified laptop && fail "approved although Enter was pressed" || pass "no certificate"
+printf '1\ny\ny\n' > "$T/ans"
+run_answers "$T/ans"
+a_rc 0 "yes: exit 0"
+certified laptop && pass "certificate issued" || fail "not approved" "$(tail -n 15 "$T/out")"
+stop_bg "$LH_PID"
+REAL_MESHD="$REAL_BEFORE_X6"; export REAL_MESHD
+
 new_test "X6: with --yes or without a terminal it is refused, with the command"
 # (the menu is only shown to someone at a terminal: the function alone)
 sed -n '/^lh_approve_run() {/,/^}/p; /^lh_approve() {/,/^}/p' "$SCRIPT" > "$T/fn.sh"
@@ -2666,7 +2726,7 @@ fi
 
 # the lighthouse service file as 0.9.0 shipped it: this release's without what 1.0 added
 unit_090() { # FILE
-  sed -i.tmp -e '/^InaccessiblePaths=.*\.old$/d' -e '/run\/dbus/d' -e '/^ProtectProc/d' -e '/^SystemCall/d' "$1" && rm -f "$1.tmp"
+  sed -i.tmp -e '/^InaccessiblePaths=.*\.old$/d' -e '/run\/dbus/d' -e '/run\/systemd/d' -e '/^ProtectProc/d' -e '/^SystemCall/d' "$1" && rm -f "$1.tmp"
 }
 old_lh() { # an installed lighthouse, its service file then as 0.9.0 wrote it
   FAKE_RUN=; export FAKE_RUN
@@ -2707,6 +2767,132 @@ for edit in 's/^RestartSec=5/RestartSec=9/' 's/^CapabilityBoundingSet=.*/Capabil
   a_out "can no longer reach the system bus, systemd or other processes" "one sentence says what changes"
   cmp -s "$u" "$T/mine" && pass "n keeps it" || fail "changed" "$(diff "$T/mine" "$u")"
 done
+fi
+
+if want Z19; then
+# (the kernel's own word for it, so Linux only)
+if [ -d /proc/self ]; then
+new_test "Z19: a program replaced by hand while the service runs: --upgrade restarts it"
+node_on_old
+run_dl --upgrade --yes
+a_rc 0 "upgraded"
+: > "$FAKE_LOG"
+MESHD_PROC=/proc; export MESHD_PROC
+# (under its own name: where sleep is one program with all the other tools, it
+# goes by the name it is called with)
+mkdir "$T/old"; cp "$(command -v sleep)" "$T/old/sleep"
+"$T/old/sleep" 300 & old=$!; BGPIDS="$BGPIDS $old"
+echo "$old" > "$T/fake/main.meshd"
+# without a process that lives, and the kernel naming the copy, nothing below says anything
+# (the pattern is meant as one)
+# shellcheck disable=SC2254
+runs_copy() { case "$(readlink "/proc/$old/exe" 2>/dev/null)" in $1) kill -0 "$old" 2>/dev/null ;; *) return 1 ;; esac; }
+i=0; until runs_copy '*/old/sleep' || [ "$i" -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+runs_copy '*/old/sleep' && pass "(the service's process runs the copy)" || fail "(the service's process does not run the copy)" "$(readlink "/proc/$old/exe" 2>&1)"
+run_dl --upgrade --yes
+a_rc 0 "(control) the program the service runs is still there: exit 0"
+a_nolog "systemctl restart" "(control) no restart"
+a_out "Nothing was replaced, so nothing was restarted" "and says just that"
+a_noout "services that were running run it" "nothing is claimed about the services"
+rm "$T/old/sleep"
+runs_copy '*/old/sleep (deleted)' && pass "(and still runs it, now removed)" || fail "(the removed copy is not what runs)" "$(readlink "/proc/$old/exe" 2>&1)"
+run_dl --upgrade --yes
+a_rc 0 "replaced: exit 0"
+a_out "still runs a program that has been replaced" "says so"
+a_log "systemctl restart meshd" "and restarts it"
+kill "$old" 2>/dev/null
+fi
+
+new_test "Z19b: root's own directory is under /var/tmp where nothing runs from /tmp"
+{
+  echo 'die() { echo "$*"; exit 1; }'
+  sed -n '/^runs_from() {/p; /^root_tmp() {/,/^}/p' "$SCRIPT"
+  # shellcheck disable=SC2016
+  echo 'mktemp() { echo "${2%.XXXXXX}"; }; rm() { :; }'
+  # shellcheck disable=SC2016
+  echo 'runs_from() { case "$1" in /tmp/*) [ "$TMP_RUNS" = 1 ] ;; *) return 0 ;; esac; }'
+  # shellcheck disable=SC2016
+  echo 'root_tmp; echo "$tmp"'
+} > "$T/dir.sh"
+TMP_RUNS=1 sh "$T/dir.sh" > "$T/out" 2>&1 || true
+a_grep '^/tmp/meshd-install$' "$T/out" "(control) /tmp where programs run from it"
+TMP_RUNS=0 sh "$T/dir.sh" > "$T/out" 2>&1 || true
+a_grep '^/var/tmp/meshd-install$' "$T/out" "/var/tmp where they do not"
+# the question itself, asked of the machine
+# shellcheck disable=SC2016
+sed -n '/^runs_from() {/p' "$SCRIPT" > "$T/runs.sh"
+# shellcheck disable=SC2016
+echo 'runs_from "$1"' >> "$T/runs.sh"
+mkdir "$T/d"; sh "$T/runs.sh" "$T/d" && pass "a program runs from a plain directory" || fail "a program runs from a plain directory"
+if [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null; then
+  RC=0
+  # shellcheck disable=SC2016
+  unshare -m sh -c 'mount -t tmpfs -o noexec tmpfs "$2" && sh "$1" "$2"' sh "$T/runs.sh" "$T/d" >/dev/null 2>&1 || RC=$?
+  [ "$RC" != 0 ] && pass "and not from a noexec one" || fail "and not from a noexec one"
+fi
+fi
+
+if want Z20; then
+REAL_BEFORE_Z20="$REAL_MESHD"; REAL_MESHD="${MESHD_NEW:-$ROOT/target/debug/meshd}"; export REAL_MESHD
+[ -x "$REAL_MESHD" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+z20_stop() { [ ! -f "$T/fake/pid.meshd-lighthouse" ] || stop_bg "$(cat "$T/fake/pid.meshd-lighthouse")"; }
+z20_lh() { # a lighthouse on port $P, its start line then as AWK rewrites it
+  FAKE_RUN=1; export FAKE_RUN; P2=$((P + 2000))
+  run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+  a_rc 0 "a lighthouse"
+  awk "$1" "$T/units/meshd-lighthouse.service" > "$T/u" && cp "$T/u" "$T/units/meshd-lighthouse.service"
+  a_grep '\\$' "$T/units/meshd-lighthouse.service" "(the line is continued)"
+}
+# shellcheck disable=SC2016
+for form in flag address; do
+  new_test "Z20: a move rewrites the port on a continued start line ($form on the next line)"
+  if [ "$form" = flag ]; then
+    z20_lh '/^ExecStart=/ { i = index($0, " --listen "); print substr($0, 1, i - 1) " \\"; print "# the port \\"; print " " substr($0, i); next } { print }'
+  else
+    z20_lh '/^ExecStart=/ { i = index($0, " --listen "); print substr($0, 1, i + 8) " \\"; print "  " substr($0, i + 10); next } { print }'
+  fi
+  run_installer --lighthouse "127.0.0.1:$P2" --yes
+  a_rc 0 "moved"
+  a_grep ":$P2\$" "$T/units/meshd-lighthouse.service" "the new port is in the file"
+  a_nogrep ":$P\$" "$T/units/meshd-lighthouse.service" "the old one is not"
+  a_grep "^endpoint = \"127.0.0.1:$P2\"" "$T/lh/mesh.toml" "and in the join strings"
+  z20_stop
+done
+
+new_test "Z20: an error before the service file leaves mesh.toml alone"
+FAKE_RUN=1; export FAKE_RUN; P2=$((P + 2000))
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "a lighthouse"
+mark_group "$T/units"
+run_installer --lighthouse "127.0.0.1:$P2" --yes
+a_rc 1 "stops"
+a_grep "^endpoint = \"127.0.0.1:$P\"" "$T/lh/mesh.toml" "join strings still give the old address"
+mark_clear
+run_installer --lighthouse "127.0.0.1:$P2" --yes
+a_rc 0 "(control) with a safe directory it moves"
+a_grep "^endpoint = \"127.0.0.1:$P2\"" "$T/lh/mesh.toml" "(control) and mesh.toml with it"
+z20_stop
+REAL_MESHD="$REAL_BEFORE_Z20"; export REAL_MESHD
+fi
+
+if want Z22; then
+new_test "Z22: the capability for a low port stays when a drop-in has the start line"
+old_lh
+sed -i.tmp 's/^CapabilityBoundingSet=$/CapabilityBoundingSet=CAP_NET_BIND_SERVICE/' "$u"; rm -f "$u.tmp"
+mkdir -p "$u.d"
+printf '[Service]\nExecStart=\nExecStart=%s lighthouse run --dir %s --listen 0.0.0.0:443\n' "$T/bin/meshd" "$T/lh" > "$u.d/override.conf"
+printf 'y\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_rc 0 "exit 0"
+a_grep '^ProtectProc=ptraceable$' "$u" "the new file is installed"
+a_grep '^CapabilityBoundingSet=CAP_NET_BIND_SERVICE$' "$u" "with the capability"
+new_test "(control) no drop-in and no low port: it goes"
+old_lh
+sed -i.tmp 's/^CapabilityBoundingSet=$/CapabilityBoundingSet=CAP_NET_BIND_SERVICE/' "$u"; rm -f "$u.tmp"
+printf 'y\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_grep '^ProtectProc=ptraceable$' "$u" "the new file is installed"
+a_grep '^CapabilityBoundingSet=$' "$u" "without it"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
