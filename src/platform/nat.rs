@@ -24,7 +24,7 @@
 //! below; the [`Forwarding`] state machine runs on a [`Runner`], so it is
 //! tested with a fake one.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -47,6 +47,8 @@ pub fn ipt_tag(mesh_if: &str) -> String {
 
 pub const PF_ANCHOR: &str = "com.apple/meshd";
 pub const LINUX_IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
+/// The directory of Linux's IPv6 settings, one below it per interface.
+pub const LINUX_IPV6_CONF: &str = "/proc/sys/net/ipv6/conf";
 
 /// Which operating system's tools to drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,15 +78,30 @@ fn cidr(net: (Ipv4Addr, u8)) -> String {
 /// script replace a table that is already there, in one transaction, so that
 /// installing is also how a damaged table is repaired.
 pub fn nft_script(mesh_net: (Ipv4Addr, u8), mesh_if: &str) -> String {
-    let net = cidr(mesh_net);
+    nft_script_of("ip", &cidr(mesh_net), mesh_if)
+}
+
+/// The same for the mesh's IPv6 /48: an exit node's NAT66 and its firewall.
+pub fn nft6_script(mesh6: [u8; 6], mesh_if: &str) -> String {
+    nft_script_of("ip6", &cidr6(mesh6), mesh_if)
+}
+
+fn cidr6(prefix: [u8; 6]) -> String {
+    let mut a = [0; 16];
+    a[..6].copy_from_slice(&prefix);
+    format!("{}/48", Ipv6Addr::from(a))
+}
+
+/// `family` is `ip` or `ip6`, the word for both the table and the address.
+fn nft_script_of(family: &str, net: &str, mesh_if: &str) -> String {
     let table = nft_table(mesh_if);
     format!(
-        "add table ip {table}\n\
-         delete table ip {table}\n\
-         table ip {table} {{\n\
+        "add table {family} {table}\n\
+         delete table {family} {table}\n\
+         table {family} {table} {{\n\
          \tchain postrouting {{\n\
          \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
-         \t\tip saddr {net} oifname != \"{mesh_if}\" masquerade\n\
+         \t\t{family} saddr {net} oifname != \"{mesh_if}\" masquerade\n\
          \t}}\n\
          \tchain forward {{\n\
          \t\ttype filter hook forward priority filter; policy accept;\n\
@@ -102,6 +119,14 @@ pub fn nft_install_cmd(script: &str) -> Cmd {
 
 pub fn nft_delete_cmd(mesh_if: &str) -> Cmd {
     Cmd::new("nft", &["delete", "table", "ip", &nft_table(mesh_if)])
+}
+
+pub fn nft6_delete_cmd(mesh_if: &str) -> Cmd {
+    Cmd::new("nft", &["delete", "table", "ip6", &nft_table(mesh_if)])
+}
+
+pub fn nft6_list_cmd(mesh_if: &str) -> Cmd {
+    Cmd::new("nft", &["list", "table", "ip6", &nft_table(mesh_if)])
 }
 
 pub fn nft_list_cmd(mesh_if: &str) -> Cmd {
@@ -137,7 +162,10 @@ fn strs(v: &[&str]) -> Vec<String> {
 /// the admin or Docker keep there: accept what comes from the mesh, accept
 /// replies going into it, drop the rest going into it.
 pub fn iptables_rules(mesh_net: (Ipv4Addr, u8), mesh_if: &str) -> Vec<IptRule> {
-    let net = cidr(mesh_net);
+    iptables_rules_of(&cidr(mesh_net), mesh_if)
+}
+
+fn iptables_rules_of(net: &str, mesh_if: &str) -> Vec<IptRule> {
     let comment = ipt_tag(mesh_if);
     let tag = ["-m", "comment", "--comment", comment.as_str()];
     let fwd = |pos: u32, head: &[&str], target: &str| {
@@ -158,7 +186,7 @@ pub fn iptables_rules(mesh_net: (Ipv4Addr, u8), mesh_if: &str) -> Vec<IptRule> {
             pos: None,
             spec: strs(&[
                 "-s",
-                &net,
+                net,
                 "!",
                 "-o",
                 mesh_if,
@@ -203,6 +231,13 @@ pub fn iptables_cmd(action: &str, rule: &IptRule) -> Cmd {
     }
     a.extend(rule.spec.iter().cloned());
     Cmd::with_args("iptables", a)
+}
+
+/// [`iptables_cmd`] for `ip6tables`.
+pub fn ip6tables_cmd(action: &str, rule: &IptRule) -> Cmd {
+    let mut c = iptables_cmd(action, rule);
+    c.prog = "ip6tables".into();
+    c
 }
 
 /// Seconds to wait for the xtables lock.
@@ -325,6 +360,7 @@ pub fn forward_drop_policies(nft_ruleset: &str, iptables_forward: &str) -> Vec<S
         } else if l.contains("hook forward")
             && l.contains("policy drop")
             && !table.starts_with("ip meshd-")
+            && !table.starts_with("ip6 meshd-")
         {
             out.push(format!("nft table `{table}`, chain `{chain}`"));
         }
@@ -368,6 +404,23 @@ struct State {
     /// removed it (a firewall reload, `iptables-restore`).
     repairs: u32,
     stopped: bool,
+    /// Linux, an exit node: IPv6 too.
+    six: Option<Six>,
+}
+
+/// An exit node's IPv6: forwarding and NAT66, in while the machine has an
+/// IPv6 default route.
+struct Six {
+    /// The mesh's /48.
+    prefix: [u8; 6],
+    conf: PathBuf,
+    nat: Nat,
+    /// The value of `all/forwarding` to put back.
+    restore_forwarding: Option<String>,
+    /// Interfaces whose `accept_ra` we changed, with the value to put back.
+    restore_ra: Vec<(String, String)>,
+    /// Is IPv6 from the mesh forwarded to the internet now?
+    carries: bool,
 }
 
 /// Forwarding and NAT as installed by one `meshd up`.
@@ -427,6 +480,35 @@ pub fn restore_saved_forwarding(
     }
 }
 
+/// Put `conf/dir/name` back to `prev` if it still is what we set it to.
+/// `false`: it could not be written. An interface that is gone is no failure.
+fn put_back(conf: &std::path::Path, dir: &str, name: &str, ours: &str, prev: &str) -> bool {
+    let path = conf.join(dir).join(name);
+    let Ok(cur) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    if cur.trim() != ours {
+        return true;
+    }
+    match std::fs::write(&path, prev) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::errln!("meshd: cannot restore {name} of {dir} to {prev}: {e}");
+            false
+        }
+    }
+}
+
+/// [`restore_saved_forwarding`] for what an exit node did for IPv6.
+pub fn restore_saved_ipv6(conf: &std::path::Path, prev: &Changes) {
+    if let Some(orig) = &prev.forwarding6_orig {
+        put_back(conf, "all", "forwarding", "1", orig);
+    }
+    for (dev, orig) in &prev.accept_ra {
+        put_back(conf, dev, "accept_ra", "2", orig);
+    }
+}
+
 /// macOS: release the `pfctl -E` reference an earlier run left, and empty
 /// its anchor.
 pub fn release_saved_pf(runner: &dyn Runner, prev: &Changes) -> bool {
@@ -459,7 +541,19 @@ pub fn remove_stale_firewall(runner: &dyn Runner, os: Os, mesh_if: &str) -> bool
                     nft_table(mesh_if)
                 );
             }
-            remove_tagged_iptables(runner, "stale", &ipt_tag(mesh_if))
+            if runner
+                .run(&nft6_delete_cmd(mesh_if))
+                .ok()
+                .is_some_and(|o| o.ok)
+            {
+                crate::errln!(
+                    "meshd: removed a stale nft table `ip6 {}` from an earlier run",
+                    nft_table(mesh_if)
+                );
+            }
+            let tag = ipt_tag(mesh_if);
+            let failed = remove_tagged_iptables(runner, "stale", &tag);
+            remove_tagged_ip6tables(runner, "stale", &tag) | failed
         }
         Os::MacOs => {
             let flush = Cmd::new("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
@@ -481,14 +575,29 @@ pub const IPT_PLACES: [(Option<&str>, &str); 4] = [
 /// Delete every iptables rule tagged `tag`. Returns whether one could not
 /// be deleted.
 pub fn remove_tagged_iptables(runner: &dyn Runner, what: &str, tag: &str) -> bool {
+    remove_tagged(runner, "iptables", &IPT_PLACES, what, tag)
+}
+
+/// The same for the `ip6tables` rules of an exit node.
+pub fn remove_tagged_ip6tables(runner: &dyn Runner, what: &str, tag: &str) -> bool {
+    remove_tagged(runner, "ip6tables", &IPT_PLACES[..2], what, tag)
+}
+
+fn remove_tagged(
+    runner: &dyn Runner,
+    prog: &str,
+    places: &[(Option<&'static str>, &str)],
+    what: &str,
+    tag: &str,
+) -> bool {
     let mut failed = false;
-    for (table, chain) in IPT_PLACES {
+    for &(table, chain) in places {
         let mut args = vec!["-w", IPT_WAIT];
         if let Some(t) = table {
             args.extend(["-t", t]);
         }
         args.extend(["-S", chain]);
-        let list = match runner.run(&Cmd::new("iptables", &args)) {
+        let list = match runner.run(&Cmd::new(prog, &args)) {
             Ok(o) if o.ok => o,
             // not answered in time: not seen to be gone
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -497,11 +606,12 @@ pub fn remove_tagged_iptables(runner: &dyn Runner, what: &str, tag: &str) -> boo
             }
             _ => continue,
         };
-        for del in stale_iptables_deletes(&list.stdout, table, tag) {
+        for mut del in stale_iptables_deletes(&list.stdout, table, tag) {
+            del.prog = prog.into();
             if runner.run(&del).ok().is_some_and(|o| o.ok) {
-                crate::errln!("meshd: removed {what} iptables rule: {del}");
+                crate::errln!("meshd: removed {what} {prog} rule: {del}");
             } else {
-                crate::errln!("meshd: could not remove an iptables rule: {del}");
+                crate::errln!("meshd: could not remove an {prog} rule: {del}");
                 failed = true;
             }
         }
@@ -561,6 +671,7 @@ impl Forwarding {
                 warned: None,
                 repairs: 0,
                 stopped: false,
+                six: None,
             }),
         };
         let r = lock(&fw.st).start(net);
@@ -580,6 +691,28 @@ impl Forwarding {
     /// looked at again. Returns after cheap checks only.
     pub fn refresh(&self, net: &dyn RouteNet) {
         lock(&self.st).refresh(net);
+    }
+
+    /// Linux, an exit node: carry IPv6 too, from the mesh's /48 `prefix`, as
+    /// long as there is an IPv6 default route (looked at again by every
+    /// [`refresh`](Forwarding::refresh)). `conf`: [`LINUX_IPV6_CONF`].
+    pub fn carry_ipv6(&self, prefix: [u8; 6], conf: PathBuf) {
+        let mut st = lock(&self.st);
+        st.six = Some(Six {
+            prefix,
+            conf,
+            nat: Nat::None,
+            restore_forwarding: None,
+            restore_ra: Vec::new(),
+            carries: false,
+        });
+        st.sync6();
+        st.publish();
+    }
+
+    /// Is IPv6 forwarded for the mesh?
+    pub fn carries_ipv6(&self) -> bool {
+        lock(&self.st).six.as_ref().is_some_and(|s| s.carries)
     }
 
     /// How many times the firewall had to be installed again.
@@ -825,13 +958,18 @@ impl State {
             .unwrap_or_default();
         // with iptables rules inserted at the top of FORWARD a DROP policy
         // there does not matter; with our rules in a separate nft table it does
-        let ipt = if self.nat == Nat::Nft {
-            self.run_quiet(&Cmd::new("iptables", &["-w", IPT_WAIT, "-S", "FORWARD"]))
+        let forward = |prog| {
+            self.run_quiet(&Cmd::new(prog, &["-w", IPT_WAIT, "-S", "FORWARD"]))
                 .map(|o| o.stdout)
                 .unwrap_or_default()
-        } else {
-            String::new()
         };
+        let mut ipt = String::new();
+        if self.nat == Nat::Nft {
+            ipt = forward("iptables");
+        }
+        if self.six.as_ref().is_some_and(|s| s.nat == Nat::Nft) {
+            ipt.push_str(&forward("ip6tables"));
+        }
         let found = forward_drop_policies(&nft, &ipt);
         let warning = (!found.is_empty()).then(|| forward_warning(&found));
         if warning != self.warned {
@@ -855,6 +993,9 @@ impl State {
                 self.repairs
             ));
         }
+        if self.six.as_ref().is_some_and(|s| s.carries) {
+            lines.push("ipv6: carried for the mesh (exit node)".to_owned());
+        }
         self.board.set("forwarding", lines);
     }
 
@@ -863,6 +1004,7 @@ impl State {
             return;
         }
         self.reassert_firewall(net);
+        self.sync6();
         self.check_other_firewalls();
         self.publish();
         if self.nat != Nat::Pf {
@@ -879,13 +1021,194 @@ impl State {
         }
     }
 
+    /// The interfaces of the IPv6 default routes.
+    fn uplinks6(&self) -> Vec<String> {
+        let cmd = Cmd::new("ip", &["-6", "route", "show", "default"]);
+        let text = self.run_quiet(&cmd).map(|o| o.stdout).unwrap_or_default();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let mut devs: Vec<String> = words
+            .windows(2)
+            .filter(|w| w[0] == "dev" && w[1] != self.mesh_if && !w[1].contains('/'))
+            .map(|w| w[1].to_owned())
+            .collect();
+        devs.sort();
+        devs.dedup();
+        devs
+    }
+
+    /// Bring IPv6 forwarding up to date: in once there is a default route,
+    /// and the firewall put back if something removed it.
+    fn sync6(&mut self) {
+        let Some(mut six) = self.six.take() else {
+            return;
+        };
+        let was = six.carries;
+        six.carries = false;
+        let uplinks = self.uplinks6();
+        if !uplinks.is_empty() {
+            match self.forward6(&mut six, &uplinks) {
+                Ok(on) => six.carries = on,
+                Err(e) if was || six.nat == Nat::None => {
+                    self.board.set(
+                        "forwarding6",
+                        vec![format!("warning: IPv6 is not carried as an exit node: {e}")],
+                    );
+                    crate::errln!("meshd: WARNING: IPv6 is not carried as an exit node: {e}");
+                }
+                Err(_) => {}
+            }
+        }
+        if six.carries {
+            self.board.set("forwarding6", Vec::new());
+            if !was {
+                crate::errln!(
+                    "meshd: exit node: IPv6 is carried too (NAT out of {})",
+                    uplinks.join(", ")
+                );
+            }
+        } else if was {
+            crate::errln!("meshd: exit node: IPv6 is not carried any more");
+        }
+        self.six = Some(six);
+    }
+
+    /// `Ok(false)`: forwarding has been switched off under us.
+    fn forward6(&mut self, six: &mut Six, uplinks: &[String]) -> Result<bool> {
+        let read = |dir: &str, name: &str| {
+            std::fs::read_to_string(six.conf.join(dir).join(name))
+                .map(|s| s.trim().to_owned())
+                .map_err(|e| Error::state(format!("cannot read {dir}/{name}: {e}")))
+        };
+        let forwarding = read("all", "forwarding")?;
+        // With forwarding on, router advertisements are ignored unless
+        // accept_ra is 2: the uplink would lose its own default route. Set
+        // before forwarding, which drops such routes at once, and only where
+        // the switching is ours.
+        if six.restore_forwarding.is_some() || (six.nat == Nat::None && forwarding != "1") {
+            for dev in uplinks {
+                if six.restore_ra.iter().any(|(d, _)| d == dev) || read(dev, "accept_ra")? != "1" {
+                    continue;
+                }
+                self.saved
+                    .update(|c| c.accept_ra.push((dev.clone(), "1".to_owned())))?;
+                std::fs::write(six.conf.join(dev).join("accept_ra"), "2")
+                    .map_err(|e| Error::state(format!("cannot set accept_ra of {dev}: {e}")))?;
+                six.restore_ra.push((dev.clone(), "1".to_owned()));
+            }
+        }
+        if six.nat != Nat::None {
+            self.reassert6(six)?;
+            return Ok(forwarding == "1");
+        }
+        // the firewall first: never forwarding without it
+        self.saved.update(|c| c.nft_table6 = true)?;
+        let script = nft6_script(six.prefix, &self.mesh_if);
+        match run_checked(&*self.runner, &nft_install_cmd(&script)) {
+            Ok(_) => six.nat = Nat::Nft,
+            Err(nft) => {
+                self.saved.update(|c| {
+                    c.nft_table6 = false;
+                    c.ip6tables = true;
+                })?;
+                self.install_ip6tables(six.prefix)
+                    .map_err(|e| Error::state(format!("{nft}; {e}")))?;
+                six.nat = Nat::Iptables;
+            }
+        }
+        if forwarding != "1" {
+            self.saved
+                .update(|c| c.forwarding6_orig = Some(forwarding.clone()))?;
+            std::fs::write(six.conf.join("all").join("forwarding"), "1")
+                .map_err(|e| Error::state(format!("cannot enable IPv6 forwarding: {e}")))?;
+            six.restore_forwarding = Some(forwarding);
+        }
+        Ok(true)
+    }
+
+    fn ip6_rules(&self, prefix: [u8; 6]) -> Vec<IptRule> {
+        iptables_rules_of(&cidr6(prefix), &self.mesh_if)
+    }
+
+    fn install_ip6tables(&self, prefix: [u8; 6]) -> Result<()> {
+        let rules = self.ip6_rules(prefix);
+        for (i, rule) in rules.iter().enumerate() {
+            let action = if rule.pos.is_some() { "-I" } else { "-A" };
+            if let Err(e) = self.run(&ip6tables_cmd(action, rule)) {
+                for done in &rules[..i] {
+                    let _ = self.runner.run(&ip6tables_cmd("-D", done));
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn reassert6(&mut self, six: &Six) -> Result<()> {
+        let intact = match six.nat {
+            Nat::Nft => self
+                .run_quiet(&nft6_list_cmd(&self.mesh_if))
+                .is_some_and(|o| nft_table_intact(&o.stdout, &self.mesh_if)),
+            _ => self.ip6_rules(six.prefix).iter().all(|r| {
+                self.runner
+                    .run(&ip6tables_cmd("-C", r))
+                    .ok()
+                    .is_some_and(|o| o.ok)
+            }),
+        };
+        if intact {
+            return Ok(());
+        }
+        if six.nat == Nat::Nft {
+            self.run(&nft_install_cmd(&nft6_script(six.prefix, &self.mesh_if)))?;
+        } else {
+            if remove_tagged_ip6tables(&*self.runner, "damaged", &ipt_tag(&self.mesh_if)) {
+                self.saved.mark_dirty();
+            }
+            self.install_ip6tables(six.prefix)?;
+        }
+        self.repairs += 1;
+        crate::errln!(
+            "meshd: WARNING: the IPv6 forwarding firewall was gone or damaged; installed it again \
+             ({} time(s) so far)",
+            self.repairs
+        );
+        Ok(())
+    }
+
+    /// Undo [`State::sync6`]; `true` if something would not go.
+    fn stop6(&mut self) -> bool {
+        self.board.set("forwarding6", Vec::new());
+        let Some(six) = self.six.take() else {
+            return false;
+        };
+        let mut failed = false;
+        // forwarding off before the firewall goes
+        if let Some(prev) = &six.restore_forwarding {
+            failed |= !put_back(&six.conf, "all", "forwarding", "1", prev);
+        }
+        for (dev, prev) in &six.restore_ra {
+            failed |= !put_back(&six.conf, dev, "accept_ra", "2", prev);
+        }
+        match six.nat {
+            Nat::Nft => {
+                failed |= run_checked(&*self.runner, &nft6_delete_cmd(&self.mesh_if)).is_err()
+                    && !is_gone(&*self.runner, &nft6_list_cmd(&self.mesh_if));
+            }
+            Nat::Iptables => {
+                failed |= remove_tagged_ip6tables(&*self.runner, "our", &ipt_tag(&self.mesh_if));
+            }
+            _ => {}
+        }
+        failed
+    }
+
     fn stop(&mut self) {
         if self.stopped {
             return;
         }
         self.stopped = true;
         self.board.set("forwarding", Vec::new());
-        let mut failed = false;
+        let mut failed = self.stop6();
         match self.nat {
             Nat::Nft => {
                 // a table that is already gone is as good as deleted
@@ -1139,6 +1462,120 @@ mod tests {
         fw.stop();
         assert_eq!(runner.lines(), vec!["nft delete table ip meshd-mesh0"]);
         assert_eq!(fs::read_to_string(&f).unwrap(), "0");
+    }
+
+    /// An IPv6 settings directory with `all` and the interfaces `devs`.
+    fn conf6(forwarding: &str, devs: &[(&str, &str)]) -> PathBuf {
+        let dir = tmpfile("").with_extension("conf6");
+        for (dev, name, value) in devs
+            .iter()
+            .map(|&(dev, ra)| (dev, "accept_ra", ra))
+            .chain([("all", "forwarding", forwarding)])
+        {
+            fs::create_dir_all(dir.join(dev)).unwrap();
+            fs::write(dir.join(dev).join(name), format!("{value}\n")).unwrap();
+        }
+        dir
+    }
+
+    fn get(conf: &std::path::Path, path: &str) -> String {
+        fs::read_to_string(conf.join(path))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    const PREFIX6: [u8; 6] = [0xfd, 1, 2, 3, 4, 5];
+
+    /// A runner with an IPv6 default route on each of `uplinks`.
+    fn routes6(uplinks: &Arc<Mutex<String>>) -> Arc<FakeRunner> {
+        let runner = Arc::new(FakeRunner::new());
+        let (up, script) = (uplinks.clone(), nft6_script(PREFIX6, "mesh0"));
+        runner.on(move |c| match c.to_string().as_str() {
+            "ip -6 route show default" => Some(Ok(Output::success(&up.lock().unwrap()))),
+            "nft list table ip6 meshd-mesh0" => Some(Ok(Output::success(&script))),
+            _ => None,
+        });
+        runner
+    }
+
+    #[test]
+    fn an_exit_node_carries_ipv6_and_keeps_its_own_default_route() {
+        assert!(nft6_script(PREFIX6, "mesh0")
+            .contains("ip6 saddr fd01:203:405::/48 oifname != \"mesh0\" masquerade"));
+        let uplinks = Arc::new(Mutex::new(String::new()));
+        let runner = routes6(&uplinks);
+        let f = tmpfile("0\n");
+        let fw = start_with(runner.clone(), Os::Linux, "mesh0", NET, &FixedNet(None), f).unwrap();
+        let conf = conf6("0", &[("eth0", "1"), ("eth1.5", "0")]);
+        // no IPv6 default route: nothing is changed
+        fw.carry_ipv6(PREFIX6, conf.clone());
+        assert!(!fw.carries_ipv6());
+        assert_eq!(get(&conf, "all/forwarding"), "0");
+        // one comes up
+        *uplinks.lock().unwrap() =
+            "default via fe80::1 dev eth0 proto ra\ndefault dev eth1.5 metric 9\n".into();
+        runner.clear();
+        fw.refresh(&FixedNet(None));
+        assert!(fw.carries_ipv6());
+        assert_eq!(get(&conf, "all/forwarding"), "1");
+        // where advertisements were taken they still are; where not, not
+        assert_eq!(get(&conf, "eth0/accept_ra"), "2");
+        assert_eq!(get(&conf, "eth1.5/accept_ra"), "0");
+        runner.clear();
+        fw.refresh(&FixedNet(None));
+        assert!(fw.carries_ipv6());
+        let installs6 = |c: &Cmd| c.stdin.as_ref().is_some_and(|t| t.contains("table ip6"));
+        assert!(!runner.log.lock().unwrap().iter().any(installs6));
+        // the route goes, and comes back
+        let was = std::mem::take(&mut *uplinks.lock().unwrap());
+        fw.refresh(&FixedNet(None));
+        assert!(!fw.carries_ipv6());
+        *uplinks.lock().unwrap() = was;
+        fw.refresh(&FixedNet(None));
+        assert!(fw.carries_ipv6());
+        runner.clear();
+        fw.stop();
+        assert!(runner
+            .lines()
+            .contains(&"nft delete table ip6 meshd-mesh0".to_owned()));
+        assert_eq!(get(&conf, "all/forwarding"), "0");
+        assert_eq!(get(&conf, "eth0/accept_ra"), "1");
+    }
+
+    #[test]
+    fn a_router_with_ipv6_forwarding_on_keeps_its_settings() {
+        let uplinks = Arc::new(Mutex::new("default via fe80::1 dev eth0\n".to_owned()));
+        let runner = routes6(&uplinks);
+        let f = tmpfile("1\n");
+        let fw = start_with(runner, Os::Linux, "mesh0", NET, &FixedNet(None), f).unwrap();
+        let conf = conf6("1", &[("eth0", "1")]);
+        fw.carry_ipv6(PREFIX6, conf.clone());
+        assert!(fw.carries_ipv6());
+        assert_eq!(get(&conf, "eth0/accept_ra"), "1");
+        fw.stop();
+        assert_eq!(get(&conf, "all/forwarding"), "1");
+    }
+
+    #[test]
+    fn what_a_killed_exit_node_did_for_ipv6_is_undone() {
+        let conf = conf6("1", &[("eth0", "2")]);
+        let prev = Changes {
+            forwarding6_orig: Some("0".into()),
+            accept_ra: vec![("eth0".into(), "1".into()), ("gone0".into(), "1".into())],
+            ..Changes::default()
+        };
+        assert_eq!(prev.validate(), Ok(()));
+        restore_saved_ipv6(&conf, &prev);
+        assert_eq!(get(&conf, "all/forwarding"), "0");
+        assert_eq!(get(&conf, "eth0/accept_ra"), "1");
+        for dev in ["../x", "a/b", ""] {
+            let bad = Changes {
+                accept_ra: vec![(dev.into(), "1".into())],
+                ..Changes::default()
+            };
+            assert!(bad.validate().is_err(), "{dev:?}");
+        }
     }
 
     #[test]

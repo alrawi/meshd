@@ -46,16 +46,18 @@ The Linux end-to-end test (`tests/e2e/netns.sh`: three nodes behind two NATs,
 a subnet router and an exit node, in network namespaces) and a macOS smoke test
 (`tests/e2e/macos-smoke.sh`) run in CI. The Linux path has been exercised end to
 end; on macOS the single-node smoke test is what has run so far, so expect rough
-edges with peers and exit nodes there. Not supported: IPv6, Windows, DNS
-management.
+edges with peers and exit nodes there. Not supported: Windows, DNS management.
 
-**IPv6 is not tunnelled.** An exit node carries IPv4 only. While one is in use
-meshd refuses IPv6 beyond the local networks, so that programs fall back to IPv4
-and nothing leaves with the machine's real address (see
-[docs/INSTALL.md](docs/INSTALL.md#ipv6-and-exit-nodes)). An exit node in use that
-falls silent stays chosen: nothing goes out directly. If it cannot be used at all
-(never came up, after a restart while it is away, no longer allowed) the client
-fails open and says so (`exit_strict = true` blocks IPv4 instead, on Linux).
+**IPv6.** Every computer has an IPv6 mesh address beside the IPv4 one, and a
+Linux exit node with IPv6 of its own carries IPv6 for Linux clients. Otherwise
+(a macOS client or exit node, an exit node without IPv6, a release before 1.0)
+IPv6 beyond the local networks is refused while an exit node is in use, so that
+programs fall back to IPv4 and nothing leaves with the machine's real address
+(see [docs/INSTALL.md](docs/INSTALL.md#ipv6-and-exit-nodes)). An exit node in
+use that falls silent stays chosen: nothing goes out directly. If it cannot be
+used at all (never came up, after a restart while it is away, no longer
+allowed) the client fails open and says so (`exit_strict = true` blocks IPv4
+instead, on Linux).
 
 ## Install and set up (the wizard)
 

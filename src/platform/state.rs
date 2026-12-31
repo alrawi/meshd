@@ -47,6 +47,15 @@ pub struct Changes {
     /// iptables forwarding rules tagged `meshd:<interface>` were (about to
     /// be) installed.
     pub iptables: bool,
+    /// Linux, an exit node that carries IPv6: the value of
+    /// `net.ipv6.conf.all.forwarding` before meshd enabled it.
+    pub forwarding6_orig: Option<String>,
+    /// The interfaces whose `accept_ra` meshd changed, with the old value.
+    pub accept_ra: Vec<(String, String)>,
+    /// The nft table `ip6 meshd-<interface>`, or ip6tables rules with the
+    /// tag, were (about to be) installed.
+    pub nft_table6: bool,
+    pub ip6tables: bool,
     /// Linux: the value of `net.ipv4.conf.all.src_valid_mark` before meshd
     /// set it to 1 for an exit route. `None`: meshd did not change it.
     pub src_valid_mark_orig: Option<String>,
@@ -122,6 +131,18 @@ impl Changes {
                 "forwarding_orig {:?} is not 0 or 1",
                 self.forwarding_orig
             ));
+        }
+        if !sysctl_ok(&self.forwarding6_orig) {
+            return Err(format!(
+                "forwarding6_orig {:?} is not 0 or 1",
+                self.forwarding6_orig
+            ));
+        }
+        for (dev, value) in &self.accept_ra {
+            // (a VLAN's name has a dot; a path's part it must not be)
+            if dev.is_empty() || dev.contains(['/', '\\']) || dev.starts_with('.') || value != "1" {
+                return Err(format!("accept_ra {dev:?} = {value:?} is not as written"));
+            }
         }
         if !sysctl_ok(&self.src_valid_mark_orig) {
             return Err(format!(

@@ -10,6 +10,8 @@
 # way to the lighthouse is dead, and UDP with it, reaches it by TCP over IPv6.
 # Inside the mesh each node has an IPv6 address too, with an AAAA name, and
 # none is sent to a node with `ipv6 = false`.
+# 5 an exit node with an IPv6 default route carries IPv6, by NAT, and gives the
+# machine its settings back.
 # Beside 1 and 4, A uses B as its exit node behind a firewall that checks the
 # reverse path as firewalld's does: meshd's own IPv6 packets still arrive.
 # Skipped on a machine without IPv6.
@@ -244,6 +246,56 @@ sleep 20
 eventually "... and the connection to the lighthouse stands" 30 eval 'tcp_up && nsx a ping -c1 -W1 "$B"'
 if none_dropped; then pass "... and the check has dropped nothing"; else fail "... and the check has dropped nothing"; fi
 exit_off
+
+# B gets an IPv6 default route, to a host beyond (on lh): it carries IPv6 now
+ip -n "$P-lh" addr add 2001:db8:99::1/128 dev lo nodad
+far=2001:db8:99::1
+nsx b sh -c 'echo 1 >/proc/sys/net/ipv6/conf/eth0/accept_ra; echo 0 >/proc/sys/net/ipv6/conf/all/forwarding'
+stop_node b
+sed -i '1i refresh_secs = 5' "$WORK/b/config.toml"
+start_node b
+start_node a --exit-node b
+eventually "A, with an exit node that has no IPv6 way out, refuses IPv6" 90 exit_refuses
+ip -n "$P-b" -6 route add default via 2001:db8:1::1 dev eth0
+# who the host beyond hears from
+nsx lh nft -f - <<'NFT'
+table inet m6nat {
+  chain in {
+    type filter hook input priority 0;
+    ip6 daddr 2001:db8:99::1 ip6 saddr 2001:db8:1::33 counter comment "natted"
+    ip6 daddr 2001:db8:99::1 ip6 saddr != 2001:db8:1::33 counter comment "other"
+  }
+}
+NFT
+carried() { status_of a | grep -q '^ipv6: through the exit node too'; }
+eventually "... and with one, IPv6 goes through it" 60 carried
+eventually "... to a host beyond" 30 nsx a ping -6 -c3 -W1 "$far"
+natted() { nsx lh nft list table inet m6nat | grep "\"$1\"" | grep -o 'packets [0-9]*' | awk '{print $2}'; }
+if [ "$(natted natted)" -gt 0 ] && [ "$(natted other)" = 0 ]; then
+  pass "... which sees the exit node's address"
+else
+  fail "... which sees the exit node's address (from B: $(natted natted), others: $(natted other))"
+fi
+sysctl6() { nsx b cat "/proc/sys/net/ipv6/conf/$1"; }
+if [ "$(sysctl6 all/forwarding) $(sysctl6 eth0/accept_ra)" = "1 2" ]; then
+  pass "B forwards IPv6 and still takes router advertisements"
+else
+  fail "B forwards IPv6 and still takes router advertisements ($(sysctl6 all/forwarding) $(sysctl6 eth0/accept_ra))"
+fi
+nsx b nft delete table ip6 meshd-mesh0
+eventually "... its firewall comes back when it is removed" 30 nsx b nft list table ip6 meshd-mesh0
+ip -n "$P-b" -6 route del default
+eventually "B loses its IPv6 way out: A refuses IPv6 again" 60 exit_refuses
+ip -n "$P-b" -6 route add default via 2001:db8:1::1 dev eth0
+eventually "... and has it again when B does" 60 carried
+stop_node b
+if [ "$(sysctl6 all/forwarding) $(sysctl6 eth0/accept_ra)" = "0 1" ]; then
+  pass "B's IPv6 settings are as before once it stops"
+else
+  fail "B's IPv6 settings are as before once it stops ($(sysctl6 all/forwarding) $(sysctl6 eth0/accept_ra))"
+fi
+if nsx b nft list ruleset | grep -q meshd; then fail "... and its firewall is gone"; else pass "... and its firewall is gone"; fi
+stop_node a
 
 echo
 echo "$PASSES passed, $FAILS failed"

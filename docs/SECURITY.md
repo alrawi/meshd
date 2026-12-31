@@ -72,12 +72,15 @@ encrypt your disks.
 - Anything an exit node's destination or provider sees: from there on, traffic
   is as unprotected as it would be from that machine.
 - Hiding that you use a server, or traffic analysis by someone who watches it.
-- With an exit node: IPv6 is not carried (it is refused while the exit is in
-  use), and DNS is not managed: a name server on your own network is asked
+- With an exit node: IPv6 goes through it only from a Linux client through a
+  Linux exit node that has IPv6 of its own; otherwise it is refused while the
+  exit is in use. DNS is not managed: a name server on your own network is asked
   directly. An exit that was in use and falls silent stays chosen, and nothing
   goes out directly. Traffic does go out directly if the exit never came up,
   after a restart or stop of meshd, or when it is no longer allowed
   (`exit_strict = true`, Linux, blocks that while meshd runs).
+- A firewall rule of your own for `mesh0` that is written for IPv4 only: the
+  mesh carries IPv6 too (`ipv6 = false` switches it off).
 - Revocation reaching a computer that cannot reach the lighthouse. Until it gets
   the new list it still trusts the old certificate.
 - Flooding and other ways of simply stopping it.

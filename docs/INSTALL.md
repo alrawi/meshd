@@ -914,9 +914,10 @@ sudo meshd up --exit-node gateway
 or permanently with `exit_node = "gateway"` in `/etc/meshd/config.toml`.
 `meshd status` shows `exit node: gateway (10.77.0.4)` and marks the peer.
 
-**An exit node sends only IPv4 through the tunnel.** IPv6 to the internet is
-refused on this machine while the exit is in use, so that programs use IPv4
-(see [IPv6 and exit nodes](#ipv6-and-exit-nodes)).
+IPv6 goes through the exit node too where both ends are Linux and the exit node
+has IPv6 of its own; otherwise it is refused on this machine while the exit is
+in use, so that programs use IPv4 (see
+[IPv6 and exit nodes](#ipv6-and-exit-nodes)).
 
 What meshd changes on the machine using the exit node (Linux): it puts the exit
 route and the routes of accepted subnets into a routing table of its own
@@ -1114,8 +1115,29 @@ only if it was off before and meshd was the one that enabled it.
 
 ### IPv6 and exit nodes
 
-meshd tunnels IPv4 only. So that nothing goes around the exit node with your
-real address, IPv6 beyond the local networks is refused on the machine while an
+**Carried.** A Linux exit node with an IPv6 default route forwards IPv6 as it
+does IPv4, masquerading it behind its own address; a Linux client sends it all
+its IPv6 to the internet. `meshd status` says `ipv6: through the exit node too`
+on the client and `ipv6: carried for the mesh (exit node)` on the exit node.
+Nothing has to be set up.
+
+- The source address inside the tunnel is the mesh's own (`fd..`), so programs
+  that have both families usually prefer IPv4 for a site that offers both. A
+  site with IPv6 only is reached over IPv6.
+- The exit node turns on `net.ipv6.conf.all.forwarding`. With that on, Linux
+  ignores router advertisements unless `accept_ra` is 2, so meshd sets that on
+  the interface of the default route (where it was 1) and puts both back when
+  it stops. A machine that routed IPv6 already keeps its settings. Another
+  interface that got its IPv6 address by advertisement loses it after a while:
+  set its `accept_ra` to 2 if you need it.
+- Clients reach the IPv6 internet through it, not the exit node's neighbours:
+  the /64 of each of its own addresses is refused (its own addresses are not).
+  A network behind it with another prefix is not covered by that; a firewall
+  rule is.
+
+**Refused.** So that nothing goes around the exit node with your real address,
+IPv6 beyond the local networks is refused on a client that does not send it
+through (macOS; an exit node without IPv6, on macOS or before 1.0) while an
 exit node is in use (and, with `exit_strict`, while it is configured). Programs
 get "network unreachable" at once and use IPv4. `meshd status` says
 `ipv6: refused while the exit node is in use`.

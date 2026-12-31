@@ -17,7 +17,6 @@ Targets: macOS (arm64, x86_64) and Ubuntu Linux (x86_64, arm64). Language: Rust.
 
 ## Non-goals (for now)
 
-- IPv6, in the overlay or the underlay.
 - Windows.
 - DNS management.
 
@@ -307,6 +306,20 @@ The interface gets the address with a /128 and the /48 as a route. It stays
 off where the kernel has no IPv6 or refuses the address (an MTU below 1280,
 `disable_ipv6`), with `ipv6 = false`, and on the veth device, which carries
 IPv4 frames only.
+
+**Through an exit node** (Linux both ends). A Linux exit node with an IPv6
+default route turns on IPv6 forwarding, sets `accept_ra` of that route's
+interface to 2 first (forwarding drops advertised routes at once otherwise),
+and masquerades the /48 (`table ip6`, the same forward chain as for IPv4; or
+`ip6tables`). Everything is recorded in the state file before it is changed.
+Then its CAPS has bit 1. It forwards to global unicast (`2000::/3`) outside the
+/64s of its own addresses, and to its own addresses; it takes nothing else from
+a peer. A client whose exit node says bit 1 adds a default route through the
+mesh interface to meshd's table and the rule at `rule_priority + 1`, between
+the two rules of the refusal, which stay: whatever goes wrong (the word taken
+back, the route removed, a killed meshd), IPv6 is refused and not direct. From
+that exit node the client takes packets with any global source to its own mesh
+address.
 
 ## Obfuscation
 
@@ -1219,8 +1232,8 @@ that a restart wakes no resting node.
   last worked is tried every second time, so wrong answers cannot lock the node
   out; answers that can be no lighthouse (0/8, 127/8, 224/4, 240/4, the mesh)
   are dropped.
-  IPv6 is not tunnelled, so while the exit route (or the strict blackhole) is
-  in, IPv6 is refused locally, as unreachable, so that programs fall back to
+  While the exit route (or the strict blackhole) is in and the exit node does
+  not carry IPv6 (see "IPv6 inside the tunnel"), IPv6 is refused locally, as unreachable, so that programs fall back to
   IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at
   `rule_priority` and `not fwmark .. unreachable` at `rule_priority + 2`, in the
   IPv6 rules; link-local and routes of /16 and longer (the LAN) go on, meshd's
@@ -2051,11 +2064,8 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   through are not. Copies inside the Noise library, in kernel buffers and in the
   command line of `rekey <join string>` (visible in `ps`; the help says to use
   `--join-string-file` or standard input) are out of reach.
-- **IPv6.** Neither the overlay nor the underlay: the TUN drops IPv6 packets, a
-  node with an IPv6-only default route has no gateway for the exit route, and
-  IPv6 traffic is refused while an exit node is in use (above), not carried.
-  Dual-stack needs a wire change (16-byte addresses in the
-  certificate and PEER) and a second family in every routing step.
+- **IPv6 on macOS through an exit node**, both as the client and as the exit:
+  refused today.
 - **What goes around an exit node on macOS.** New sockets bound to nothing go
   into the tunnel. For TCP connections open before the exit came up, and
   sockets bound to the uplink's address, it depends on
@@ -2109,7 +2119,6 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   questions.
 - **CRL fragmentation**, if a mesh ever needs more than 163 live revocations
   (today `revoke` refuses, see "Padding and overhead").
-- **IPv6** (overlay and underlay), see Open questions.
 
 ## HTTPS fallback (0.7.0)
 

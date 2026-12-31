@@ -21,8 +21,8 @@ use crate::platform::ifaddrs::{list_interfaces, list_ipv6};
 use crate::platform::loopback::SelfLoop;
 use crate::platform::marks;
 use crate::platform::nat::{
-    release_saved_pf, remove_stale_firewall, restore_saved_forwarding, Forwarding, Os,
-    LINUX_IP_FORWARD,
+    release_saved_pf, remove_stale_firewall, restore_saved_forwarding, restore_saved_ipv6,
+    Forwarding, Os, LINUX_IPV6_CONF, LINUX_IP_FORWARD,
 };
 use crate::platform::net::Gateway;
 use crate::platform::net::{default_network, local_nets, network_of, LocalNets};
@@ -229,13 +229,21 @@ fn recover(runner: &dyn Runner, os: Os, prev: &Changes) {
     );
     restore_saved_forwarding(runner, os, Path::new(LINUX_IP_FORWARD), prev);
     if os == Os::Linux {
+        restore_saved_ipv6(Path::new(LINUX_IPV6_CONF), prev);
+    }
+    if os == Os::Linux {
         marks::recover(runner, Path::new("/proc"), prev, &prev.interface);
     }
     if os == Os::MacOs {
         release_saved_pf(runner, prev);
     }
-    let firewall =
-        prev.nft_table || prev.iptables || prev.iptables_marks || prev.nft_marks || prev.pf_anchor;
+    let firewall = prev.nft_table
+        || prev.iptables
+        || prev.nft_table6
+        || prev.ip6tables
+        || prev.iptables_marks
+        || prev.nft_marks
+        || prev.pf_anchor;
     if firewall && !prev.interface.is_empty() {
         remove_stale_firewall(runner, os, &prev.interface);
     }
@@ -660,6 +668,13 @@ fn run_node(
     board.set("device", opened.status_lines());
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
+    // an exit node with IPv6 of its own carries that too (Linux)
+    if let Some(fw) = &forwarding {
+        if cert.exit && ipv6_inner && os == Os::Linux {
+            fw.carry_ipv6(mesh6_prefix(&config.ca_pub()?), LINUX_IPV6_CONF.into());
+            handle.set_carries6(fw.carries_ipv6());
+        }
+    }
     // `NAME.mesh` in /etc/hosts; a block left by a killed meshd is replaced
     let mut names = handle.names();
     let tag = hosts_tag(&config, os);
@@ -805,6 +820,7 @@ fn run_node(
         );
         if let Some(fw) = &forwarding {
             fw.refresh(&*net);
+            handle.set_carries6(fw.carries_ipv6());
         }
     }
 
