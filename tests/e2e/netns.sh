@@ -212,7 +212,13 @@ link inet i-n2 198.51.100.5/30 nat2 n2-i 198.51.100.6/30
 link inet i-c  198.51.100.9/30 c    c-i  198.51.100.10/30
 link nat1 n1-a 10.1.0.1/24     a    a-n1 10.1.0.2/24
 link nat2 n2-b 10.2.0.1/24     b    b-n2 10.2.0.2/24
-link c    c-lan 192.168.50.1/24 lan lan-c "$LAN_HOST/24"
+# C's side of its LAN is no veth to meshd (outside a container a veth without a
+# default route is one of this computer's own guests): a macvlan on one
+link c    c-phys 169.254.50.1/32 lan lan-c "$LAN_HOST/24"
+ip -n "$P-c" addr flush dev c-phys
+ip -n "$P-c" link add c-lan link c-phys type macvlan mode bridge || exit 2
+ip -n "$P-c" addr add 192.168.50.1/24 dev c-lan
+ip -n "$P-c" link set c-lan up
 ip -n "$P-inet" addr add "$LH_IP/32" dev lo
 ip -n "$P-inet" addr add "$WEB_IP/32" dev lo
 
@@ -582,6 +588,14 @@ ip -n "$P-gl" link set gl up
 ip -n "$P-gl" route add default via 10.66.0.1
 ip -n "$P-inet" route add 10.66.0.0/24 via 198.51.100.10
 eventually "a guest behind a bridge made after meshd reaches out through C" 15 nsx gl ping -c1 -W1 198.51.100.9
+# meshd started again finds the bridge there: still nobody's to close
+kill -TERM "${PID[c]}"; wait "${PID[c]}" 2>/dev/null; unset 'PID[c]'
+ok "C's forwarding is off while meshd is stopped" test "$(c_ip_forward)" = 0
+start_node c
+eventually "C is back" 30 lh_up c
+eventually "... and the guest behind the bridge reaches out again" 15 nsx gl ping -c1 -W1 198.51.100.9
+ok "... while the stranger still does not reach C's network" bash -c "! ip netns exec $P-inet curl -s --max-time 4 http://$LAN_HOST:8082/"
+eventually "... and A reaches it through C as before" 40 has_ping a "$LAN_HOST"
 nsx c ip link del br-late
 ip netns del "$P-gl"
 ip -n "$P-inet" route del 10.66.0.0/24

@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Error, Result};
 use crate::platform::cmd::{is_gone, run_checked, Cmd, Runner};
+use crate::platform::guard::Host;
 use crate::platform::net::network_of;
 use crate::platform::routes::RouteNet;
 use crate::platform::state::{Changes, StateFile, StatusBoard};
@@ -75,12 +76,15 @@ fn cidr(net: (Ipv4Addr, u8)) -> String {
     format!("{}/{}", network_of(net.0, net.1), net.1)
 }
 
-/// For the interfaces that meshd's switching of forwarding opened: no new
+/// For the interfaces that meshd's switching of forwarding opened (never one
+/// that leads to this computer's own guests only, see
+/// [`Host::guests`]: after a restart of meshd a container host started after it
+/// is there from the start): no new
 /// connection that comes in on one of them leaves by another of them. Replies
 /// pass, and so does what was redirected on purpose (DNAT). Within one
 /// interface nothing is dropped (it reaches the same link, and with
 /// `br_netfilter` that is what a bridge does). Interfaces that appear later
-/// (Docker, LXC, a VM host started after meshd) are not named.
+/// are not named.
 pub fn closed_rules_nft(closed: &[String]) -> String {
     if closed.len() < 2 {
         return String::new();
@@ -483,6 +487,7 @@ struct State {
     restore_linux_devs: Vec<String>,
     /// Linux: interfaces that only forward because of us.
     closed: Vec<String>,
+    host: Host,
     /// macOS: the value to put back; `None` if we did not change it.
     restore_mac: Option<String>,
     nat: Nat,
@@ -796,6 +801,31 @@ impl Forwarding {
         board: Arc<StatusBoard>,
         ip_forward_path: PathBuf,
     ) -> Result<Forwarding> {
+        Forwarding::start_on(
+            runner,
+            os,
+            mesh_if,
+            mesh_net,
+            net,
+            saved,
+            board,
+            ip_forward_path,
+            Host::real(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_on(
+        runner: Arc<dyn Runner>,
+        os: Os,
+        mesh_if: &str,
+        mesh_net: (Ipv4Addr, u8),
+        net: &dyn RouteNet,
+        saved: Arc<StateFile>,
+        board: Arc<StatusBoard>,
+        ip_forward_path: PathBuf,
+        host: Host,
+    ) -> Result<Forwarding> {
         let fw = Forwarding {
             st: Mutex::new(State {
                 runner,
@@ -808,6 +838,7 @@ impl Forwarding {
                 restore_linux: None,
                 restore_linux_devs: Vec::new(),
                 closed: Vec::new(),
+                host,
                 restore_mac: None,
                 nat: Nat::None,
                 egress: None,
@@ -944,7 +975,7 @@ impl State {
                 c.forwarding_orig = Some(prev.clone());
                 c.forwarding_devs = devs.clone();
             })?;
-            self.closed = interfaces(&conf4(&path), &self.mesh_if);
+            self.closed = self.not_guests(&conf4(&path));
             self.closed.retain(|d| !devs.contains(d));
             self.restore_linux_devs = devs;
             std::fs::write(&path, "1")
@@ -970,6 +1001,15 @@ impl State {
         self.install_iptables()?;
         self.nat = Nat::Iptables;
         Ok(())
+    }
+
+    /// The interfaces below `conf` that lead somewhere else than to this
+    /// computer's own guests.
+    fn not_guests(&self, conf: &std::path::Path) -> Vec<String> {
+        let guests = self.host.guests(&*self.runner, &self.mesh_if);
+        let mut devs = interfaces(conf, &self.mesh_if);
+        devs.retain(|d| !guests.contains(d));
+        devs
     }
 
     fn script4(&self) -> String {
@@ -1329,7 +1369,7 @@ impl State {
         }
         // the firewall first: never forwarding without it
         if forwarding != "1" {
-            six.closed = interfaces(&six.conf, &self.mesh_if);
+            six.closed = self.not_guests(&six.conf);
         }
         self.saved.update(|c| c.nft_table6 = true)?;
         let script = self.script6(six);
@@ -1861,22 +1901,38 @@ mod tests {
             ("eth0", "0"),
             ("eth1", "0"),
             ("wg0", "1"),
+            ("docker0", "0"),
         ];
         for (dev, v) in devs {
             fs::create_dir_all(conf.join(dev)).unwrap();
             fs::write(conf.join(dev).join("forwarding"), v).unwrap();
         }
+        // docker0 without containers, there when meshd starts (again)
+        let sys_net = dir.join("sys_net");
+        fs::create_dir_all(sys_net.join("docker0").join("bridge")).unwrap();
+        fs::create_dir_all(sys_net.join("docker0").join("brif")).unwrap();
+        for dev in ["eth0", "eth1", "wg0"] {
+            fs::create_dir_all(sys_net.join(dev)).unwrap();
+        }
+        let host = Host {
+            sys_net,
+            procfs: dir.join("proc"),
+            container: false,
+        };
         let global = dir.join("ip_forward");
         let installed = |was: &str| {
             fs::write(&global, was).unwrap();
             let runner = Arc::new(FakeRunner::new());
-            let fw = start_with(
+            let fw = Forwarding::start_on(
                 runner.clone(),
                 Os::Linux,
                 "mesh0",
                 NET,
                 &FixedNet(None),
+                Arc::new(StateFile::memory()),
+                Arc::new(StatusBoard::new()),
                 global.clone(),
+                host.clone(),
             )
             .unwrap();
             let log = runner.log.lock().unwrap();
@@ -1893,6 +1949,7 @@ mod tests {
                     \t\tiifname \"eth1\" oifname { \"eth0\" } counter drop\n\
                     \t}\n";
         assert!(script.contains(want), "{script}");
+        assert!(!script.contains("docker0"), "{script}");
         // forwarding that was on is not meshd's doing
         assert_eq!(installed("1\n"), nft_script(NET, "mesh0"));
         // iptables: a rule for each pair, behind the three for the mesh

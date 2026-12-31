@@ -892,14 +892,24 @@ network via the router.
 whole machine. Where meshd switched it on itself, the interfaces that existed
 at that moment and did not forward still do not forward to each other: a new
 connection that comes in on one of them and would leave by another is dropped,
-unless a firewall rule redirected it there (DNAT). Interfaces that appear later
-are not touched, so Docker, LXC or a virtual machine host started after meshd
-work as without it, and their traffic may also be forwarded between networks
-that appear later. Where forwarding was already on when meshd started, it adds
-no such rule: the machine forwarded before. To make a router of its own out of
+unless a firewall rule redirected it there (DNAT). What leads to this
+computer's own guests only is never closed: a bridge with nothing but virtual
+ports or none (`docker0`, `lxcbr0`, `virbr0`) and, outside a container, a
+`veth` without a default route, so Docker, LXC or a virtual machine host work
+whether they were started before meshd or after it. A tunnel or TAP device of
+its own, of another VPN for one, counts as a network card. Interfaces that
+appear after meshd's start are not named until meshd is started again. Where
+forwarding was already on when meshd started, it adds no such rule: the machine forwarded before. To make a router of its own out of
 a machine on which meshd runs, stop meshd, switch forwarding on, and start it
 again. On macOS there is no such rule: a
 Mac that is a router forwards between all of its networks.
+
+While meshd is stopped, forwarding is off again if it was off before meshd
+started. Containers or virtual machines whose host counted on it (they were
+started after meshd and found it on) have no network then, until meshd, `sysctl
+-w net.ipv4.ip_forward=1` or a restart of Docker switches it on. To be
+independent of the order, put `net.ipv4.ip_forward = 1` into a file in
+`/etc/sysctl.d`; meshd then adds no rule between your networks either.
 
 **The mesh address is reached through the mesh only** (Linux). On every
 computer meshd drops, before anything else looks at it, what arrives on another

@@ -211,6 +211,42 @@ fn veth_names(listing: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The `veth` interfaces of this machine.
+fn veths(runner: &dyn Runner) -> BTreeSet<String> {
+    let cmd = Cmd::new("ip", &["-o", "link", "show", "type", "veth"]);
+    veth_names(&ran(runner, &cmd).unwrap_or_default())
+}
+
+/// What tells this computer's own guests from what leads away from it:
+/// `/sys/class/net`, `/proc`, and whether meshd runs in a container.
+#[derive(Clone, Debug)]
+pub struct Host {
+    pub sys_net: PathBuf,
+    pub procfs: PathBuf,
+    pub container: bool,
+}
+
+impl Host {
+    pub fn real() -> Host {
+        Host {
+            sys_net: "/sys/class/net".into(),
+            procfs: "/proc".into(),
+            container: in_container(Path::new("/")),
+        }
+    }
+
+    /// The interfaces that lead to this computer's own guests only.
+    pub fn guests(&self, runner: &dyn Runner, mesh_if: &str) -> Vec<String> {
+        own_guests(
+            &self.sys_net,
+            &veths(runner),
+            &default_route_devs(&self.procfs),
+            self.container,
+            mesh_if,
+        )
+    }
+}
+
 /// Where this computer's own guests are (see the module comment). `sys_net` is
 /// `/sys/class/net`.
 fn own_guests(
@@ -301,9 +337,9 @@ impl Guard {
             protect,
             state,
             board,
-            sys_net: "/sys/class/net".into(),
-            procfs: "/proc".into(),
-            container: in_container(Path::new("/")),
+            sys_net: Host::real().sys_net,
+            procfs: Host::real().procfs,
+            container: Host::real().container,
             inner: Mutex::new(Inner::default()),
             repairs: AtomicU32::new(0),
         }
@@ -314,19 +350,13 @@ impl Guard {
         self.repairs.load(Ordering::SeqCst)
     }
 
-    fn guests(&self, veths: &BTreeSet<String>) -> Vec<String> {
-        own_guests(
-            &self.sys_net,
-            veths,
-            &default_route_devs(&self.procfs),
-            self.container,
-            &self.mesh_if,
-        )
-    }
-
-    fn veths(&self) -> BTreeSet<String> {
-        let cmd = Cmd::new("ip", &["-o", "link", "show", "type", "veth"]);
-        veth_names(&ran(&*self.runner, &cmd).unwrap_or_default())
+    fn guests(&self) -> Vec<String> {
+        let host = Host {
+            sys_net: self.sys_net.clone(),
+            procfs: self.procfs.clone(),
+            container: self.container,
+        };
+        host.guests(&*self.runner, &self.mesh_if)
     }
 
     fn listing(&self, backend: Backend) -> Option<String> {
@@ -398,7 +428,7 @@ impl Guard {
     /// Follow the interfaces and routes (cheap: nothing is done while they
     /// stay as they were).
     pub fn sync(&self) {
-        let own = self.guests(&self.veths());
+        let own = self.guests();
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if g.installed.as_ref().is_none_or(|i| i.own != own) {
             self.install(&mut g, own);
@@ -407,7 +437,7 @@ impl Guard {
 
     /// [`Guard::sync`], and put the rules back if something removed them.
     pub fn refresh(&self) {
-        let own = self.guests(&self.veths());
+        let own = self.guests();
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = &g.installed {
             let intact = self.listing(i.backend).as_ref() == Some(&i.listing);
