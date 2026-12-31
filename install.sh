@@ -2049,7 +2049,7 @@ web_on() { # DOMAIN[:PORT]
       say "  Port $WEB_P goes to your website, so plain TCP on it stops. A computer that cannot"
       say "  use UDP where it is loses the mesh: it needs to connect once over UDP (on another"
       say "  network) to learn the new address, or a new join string afterwards"
-      say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey '<the string>')."
+      say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey -   and paste it)."
       [ "$INTERACTIVE" = 1 ] ||
         die "not turning off plain TCP without your word; nothing was changed" \
           "run it at a terminal without --yes and answer the question:  $SETUP_CMD --web $1"
@@ -2235,7 +2235,7 @@ web_report() {
   if [ -n "$wp_was" ]; then
     say "  Not yet, and on plain TCP until now:$wp_was. Each needs meshd 0.7.0 or later and"
     say "  one connection over UDP (on another network), or a new join string"
-    say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey '<the string>')."
+    say "  (here:  sudo meshd lighthouse join-string   there:  sudo meshd rekey -   and paste it)."
   fi
 }
 

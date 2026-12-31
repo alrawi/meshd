@@ -275,7 +275,7 @@ never taken for meshd's.
   asks first (the answer is no unless you type `y`), and with `--yes` it refuses.
   A computer that cannot use UDP where it is then needs to connect once over UDP
   from another network, or a new join string (`sudo meshd lighthouse join-string`
-  on the server, `sudo meshd rekey '<string>'` there).
+  on the server, `sudo meshd rekey -` there, then paste it).
 - Turn it off: `sudo meshd-setup --web off`. Connected computers are told first,
   and those that did not confirm are named. meshd is turned off even if Caddy is
   gone or refuses the Caddyfile; the command then names the lines to delete.

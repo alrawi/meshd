@@ -2510,6 +2510,13 @@ a_out "in brackets" "and how to write it"
 REAL_MESHD="$REAL_BEFORE_Z13"; export REAL_MESHD
 fi
 
+if want Z15; then
+new_test "Z15: nobody is told to put a join string on a command line"
+a_nogrep "meshd rekey '<" "$SCRIPT" "install.sh"
+a_nogrep "meshd rekey '<" "$ROOT/docs/INSTALL.md" "INSTALL.md"
+a_grep "meshd rekey -" "$SCRIPT" "(control) rekey is still named, with -"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
