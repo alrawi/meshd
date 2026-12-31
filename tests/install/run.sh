@@ -2434,38 +2434,74 @@ a_grep "^ExecStart=$T/bin/meshd up .*--relay-only +--exit-node home\$" "$T/units
 a_nogrep "^ *--" "$T/units/meshd.service" "no part of the line left by itself"
 fi
 
-if want Z5; then
+if want Z5 || want Z21 || want Z24; then
 new_test "Z5: a wget that checks no certificate is not used"
 # (the script always adds /usr/bin to its search path, so curl cannot be hidden
-# from a whole run: the function that picks the tool is run by itself)
+# from a whole run: the functions that pick the tool are run by themselves)
 cat > "$T/wget" <<'EOW'
 #!/bin/sh
 echo "wget $*" >> "$WGET_LOG"
-[ -z "${QUIET_WGET:-}" ] && echo "wget: note: TLS certificate validation not implemented" >&2
+case "$*" in --help) echo "${WGET_IS:-BusyBox v1.36.1 multi-call binary.}"; exit 0 ;; esac
+case "${WGET_DOES:-note}" in
+  note) echo "wget: note: TLS certificate validation not implemented" >&2 ;;
+  reset) echo "wget: error getting response: Connection reset by peer" >&2; exit 1 ;;
+esac
 exit 0
 EOW
 chmod 755 "$T/wget"
 # shellcheck disable=SC2016
-{
+pick_script() { # what to do after setup_fetch
   echo 'set -u'
   echo 'have() { case "$1" in curl) return 1 ;; *) command -v "$1" >/dev/null 2>&1 ;; esac; }'
   echo 'die() { echo "$*"; exit 1; }'
+  echo 'fetch_ready() { :; }'
   sed -n '/^wget_clean() {/p; /^setup_fetch() {/,/^}/p' "$SCRIPT"
-  echo 'setup_fetch; echo chosen'
-} > "$T/pick.sh"
-pick() { # base url
-  RC=0; : > "$T/wget.log"
-  env PATH="$T:$BASEPATH" tmp="$T" WGET_LOG="$T/wget.log" BASE_URL="$1" RAW_BASE="$1/raw" sh "$T/pick.sh" > "$T/out" 2>&1 || RC=$?
+  echo "setup_fetch; $1; echo chosen"
 }
-pick https://releases.invalid
+pick_script fetch_ready > "$T/pick.sh"
+pick_script : > "$T/start.sh"
+pick() { # script, base url
+  RC=0; : > "$T/wget.log"
+  env PATH="$T:$BASEPATH" tmp="$T" WGET_LOG="$T/wget.log" BASE_URL="$2" RAW_BASE="$2/raw" sh "$T/$1" > "$T/out" 2>&1 || RC=$?
+}
+pick pick.sh https://releases.invalid
 a_rc 1 "stops"
 a_out "does not check whom it talks to" "says why"
 a_out "install curl" "and what to do"
-QUIET_WGET=1; export QUIET_WGET
-pick https://releases.invalid
+WGET_DOES=quiet; export WGET_DOES
+pick pick.sh https://releases.invalid
 a_rc 0 "(control) a wget that says nothing of the kind is used"
 a_out "chosen" "(control) and the run goes on"
-unset QUIET_WGET
+new_test "Z21: the question to BusyBox's wget has to get there"
+cp "$WORK/t$((TESTNO - 1))/wget" "$T/wget"; cp "$WORK/t$((TESTNO - 1))"/*.sh "$T/"
+WGET_DOES=reset; export WGET_DOES
+pick pick.sh https://releases.invalid
+a_rc 1 "a connection that was reset: stops"
+a_out "could not reach https://releases.invalid" "says why"
+a_noout "chosen" "and goes no further"
+new_test "Z24: only a download asks the network, and only BusyBox's wget is asked"
+cp "$WORK/t$((TESTNO - 1))/wget" "$T/wget"; cp "$WORK/t$((TESTNO - 1))"/*.sh "$T/"
+WGET_DOES=note
+pick start.sh https://releases.invalid
+a_rc 0 "picking the tool: no question yet"
+a_nogrep "spider" "$T/wget.log" "nothing asked of the network"
+pick pick.sh https://releases.invalid
+a_grep "spider" "$T/wget.log" "(control) before a download it is asked"
+WGET_IS="GNU Wget 1.21.4 built on linux-gnu."; WGET_DOES=reset; export WGET_IS
+pick pick.sh https://releases.invalid
+a_rc 0 "GNU wget: not asked at all"
+a_nogrep "spider" "$T/wget.log" "no question to the network"
+unset WGET_IS WGET_DOES
+# the download itself comes after the question
+{
+  echo 'ARCHIVE_BIN=""; VERSION=v1; BASE_URL=https://releases.invalid; tmp=/nonexistent'
+  echo 'fetch_ready() { echo asked; }; pick_target() { target=t; }; say() { :; }; die() { exit 1; }'
+  echo 'fetch() { echo fetched; return 1; }'
+  sed -n '/^fetch_archive() {/,/^}/p' "$SCRIPT"
+  echo 'fetch_archive'
+} > "$T/order.sh"
+sh "$T/order.sh" > "$T/out" 2>&1 || true
+[ "$(head -n 2 "$T/out" | tr '\n' ' ')" = "asked fetched " ] && pass "the question, then the download" || fail "the question, then the download" "$(cat "$T/out")"
 fi
 
 if want Z12; then

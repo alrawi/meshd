@@ -706,6 +706,8 @@ detect_platform() {
 # Proxies come from the usual environment variables only. (An empty file, not
 # /dev/null, which GNU wget refuses as WGETRC.)
 wget_clean() { WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget ${WGET_NOCONF:+"$WGET_NOCONF"} "$@"; }
+# before the first download
+fetch_ready() { :; }
 setup_fetch() {
   if have curl; then
     fetch() { curl -q -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 30 --proto '=https' --tlsv1.2 -o "$2" "$1"; }
@@ -716,15 +718,22 @@ setup_fetch() {
     WGET_NOCONF=""
     ! WGETRC="$tmp/wgetrc" SYSTEM_WGETRC="$tmp/wgetrc" wget --no-config --version >/dev/null 2>&1 || WGET_NOCONF=--no-config
     fetch() { wget_clean -T 30 -q -O "$2" "$1"; }
-    final_url() { wget_clean -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
+    final_url() { wget_clean -T 15 -t 2 -q -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r'; }
     # BusyBox's wget may check no certificate at all (it has nothing to do it
     # with), and says so only as a note while it goes on: whoever is on the way
-    # could answer. Asked once, before anything is taken from it.
-    case "$BASE_URL" in https://*)
-      wget_clean -T 30 --spider "$BASE_URL" > "$tmp/wget.probe" 2>&1 || true
+    # could answer. Asked once, before the first download (a run that downloads
+    # nothing asks nothing); and the question has to get there: a connection
+    # that fails, which somebody on the way can see to, tells nothing.
+    fetch_ready() {
+      case "${WGET_ASKED:-}$BASE_URL" in https://*) ;; *) return 0 ;; esac
+      wget --help 2>&1 | grep -q BusyBox || return 0
+      fr_rc=0
+      wget_clean -T 30 --spider "$BASE_URL" > "$tmp/wget.probe" 2>&1 || fr_rc=$?
       ! grep -q 'certificate validation not implemented' "$tmp/wget.probe" ||
-        die "the only download tool here is a wget that does not check whom it talks to" "install curl, then run this again" ;;
-    esac
+        die "the only download tool here is a wget that does not check whom it talks to" "install curl, then run this again"
+      [ "$fr_rc" = 0 ] || die "could not reach $BASE_URL to see whether this wget checks certificates" "check the network and try again, or install curl"
+      WGET_ASKED=1
+    }
   else
     die "need curl or wget"
   fi
@@ -795,6 +804,7 @@ ARCHIVE_BIN=""
 # was given, PKG_DIR.
 fetch_archive() {
   [ -z "$ARCHIVE_BIN" ] || return 0
+  fetch_ready
   pick_target
   fa_name="meshd-$VERSION-$target"
   fa_url="$BASE_URL/releases/download/$VERSION/$fa_name.tar.gz"
@@ -941,6 +951,8 @@ whole_script() { # FILE: this script, complete
 # Piped in, there is nothing to copy: download it again, from the installed
 # release's tag if that release has this wizard, else from main.
 download_self() { # OUT
+  # (no copy, and no end of the run, where nothing can be downloaded safely)
+  (fetch_ready) >/dev/null 2>&1 || return 1
   ds_v=$(installed_version || true)
   for ds_ref in ${ds_v:+"v$ds_v"} main; do
     if fetch "$RAW_BASE/$ds_ref/install.sh" "$1" 2>/dev/null && whole_script "$1" &&

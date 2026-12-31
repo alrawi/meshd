@@ -70,7 +70,7 @@ machine is, installs and starts the service, and checks that it works.
 curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 ```
 
-(Without `curl`: `wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`.)
+(Without `curl`: `wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`; BusyBox's `wget` may check no certificate at all, so use `curl` there.)
 It detects the OS and CPU, downloads the matching release, verifies its
 SHA-256 checksum (which finds a damaged download, not a forged one), and then walks you through the rest. Questions are read from
 the terminal even though the script is piped; Enter accepts the answer in
