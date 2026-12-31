@@ -440,6 +440,17 @@ a_out "removed the veth pair that meshd had left" "says so"
 unset FAKE_LEFTOVER
 stop_bg "$LH_PID"
 
+new_test "uninstall: the program is asked to clean up before it goes, also with nothing running"
+node_setup
+run_installer --role node --join-string-file "$T/join.txt" --name nodea --service no --yes
+a_nofile "$T/units/meshd.service" "(no service here)"
+: > "$FAKE_LOG"
+run_installer --uninstall
+a_rc 0 "exit 0"
+a_log "meshd remove-device --dir $T/node" "asked, with the node's directory"
+a_nofile "$T/bin/meshd" "and then removed"
+stop_bg "$LH_PID"
+
 new_test "uninstall: nothing installed"
 run_installer --uninstall
 a_rc 0 "exit 0"
