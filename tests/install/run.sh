@@ -2778,14 +2778,24 @@ run_dl --upgrade --yes
 a_rc 0 "upgraded"
 : > "$FAKE_LOG"
 MESHD_PROC=/proc; export MESHD_PROC
-cp "$(command -v sleep)" "$T/old-program"; "$T/old-program" 300 & old=$!; BGPIDS="$BGPIDS $old"
+# (under its own name: where sleep is one program with all the other tools, it
+# goes by the name it is called with)
+mkdir "$T/old"; cp "$(command -v sleep)" "$T/old/sleep"
+"$T/old/sleep" 300 & old=$!; BGPIDS="$BGPIDS $old"
 echo "$old" > "$T/fake/main.meshd"
+# without a process that lives, and the kernel naming the copy, nothing below says anything
+# (the pattern is meant as one)
+# shellcheck disable=SC2254
+runs_copy() { case "$(readlink "/proc/$old/exe" 2>/dev/null)" in $1) kill -0 "$old" 2>/dev/null ;; *) return 1 ;; esac; }
+i=0; until runs_copy '*/old/sleep' || [ "$i" -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+runs_copy '*/old/sleep' && pass "(the service's process runs the copy)" || fail "(the service's process does not run the copy)" "$(readlink "/proc/$old/exe" 2>&1)"
 run_dl --upgrade --yes
 a_rc 0 "(control) the program the service runs is still there: exit 0"
 a_nolog "systemctl restart" "(control) no restart"
 a_out "Nothing was replaced, so nothing was restarted" "and says just that"
 a_noout "services that were running run it" "nothing is claimed about the services"
-rm "$T/old-program"
+rm "$T/old/sleep"
+runs_copy '*/old/sleep (deleted)' && pass "(and still runs it, now removed)" || fail "(the removed copy is not what runs)" "$(readlink "/proc/$old/exe" 2>&1)"
 run_dl --upgrade --yes
 a_rc 0 "replaced: exit 0"
 a_out "still runs a program that has been replaced" "says so"
