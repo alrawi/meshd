@@ -68,12 +68,29 @@ for SOCK in /run/dbus/system_bus_socket /run/systemd/private; do
   ok "(control) $SOCK answers outside" connect env
   no "$SOCK cannot be reached from inside" connect box
 done
-# whatever else listens under /run/systemd (newer releases have more that can
-# start programs): none of it is there inside, but for the resolver's
-ok "(control) /run/systemd has sockets outside" test -n "$(find /run/systemd -type s ! -path '/run/systemd/resolve/*')"
-ok "(control) find runs inside" box find /run/systemd -maxdepth 0
-ok "and none of them is there inside" box sh -c 'test -z "$(find /run/systemd -type s ! -path "/run/systemd/resolve/*")"'
-ok "/etc/resolv.conf is read inside" box cat /etc/resolv.conf
+# whatever else listens under /run (systemd, container daemons, snapd): none of
+# it is there inside, but what stands in the resolver's directories
+sockets() { # prints the sockets under /run outside those directories
+  find /run/ -type s ! -path '/run/systemd/resolve/*' ! -path '/run/NetworkManager/*' \
+    ! -path '/run/resolvconf/*' ! -path '/run/connman/*' ! -path '/run/netconfig/*'
+}
+ok "(control) /run has sockets outside" test -n "$(sockets)"
+ok "(control) find runs inside" box find /run/ -maxdepth 0
+ok "and none of them is there inside" test -z "$(box bash -c "$(declare -f sockets); sockets" 2>&1)"
+# (BOX_NEEDS names sockets that this machine is known to have)
+for SOCK in ${BOX_NEEDS:-}; do
+  ok "(control) $SOCK is there outside" test -S "$SOCK"
+done
+for SOCK in /run/docker.sock /var/run/docker.sock /run/containerd/containerd.sock /run/snapd.socket /run/podman/podman.sock; do
+  [ -S "$SOCK" ] || continue
+  ok "(control) $SOCK answers outside" connect env
+  no "$SOCK cannot be reached from inside" connect box
+done
+echo "--- unix sockets listening outside /run (abstract ones, @..., are not hidden by any mount)"
+ss -lxpH | awk '$5 !~ "^(/var)?/run/" { print $5, $NF }'
+echo "---"
+ok "(control) /etc/resolv.conf names a server outside" grep -q "^nameserver" /etc/resolv.conf
+ok "and inside" box grep -q "^nameserver" /etc/resolv.conf
 ok "(control) the bus lists its names outside" busctl list
 no "not from inside" box busctl list
 ok "(control) systemctl works outside" systemctl show -p Version
