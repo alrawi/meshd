@@ -1337,6 +1337,8 @@ scp USER@vps.example.com:mesh.backup .       # on your computer
 It asks for the password twice (or takes `--password-file FILE`), reads the file
 back, and never overwrites one. With `sudo`, the file belongs to you, mode 0600.
 Take a new one after you approve or revoke a computer or change the mesh secret.
+Restore from this, not from a snapshot of the running server with its memory:
+that one goes on with keys and counters it has used already.
 
 The server's own membership of the mesh (`/etc/meshd`: it is a computer too, if
 you joined it, for instance as an exit) is not in the backup. On a new server,

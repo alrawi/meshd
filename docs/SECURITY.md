@@ -33,8 +33,12 @@ ordinary answers. None of this stops someone from flooding the server.
 
 **Someone who holds the join string** but is no member (it leaked). Can
 recognise the mesh's traffic, get the lighthouse's certificate (its name and the
-mesh network), and ask to join, also under a name you are about to use. They
-join only if you approve them: always compare the verification code and pass it
+mesh network), and the same from every computer whose UDP port they reach: its
+name, mesh address, the routes it offers and whether it is an exit node. They
+can also disturb new connections, and ask to join, also under a name you are
+about to use. A join string with the old secret does this for the grace time of
+a rotation (7 days), so also a laptop that was stolen and revoked. They join
+only if you approve them: always compare the verification code and pass it
 (`meshd approve NAME --code ...`). Then rotate the secret.
 
 **A member of the mesh that turned hostile.** It cannot pose as another member,
@@ -80,6 +84,10 @@ encrypt your disks.
 - Anything an exit node's destination or provider sees: from there on, traffic
   is as unprotected as it would be from that machine.
 - Hiding that you use a server, or traffic analysis by someone who watches it.
+- A revoked certificate on a computer whose clock is set back: a certificate
+  leaves the revocation list a day after it has ended, and a computer that then
+  believes an earlier date takes it again. That needs the revoked computer's
+  key and control of the other's clock.
 - With an exit node: IPv6 goes through it only from a Linux client through a
   Linux exit node that has IPv6 of its own; otherwise it is refused while the
   exit is in use. DNS is not managed: a name server on your own network is asked

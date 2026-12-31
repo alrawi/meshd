@@ -246,6 +246,10 @@ Which session is used:
   the handshake only.
 - The initiator of the newest session starts a new one after 1 hour. The
   responder does so about 15 minutes later if that session is still its newest.
+  A session has no greatest age: where no new handshake succeeds the old one
+  goes on, to the end of the certificate. So whoever can block the handshakes
+  (on the way, and able to tell them from the rest: with the join string) can
+  block every change of keys, and what is sent meanwhile hangs on one.
 - A node drops all sessions of a peer it has heard nothing from for 60 s, and a
   session that is not the current one after 60 s without traffic. The lighthouse
   drops a session after 120 s without traffic.

@@ -2080,7 +2080,9 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 - **Replay inside the `ts` window (closed).** A replay cache refuses a
   datagram whose nonce was accepted before (see "`ts` and the clock"); a
   recording replayed from any address gets no reply and changes no state. What
-  remains is the secret-holder case above.
+  remains is the secret-holder case above, and, for one without the secret, the
+  two in "Threat model": a receiver restarted within the window, and a copy
+  delivered before the original.
 - **Clock requirement.** Nodes whose clocks are more than two minutes off the
   lighthouse's cannot enroll or handshake and look, from the outside, like a
   node with the wrong secret. The lighthouse (and a node receiving such an
