@@ -2452,6 +2452,21 @@ a_out "chosen" "(control) and the run goes on"
 unset QUIET_WGET
 fi
 
+if want Z12; then
+new_test "Z12: --upgrade does not go back to an older release"
+start_release_server; make_release v0.3.0; make_release v0.3.1; echo v0.3.1 > "$T/srv/latest"
+run_dl --role binary --yes
+a_rc 0 "v0.3.1 installed"
+echo v0.3.0 > "$T/srv/latest"
+run_dl --upgrade --yes
+a_rc 0 "exit 0"
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.1' "$T/v" "the newer one stays"
+a_out "older than what is installed" "says so"
+a_out "--version v0.3.0 --upgrade" "and how to go back all the same"
+run_dl --version v0.3.0 --upgrade --yes
+"$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.0' "$T/v" "when asked for by name it goes back"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

@@ -1037,7 +1037,14 @@ step_binary() {
     { [ "$INTERACTIVE" = 1 ] || [ -n "$ROLE" ] || [ -n "$WEB_OPT" ]; }; then
     offer_upgrade "$sb_old"
   fi
+  sb_given=$VERSION
   resolve_version
+  # a release that was withdrawn must not take the machine back
+  if [ -z "$sb_given" ] && [ -n "$sb_old" ] && version_newer "$sb_old" "$VERSION"; then
+    say "  the newest release is $VERSION, older than what is installed (v$sb_old): kept."
+    say "  To go back all the same:  $CURL_CMD -s -- --version $VERSION --upgrade"
+    VERSION="v$sb_old"
+  fi
   if [ -n "$sb_old" ] && [ "$sb_old" = "${VERSION#v}" ] && [ -z "$KEEP" ] &&
     in_place "$MESHD" && [ "$(version_of "$MESHD")" = "$sb_old" ]; then
     ok "meshd $VERSION is already installed in $BIN_DIR"
