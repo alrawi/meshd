@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
+use snow::params::DHChoice;
+use snow::resolvers::{CryptoResolver, DefaultResolver};
 
 use crate::codec::Reader;
 use crate::error::{Error, Result};
@@ -110,11 +112,28 @@ fn check_route(ip: Ipv4Addr, prefix: u8) -> Result<()> {
     Ok(())
 }
 
-/// The all-zero X25519 public key is a low-order point: the DH result with it
-/// is a constant, so a certificate for it would be usable by anyone.
-pub(crate) fn check_pubkey(key: &[u8; 32]) -> Result<()> {
+fn check_not_zero(key: &[u8; 32]) -> Result<()> {
     if key.iter().all(|&b| b == 0) {
         return Err(Error::invalid("all-zero public key"));
+    }
+    Ok(())
+}
+
+/// With a public key that is a point of low order the DH result is zero
+/// whatever the other side's key is: a certificate for one would be usable by
+/// anyone, without a private key. There are several such keys, the all-zero
+/// one among them; every clamped scalar gives zero with exactly these, so one
+/// DH finds them all.
+pub(crate) fn check_pubkey(key: &[u8; 32]) -> Result<()> {
+    check_not_zero(key)?;
+    let mut dh = DefaultResolver
+        .resolve_dh(&DHChoice::Curve25519)
+        .ok_or_else(|| Error::crypto("no X25519"))?;
+    dh.set(&[1; 32]);
+    let mut shared = [0u8; 32];
+    dh.dh(key, &mut shared).map_err(Error::crypto)?;
+    if shared.iter().all(|&b| b == 0) {
+        return Err(Error::invalid("public key of low order"));
     }
     Ok(())
 }
@@ -251,7 +270,9 @@ impl Cert {
             return Err(Error::invalid("prefix longer than 32"));
         }
         let pubkey = r.array::<32>()?;
-        check_pubkey(&pubkey)?;
+        // (the others are refused where a certificate is judged: one that
+        // was issued for such a key can still be read, and revoked)
+        check_not_zero(&pubkey)?;
         let flags = r.u8()?;
         if flags & !FLAG_EXIT != 0 {
             return Err(Error::invalid("unknown certificate flags"));
@@ -555,6 +576,42 @@ mod tests {
 
     fn pubkey(ca: &SigningKey) -> [u8; 32] {
         ca.verifying_key().to_bytes()
+    }
+
+    /// Every point of low order, with and without the top bit that X25519
+    /// ignores, and none of an ordinary key.
+    #[test]
+    fn public_keys_of_low_order_are_refused() {
+        // little endian: 0, 1, p-1, p, p+1 and the two of order 8
+        let p_plus = |n: u8| {
+            let mut k = [0xff; 32];
+            k[0] = 0xed_u8.wrapping_add(n);
+            k[31] = 0x7f;
+            k
+        };
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        let order8 = [
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        ]
+        .map(|hex| {
+            let mut k = [0u8; 32];
+            for (i, b) in k.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+            }
+            k
+        });
+        let p_minus_1 = p_plus(0xff);
+        let low = [[0; 32], one, p_minus_1, p_plus(0), p_plus(1)];
+        for mut k in low.into_iter().chain(order8) {
+            for top in [0, 0x80] {
+                k[31] |= top;
+                assert!(check_pubkey(&k).is_err(), "{k:02x?}");
+            }
+        }
+        let ordinary = crate::session::generate_static_keypair().unwrap().public;
+        assert!(check_pubkey(&ordinary).is_ok());
     }
 
     #[test]
