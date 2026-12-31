@@ -2537,7 +2537,9 @@ impl Engine {
         };
         let last = self.timing.handshake_tries.saturating_sub(1);
         if let Some(i) = p.hs.and_then(|h| self.inits.get_mut(&h)) {
-            if i.relayed {
+            // (not the last restart after false answers: where it would go
+            // again, the next false one waits)
+            if i.relayed && i.restarts < MAX_HS_RESTARTS {
                 i.relayed = false;
                 i.next = now;
                 i.tries = i.tries.min(last);
@@ -9625,6 +9627,106 @@ mod tests {
         assert_eq!(restarts, MAX_HS_RESTARTS as usize);
         assert_eq!(f.e.ctr.handshakes_rejected, MAX_HS_RESTARTS as u64 + 1);
         assert_eq!(f.e.ctr.handshakes_completed, 0);
+    }
+
+    /// A liar with the join string answers every HS1 that goes to X's address at
+    /// once; X answers what comes through the relay `rtt` ms later. How long until
+    /// the node has a session, with a packet for X every `every` ms?
+    fn session_beside_a_liar(rtt: u64, every: u64) -> (Option<u64>, u32) {
+        let mut n = net();
+        let start = n.w.at(10);
+        n.f.e
+            .on_peer_msg(start, vec![sa4(X_ADDR)], &n.x.cert.encode().unwrap());
+        let other = World::new();
+        let mut lies = 0;
+        // (due, packet for the engine as relayed from X)
+        let mut late: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut resp: HashMap<u32, (Responder, u32)> = HashMap::new();
+        let mut idx = 1000u32;
+        for t in (0..60_000u64).step_by(10) {
+            let now = n.w.at(10 + t);
+            let mut queue = Vec::new();
+            if t % every == 0 {
+                let mut out = Out::default();
+                let pkt = ip_packet(n.f.e.policy.ip, n.x.ip());
+                n.f.e.on_device_packet(now, &pkt, &mut out);
+                queue.push(out);
+            }
+            if t % 100 == 50 {
+                queue.push(tick(&mut n.f.e, now));
+            }
+            let (due, rest): (Vec<_>, Vec<_>) = late.drain(..).partition(|l| l.0 <= t);
+            late = rest;
+            for (_, inner) in due {
+                let w = n.lh.relay_to_engine(n.x.ip(), inner);
+                queue.push(feed(&mut n.f.e, now, NetPath::Direct(LH_ADDR), &w));
+            }
+            while let Some(out) = queue.pop() {
+                for s in sent(&out, Some(&mut n.lh)) {
+                    match s {
+                        Sent::Direct(a, Packet::Hs1 { init_idx, msg }) if a == sa(X_ADDR) => {
+                            lies += 1;
+                            let liar = other.party("liar", 3);
+                            let mut r =
+                                Responder::new(&liar.key, liar.cert.encode().unwrap()).unwrap();
+                            r.read_msg1(&msg).unwrap();
+                            let msg = r.write_msg2().unwrap();
+                            let hs2 = Packet::Hs2 {
+                                resp_idx: 1,
+                                init_idx,
+                                msg,
+                            };
+                            let hs2 = hs2.encode().unwrap();
+                            queue.push(feed(&mut n.f.e, now, direct(X_ADDR), &hs2));
+                        }
+                        Sent::Relayed(_, Packet::Hs1 { init_idx, msg }) => {
+                            let mut r =
+                                Responder::new(&n.x.key, n.x.cert.encode().unwrap()).unwrap();
+                            r.read_msg1(&msg).unwrap();
+                            idx += 1;
+                            let msg = r.write_msg2().unwrap();
+                            resp.insert(idx, (r, init_idx));
+                            let hs2 = Packet::Hs2 {
+                                resp_idx: idx,
+                                init_idx,
+                                msg,
+                            };
+                            late.push((t + rtt, hs2.encode().unwrap()));
+                        }
+                        Sent::Relayed(_, Packet::Hs3 { resp_idx, msg }) => {
+                            if let Some((r, init_idx)) = resp.remove(&resp_idx) {
+                                let (s, _) = r
+                                    .read_msg3(&msg, &n.w.anchor(), |_| Ok(()))
+                                    .map_err(ReadFailure::into_error)
+                                    .unwrap();
+                                let mut xs = RemoteSess {
+                                    s,
+                                    local_idx: resp_idx,
+                                    remote_idx: init_idx,
+                                };
+                                late.push((t + rtt, xs.seal(&Message::Ping(1))));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if n.f.e.best_session(n.x.ip()).is_some() {
+                return (Some(t), lies);
+            }
+        }
+        (None, lies)
+    }
+
+    #[test]
+    fn a_waiting_packet_does_not_send_the_last_restart_to_the_liar_again() {
+        for every in [100, 20] {
+            let (up, lies) = session_beside_a_liar(250, every);
+            assert!(
+                up.is_some(),
+                "a packet every {every} ms, {lies} false answers"
+            );
+        }
     }
 
     /// Whoever answers falsely from a listed address cannot end a handshake
