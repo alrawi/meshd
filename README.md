@@ -36,8 +36,10 @@ mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
   or on Linux without one a veth pair,
   interface enumeration, OS routes for subnet routes and the exit node
   (Linux policy routing in a table of its own, macOS interface binding),
-  forwarding and NAT that only forward connections started from the mesh
-  (`nft`/`iptables`, `pf`), clean shutdown on SIGINT/SIGTERM, and recovery of
+  forwarding and NAT that let into the mesh nothing that was not started from
+  it (`nft`/`iptables`, `pf`; on Linux, where meshd switched forwarding on, the
+  other interfaces of that moment do not start to forward to each other),
+  clean shutdown on SIGINT/SIGTERM, and recovery of
   what a killed run left behind
 - packaging: systemd units for the node and the lighthouse, a launchd plist
   ([docs/INSTALL.md](docs/INSTALL.md))

@@ -888,6 +888,19 @@ forwarded into the mesh, so a host on the router's LAN or on its internet side
 cannot reach mesh machines through it, even if it adds a route to the mesh
 network via the router.
 
+**Between the router's other networks** (Linux). Forwarding is a setting of the
+whole machine. Where meshd switched it on itself, the interfaces that existed
+at that moment and did not forward still do not forward to each other: a new
+connection that comes in on one of them and would leave by another is dropped,
+unless a firewall rule redirected it there (DNAT). Interfaces that appear later
+are not touched, so Docker, LXC or a virtual machine host started after meshd
+work as without it, and their traffic may also be forwarded between networks
+that appear later. Where forwarding was already on when meshd started, it adds
+no such rule: the machine forwarded before. To make a router of its own out of
+a machine on which meshd runs, stop meshd, switch forwarding on, and start it
+again. On macOS there is no such rule: a
+Mac that is a router forwards between all of its networks.
+
 **The mesh address is reached through the mesh only** (Linux). On every
 computer meshd drops, before anything else looks at it, what arrives on another
 interface for its mesh address, or claims to come from the mesh network: an nft

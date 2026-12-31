@@ -163,7 +163,7 @@ cleanup() {
   if [ -f "$WORK/hang.pids" ]; then
     while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$WORK/hang.pids"
   fi
-  for ns in inet nat1 nat2 a b c lan e nat3 g; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
+  for ns in inet nat1 nat2 a b c lan e nat3 g gl; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
   [ "$NETNS_ETC_NEW" = 1 ] && rmdir /etc/netns 2>/dev/null
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
@@ -185,6 +185,7 @@ for d in /tmp/meshd-e2e.*; do
   # (not one of a run that is still going)
   [ -d "$d" ] && [ "$d" != "$WORK" ] && ! kill -0 "$(cat "$d/owner" 2>/dev/null)" 2>/dev/null && rm -rf "$d"
 done
+ip netns del "$P-gl" 2>/dev/null
 for ns in inet nat1 nat2 a b c lan; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
@@ -555,6 +556,36 @@ ok "A's main routing table has no such route (meshd leaves the main table alone)
 ok "A has the policy rule 'not fwmark -> table $TABLE' (and only that: no suppress rules without an exit route)" only_table_rule a
 eventually "A pings 192.168.50.7 through C (subnet route)" 30 has_ping a "$LAN_HOST"
 ok "A's own forwarding stays off (it is no router)" test "$(ip_forward a)" = 0
+
+# --- C switched forwarding on for the mesh, not for its other networks --------
+# C's two networks did not forward to each other before meshd and must not now.
+ip -n "$P-inet" route add 192.168.50.0/24 via 198.51.100.10
+ok "a stranger outside C does not reach C's network through it" bash -c "! ip netns exec $P-inet curl -s --max-time 4 http://$LAN_HOST:8082/"
+ok "nor does C's network reach past C by itself" bash -c "! ip netns exec $P-lan ping -c2 -W1 198.51.100.9"
+# what was redirected on purpose still arrives
+nsx c nft -f - <<NFT
+table ip m6dnat {
+  chain pre { type nat hook prerouting priority dstnat; iifname "c-i" tcp dport 8099 dnat to $LAN_HOST:8082; }
+}
+NFT
+eventually "... a port that C redirects into its network does" 10 nsx inet curl -sf --max-time 4 -o /dev/null http://198.51.100.10:8099/
+nsx c nft delete table ip m6dnat
+# a bridge made later (Docker, LXC, a VM host started after meshd): untouched
+ip netns add "$P-gl" && ip -n "$P-gl" link set lo up
+nsx c ip link add br-late type bridge
+nsx c ip addr add 10.66.0.1/24 dev br-late
+nsx c ip link add gl-c type veth peer name gl netns "$P-gl"
+nsx c ip link set gl-c master br-late up
+nsx c ip link set br-late up
+ip -n "$P-gl" addr add 10.66.0.2/24 dev gl
+ip -n "$P-gl" link set gl up
+ip -n "$P-gl" route add default via 10.66.0.1
+ip -n "$P-inet" route add 10.66.0.0/24 via 198.51.100.10
+eventually "a guest behind a bridge made after meshd reaches out through C" 15 nsx gl ping -c1 -W1 198.51.100.9
+nsx c ip link del br-late
+ip netns del "$P-gl"
+ip -n "$P-inet" route del 10.66.0.0/24
+ip -n "$P-inet" route del 192.168.50.0/24
 ok "no connmark table and src_valid_mark untouched without an exit route" bash -c "! ip netns exec $P-a nft list table ip meshd-mark-mesh0 && [ \"\$(ip netns exec $P-a cat /proc/sys/net/ipv4/conf/all/src_valid_mark)\" = 0 ]"
 
 info "N4: a subnet route beats a less specific route of the main table (no exit)"
