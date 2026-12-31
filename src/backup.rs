@@ -18,7 +18,7 @@ use crate::ca;
 use crate::cert::now_unix;
 use crate::codec::Reader;
 use crate::error::{Error, Result};
-use crate::fsutil::sync_dir;
+use crate::fsutil::{discard_stage, sync_dir};
 
 /// The shortest password a backup is made with.
 pub const MIN_PASSWORD_CHARS: usize = 12;
@@ -450,8 +450,7 @@ pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
             .map_err(|e| io_ctx(&dir, e))
     });
     if let Err(e) = written {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(e);
+        return Err(discard_stage(&stage, e));
     }
     sync_dir(parent).map_err(|e| io_ctx(parent, e))?;
     let unknown = entries
@@ -463,8 +462,13 @@ pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
 }
 
 fn put_back(dir: &Path, entries: &[Entry]) -> Result<()> {
-    // (never writable by others, whatever the file says)
-    let permissions = |mode: u32| fs::Permissions::from_mode(mode & 0o755);
+    // whatever the file says: never writable by others, and always readable and
+    // writable by the owner, or what was put back could not be synced, nor
+    // removed again when something fails
+    let permissions = |name: &str, mode: u32| {
+        let owner = if name.ends_with('/') { 0o700 } else { 0o600 };
+        fs::Permissions::from_mode(mode & 0o755 | owner)
+    };
     for e in entries {
         let path = dir.join(&e.name);
         if e.name.ends_with('/') {
@@ -480,7 +484,7 @@ fn put_back(dir: &Path, entries: &[Entry]) -> Result<()> {
                 .and_then(|()| f.sync_all())
                 .map_err(|e| io_ctx(&path, e))?;
         }
-        fs::set_permissions(&path, permissions(e.mode)).map_err(|e| io_ctx(&path, e))?;
+        fs::set_permissions(&path, permissions(&e.name, e.mode)).map_err(|e| io_ctx(&path, e))?;
     }
     for e in entries.iter().filter(|e| e.name.ends_with('/')) {
         let path = dir.join(&e.name);
@@ -797,5 +801,40 @@ mod tests {
         assert_eq!(mode(&empty), 0o755);
         assert!(empty.join("mesh.toml").is_file());
         assert_eq!(fs::read_dir(&t).unwrap().count(), 2);
+    }
+
+    /// A backup that gives its owner too few rights: they are given all the
+    /// same. (Checked by the modes, so that it says the same for root, whom no
+    /// mode stops.)
+    #[test]
+    fn the_owner_keeps_the_rights_whatever_the_backup_says() {
+        let (d, file) = lighthouse();
+        fs::create_dir_all(d.join("expired")).unwrap();
+        fs::write(d.join("expired/gone.cert"), "x").unwrap();
+        let (mut entries, mut skipped) = (Vec::new(), Vec::new());
+        collect(&d, "", &mut entries, &mut skipped).unwrap();
+        for e in &mut entries {
+            match e.name.as_str() {
+                "expired/" => e.mode = 0o355,
+                "issued/" => e.mode = 0o022,
+                "expired/gone.cert" => e.mode = 0o133,
+                "ca.key" => e.mode = 0,
+                "ca.pub" => e.mode = 0o777,
+                _ => {}
+            }
+        }
+        let plain = encode(now_unix(), &entries).unwrap();
+        fs::write(&file, &*seal(PASSWORD, &plain).unwrap()).unwrap();
+        let new = tmp().join("new");
+        restore(&new, &file, PASSWORD).unwrap();
+        for (name, want) in [
+            ("expired", 0o755),
+            ("issued", 0o700),
+            ("expired/gone.cert", 0o711),
+            ("ca.key", 0o600),
+            ("ca.pub", 0o755),
+        ] {
+            assert_eq!(mode(&new.join(name)), want, "{name}");
+        }
     }
 }

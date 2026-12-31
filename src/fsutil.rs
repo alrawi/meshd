@@ -43,6 +43,19 @@ fn write_temp(path: &Path, data: &[u8], mode: u32) -> io::Result<PathBuf> {
     ))
 }
 
+/// Remove a directory in which something was being built when `error` stopped
+/// it. If it cannot be removed, the error says so too, and names it: a key may
+/// be in it.
+pub(crate) fn discard_stage(stage: &Path, error: crate::Error) -> crate::Error {
+    match fs::remove_dir_all(stage) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => crate::Error::state(format!(
+            "{error}; {} could not be removed ({e}) and holds the CA key: delete it",
+            stage.display()
+        )),
+        _ => error,
+    }
+}
+
 /// fsync a directory so that renames, links and unlinks inside it survive a
 /// power loss.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -428,5 +441,25 @@ mod tests {
         drop(first);
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_stage_that_stays_is_named() {
+        let d = std::env::temp_dir().join(format!("meshd-stage-{:016x}", rand::random::<u64>()));
+        let inner = d.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("ca.key"), "x").unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o500)).unwrap();
+        // (root is stopped by no mode: nothing to see then)
+        if fs::write(inner.join("probe"), "").is_err() {
+            let said = discard_stage(&d, crate::Error::state("first")).to_string();
+            assert!(said.starts_with("first; "), "{said}");
+            assert!(said.contains(&d.display().to_string()), "{said}");
+            assert!(said.contains("holds the CA key: delete it"), "{said}");
+        }
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).unwrap();
+        let said = discard_stage(&d, crate::Error::state("first")).to_string();
+        assert_eq!(said, "first");
+        assert!(!d.exists());
     }
 }
