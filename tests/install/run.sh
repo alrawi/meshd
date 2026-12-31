@@ -2655,6 +2655,30 @@ a_log "--again" "run again with --again"
 certified laptop && pass "certificate issued" || fail "not approved" "$(tail -n 15 "$T/out")"
 stop_bg "$LH_PID"
 
+# the same with a lighthouse that has revoked the key: no stand-in for its words
+REAL_BEFORE_X6="$REAL_MESHD"; REAL_MESHD="${MESHD_NEW:-$ROOT/target/debug/meshd}"; export REAL_MESHD
+[ -x "$REAL_MESHD" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+new_test "X6: a key the lighthouse has really revoked: asked about, then --again"
+join_waiting laptop
+"$REAL_MESHD" approve laptop --dir "$T/lhd" >/dev/null 2>&1
+wait "$(cat "$T/jpid")" 2>/dev/null
+i=0; while [ "$i" -lt 100 ] && [ ! -f "$T/nx/node.cert" ]; do sleep 0.1; i=$((i + 1)); done
+a_file "$T/nx/node.cert" "joined once"
+"$REAL_MESHD" revoke laptop --dir "$T/lhd" >/dev/null 2>&1
+rm -f "$T/nx/node.cert"
+join_waiting laptop
+printf '1\ny\n\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "unless you approve it with --again" "the program refuses it"
+a_out "Let it back in? [y/N]" "asked, and Enter means no"
+certified laptop && fail "approved although Enter was pressed" || pass "no certificate"
+printf '1\ny\ny\n' > "$T/ans"
+run_answers "$T/ans"
+a_rc 0 "yes: exit 0"
+certified laptop && pass "certificate issued" || fail "not approved" "$(tail -n 15 "$T/out")"
+stop_bg "$LH_PID"
+REAL_MESHD="$REAL_BEFORE_X6"; export REAL_MESHD
+
 new_test "X6: with --yes or without a terminal it is refused, with the command"
 # (the menu is only shown to someone at a terminal: the function alone)
 sed -n '/^lh_approve_run() {/,/^}/p; /^lh_approve() {/,/^}/p' "$SCRIPT" > "$T/fn.sh"
