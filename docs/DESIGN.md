@@ -1778,8 +1778,12 @@ daemon that merely misbehaves cannot read it. The daemon still runs as root,
 and the limits are not a wall against an intruder who runs code in it
 (docs/SECURITY.md): the service also hides the system bus, systemd's own
 socket and other processes, and allows no debugging calls, which makes the way
-out longer but does not close it (the daily renewal is a process of root with
-fewer rights than the daemon, and it reads `ca.key`).
+out longer but does not close it. One such way is narrowed to a moment: the
+daily renewal reads `ca.key` and has fewer rights than the daemon, so every
+command that may read the key first marks itself as not to be looked into
+(`PR_SET_DUMPABLE` 0, which also keeps the key out of core dumps). Its
+`/proc/PID/root` then takes `CAP_SYS_PTRACE`; only what was opened between the
+start of the program and that call stays open.
 
 ## Commands and files
 

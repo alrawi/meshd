@@ -659,6 +659,15 @@ fn warn_if_no_device() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // before anything is opened: what another process holds open, it keeps
+    let may_read_ca_key = match &cli.command {
+        Command::Lighthouse { command } => !matches!(command, LighthouseCommand::Run { .. }),
+        Command::Approve { .. } | Command::Revoke { .. } => true,
+        _ => false,
+    };
+    if may_read_ca_key {
+        platform::sys::keep_from_other_processes();
+    }
     if let Some(path) = &cli.https_test_root {
         let pem = std::fs::read(path)
             .map_err(|e| Error::state(format!("cannot read {}: {e}", path.display())))?;

@@ -115,6 +115,25 @@ pub fn has_ipv6() -> bool {
     std::net::UdpSocket::bind("[::]:0").is_ok()
 }
 
+/// Keep the memory and the `/proc` entry of this process from other processes
+/// (they need `CAP_SYS_PTRACE` then) and out of core dumps: for the commands
+/// that hold the CA key. The lighthouse daemon is root too, and would
+/// otherwise reach a running renewal's files through `/proc/PID/root`.
+pub fn keep_from_other_processes() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let off: libc::c_ulong = 0;
+        // SAFETY: `PR_SET_DUMPABLE` takes numbers only and changes a flag of
+        // this process.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, off, off, off, off) } != 0 {
+            crate::errln!(
+                "meshd: warning: cannot keep other processes out of this one: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// Is the process running with root's effective user id?
 pub fn is_root() -> bool {
     // SAFETY: `geteuid` takes no arguments, cannot fail and has no

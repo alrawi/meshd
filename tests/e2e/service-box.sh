@@ -86,6 +86,19 @@ else
 fi
 no "nor ca.key by way of its root directory" box cat "/proc/1/root$LH/ca.key"
 
+# the daily renewal reads ca.key and has fewer capabilities than the daemon;
+# it is held at the CA lock while it is looked at
+exec 9>>"$LH/ca.lock"
+flock 9
+systemctl start --no-block meshd-renew.service
+eventually "a renewal is running" 10 bash -c 'grep -qx meshd "/proc/$(systemctl show -p MainPID --value meshd-renew)/comm"'
+RPID=$(systemctl show -p MainPID --value meshd-renew)
+sleep 1
+ok "(control) ca.key is read outside through the renewal" cat "/proc/$RPID/root$LH/ca.key"
+no "not from inside" box cat "/proc/$RPID/root$LH/ca.key"
+exec 9>&-
+eventually "and the renewal ends" 70 bash -c '[ "$(systemctl show -p ActiveState --value meshd-renew)" = inactive ]'
+
 echo "---- a computer enrolls and is renewed"
 JOIN=$(meshd lighthouse join-string | grep -o 'meshd://[^[:space:]]*')
 meshd join "$JOIN" --name box --dir "$NODE" --poll-ms 300 --timeout-secs 90 >"$WORK/join.log" 2>&1 &
