@@ -315,6 +315,36 @@ jobs:
           sudo journalctl -u meshd-lighthouse -u meshd -n 60 --no-pager || true
           ls -l /etc/systemd/system | grep meshd || true
 
+  # The lighthouse service's limits under a real systemd, with this tree's
+  # program and UDP and TCP 443: it still does its work, and from inside it the
+  # bus, systemd and ca.key are out of reach.
+  real-linux-box:
+    name: real systemd, what the lighthouse service can reach (ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --release
+      - name: A lighthouse, installed by the wizard
+        run: |
+          set -eu
+          sudo chown root:root /usr/local /usr/local/bin
+          sudo chmod go-w /usr/local /usr/local/bin
+          sudo apt-get update
+          sudo apt-get install -y faketime
+          sh install.sh --binary target/release/meshd --packaging packaging \
+            --role lighthouse --endpoint 127.0.0.1:443 --tcp-port 443 --yes
+      - name: It works, and what it cannot reach
+        run: sudo tests/e2e/service-box.sh
+
   real-macos:
     name: real launchd (macos)
     runs-on: macos-latest
