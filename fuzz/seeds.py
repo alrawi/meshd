@@ -102,6 +102,11 @@ def main():
     plain = h(v["backup"]["plain"])
     add("backup_plain", plain)
     add("backup_restore", b"\1" + plain, b"\0" + h(v["backup"]["file"]))
+    # a directory that its owner may not read, which once stayed beside the
+    # target, key and all (for a user other than root)
+    closed = plain.replace(b"\x08expired/" + struct.pack(">H", 0o755), b"\x08expired/" + struct.pack(">H", 0o355))
+    assert closed != plain
+    add("backup_restore", b"\1" + closed)
 
     for side in ("client", "server"):
         add("tcp_framing", b"\4" + h(v["tcp"][side + "_stream"]))

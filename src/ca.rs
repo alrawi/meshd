@@ -943,8 +943,14 @@ pub fn init_full(
             };
         }
     }
-    let _ = fs::remove_dir_all(&stage);
-    let join = res?;
+    let join = match res {
+        Ok(join) => {
+            // (emptied by now)
+            let _ = fs::remove_dir_all(&stage);
+            join
+        }
+        Err(e) => return Err(crate::fsutil::discard_stage(&stage, e)),
+    };
     sync_dir(dir)?;
     Ok(join)
 }
