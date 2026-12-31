@@ -712,6 +712,11 @@ fn run_node(
     // what the configuration asks for before any peer is known (the mesh
     // network route on macOS, the blackhole of `exit_strict`)
     routes.add_base_route(mesh_net);
+    if ipv6_inner {
+        let mut net6 = [0u8; 16];
+        net6[..6].copy_from_slice(&mesh6_prefix(&cert_ca));
+        routes.add_base_route6(net6.into());
+    }
     if os == Os::MacOs {
         routes.set_bound(bound_if.is_some());
     }

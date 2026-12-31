@@ -100,6 +100,8 @@ pub struct Changes {
     /// network and priority.
     pub mesh_rule: Option<String>,
     pub mesh_rule_priority: Option<u32>,
+    /// The same rule for the mesh's IPv6 /48, at the same priority.
+    pub mesh_rule6: Option<String>,
     /// Linux: a veth pair was (about to be) made under this name. It outlives
     /// the process, and `interface` in config.toml may change before the next
     /// start. (Older releases ignore the field.)
@@ -189,6 +191,11 @@ impl Changes {
         if let Some(net) = &self.mesh_rule {
             crate::cert::parse_cidr(net)
                 .map_err(|_| format!("mesh_rule {net:?} is not a network"))?;
+        }
+        if let Some(net) = &self.mesh_rule6 {
+            net.strip_suffix("/48")
+                .and_then(|a| a.parse::<std::net::Ipv6Addr>().ok())
+                .ok_or_else(|| format!("mesh_rule6 {net:?} is not a /48"))?;
         }
         for r in &self.mac_routes {
             crate::cert::parse_cidr(r)

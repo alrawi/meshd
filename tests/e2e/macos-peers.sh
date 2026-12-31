@@ -583,6 +583,10 @@ halves_on_us() {
   [ "$(route_iface 10.77.0.10)" = "$IF" ] && [ "$(route_iface 10.77.0.200)" = "$IF" ] &&
     [ "$(netstat -rn -f inet | awk -v i="$IF" '$1 ~ /^10\.77.*\/25$/ && $4 == i' | wc -l | tr -d ' ')" = 2 ]
 }
+# the same for the IPv6 /48
+halves6_on_us() {
+  [ "$(netstat -rn -f inet6 | awk -v i="$IF" '$1 ~ /^fd[0-9a-f:]*\/49$/ && $4 == i' | wc -l | tr -d ' ')" = 2 ]
+}
 no_halves_of_mesh() { ! netstat -rn -f inet | awk '$1 ~ /^10\.77.*\/25$/' | grep -q .; }
 vpn_has_mesh() { netstat -rn -f inet | awk -v i="$VPN_IF" '$1 ~ /^10\.77(\.0)?(\.0)?\/24$/ && $4 == i' | grep -q .; }
 holds() { status_has "mesh route: 10.77.0.0/24 leads through $VPN_IF"; }
@@ -605,6 +609,8 @@ start_up
 eventually "a peer is reached" 30 ping1 "$PEER"
 IF=$(iface_with_ip "$MAC")
 ok "the two halves lead into $IF" halves_on_us
+ok "... and those of the IPv6 /48" halves6_on_us
+netstat -rn -f inet6 | grep '^fd'
 ping_start
 vpn_takes 10.77.0.0/24
 ok "the other one holds the /24" vpn_has_mesh
@@ -630,6 +636,7 @@ eventually "... the peer is reached" 10 ping1 "$PEER"
 eventually "... and the lighthouse session is up" 30 status_has '^lighthouse: .* up'
 stop_up
 ok "after the stop none of meshd's routes is left" no_halves_of_mesh
+ok "... nor of the IPv6 /48" bash -c "! netstat -rn -f inet6 | grep -q '^fd[0-9a-f:]*/49'"
 ok "... and nothing of the mesh network" bash -c "! netstat -rn -f inet | grep -q '^10\.77'"
 
 info "the other VPN first, then meshd"

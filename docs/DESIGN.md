@@ -1291,12 +1291,14 @@ that a restart wakes no resting node.
     suppress_prefixlength 0` at priority 5100 (`rule_priority` - 26800, never
     later than 5100), ahead
     of such a client's rules, which come before `main` (Tailscale: table 52 at
-    5270).
+    5270). Where the machine has IPv6 inside the mesh, the same rule for the
+    mesh's /48: the names lead to both addresses.
   - macOS: beside the mesh network's route meshd always has its two halves
     (`/25`, `/25` for a `/24`) through its interface. They are more specific,
     so they win when the whole route is taken over or removed. None are added
     when the interface holding the range is a real network (a LAN with the
-    same addresses stays reachable).
+    same addresses stays reachable). The IPv6 /48 gets its two /49 halves in
+    the same way.
   `meshd status` and the log name the interface that holds the route. A client
   that takes the halves or goes ahead of the rule is not fought; status then
   says the mesh is not reachable. On macOS meshd also watches the routing

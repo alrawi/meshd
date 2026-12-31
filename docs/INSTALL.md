@@ -1691,7 +1691,8 @@ port for every destination) and no firewall dropping the probes. Things to try:
 
 Another VPN client, with its own exit node on, may claim the networks of all
 other interfaces, the mesh network among them. meshd keeps its own network out
-of that (two more specific routes on macOS, a policy rule on Linux) and
+of that, for both of its address ranges (more specific routes on macOS, a
+policy rule on Linux) and
 `meshd status` says so in one line:
 
 - `mesh route: 10.77.0.0/24 leads through utun7 (another VPN?); meshd reaches
@@ -1794,7 +1795,7 @@ the next start:
   had turned it on; the `ip meshd-mesh0` nft table or the tagged iptables rules
   on a router; `net.ipv4.ip_forward = 1` if meshd had turned it on; the IPv6
   rules of an exit client ([IPv6 and exit nodes](#ipv6-and-exit-nodes)); and
-  the rule for the mesh network at priority 5100, which does no harm.
+  the rules for the mesh networks at priority 5100, which do no harm.
 - macOS: the pf anchor rules and meshd's reference on pf (pf stays enabled),
   `net.inet.ip.forwarding = 1` if meshd had turned it on, and, with an exit
   node, the scoped default route on the uplink (the `default` line with the flags
@@ -1841,6 +1842,7 @@ sudo ip rule del priority 31902 not fwmark 0xcabc blackhole         # exit_stric
 sudo ip -6 rule del priority 31902                                  # IPv6 refusal
 sudo ip -6 rule del priority 31900
 sudo ip rule del priority 5100                                      # mesh network's rule
+sudo ip -6 rule del priority 5100                                   # the same, IPv6
 sudo ip route flush table 51900
 sudo ip link del mesh0                                             # veth pair (no TUN)
 sudo nft delete table ip meshd-mark-mesh0                           # exit client
