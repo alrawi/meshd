@@ -331,7 +331,28 @@ valid_hostname() {
   case "$1" in ''|-*|.*|*.|*..*|*[!A-Za-z0-9.-]*) return 1 ;; esac
   [ "${#1}" -le 253 ]
 }
+# an IPv6 address, written in brackets where a port may follow
+valid_ipv6_bracketed() {
+  case "$1" in "["*:*:*"]") ;; *) return 1 ;; esac
+  v6b=${1#"["}; v6b=${v6b%"]"}
+  case "$v6b" in *[!0-9A-Fa-f:.]*) return 1 ;; esac
+  return 0
+}
+# HOST, HOST:PORT, [V6] or [V6]:PORT, into HP_HOST and HP_PORT (empty: none)
+split_hostport() {
+  HP_HOST=$1; HP_PORT=""
+  case "$1" in
+    "["*"]") ;;
+    "["*"]":*) HP_HOST=${1%:*}; HP_PORT=${1##*:} ;;
+    "["*|*:*:*) return 1 ;;
+    *:*) HP_HOST=${1%:*}; HP_PORT=${1##*:}; [ -n "$HP_PORT" ] || return 1 ;;
+  esac
+  [ -n "$HP_HOST" ]
+}
 valid_host() {
+  case "$1" in
+    "["*) valid_ipv6_bracketed "$1"; return ;;
+  esac
   case "$1" in
     *[!0-9.]*) valid_hostname "$1" ;;
     *) valid_ipv4 "$1" ;;
@@ -354,7 +375,8 @@ valid_join() {
     meshd://?*/?*) ;;
     *) return 1 ;;
   esac
-  case "$1" in *[!A-Za-z0-9._:/+=?\&-]*) return 1 ;; esac
+  # ("]" first and "-" last in the list: an IPv6 address comes in brackets)
+  case "$1" in *[!]A-Za-z0-9._:/+=?\&[-]*) return 1 ;; esac
   return 0
 }
 # directories that go into service files: a plain absolute path only.
@@ -2862,7 +2884,7 @@ ask_endpoint_host() { # sets EP_HOST
     ask_line "Public address of this server (an IP, or a name like vps.example.com):" "$ep_def"
     if valid_host "$REPLY"; then EP_HOST="$REPLY"; return 0; fi
     case "$REPLY" in
-      *:*:*) say "  meshd needs an IPv4 address (or a name that has one); IPv6 is not supported" ;;
+      *:*:*) say "  write an IPv6 address in brackets, like [2001:db8::1]" ;;
       *) say "  that is not an IP address or a host name" ;;
     esac
   done
@@ -2872,15 +2894,13 @@ lh_questions() {
   EP_HOST=""
   # --endpoint HOST[:PORT]
   if [ -n "$ENDPOINT" ]; then
-    case "$ENDPOINT" in
-      *:*:*) die "--endpoint: meshd needs an IPv4 address or a host name; IPv6 is not supported" ;;
-    esac
-    case "$ENDPOINT" in
-      *:*) EP_HOST="${ENDPOINT%:*}"; ep_p="${ENDPOINT##*:}"
-           [ -z "$PORT" ] || [ "$PORT" = "$ep_p" ] || die "--endpoint and --port disagree ($ep_p vs $PORT)"
-           PORT="$ep_p" ;;
-      *) EP_HOST="$ENDPOINT" ;;
-    esac
+    split_hostport "$ENDPOINT" ||
+      die "--endpoint: not HOST[:PORT]: $ENDPOINT (an IPv6 address goes in brackets: [2001:db8::1]:443)"
+    EP_HOST=$HP_HOST
+    if [ -n "$HP_PORT" ]; then
+      [ -z "$PORT" ] || [ "$PORT" = "$HP_PORT" ] || die "--endpoint and --port disagree ($HP_PORT vs $PORT)"
+      PORT=$HP_PORT
+    fi
     valid_host "$EP_HOST" || die "--endpoint: '$EP_HOST' is not an IP address or host name"
   fi
   if [ -z "$EP_HOST" ]; then
@@ -3468,6 +3488,7 @@ read_join_string() {
 }
 
 dns_ok() { # host
+  case "$1" in "["*) return 0 ;; esac  # an address: nothing to look up
   case "$1" in *[!0-9.]*) ;; *) return 0 ;; esac
   if have getent; then getent hosts "$1" >/dev/null 2>&1
   elif have dscacheutil; then dscacheutil -q host -a name "$1" 2>/dev/null | grep -q ip_address
@@ -4111,8 +4132,9 @@ do_restore() {
 }
 # is this IPv4 address one of this machine's own?
 own_address() { # ADDRESS
-  case "$1" in 127.*) return 0 ;; esac
-  { ip -4 -o addr show 2>/dev/null || hostname -I 2>/dev/null; } | grep -qwF -- "$1"
+  case "$1" in 127.*|"[::1]") return 0 ;; esac
+  oa=${1#"["}; oa=${oa%"]"}
+  { ip -o addr show 2>/dev/null || hostname -I 2>/dev/null; } | grep -qwiF -- "$oa"
 }
 # A restored mesh.toml names the old server. A name can be pointed here; an IP
 # of another machine cannot, so it is replaced before anything starts.
@@ -4120,14 +4142,12 @@ restore_address() {
   rs_old=$(mesh_toml_value endpoint)
   rs_host="${rs_old%:*}"; rs_port="${rs_old##*:}"
   if [ -n "$ENDPOINT" ]; then
-    case "$ENDPOINT" in
-      *:*:*) die "--endpoint: meshd needs an IPv4 address or a host name; IPv6 is not supported" ;;
-      *:*) rs_host="${ENDPOINT%:*}"; rs_port="${ENDPOINT##*:}" ;;
-      *) rs_host="$ENDPOINT"; rs_port="${PORT:-$rs_port}" ;;
-    esac
+    split_hostport "$ENDPOINT" ||
+      die "--endpoint: not HOST[:PORT]: $ENDPOINT (an IPv6 address goes in brackets)"
+    rs_host=$HP_HOST; rs_port="${HP_PORT:-${PORT:-$rs_port}}"
     if ! valid_host "$rs_host" || ! valid_port "$rs_port"; then die "--endpoint: not HOST[:PORT]: $ENDPOINT"; fi
   else
-    valid_ipv4 "$rs_host" || return 0
+    valid_ipv4 "$rs_host" || valid_ipv6_bracketed "$rs_host" || return 0
     ! own_address "$rs_host" || return 0
     say "The backup says this lighthouse is at $rs_host, which is not an address of this server."
     if [ "$INTERACTIVE" = 1 ]; then
@@ -4313,13 +4333,10 @@ main() {
     *) die "give one of --backup, --restore and --lighthouse" ;;
   esac
   if [ -n "$MOVE_ADDR" ]; then
-    case "$MOVE_ADDR" in
-      *:*:*|:*) die "--lighthouse takes HOST:PORT (an IPv4 address or a name, and a port)" ;;
-      *:*) if ! valid_host "${MOVE_ADDR%:*}" || ! valid_port "${MOVE_ADDR##*:}"; then
-        die "--lighthouse: not an address: $MOVE_ADDR"
-      fi ;;
-      *) die "--lighthouse takes HOST:PORT, like vps.example.com:443" ;;
-    esac
+    if ! split_hostport "$MOVE_ADDR" || [ -z "$HP_PORT" ]; then
+      die "--lighthouse takes HOST:PORT, like vps.example.com:443 or [2001:db8::1]:443"
+    fi
+    if ! valid_host "$HP_HOST" || ! valid_port "$HP_PORT"; then die "--lighthouse: not an address: $MOVE_ADDR"; fi
   fi
   if [ "$YES" = 1 ] && [ -z "$UNINSTALL$UPGRADE$WEB_OPT$STEALTH_OPT$REPAIR_OPT$BACKUP_FILE$RESTORE_FILE$MOVE_ADDR" ] && [ -z "$ROLE" ] && [ -z "$JOIN_FILE" ] && [ "$JOIN_STDIN" = 0 ]; then
     die "--yes needs --role lighthouse|node|binary (there is nobody to ask)"

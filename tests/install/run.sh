@@ -1692,9 +1692,9 @@ new_test "NIT: a state path unfit for a service file is refused before anything 
 MESHD_STATE_DIR="$T/with space"; export MESHD_STATE_DIR
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
 a_rc 1 "exit 1"; a_nofile "$T/with space" "no CA created"
-new_test "NIT: IPv6 is refused with the reason"
+new_test "NIT: IPv6 without brackets is refused with the reason"
 run_installer --role lighthouse --endpoint "2001:db8::1" --yes
-a_rc 1 "exit 1"; a_out "IPv6 is not supported" "says why"
+a_rc 1 "exit 1"; a_out "an IPv6 address goes in brackets" "says why"
 new_test "NIT: plain iptables rules are pointed out"
 echo '-A INPUT -j REJECT --reject-with icmp-host-prohibited' > "$T/fake/iptables"
 run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
@@ -2465,6 +2465,49 @@ a_out "older than what is installed" "says so"
 a_out "--version v0.3.0 --upgrade" "and how to go back all the same"
 run_dl --version v0.3.0 --upgrade --yes
 "$T/bin/meshd" --version > "$T/v"; a_grep '0\.3\.0' "$T/v" "when asked for by name it goes back"
+fi
+
+if want Z13; then
+new_test "Z13: HOST:PORT is split, an IPv6 address stands in brackets"
+# (the functions alone, out of the script under test)
+for f in valid_ipv4 valid_hostname valid_ipv6_bracketed split_hostport valid_host valid_join; do
+  sed -n "/^$f() {.*}\$/p; /^$f() {[^}]*\$/,/^}/p" "$SCRIPT"
+done > "$T/fn.sh"
+split() { sh -c '. "$1"; if split_hostport "$2"; then echo "$HP_HOST|$HP_PORT"; else echo no; fi' sh "$T/fn.sh" "$1" 2>&1; }
+while read -r in want; do
+  got=$(split "$in")
+  if [ "$got" = "$want" ]; then pass "$in -> $want"; else fail "$in -> $want (got: $got)"; fi
+done <<'CASES'
+vps.example.com:443 vps.example.com|443
+vps.example.com vps.example.com|
+203.0.113.5:51820 203.0.113.5|51820
+[2001:db8::1]:443 [2001:db8::1]|443
+[2001:db8::1] [2001:db8::1]|
+[::1]:7 [::1]|7
+2001:db8::1 no
+[2001:db8::1 no
+host: no
+:443 no
+CASES
+join_ok() { sh -c '. "$1"; valid_join "$2"' sh "$T/fn.sh" "$1" 2>/dev/null; }
+join_ok 'meshd://[2001:db8::1]:443/abc_DEF-1/ghi' && pass "a join string with [IPv6]" || fail "join string with [IPv6] refused"
+join_ok 'meshd://vps.example.com:443/abc_DEF-1/ghi?tcp=1&x=2' && pass "(control) a join string with a name" || fail "a plain join string refused"
+join_ok 'meshd://h:1/a b' && fail "a join string with a blank was taken" || pass "(control) a blank is refused"
+# shellcheck disable=SC2016
+join_ok 'meshd://h:1/a$b' && fail "a join string with a dollar was taken" || pass "(control) a dollar is refused"
+
+new_test "Z13: the wizard sets up a lighthouse known by an IPv6 address"
+FAKE_RUN=; export FAKE_RUN
+REAL_BEFORE_Z13="$REAL_MESHD"; REAL_MESHD="${MESHD_NEW:-$ROOT/target/debug/meshd}"; export REAL_MESHD
+[ -x "$REAL_MESHD" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+run_installer --role lighthouse --endpoint "[2001:db8::1]:$P" --service no --yes
+a_rc 0 "--endpoint [..]:PORT"
+a_grep "^endpoint = \"\[2001:db8::1\]:$P\"" "$T/lh/mesh.toml" "it is the lighthouse's address"
+rm -rf "$T/lh"
+run_installer --role lighthouse --endpoint "2001:db8::1" --service no --yes
+a_rc 1 "without brackets: refused"
+a_out "in brackets" "and how to write it"
+REAL_MESHD="$REAL_BEFORE_Z13"; export REAL_MESHD
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
