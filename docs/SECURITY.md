@@ -69,8 +69,9 @@ encrypt your disks.
   whom, stop relaying, list false requests to join (another reason to compare
   the code) and confuse computers with a false mesh secret. It cannot read
   relayed traffic. But it runs as root, and the service's limits are not a wall
-  against an intruder who can run code in it: after a real break-in, assume the
-  next case.
+  against an intruder who can run code in it (abstract sockets, for one, cannot
+  be hidden by any mount: `multipathd` and `iscsid` have one on Ubuntu): after a
+  real break-in, assume the next case.
 - *Root on the server* (the intruder, or the provider itself). **The whole mesh
   is lost**: `ca.key` lies there so that certificates can be renewed. The
   intruder can issue a certificate for any name and address, stand between any

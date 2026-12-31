@@ -23,6 +23,8 @@ PASSES=0
 FAILS=0
 JOINPID=""
 UPPID=""
+STANDPID=""
+STANDDIR=""
 pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
 ok() { local d=$1; shift; if "$@" >/dev/null 2>&1; then pass "$d"; else fail "$d"; fi; }
@@ -39,6 +41,8 @@ eventually() { # desc seconds cmd...
 cleanup() {
   [ -z "$UPPID" ] || kill "$UPPID" 2>/dev/null
   [ -z "$JOINPID" ] || kill "$JOINPID" 2>/dev/null
+  [ -z "$STANDPID" ] || kill "$STANDPID" 2>/dev/null
+  [ -z "$STANDDIR" ] || rm -rf "$STANDDIR"
   if [ "$FAILS" != 0 ]; then
     echo "--- the service"; journalctl -u "$UNIT" -u meshd-renew -n 60 --no-pager
     echo "--- the computer"; cat "$WORK/join.log" "$WORK/up.log" 2>/dev/null
@@ -46,6 +50,19 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+# A container manager that keeps its socket outside /run, where this machine
+# has none: a stand-in, there before the service starts.
+if [ ! -e /var/lib/incus ]; then
+  mkdir /var/lib/incus && STANDDIR=/var/lib/incus
+  python3 -I -c 'import socket,time
+s=socket.socket(socket.AF_UNIX); s.bind("/var/lib/incus/unix.socket"); s.listen(8); time.sleep(3600)' &
+  STANDPID=$!
+  eventually "(control) the stand-in listens" 10 test -S /var/lib/incus/unix.socket
+  systemctl restart "$UNIT"
+  eventually "the service is up again" 20 systemctl is-active "$UNIT"
+  sleep 2
+fi
 
 echo "---- it runs and listens"
 ok "the service is active" systemctl is-active "$UNIT"
@@ -81,7 +98,8 @@ ok "and none of them is there inside" test -z "$(box bash -c "$(declare -f socke
 for SOCK in ${BOX_NEEDS:-}; do
   ok "(control) $SOCK is there outside" test -S "$SOCK"
 done
-for SOCK in /run/docker.sock /var/run/docker.sock /run/containerd/containerd.sock /run/snapd.socket /run/podman/podman.sock; do
+for SOCK in /run/docker.sock /var/run/docker.sock /run/containerd/containerd.sock /run/snapd.socket /run/podman/podman.sock \
+  /var/snap/lxd/common/lxd/unix.socket /var/lib/lxd/unix.socket /var/lib/incus/unix.socket; do
   [ -S "$SOCK" ] || continue
   ok "(control) $SOCK answers outside" connect env
   no "$SOCK cannot be reached from inside" connect box

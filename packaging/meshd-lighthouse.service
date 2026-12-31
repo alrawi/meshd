@@ -66,7 +66,10 @@ InaccessiblePaths=-/var/lib/meshd.old
 # does not need: it gets an empty one. Only where /etc/resolv.conf may point is
 # left, as whole directories, since a file bound by itself is lost when it is
 # replaced: systemd-resolved, NetworkManager, resolvconf, ConnMan, netconfig.
+# LXD and Incus start anything for root too and keep their sockets outside
+# /run: their directories are hidden by name.
 TemporaryFileSystem=/run:ro
+InaccessiblePaths=-/var/snap/lxd/common/lxd -/var/lib/lxd -/var/lib/incus
 BindReadOnlyPaths=-/run/systemd/resolve -/run/NetworkManager -/run/resolvconf
 BindReadOnlyPaths=-/run/connman -/run/netconfig
 ProtectProc=ptraceable
