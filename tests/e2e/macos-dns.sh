@@ -28,7 +28,18 @@ SVC=$(networksetup -listnetworkserviceorder | awk -v d="Device: $DEFAULT_IF)" '
 DNS_BEFORE=$(networksetup -getdnsservers "$SVC")
 echo "network service: $SVC on $DEFAULT_IF; its name servers before: $DNS_BEFORE" | tr '\n' ' '
 echo
-dns_set() { networksetup -setdnsservers "$SVC" "$@"; flush_names; sleep 3; }
+# the name servers of the system resolver's first entry
+in_use() {
+  scutil --dns | awk '/^resolver #2|for scoped queries/ { exit } /nameserver\[/ { printf "%s ", $3 }'
+}
+# (and until the resolver has it)
+dns_set() { # server
+  networksetup -setdnsservers "$SVC" "$1"
+  local i
+  for i in $(seq 1 40); do [ "$(in_use)" = "$1 " ] && break; sleep 0.5; done
+  [ "$(in_use)" = "$1 " ] || echo "DNS look: after 20 s the resolver's servers are: $(in_use)(set: $1)"
+  sleep 1
+}
 at_exit() {
   case "$DNS_BEFORE" in
     *"aren't any"*) networksetup -setdnsservers "$SVC" Empty ;;
