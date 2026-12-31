@@ -810,7 +810,8 @@ If release $VERSION was published in the last few minutes, its binaries are stil
   ARCHIVE_BIN="$tmp/$fa_name/meshd"
   [ -f "$ARCHIVE_BIN" ] || die "archive does not contain $fa_name/meshd"
   chmod 0755 "$ARCHIVE_BIN"
-  "$ARCHIVE_BIN" --version >/dev/null 2>&1 || die "the downloaded binary does not run on this machine"
+  "$ARCHIVE_BIN" --version >/dev/null 2>&1 || die "the downloaded binary does not run on this machine" \
+    "if ${TMPDIR:-/tmp} is mounted noexec, give another directory:  TMPDIR=/var/tmp, then the same command"
   [ -n "$PKG_DIR" ] || PKG_DIR="$tmp/$fa_name/packaging"
   if [ -n "$KEEP" ]; then
     rm -rf "./$fa_name"

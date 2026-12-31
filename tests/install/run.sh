@@ -2533,6 +2533,15 @@ run_installer --backup "$T/b" --password-file "$T/pw"
 a_log "meshd lighthouse backup" "(control) with a safe one it is run"
 fi
 
+if want Z18; then
+new_test "Z18: a downloaded program that does not run: noexec is named"
+start_release_server; printf '#!/bin/sh\nexit 126\n' > "$T/no"; make_real_release v0.3.0 "$T/no"; echo v0.3.0 > "$T/srv/latest"
+run_dl --role binary --yes
+a_rc 1 "stops"
+a_out "noexec" "names the likely cause"
+a_out "TMPDIR=/var/tmp" "and what to do"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
