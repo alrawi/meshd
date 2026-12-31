@@ -145,11 +145,17 @@ eventually "A pings B" 10 nsx a ping -c3 -W1 "$B"
 mesh_ip6() { status_of "$1" | sed -n 's/^ipv6 address: //p'; }
 A6=$(mesh_ip6 a); B6=$(mesh_ip6 b)
 case "$A6 $B6" in fd*' 'fd*) pass "both have an IPv6 mesh address" ;; *) fail "both have an IPv6 mesh address ($A6 / $B6)" ;; esac
+eventually "A keeps the mesh's /48 in main by a rule, as the IPv4 network" 10 \
+  bash -c "ip -n $P-a -6 rule show | grep -Eq '^5100:.*to fd[0-9a-f:]*/48 lookup main'"
 eventually "A pings B at its IPv6 mesh address" 20 nsx a ping -6 -c3 -W1 "$B6"
 eventually "... and B pings A at its" 10 nsx b ping -6 -c3 -W1 "$A6"
 eventually "... also with packets as long as the interface takes" 10 nsx a ping -6 -c3 -W1 -M do -s "$(($(nsx a cat /sys/class/net/mesh0/mtu) - 48))" "$B6"
 # the link (lh is on it) cannot reach B's mesh address, nor speak into the mesh
 # in B's name through B as a router that forwards by a setting of its own
+# (B's link is its way out: a veth with a default route is not taken for one of
+# B's own guests)
+ip -n "$P-b" route add default via 203.0.113.1
+sleep 3
 ip -n "$P-lh" -6 route add "$B6/128" via 2001:db8:1::3
 ip -n "$P-lh" -6 route add "$A6/128" via 2001:db8:1::3
 if nsx lh ping -6 -c2 -W1 "$B6" >/dev/null 2>&1; then
@@ -201,6 +207,7 @@ nsx b sh -c "echo $was >/proc/sys/net/ipv6/conf/all/forwarding"
 kill "$listening" 2>/dev/null
 ip -n "$P-lh" -6 route del "$B6/128"
 ip -n "$P-lh" -6 route del "$A6/128"
+ip -n "$P-b" route del default via 203.0.113.1
 named6() { [ "$(nsx "$1" getent ahostsv6 "$2.mesh" | awk 'NR==1{print $1}')" = "$3" ]; }
 eventually "b.mesh has that address on A" 30 named6 a b "$B6"
 if [ "$(counted a full)" -gt 0 ] && [ "$(counted b full)" -gt 0 ] &&
