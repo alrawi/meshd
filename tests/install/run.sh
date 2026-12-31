@@ -2400,6 +2400,24 @@ z2_stop
 REAL_MESHD="$REAL_BEFORE_Z2"; export REAL_MESHD
 fi
 
+if want Z3; then
+new_test "Z3: a start line that goes on over several lines keeps its options"
+node_on_old
+cat > "$T/units/meshd.service" <<EOU
+[Service]
+# was: \\
+ExecStart=$T/bin/meshd up --dir $T/node \\
+  --relay-only \\
+# to the house \\
+  --exit-node home
+Restart=on-failure
+EOU
+run_dl --upgrade --yes
+a_rc 0 "upgraded"
+a_grep "^ExecStart=$T/bin/meshd up .*--relay-only +--exit-node home\$" "$T/units/meshd.service" "every option, on one line"
+a_nogrep "^ *--" "$T/units/meshd.service" "no part of the line left by itself"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

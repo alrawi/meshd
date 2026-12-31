@@ -1238,7 +1238,7 @@ tcp_read() {
 }
 # --listen-tcp / --no-tcp on the service's start line win over mesh.toml
 tcp_override() { # UNIT -> "off", the ports, or nothing
-  to_exec=$(sed -n 's/^ExecStart=//p' "$1" 2>/dev/null | tail -n 1)
+  to_exec=$(joined "$1" 2>/dev/null | sed -n 's/^ExecStart=//p' | tail -n 1)
   case " $to_exec " in *" --no-tcp "*) printf 'off'; return 0 ;; esac
   printf '%s\n' "$to_exec" | grep -oE -- '--listen-tcp[= ]+[^ ]+' | sed 's/.*://' | tr '\n' ' ' | sed 's/ $//'
 }
@@ -2347,9 +2347,15 @@ put_file() {
 
 # Keep what the user added to the ExecStart line of an installed unit: their
 # flags (--pad-data, --relay-only, ...) and their --listen address. --dir is ours.
+# A service file as systemd reads it: comment lines are left out, also between
+# the parts of a line that goes on, and a line ending in a backslash is joined
+# with the next.
+joined() {
+  sed '/^[[:space:]]*[#;]/d' "$1" | sed -e :a -e '/\\$/{' -e '$!N' -e 's/\\\n/ /' -e ta -e '}'
+}
 merge_exec() { # NEW OLD SUBCOMMAND
   [ -f "$2" ] || return 0
-  OLD_EXEC=$(sed -n 's/^ExecStart=//p' "$2" | tail -n 1) SUB="$3" awk '
+  OLD_EXEC=$(joined "$2" | sed -n 's/^ExecStart=//p' | tail -n 1) SUB="$3" awk '
     BEGIN {
       n = split(ENVIRON["OLD_EXEC"], t, /[ \t]+/); start = 0; extra = ""; listen = ""
       for (i = 2; i <= n; i++) if (t[i] == ENVIRON["SUB"]) { start = i + 1; break }
@@ -2384,7 +2390,7 @@ merge_plist() { # NEW OLD
     f && /<\/array>/ { n = split(ENVIRON["EXTRA"], a, "\n"); for (i = 1; i <= n; i++) print "        <string>" a[i] "</string>"; f = 0 }
     { print }' "$1" > "$1.merged" && mv "$1.merged" "$1"
 }
-unit_port() { sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | tail -n 1; }
+unit_port() { [ ! -f "$1" ] || joined "$1" | sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' | tail -n 1; }
 # Do two service files differ in nothing but comment and blank lines?
 only_comments_differ() { # NEW OLD
   grep -vE '^[[:space:]]*(#|$)' "$1" > "$tmp/unit.new.bare" || return 1
