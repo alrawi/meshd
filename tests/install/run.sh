@@ -2365,6 +2365,41 @@ a_rc 1 "it gives up by itself"
 [ $(($(date +%s) - began)) -lt 80 ] && pass "within its own limit" || fail "within its own limit"
 fi
 
+if want Z2; then
+# (a move needs a meshd of 0.9 or later: the one built from this tree)
+REAL_BEFORE_Z2="$REAL_MESHD"; REAL_MESHD="${MESHD_NEW:-$ROOT/target/debug/meshd}"; export REAL_MESHD
+[ -x "$REAL_MESHD" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+z2_stop() { [ ! -f "$T/fake/pid.meshd-lighthouse" ] || stop_bg "$(cat "$T/fake/pid.meshd-lighthouse")"; }
+new_test "Z2: a move of the lighthouse stopped at the firewall question changes nothing"
+FAKE_RUN=1; export FAKE_RUN
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "a lighthouse"
+touch "$T/fake/ufw-active"; : > "$FAKE_LOG"; P2=$((P + 2000))
+printf 'Open UDP\t%%CTRL-C%%\n' > "$T/script"
+run_pty "$T/script" --lighthouse "127.0.0.1:$P2"
+a_grep "^endpoint = \"127.0.0.1:$P\"" "$T/lh/mesh.toml" "join strings still give the old address"
+run_installer --lighthouse "127.0.0.1:$P2" --yes
+a_rc 0 "the same command again"
+a_log "systemctl restart meshd-lighthouse" "moves and restarts"
+z2_stop
+
+new_test "Z2: a move stopped before its restart is finished by the next run"
+FAKE_RUN=1; export FAKE_RUN
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "a lighthouse"
+P2=$((P + 2000))
+# as a run that was stopped leaves it: both files changed, the old one running
+"$REAL_MESHD" lighthouse endpoint "127.0.0.1:$P2" --dir "$T/lh" >/dev/null
+sed "s|:$P\$|:$P2|" "$T/units/meshd-lighthouse.service" > "$T/u" && cp "$T/u" "$T/units/meshd-lighthouse.service"
+: > "$FAKE_LOG"
+run_installer --lighthouse "127.0.0.1:$P2" --yes
+a_rc 0 "the same command again"
+a_log "systemctl restart meshd-lighthouse" "restarts the lighthouse"
+a_out "is running on UDP port $P2" "and says so"
+z2_stop
+REAL_MESHD="$REAL_BEFORE_Z2"; export REAL_MESHD
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

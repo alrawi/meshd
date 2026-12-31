@@ -4132,6 +4132,10 @@ move_here() {
       die "UDP port $mh_port is already in use${mh_who:+ by $mh_who}; nothing was changed. Stop that program, or choose another port."
     fi
   fi
+  # asked before the first change: nothing waits between it and the restart
+  if [ "$mh_moves" = 1 ] && [ "$HAVE_SYSTEMD" = 1 ] && svc_active "$LH_UNIT"; then
+    firewall_step "$mh_port" udp
+  fi
   priv "$PROG" lighthouse endpoint "$MOVE_ADDR" --dir "$STATE_DIR" >/dev/null 2>&1 ||
     die "could not change the address in $STATE_DIR/mesh.toml"
   ok "new join strings give $MOVE_ADDR (it was $mh_old)"
@@ -4149,7 +4153,6 @@ move_here() {
     if [ "$HAVE_SYSTEMD" = 1 ]; then
       priv systemctl daemon-reload || die "systemctl daemon-reload failed"
       if svc_active "$LH_UNIT"; then
-        firewall_step "$mh_port" udp
         mark_start
         priv systemctl restart "$LH_UNIT" || warn "could not restart $LH_UNIT"
         stays_up "$LH_UNIT" || move_back
@@ -4157,6 +4160,13 @@ move_here() {
       fi
     fi
     say "  Your provider's firewall must let UDP $mh_port in."
+  elif [ "$HAVE_SYSTEMD" = 1 ] && [ "$(unit_port "$mh_unit")" = "$mh_port" ] && svc_active "$LH_UNIT" && ! port_state "$mh_port"; then
+    # an earlier move was stopped before the restart
+    priv systemctl daemon-reload || die "systemctl daemon-reload failed"
+    mark_start
+    priv systemctl restart "$LH_UNIT" || warn "could not restart $LH_UNIT"
+    stays_up "$LH_UNIT" || die "$LH_UNIT does not stay running on UDP port $mh_port"
+    ok "$LH_UNIT is running on UDP port $mh_port"
   fi
   say "  Computers that have joined keep the old address. On each, unless it is a"
   say "  name that now points here with the same port:  sudo meshd-setup --lighthouse $MOVE_ADDR"
