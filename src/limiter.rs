@@ -78,6 +78,9 @@ pub fn wide_key(ip: impl Into<IpAddr>) -> Option<IpAddr> {
     }
 }
 
+/// How many shares of one source the sources of an IPv6 /48 may hold in all.
+pub const NET_SHARES: usize = 4;
+
 #[derive(Debug)]
 pub struct IpLimiter {
     limit: Limit,

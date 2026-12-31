@@ -807,7 +807,8 @@ random time and then closes, whatever it sends. Random bytes, a TLS
 ClientHello and an HTTP request are tested to get zero bytes back.
 
 Limits (`TcpLimits`): unauthenticated connections (including those that sent a
-valid first frame and are not bound yet) 256 in all and 8 per source IP;
+valid first frame and are not bound yet) 256 in all, 8 per source IP and 32
+per IPv6 /48;
 authenticated (bound) 1024 and 32 per IP; 2 per node (a newer connection closes
 the oldest); idle authenticated connections close after 90 s (nodes send
 something every 5-10 s); a write that stalls 15 s ends the connection.
@@ -2023,8 +2024,8 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   valid tag is dropped before any of that, so outsiders can neither reflect
   traffic nor spend a node's CPU or fill its tables. Someone *with* the secret
   (a leaked join string, a compromised member) is still bounded by the caps:
-  256 half-open handshakes, per-source HS1 limits (and, on a node, an overall
-  one). A spoofing secret-holder can still defeat the per-IP limits, use up a
+  256 half-open handshakes (of which the sources of one IPv6 /48 hold at most
+  four shares), per-source HS1 limits (and, on a node, an overall one). A spoofing secret-holder can still defeat the per-IP limits, use up a
   node's direct pool (peers then reach it through the relay) and the overall
   HS1 budget, and reflect: an HS1 is padded into the common handshake range
   now, so the reflection is about 1:1 rather than 7:1. A stateless cookie exchange would

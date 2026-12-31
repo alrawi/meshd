@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use rand::Rng;
 
 use crate::cert::now_unix;
-use crate::limiter::source_key;
+use crate::limiter::{source_key, wide_key, NET_SHARES};
 use crate::obfs::{is_ts_checked, Drops, Obfs, Reject, StreamKey, NONCE_LEN};
 use crate::stream::{
     first_frame_candidates, Dir, FrameError, FrameReader, FrameWriter, LenMask, LEN_BYTES,
@@ -281,6 +281,8 @@ pub struct Caps {
     limits: TcpLimits,
     unauth: HashMap<IpAddr, usize>,
     auth: HashMap<IpAddr, usize>,
+    /// The waiting connections of each IPv6 /48.
+    unauth_net: HashMap<IpAddr, usize>,
     unauth_total: usize,
     auth_total: usize,
 }
@@ -291,6 +293,7 @@ impl Caps {
             limits,
             unauth: HashMap::new(),
             auth: HashMap::new(),
+            unauth_net: HashMap::new(),
             unauth_total: 0,
             auth_total: 0,
         }
@@ -303,6 +306,14 @@ impl Caps {
         }
         if self.unauth.get(&ip).copied().unwrap_or(0) >= self.limits.unauth_per_ip {
             return Err(CapKind::UnauthPerIp);
+        }
+        if let Some(net) = wide_key(ip) {
+            let share = self.limits.unauth_per_ip.saturating_mul(NET_SHARES);
+            let held = self.unauth_net.entry(net).or_insert(0);
+            if *held >= share {
+                return Err(CapKind::UnauthPerIp);
+            }
+            *held += 1;
         }
         *self.unauth.entry(ip).or_insert(0) += 1;
         self.unauth_total += 1;
@@ -332,6 +343,14 @@ impl Caps {
                 self.unauth.remove(&ip);
             }
             self.unauth_total -= 1;
+            if let Some(net) = wide_key(ip) {
+                if let Some(held) = self.unauth_net.get_mut(&net) {
+                    *held -= 1;
+                    if *held == 0 {
+                        self.unauth_net.remove(&net);
+                    }
+                }
+            }
         }
     }
 
@@ -1665,6 +1684,24 @@ mod tests {
         assert!(t.join().unwrap().is_none());
         assert!(!q.push(d(10, 1), true).queued);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn the_sources_of_one_ipv6_48_share_a_cap() {
+        let mut c = Caps::new(TcpLimits {
+            unauth_per_ip: 2,
+            ..TcpLimits::default()
+        });
+        let in48 = |net: u16| IpAddr::from([0x2001, 0xdb8, 1, net, 0, 0, 0, 1]);
+        for i in 0..8 {
+            assert!(c.admit(in48(i / 2)).is_ok(), "{i}");
+        }
+        assert_eq!(c.admit(in48(9)), Err(CapKind::UnauthPerIp));
+        assert!(c
+            .admit(IpAddr::from([0x2001, 0xdb8, 2, 0, 0, 0, 0, 1]))
+            .is_ok());
+        c.release_unauth(in48(0));
+        assert!(c.admit(in48(9)).is_ok());
     }
 
     #[test]
