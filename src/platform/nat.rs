@@ -485,6 +485,8 @@ struct State {
     restore_linux: Option<String>,
     /// Linux: interfaces that forwarded by their own setting before we did.
     restore_linux_devs: Vec<String>,
+    /// Linux: `all/accept_redirects` as it was.
+    restore_redirects: Option<String>,
     /// Linux: interfaces that only forward because of us.
     closed: Vec<String>,
     host: Host,
@@ -556,6 +558,7 @@ pub fn restore_saved_forwarding(
                     return false;
                 }
                 switch_on_again(&conf4(path), &prev.forwarding_devs);
+                put_redirects_back(&conf4(path), prev.accept_redirects_orig.as_deref());
                 crate::errln!(
                     "meshd: restored ip_forward to {orig} (an earlier meshd that ended \
                      without cleaning up had enabled it)"
@@ -618,6 +621,29 @@ fn forwarding_devs(conf: &std::path::Path, mesh_if: &str) -> Vec<String> {
         .collect();
     devs.sort();
     devs
+}
+
+/// What `all/accept_redirects` is now.
+fn accept_redirects(conf: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(conf.join("all").join("accept_redirects")).ok()?;
+    Some(text.trim().to_owned())
+}
+
+/// Every change of `ip_forward` sets `all/accept_redirects` to the opposite:
+/// after writing `ip_forward` back, this is written back too. A machine that
+/// had redirects switched off would else take them from then on.
+fn put_redirects_back(conf: &std::path::Path, prev: Option<&str>) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    let path = conf.join("all").join("accept_redirects");
+    match std::fs::write(path, prev) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::errln!("meshd: cannot restore accept_redirects of all to {prev}: {e}");
+            false
+        }
+    }
 }
 
 /// IPv4's settings directory, beside `ip_forward`.
@@ -837,6 +863,7 @@ impl Forwarding {
                 board,
                 restore_linux: None,
                 restore_linux_devs: Vec::new(),
+                restore_redirects: None,
                 closed: Vec::new(),
                 host,
                 restore_mac: None,
@@ -971,10 +998,13 @@ impl State {
             // note the original value first: if we die after the write, the
             // next start must know what to put back
             let devs = forwarding_devs(&conf4(&path), &self.mesh_if);
+            let redirects = accept_redirects(&conf4(&path));
             self.saved.update(|c| {
                 c.forwarding_orig = Some(prev.clone());
                 c.forwarding_devs = devs.clone();
+                c.accept_redirects_orig = redirects.clone();
             })?;
+            self.restore_redirects = redirects;
             self.closed = self.not_guests(&conf4(&path));
             self.closed.retain(|d| !devs.contains(d));
             self.restore_linux_devs = devs;
@@ -1522,7 +1552,9 @@ impl State {
                 crate::errln!("meshd: cannot restore ip_forward to {prev}: {e}");
                 failed = true;
             } else {
-                failed |= !switch_on_again(&conf4(&self.ip_forward_path), &self.restore_linux_devs);
+                let conf = conf4(&self.ip_forward_path);
+                failed |= !switch_on_again(&conf, &self.restore_linux_devs);
+                failed |= !put_redirects_back(&conf, self.restore_redirects.as_deref());
             }
         }
         if let Some(prev) = self.restore_mac.take() {
@@ -1887,6 +1919,48 @@ mod tests {
             ..Changes::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn accept_redirects_is_as_it_was_after_forwarding_is_off_again() {
+        let dir = tmpfile("").with_extension("redirects");
+        let conf = dir.join("conf");
+        fs::create_dir_all(conf.join("all")).unwrap();
+        let all = conf.join("all").join("accept_redirects");
+        let global = dir.join("ip_forward");
+        for was in ["0", "1"] {
+            fs::write(&global, "0\n").unwrap();
+            fs::write(&all, was).unwrap();
+            let saved = Arc::new(StateFile::memory());
+            let fw = Forwarding::start_with(
+                Arc::new(FakeRunner::new()),
+                Os::Linux,
+                "mesh0",
+                NET,
+                &FixedNet(None),
+                saved.clone(),
+                Arc::new(StatusBoard::new()),
+                global.clone(),
+            )
+            .unwrap();
+            let prev = saved.snapshot();
+            // the kernel changes it with `ip_forward`: here what writing 0
+            // back leaves
+            fs::write(&all, "1").unwrap();
+            fw.stop();
+            assert_eq!(fs::read_to_string(&all).unwrap(), was);
+            // the same after a kill
+            fs::write(&global, "1").unwrap();
+            fs::write(&all, "0").unwrap();
+            assert!(restore_saved_forwarding(
+                &FakeRunner::new(),
+                Os::Linux,
+                &global,
+                &prev
+            ));
+            assert_eq!(fs::read_to_string(&all).unwrap(), was);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

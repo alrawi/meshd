@@ -44,6 +44,9 @@ pub struct Changes {
     /// Linux: interfaces that forwarded IPv4 by a setting of their own while
     /// `ip_forward` was off: writing it back switches them off too.
     pub forwarding_devs: Vec<String>,
+    /// Linux: `conf/all/accept_redirects` as it was: writing `ip_forward`
+    /// sets it to the opposite, so writing 0 back would switch it on.
+    pub accept_redirects_orig: Option<String>,
     /// The nft forwarding table `ip meshd-<interface>` was (about to be)
     /// installed.
     pub nft_table: bool,
@@ -142,6 +145,12 @@ impl Changes {
             return Err(format!(
                 "forwarding_orig {:?} is not 0 or 1",
                 self.forwarding_orig
+            ));
+        }
+        if !sysctl_ok(&self.accept_redirects_orig) {
+            return Err(format!(
+                "accept_redirects_orig {:?} is not 0 or 1",
+                self.accept_redirects_orig
             ));
         }
         if !sysctl_ok(&self.forwarding6_orig) {
