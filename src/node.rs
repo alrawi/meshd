@@ -1496,12 +1496,14 @@ impl Engine {
         if let Some(c) = peers::parse(&cached).filter(|_| mode == NodeMode::Normal) {
             for e in c.peers.into_iter().take(MAX_PEERS) {
                 // (the signature and the revocation list, as for one the
-                // lighthouse sends)
+                // lighthouse sends. Not the clock: whoever sets it wrong must
+                // not get a known computer's address and name back)
+                let when = now_unix().max(e.cert.not_before).min(e.cert.not_after);
                 if e.cert.kind == Kind::Node
                     && e.cert.ip != cert.ip
                     && net_contains(cert.ip, cert.prefix, e.cert.ip)
                     && e.cert.serial != cert.serial
-                    && e.cert.verify(&ca_pub, now_unix(), crl.as_ref()).is_ok()
+                    && e.cert.verify(&ca_pub, when, crl.as_ref()).is_ok()
                 {
                     cache.insert(e.cert.ip, e);
                 }
@@ -4223,6 +4225,18 @@ impl Engine {
         self.cache.retain(|ip, o| {
             *ip == e.cert.ip || o.cert.name != e.cert.name || o.cert.serial > e.cert.serial
         });
+        // a computer whose certificate has ended stays known, until the room
+        // is needed for one whose certificate has not
+        let unix = now_unix();
+        if self.cache.len() >= MAX_PEERS
+            && !self.cache.contains_key(&e.cert.ip)
+            && e.cert.not_after >= unix
+        {
+            let ended = self.cache.values().find(|o| o.cert.not_after < unix);
+            if let Some(ip) = ended.map(|o| o.cert.ip) {
+                self.cache.remove(&ip);
+            }
+        }
         if self.cache.len() < MAX_PEERS || self.cache.contains_key(&e.cert.ip) {
             self.cache.insert(e.cert.ip, e);
         }
@@ -4233,7 +4247,6 @@ impl Engine {
     /// The names for `/etc/hosts`: every computer with its IPv4 mesh address,
     /// and with the IPv6 one too where it is known to take IPv6.
     fn names(&self) -> Vec<(IpAddr, String)> {
-        let unix = now_unix();
         // by name: the newest certificate speaks for it
         let mut by_name: BTreeMap<&str, &Cert> = BTreeMap::new();
         let known = self.cache.values().map(|e| &e.cert);
@@ -4241,7 +4254,7 @@ impl Engine {
             .chain(self.peers.values().map(|p| &p.cert))
             .chain([&self.cert])
         {
-            if c.not_after < unix || self.crl.as_ref().is_some_and(|r| r.contains(c.serial)) {
+            if self.crl.as_ref().is_some_and(|r| r.contains(c.serial)) {
                 continue;
             }
             let slot = by_name.entry(&c.name).or_insert(c);
@@ -4276,12 +4289,10 @@ impl Engine {
 
     /// The new content of `peers.cache`, if it differs from the last.
     fn cache_changed(&mut self, now: Instant) -> Option<String> {
-        let unix = now_unix();
         let ips: Vec<Ipv4Addr> = self.peers.keys().copied().collect();
         for ip in ips {
             self.keep(ip, now);
         }
-        self.cache.retain(|_, e| e.cert.not_after >= unix);
         let all: Vec<&peers::Entry> = self.cache.values().collect();
         let text = peers::render(self.port, &all);
         if text == self.cache_text {
@@ -8857,6 +8868,79 @@ mod tests {
                 .map(|(_, n)| n)
                 .collect();
         assert_eq!(there, ["new"]);
+    }
+
+    fn entry_of(p: &Party) -> crate::peers::Entry {
+        crate::peers::Entry {
+            cert: p.cert.clone(),
+            endpoints: Vec::new(),
+            direct: None,
+        }
+    }
+
+    /// Who sets this computer's clock must not get a known computer's address
+    /// and name back: not while it runs, and not at its next start.
+    #[test]
+    fn a_known_computer_stays_known_whatever_the_clock_says() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        // as after the clock was set far ahead, and far back
+        let ended = w.party_kind("ended", 3, Kind::Node, |c| c.not_after = c.not_before + 1);
+        let early = w.party_kind("early", 4, Kind::Node, |c| c.not_before = u64::MAX - 1);
+        let text = crate::peers::render(4000, &[&entry_of(&ended), &entry_of(&early)]);
+        let mut f = engine_cached(&w, &me, text, |_| {}, |_| {});
+        let written = f.e.cache_changed(w.at(10));
+        f.e.recall(w.at(20));
+        for p in [&ended, &early] {
+            assert!(f.e.members().iter().any(|(ip, _)| *ip == p.ip()));
+        }
+        assert!(written.is_none_or(|t| crate::peers::parse(&t).unwrap().peers.len() == 2));
+        assert_eq!(f.e.cache.len(), 2);
+        // no connection is made with a certificate that is not good now
+        assert!(f.e.peers.is_empty());
+    }
+
+    /// A revocation removes what is remembered for good: a later list that no
+    /// longer holds the serial, the certificate having ended, brings nothing
+    /// back.
+    #[test]
+    fn a_revoked_computer_does_not_come_back_when_the_list_drops_it() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let p = w.party_kind("gone", 3, Kind::Node, |c| c.not_after = c.not_before + 1);
+        let text = crate::peers::render(4000, &[&entry_of(&p)]);
+        let mut f = engine_cached(&w, &me, text, |_| {}, |_| {});
+        assert!(!f.e.members().is_empty());
+        let mut out = Out::default();
+        f.e.on_crl(&w.crl(1, &[p.cert.serial], &w.ca), &mut out);
+        assert!(f.e.members().is_empty());
+        f.e.on_crl(&w.crl(2, &[], &w.ca), &mut out);
+        assert!(f.e.members().is_empty());
+        let written = f.e.cache_changed(w.at(10)).expect("written again");
+        assert!(crate::peers::parse(&written).unwrap().peers.is_empty());
+        let f = engine_cached(&w, &me, written, |_| {}, |_| {});
+        assert!(f.e.members().is_empty());
+    }
+
+    /// A list that is full of ended certificates still takes a new computer.
+    #[test]
+    fn ended_ones_give_way_when_the_remembered_list_is_full() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let old = w.party_kind("old", 3, Kind::Node, |c| c.not_after = 1);
+        for n in 0..MAX_PEERS {
+            let mut e = entry_of(&old);
+            let [high, low] = u16::try_from(n).unwrap().to_be_bytes();
+            e.cert.ip = Ipv4Addr::new(10, 78, high, low);
+            e.cert.name = format!("old{n}");
+            f.e.cache.insert(e.cert.ip, e);
+        }
+        let new = w.party("new", 9);
+        f.e.on_peer_msg(w.at(10), Vec::new(), &new.cert.encode().unwrap());
+        f.e.cache_changed(w.at(20));
+        assert!(f.e.cache.contains_key(&new.ip()));
+        assert_eq!(f.e.cache.len(), MAX_PEERS);
     }
 
     /// A source address is anyone's to write: nothing comes of data for an
