@@ -1382,11 +1382,11 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let run_lock = match crate::fsutil::try_lock_exclusive(&ca::daemon_lock_path(&dir)) {
         Ok(Some(l)) => Some(l),
         Ok(None) => {
-            crate::errln!(
-                "meshd: lighthouse: warning: another lighthouse seems to be running on {}",
+            return Err(Error::state(format!(
+                "another lighthouse is running on {}: stop it first (`sudo systemctl stop \
+                 meshd-lighthouse`)",
                 dir.display()
-            );
-            None
+            )));
         }
         Err(e) => {
             crate::errln!(

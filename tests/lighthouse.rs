@@ -1582,3 +1582,20 @@ fn thirty_computers_behind_one_address_all_start_at_once() {
     });
     assert_eq!(lh.stats().handshakes_limited, 0);
 }
+
+/// Two daemons on one state directory would push against each other.
+#[test]
+fn a_second_lighthouse_on_the_same_directory_does_not_start() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    init_ca(&ca_dir);
+    let first = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    let second = meshd::lighthouse::start(meshd::lighthouse::LighthouseOpts {
+        timing: fast_lh_timing(),
+        allow_loopback_endpoints: true,
+        ..meshd::lighthouse::LighthouseOpts::new(ca_dir.clone(), "127.0.0.1:0".parse().unwrap())
+    });
+    let said = second.err().expect("a second one").to_string();
+    assert!(said.contains("another lighthouse is running"), "{said}");
+    drop(first);
+}

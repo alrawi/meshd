@@ -39,6 +39,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -53,8 +54,8 @@ use crate::cert::{
 };
 use crate::error::{Error, Result};
 use crate::fsutil::{
-    atomic_replace, atomic_write, ensure_dir, lock_exclusive, remove_durable, rename_durable,
-    sync_dir, write_new, FileLock, MODE_PRIVATE, MODE_PUBLIC,
+    atomic_replace, atomic_write, ensure_dir, lock_exclusive_within, remove_durable,
+    rename_durable, sync_dir, write_new, FileLock, MODE_PRIVATE, MODE_PUBLIC,
 };
 use crate::pad::PadData;
 use crate::secrets::{self, SecretSet};
@@ -705,11 +706,26 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
 // ---------- locking ----------
 
 /// Exclusive lock on `<dir>/ca.lock`, held until the guard is dropped.
+/// A wait for `ca.lock` is said after this, and given up after that.
+const LOCK_SAY_AFTER: Duration = Duration::from_secs(3);
+const LOCK_GIVE_UP: Duration = Duration::from_secs(60);
+
 pub(crate) fn lock_ca(dir: &Path) -> Result<FileLock> {
     // (first: the lock file is a write)
     check_format(dir)?;
     let path = p(dir, "ca.lock");
-    let lock = lock_exclusive(&path).map_err(|e| io_ctx(&path, e))?;
+    let holder = "another meshd command or the lighthouse service";
+    let said = || crate::errln!("meshd: waiting for {}: {holder} holds it", path.display());
+    let lock = lock_exclusive_within(&path, LOCK_SAY_AFTER, LOCK_GIVE_UP, said)
+        .map_err(|e| io_ctx(&path, e))?
+        .ok_or_else(|| {
+            Error::state(format!(
+                "{} has been held for {} s: stop what holds it (`sudo systemctl stop \
+                 meshd-lighthouse`, or another meshd command) and run this again",
+                path.display(),
+                LOCK_GIVE_UP.as_secs()
+            ))
+        })?;
     // (again: the holder we waited for may have been a newer release)
     check_format(dir)?;
     Ok(lock)

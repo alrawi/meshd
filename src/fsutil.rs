@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Mode for private key material.
 pub const MODE_PRIVATE: u32 = 0o600;
@@ -137,6 +138,34 @@ pub fn lock_exclusive(path: &Path) -> io::Result<FileLock> {
         .open(path)?;
     file.lock()?;
     Ok(FileLock { _file: file })
+}
+
+/// [`lock_exclusive`] that says it is waiting and in the end gives up:
+/// `waiting` is called once after `tell_after`, and `Ok(None)` is returned
+/// after `give_up`.
+pub fn lock_exclusive_within(
+    path: &Path,
+    tell_after: Duration,
+    give_up: Duration,
+    waiting: impl FnOnce(),
+) -> io::Result<Option<FileLock>> {
+    let start = Instant::now();
+    let mut waiting = Some(waiting);
+    loop {
+        if let Some(lock) = try_lock_exclusive(path)? {
+            return Ok(Some(lock));
+        }
+        let waited = start.elapsed();
+        if waited >= give_up {
+            return Ok(None);
+        }
+        if waited >= tell_after {
+            if let Some(say) = waiting.take() {
+                say();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Like [`lock_exclusive`] but never waits: `Ok(None)` if another file
@@ -333,6 +362,23 @@ mod tests {
         assert!(try_lock_exclusive(&path).unwrap().is_none());
         drop(first);
         assert!(try_lock_exclusive(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_wait_for_a_lock_is_said_and_ends() {
+        let d = tmp();
+        let path = d.join("z.lock");
+        let (short, long) = (Duration::from_millis(100), Duration::from_millis(400));
+        let held = try_lock_exclusive(&path).unwrap().expect("free");
+        let mut told = 0;
+        let start = Instant::now();
+        let got = lock_exclusive_within(&path, short, long, || told += 1).unwrap();
+        assert!(got.is_none() && start.elapsed() >= long);
+        assert_eq!(told, 1);
+        drop(held);
+        let got = lock_exclusive_within(&path, short, long, || told += 1).unwrap();
+        assert!(got.is_some());
+        assert_eq!(told, 1, "a free lock is taken without a word");
     }
 
     #[test]
