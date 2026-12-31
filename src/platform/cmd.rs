@@ -99,20 +99,39 @@ pub trait Runner: Send + Sync {
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
 }
 
-/// Runs the real programs found on `PATH`.
+/// Runs the real programs.
 pub struct SystemRunner;
+
+/// Where meshd looks for the tools it runs as root, whatever `PATH` it was
+/// started with: a `sudo` that keeps the caller's (macOS') has directories in
+/// it that the user can write to.
+#[cfg(target_os = "macos")]
+const TOOL_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+#[cfg(not(target_os = "macos"))]
+const TOOL_PATH: &str =
+    "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:/run/current-system/sw/bin";
+
+/// The program of `cmd`, looked for in [`TOOL_PATH`] if `fixed_path`. (A
+/// debug build is not: the test suites give it stand-ins by `PATH`.)
+fn command(cmd: &Cmd, fixed_path: bool) -> Command {
+    let mut c = Command::new(&cmd.prog);
+    c.args(&cmd.args);
+    if fixed_path {
+        c.env("PATH", TOOL_PATH);
+    }
+    c
+}
 
 impl Runner for SystemRunner {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
-        let mut c = Command::new(&cmd.prog);
-        c.args(&cmd.args)
-            .stdin(if cmd.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut c = command(cmd, !cfg!(debug_assertions));
+        c.stdin(if cmd.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         let line = cmd.to_string();
         let limit = limit_for(
             PHASE.load(Ordering::Relaxed),
@@ -438,6 +457,14 @@ mod tests {
         let f = FakeRunner::new();
         f.on(|_| Some(Err(io::ErrorKind::TimedOut.into())));
         assert!(!is_gone(&f, &list));
+    }
+
+    #[test]
+    fn a_tool_is_not_looked_for_where_the_caller_says() {
+        let cmd = Cmd::new("sh", &["-c", "echo $PATH"]);
+        let out = command(&cmd, true).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), TOOL_PATH);
+        assert_eq!(command(&cmd, false).get_envs().count(), 0);
     }
 
     #[test]
