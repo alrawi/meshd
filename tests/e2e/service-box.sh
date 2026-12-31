@@ -2,7 +2,7 @@
 # The lighthouse service under a real systemd, as the wizard installed it with
 # UDP and TCP 443: it starts and listens, a computer enrolls through it and has
 # its certificate renewed, and from inside the service neither the system bus,
-# nor systemd's socket, nor other processes, nor ca.key can be reached. Run as
+# nor any socket of systemd, nor other processes, nor ca.key can be reached. Run as
 # root on a machine that may be changed (a CI runner or container) after
 #
 #     sh install.sh ... --role lighthouse --endpoint 127.0.0.1:443 --tcp-port 443 --yes
@@ -68,6 +68,12 @@ for SOCK in /run/dbus/system_bus_socket /run/systemd/private; do
   ok "(control) $SOCK answers outside" connect env
   no "$SOCK cannot be reached from inside" connect box
 done
+# whatever else listens under /run/systemd (newer releases have more that can
+# start programs): none of it is there inside, but for the resolver's
+ok "(control) /run/systemd has sockets outside" test -n "$(find /run/systemd -type s ! -path '/run/systemd/resolve/*')"
+ok "(control) find runs inside" box find /run/systemd -maxdepth 0
+ok "and none of them is there inside" box sh -c 'test -z "$(find /run/systemd -type s ! -path "/run/systemd/resolve/*")"'
+ok "/etc/resolv.conf is read inside" box cat /etc/resolv.conf
 ok "(control) the bus lists its names outside" busctl list
 no "not from inside" box busctl list
 ok "(control) systemctl works outside" systemctl show -p Version
@@ -109,6 +115,7 @@ UPPID=""
 ok "it joins again through the service" timeout 30 meshd join "$JOIN" --name box --dir "$NODE" --poll-ms 500
 ok "and has the renewed certificate" bash -c "! cmp -s '$NODE/node.cert' '$WORK/first.cert'"
 ok "the service is still active" systemctl is-active "$UNIT"
+ok "what it says reaches the journal" bash -c "journalctl _SYSTEMD_UNIT=$UNIT.service -q -o cat --no-pager | grep -q ."
 meshd revoke box >/dev/null 2>&1
 
 echo
