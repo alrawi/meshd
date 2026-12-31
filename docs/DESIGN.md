@@ -315,9 +315,8 @@ off where the kernel has no IPv6 or refuses the address (an MTU below 1280,
 IPv4 frames only.
 
 **Through an exit node** (Linux both ends). A Linux exit node with an IPv6
-default route turns on IPv6 forwarding, sets `accept_ra` of that route's
-interfaces, and of those with a route by advertisement, to 2 first (forwarding
-drops advertised routes at once otherwise),
+default route turns on IPv6 forwarding, sets `accept_ra` to 2 first wherever it
+was 1, `default` too (forwarding drops advertised routes at once otherwise),
 and masquerades the /48 (`table ip6`, the same forward chain as for IPv4; or
 `ip6tables`). Everything is recorded in the state file before it is changed.
 Then its CAPS has bit 1. It forwards to global unicast (`2000::/3`) outside the

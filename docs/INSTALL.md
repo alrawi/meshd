@@ -1165,12 +1165,10 @@ Nothing has to be set up.
   that have both families usually prefer IPv4 for a site that offers both. A
   site with IPv6 only is reached over IPv6.
 - The exit node turns on `net.ipv6.conf.all.forwarding`. With that on, Linux
-  ignores router advertisements unless `accept_ra` is 2, so meshd sets that
-  (where it was 1) on the interfaces of the default route and on those that
-  have a route by advertisement (`ip -6 route show proto ra`), looks again at
-  every refresh, and puts it all back when it stops. A machine that routed IPv6
-  already keeps its settings. An interface that had no such route when
-  forwarding went on gets none afterwards: set its `accept_ra` to 2 yourself.
+  ignores router advertisements unless `accept_ra` is 2, so meshd sets that on
+  every interface where it was 1, and as the default for new ones, looks again
+  at every refresh, and puts it back when it stops. A machine that routed IPv6
+  already keeps its settings.
 - Clients reach the IPv6 internet through it, not the exit node's neighbours:
   the /64 of each of its own addresses is refused (its own addresses are not).
   A network behind it with another prefix is not covered by that; a firewall

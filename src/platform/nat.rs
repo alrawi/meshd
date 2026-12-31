@@ -1391,7 +1391,7 @@ impl State {
         six.carries = false;
         let uplinks = self.uplinks6();
         if !uplinks.is_empty() {
-            match self.forward6(&mut six, &uplinks) {
+            match self.forward6(&mut six) {
                 Ok(on) => six.carries = on,
                 Err(e) if was || six.nat == Nat::None => {
                     self.board.set(
@@ -1418,7 +1418,7 @@ impl State {
     }
 
     /// `Ok(false)`: forwarding has been switched off under us.
-    fn forward6(&mut self, six: &mut Six, uplinks: &[String]) -> Result<bool> {
+    fn forward6(&mut self, six: &mut Six) -> Result<bool> {
         let read = |dir: &str, name: &str| {
             std::fs::read_to_string(six.conf.join(dir).join(name))
                 .map(|s| s.trim().to_owned())
@@ -1426,14 +1426,17 @@ impl State {
         };
         let forwarding = read("all", "forwarding")?;
         // With forwarding on, router advertisements are ignored unless
-        // accept_ra is 2: the uplink would lose its own default route. Set
-        // before forwarding, which drops such routes at once, and only where
-        // the switching is ours.
+        // accept_ra is 2: an interface would lose its default route, or the
+        // address it has from an announced prefix. Set before forwarding,
+        // which drops such routes at once, on every interface that took them
+        // (`default` too), and only where the switching is ours.
         if six.restore_forwarding.is_some() || (six.nat == Nat::None && forwarding != "1") {
-            // and every interface that holds a route by advertisement now
-            let advertised = self.devs6(&["-6", "route", "show", "proto", "ra"]);
-            for dev in uplinks.iter().chain(&advertised) {
-                if six.restore_ra.iter().any(|(d, _)| d == dev) || read(dev, "accept_ra")? != "1" {
+            let mut devs = interfaces(&six.conf, &self.mesh_if);
+            devs.push("default".to_owned());
+            for dev in &devs {
+                if six.restore_ra.iter().any(|(d, _)| d == dev)
+                    || read(dev, "accept_ra").ok().as_deref() != Some("1")
+                {
                     continue;
                 }
                 self.saved
@@ -2204,39 +2207,42 @@ mod tests {
     }
 
     #[test]
-    fn an_exit_node_keeps_advertisements_wherever_a_route_came_by_one() {
-        let advertised = Arc::new(Mutex::new(
-            "2001:db8:5::/64 dev eth1 proto ra metric 100\n".to_owned(),
-        ));
-        let runner = Arc::new(FakeRunner::new());
-        let (ra, script) = (advertised.clone(), nft6_script(PREFIX6, "mesh0"));
-        runner.on(move |c| match c.to_string().as_str() {
-            "ip -6 route show default" => {
-                Some(Ok(Output::success("default via fe80::1 dev eth0\n")))
-            }
-            "ip -6 route show proto ra" => Some(Ok(Output::success(&ra.lock().unwrap()))),
-            "nft list table ip6 meshd-mesh0" => Some(Ok(Output::success(&script))),
-            _ => None,
-        });
+    fn an_exit_node_keeps_advertisements_on_every_interface_that_took_them() {
+        let uplinks = Arc::new(Mutex::new("default via fe80::1 dev eth0\n".to_owned()));
         let f = tmpfile("1\n");
-        let fw = start_with(runner, Os::Linux, "mesh0", NET, &FixedNet(None), f).unwrap();
-        let devs = [("eth0", "1"), ("eth1", "1"), ("eth2", "1"), ("eth3", "0")];
+        let fw = start_with(
+            routes6(&uplinks),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            f,
+        )
+        .unwrap();
+        // eth1 has an announced prefix and no route that says so
+        let devs = [
+            ("eth0", "1"),
+            ("eth1", "1"),
+            ("eth3", "0"),
+            ("default", "1"),
+            ("mesh0", "1"),
+        ];
         let conf = conf6("0", &devs);
         fw.carry_ipv6(PREFIX6, conf.clone());
         let ra = |dev: &str| get(&conf, &format!("{dev}/accept_ra"));
-        assert_eq!([ra("eth0"), ra("eth1"), ra("eth2")], ["2", "2", "1"]);
-        // one that shows a route later is taken in then; one that took no
-        // advertisements is left as it is
-        advertised
-            .lock()
-            .unwrap()
-            .push_str("2001:db8:6::/64 dev eth2 proto ra\n2001:db8:7::/64 dev eth3 proto ra\n");
+        assert_eq!(
+            ["eth0", "eth1", "eth3", "default", "mesh0"].map(ra),
+            ["2", "2", "0", "2", "1"]
+        );
+        // one that comes later and takes them with 1 is taken in then
+        fs::create_dir(conf.join("eth4")).unwrap();
+        fs::write(conf.join("eth4/accept_ra"), "1").unwrap();
         fw.refresh(&FixedNet(None));
-        assert_eq!([ra("eth2"), ra("eth3")], ["2", "0"]);
+        assert_eq!(ra("eth4"), "2");
         fw.stop();
         assert_eq!(
-            [ra("eth0"), ra("eth1"), ra("eth2"), ra("eth3")],
-            ["1", "1", "1", "0"]
+            ["eth0", "eth1", "eth3", "default", "eth4"].map(ra),
+            ["1", "1", "0", "1", "1"]
         );
     }
 
