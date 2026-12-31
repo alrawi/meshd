@@ -522,15 +522,15 @@ fn listen(raw: &mut Raw, d: Duration) -> Vec<(u64, Option<Message>)> {
     heard
 }
 
-/// What the node sends until nothing but PINGs (it never stops those) has
-/// come for 200 ms.
+/// What the node sends until nothing but PINGs and the CAPS with them (it
+/// never stops those) has come for 200 ms.
 fn drain(raw: &mut Raw) -> Vec<(u64, Option<Message>)> {
     let start = Instant::now();
     let mut last = start;
     let mut heard: Vec<(u64, Option<Message>)> = Vec::new();
     while last.elapsed() < SEC / 5 {
         if let Some(got) = pull(raw, SEC / 50) {
-            if !matches!(got.1, Some(Message::Ping(_))) {
+            if !matches!(got.1, Some(Message::Ping(_) | Message::Caps(_))) {
                 last = Instant::now();
             }
             heard.push(got);

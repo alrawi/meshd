@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use common::*;
@@ -63,6 +64,12 @@ fn met(m: &Mesh, a: &Id, b: &Id) {
     nb.handle.shutdown();
 }
 
+fn names4(n: &TestNode) -> Vec<(IpAddr, String)> {
+    let mut v = n.handle.names();
+    v.retain(|(ip, _)| ip.is_ipv4());
+    v
+}
+
 #[test]
 fn without_the_lighthouse_restarted_nodes_find_each_other_again() {
     let mut m = Mesh::new();
@@ -83,8 +90,11 @@ fn without_the_lighthouse_restarted_nodes_find_each_other_again() {
         &packet(nb.ip(), na.ip(), 3),
         Duration::from_secs(15),
     );
-    let both = [(a.cert.ip, "a".to_owned()), (b.cert.ip, "b".to_owned())];
-    assert_eq!(na.handle.names(), both);
+    let both = [
+        (IpAddr::V4(a.cert.ip), "a".to_owned()),
+        (IpAddr::V4(b.cert.ip), "b".to_owned()),
+    ];
+    assert_eq!(names4(&na), both);
     let s = na.status();
     assert!(s.peer("b").unwrap().remembered, "{}", s.render());
     assert!(s.render().contains("remembered"), "{}", s.render());
@@ -124,9 +134,9 @@ fn a_revoked_peer_is_not_called() {
     met(&m, &a, &b);
     let na = start(&m, &a);
     let kept = fs::read(cache(&na)).unwrap();
-    assert_eq!(na.handle.names().len(), 2);
+    assert_eq!(names4(&na).len(), 2);
     ca::revoke(&m.ca_dir, "b").unwrap();
-    wait_until("b to lose its name", WAIT, || na.handle.names().len() == 1);
+    wait_until("b to lose its name", WAIT, || names4(&na).len() == 1);
     wait_until("a to save the revocation list", WAIT, || {
         na.dir.join("crl").exists()
     });

@@ -285,6 +285,29 @@ here does. A node whose TCP or HTTPS connection to the lighthouse's IPv4
 address leads nowhere tries the IPv6 one, and back; where there is a plain
 stream beside HTTPS, both are tried at one address first.
 
+## IPv6 inside the tunnel
+
+Every computer has an IPv6 mesh address that follows from the CA key and its
+IPv4 mesh address (docs/PROTOCOL.md), so no certificate, no enrollment and no
+lighthouse changes: a mesh of 1.0 and older computers needs no new anything.
+The addresses of one mesh are a /48 of its own under `fd`.
+
+A packet is taken only from the sender's derived address to the receiver's, so
+a peer can no more forge one than an IPv4 source, and nothing is forwarded to
+another computer on a peer's behalf: certified routes are IPv4 only, and the
+IPv6 table of peers is the IPv4 one read through the address.
+
+Whether a peer takes IPv6 it says itself (`CAPS`), as older releases drop such
+packets: until it has, none is sent to it and it has no AAAA name. The message
+is sent without an answer, again with the PINGs; the newest session that has
+had one speaks. A packet for a peer that has not been heard yet is dropped, so
+a first connection over IPv6 may take one retry.
+
+The interface gets the address with a /128 and the /48 as a route. It stays
+off where the kernel has no IPv6 or refuses the address (an MTU below 1280,
+`disable_ipv6`), with `ipv6 = false`, and on the veth device, which carries
+IPv4 frames only.
+
 ## Obfuscation
 
 Every datagram meshd puts on its UDP socket (nodes, lighthouse, the `join`

@@ -5,8 +5,8 @@
 //! timeout, checking a flag that [`Device::close`] sets. Closing a descriptor
 //! does not wake a thread blocked in `read(2)`, so this is what lets engine
 //! shutdown finish promptly. macOS prefixes every packet with a 4-byte
-//! address-family header, added and stripped here (non-IPv4 is dropped), so
-//! the engine always sees bare IPv4 packets.
+//! address-family header, added and stripped here (what is neither IPv4 nor
+//! IPv6 is dropped), so the engine always sees bare IP packets.
 #![allow(unsafe_code)]
 
 use std::io;
@@ -24,8 +24,10 @@ pub const MTU: u32 = 1300;
 /// re-check its stop flag. `close()` is noticed within this time.
 const POLL_MS: i32 = 200;
 
-/// The utun header for IPv4: `AF_INET` (2) in network byte order.
+/// The utun headers: `AF_INET` (2) and macOS's `AF_INET6` (30), in network
+/// byte order.
 const AF_INET_HEADER: [u8; 4] = [0, 0, 0, 2];
+const AF_INET6_HEADER: [u8; 4] = [0, 0, 0, 30];
 
 pub struct TunDevice {
     fd: OwnedFd,
@@ -294,8 +296,8 @@ impl TunDevice {
         ))
     }
 
-    /// One non-blocking read. `Ok(None)`: a packet that is not IPv4 was
-    /// dropped. `WouldBlock` when nothing is there.
+    /// One non-blocking read. `Ok(None)`: a packet that is neither IPv4 nor
+    /// IPv6 was dropped. `WouldBlock` when nothing is there.
     fn read_packet(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         let fd = self.fd.as_raw_fd();
         if !self.framing {
@@ -325,7 +327,7 @@ impl TunDevice {
             return Err(io::Error::last_os_error());
         }
         let n = n as usize;
-        if n < hdr.len() || hdr != AF_INET_HEADER {
+        if n < hdr.len() || (hdr != AF_INET_HEADER && hdr != AF_INET6_HEADER) {
             return Ok(None);
         }
         Ok(Some(n - hdr.len()))
@@ -369,16 +371,20 @@ impl Device for TunDevice {
         }
         let fd = self.fd.as_raw_fd();
         let n = if self.framing {
-            if packet.first().map(|b| b >> 4) != Some(4) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "not an IPv4 packet",
-                ));
-            }
+            let header = match packet.first().map(|b| b >> 4) {
+                Some(4) => &AF_INET_HEADER,
+                Some(6) => &AF_INET6_HEADER,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "not an IP packet",
+                    ));
+                }
+            };
             let iov = [
                 libc::iovec {
-                    iov_base: AF_INET_HEADER.as_ptr().cast_mut().cast(),
-                    iov_len: AF_INET_HEADER.len(),
+                    iov_base: header.as_ptr().cast_mut().cast(),
+                    iov_len: header.len(),
                 },
                 libc::iovec {
                     iov_base: packet.as_ptr().cast_mut().cast(),
@@ -551,22 +557,25 @@ mod tests {
     }
 
     #[test]
-    fn utun_non_ipv4_is_dropped() {
+    fn utun_carries_ipv6_and_drops_what_is_neither() {
         let (dev, peer) = pair(true);
-        // an IPv6 packet (AF_INET6 = 30 on macOS), then a runt, then IPv4
-        let mut v6 = vec![0, 0, 0, 30];
-        v6.extend_from_slice(&[0x60; 40]);
-        write_fd(&peer, &v6);
+        // an unknown family, then a runt, then IPv6 (AF_INET6 = 30 on macOS)
+        let mut other = vec![0, 0, 0, 99];
+        other.extend_from_slice(&[0x60; 40]);
+        write_fd(&peer, &other);
         write_fd(&peer, &[0, 0]);
-        let p = ipv4(b"ok");
-        let mut framed = vec![0, 0, 0, 2];
+        let mut p = vec![0x60; 40];
+        p[4..6].fill(0);
+        let mut framed = vec![0, 0, 0, 30];
         framed.extend_from_slice(&p);
         write_fd(&peer, &framed);
         let mut buf = [0u8; 2048];
         let n = dev.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n], &p[..], "only the IPv4 packet comes through");
-        // and sending a non-IPv4 packet is refused
-        let e = dev.send(&[0x60, 0, 0, 0]).unwrap_err();
+        assert_eq!(&buf[..n], &p[..]);
+        dev.send(&p).unwrap();
+        assert_eq!(&read_fd(&peer)[..4], &[0, 0, 0, 30]);
+        // and sending what is no IP packet is refused
+        let e = dev.send(&[0x50, 0, 0, 0]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
 

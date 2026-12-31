@@ -545,6 +545,9 @@ def fields(m):
         ip, n = socket.inet_ntoa(b[:4]), b[4]
         check(n <= 32 and len(b) >= 5 + 18 * n, "PEER6")  # more may follow
         return "PEER6 ip=%s endpoints=%s" % (ip, endpoints6(b[5:5 + 18 * n]))
+    if t == 31:
+        check(len(b) >= 4, "CAPS")  # more may follow
+        return "CAPS flags=%d" % struct.unpack(">I", b[:4])[0]
     raise AssertionError("unknown message type %d" % t)
 
 
@@ -717,9 +720,9 @@ def verify(v):
         same(plain[0], number, section + " type byte")
         same(fields(plain), m["fields"], section)
         plains[number] = plain
-    same(sorted(plains), [0, 1, 2] + list(range(10, 31)), "one of every message")
+    same(sorted(plains), [0, 1, 2] + list(range(10, 32)), "one of every message")
 
-    for number in (29, 30):
+    for number in (29, 30, 31):
         longer = v["longer_%d" % number]
         plain = h(longer["plain"])
         same(plain, plains[number] + b"\xff\x00\x07", "longer %d" % number)
@@ -742,6 +745,12 @@ def verify(v):
                        for a, p in (x.split(":") for x in endpoints.split(",")))
         listed += struct.pack(">Q", len(c_)) + c_ + struct.pack(">Q", len(eps) // 6) + eps
     same(hashlib.sha256(listed).digest()[:16], h(n["digest"]), "node list digest")
+
+    # the IPv6 mesh address
+    a = v["ipv6_address"]
+    digest = hashlib.blake2s(b"meshd-ula-v1" + h(v["keys"]["ca_public"])).digest()
+    address = b"\xfd" + digest[:5] + bytes(6) + socket.inet_aton(a["mesh_ip"])
+    same(socket.inet_pton(socket.AF_INET6, a["address"]), address, "IPv6 mesh address")
 
     r = v["repair"]
     seed = int(r["seed"])

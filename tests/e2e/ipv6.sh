@@ -8,6 +8,8 @@
 # 2 an IPv6 address that changes is learned; 3 a node with no IPv4 at all
 # joins the mesh through the lighthouse's IPv6 address; 4 a node whose IPv4
 # way to the lighthouse is dead, and UDP with it, reaches it by TCP over IPv6.
+# Inside the mesh each node has an IPv6 address too, with an AAAA name, and
+# none is sent to a node with `ipv6 = false`.
 # Beside 1 and 4, A uses B as its exit node behind a firewall that checks the
 # reverse path as firewalld's does: meshd's own IPv6 packets still arrive.
 # Skipped on a machine without IPv6.
@@ -137,6 +139,15 @@ direct_at() {
 eventually "A reaches B directly over IPv6" 60 direct_at a b 2001:db8:1::3 "$B"
 eventually "B reaches A directly over IPv6" 30 direct_at b a 2001:db8:1::2 "$A"
 eventually "A pings B" 10 nsx a ping -c3 -W1 "$B"
+# the IPv6 addresses inside the mesh
+mesh_ip6() { status_of "$1" | sed -n 's/^ipv6 address: //p'; }
+A6=$(mesh_ip6 a); B6=$(mesh_ip6 b)
+case "$A6 $B6" in fd*' 'fd*) pass "both have an IPv6 mesh address" ;; *) fail "both have an IPv6 mesh address ($A6 / $B6)" ;; esac
+eventually "A pings B at its IPv6 mesh address" 20 nsx a ping -6 -c3 -W1 "$B6"
+eventually "... and B pings A at its" 10 nsx b ping -6 -c3 -W1 "$A6"
+eventually "... also with packets as long as the interface takes" 10 nsx a ping -6 -c3 -W1 -M do -s "$(($(nsx a cat /sys/class/net/mesh0/mtu) - 48))" "$B6"
+named6() { [ "$(nsx "$1" getent ahostsv6 "$2.mesh" | awk 'NR==1{print $1}')" = "$3" ]; }
+eventually "b.mesh has that address on A" 30 named6 a b "$B6"
 if [ "$(counted a full)" -gt 0 ] && [ "$(counted b full)" -gt 0 ] &&
   [ "$(counted a over)$(counted b over)$(counted lh over)" = 000 ]; then
   pass "datagrams over IPv6 are padded to 1452 bytes and none is longer"
@@ -189,6 +200,18 @@ exit_off
 if nsx a nft list ruleset | grep -q meshd; then fail "nothing of meshd's is left in A's firewall"; else pass "nothing of meshd's is left in A's firewall"; fi
 start_node a
 eventually "A without the exit node is direct to B again" 60 direct_at a b 2001:db8:1::3 "$B"
+
+stop_node b
+sed -i '1i ipv6 = false' "$WORK/b/config.toml"
+start_node b
+eventually "B with ipv6 = false is back" 60 nsx a ping -c1 -W1 "$B"
+if nsx a ping -6 -c2 -W1 "$B6" >/dev/null 2>&1; then fail "... and is sent no IPv6"; else pass "... and is sent no IPv6"; fi
+if [ -z "$(mesh_ip6 b)" ]; then pass "... and has no IPv6 mesh address"; else fail "... and has no IPv6 mesh address"; fi
+eventually "... nor an AAAA name on A" 30 eval '! named6 a b "$B6"'
+stop_node b
+sed -i '/^ipv6 = false$/d' "$WORK/b/config.toml"
+start_node b
+eventually "B with IPv6 on again is pinged at its IPv6 mesh address" 60 nsx a ping -6 -c1 -W1 "$B6"
 
 ip -n "$P-b" addr add 2001:db8:1::33/64 dev eth0 nodad
 ip -n "$P-b" addr del 2001:db8:1::3/64 dev eth0

@@ -295,6 +295,8 @@ pub struct NodeCfg {
     pub stealth: Option<Vec<u64>>,
     /// `repair`.
     pub repair: meshd::config::RepairMode,
+    /// `ipv6 = false`.
+    pub no_ipv6: bool,
 }
 
 impl NodeCfg {
@@ -598,6 +600,7 @@ impl Mesh {
         config.forward = cfg.forward;
         config.runtime_dir = runtime.clone();
         config.pad_data = cfg.pad_data;
+        config.ipv6 = !cfg.no_ipv6;
         if let Some(t) = cfg.transport {
             config.transport = t;
         }

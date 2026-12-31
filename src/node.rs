@@ -50,7 +50,7 @@ use crate::platform::cmd::{Cmd, Runner as _, SystemRunner};
 use crate::platform::sys;
 use crate::probe::{self, Dialer};
 use crate::repair::{Rx, RxStats, Tx, TxStats, REPAIR_BURST};
-use crate::routing::{self, DropReason, Outbound, Policy, RouteTable};
+use crate::routing::{self, mesh6_prefix, DropReason, Outbound, Policy, RouteTable};
 use crate::secrets::{self, SecretSet};
 use crate::session::{Initiator, PeerIdentity, ReadFailure, Responder, Session, TrustAnchor};
 use crate::stealth::{self, Action, Draw, ProbeCmd, ProbeResult, Profiles, Stealth};
@@ -58,7 +58,7 @@ use crate::tcp_client::WebRoute;
 use crate::tcp_client::{ClientEvent, ClientTiming, TcpClient};
 use crate::transport::{AutoTiming, Route, Transport, TransportCtl, TransportMode};
 use crate::web::WebAddr;
-use crate::wire::{list_digest, Have, Message, Packet, MAX_ENDPOINTS};
+use crate::wire::{list_digest, Have, Message, Packet, CAPS_IPV6, CAPS_IPV6_EXIT, MAX_ENDPOINTS};
 
 mod coding;
 use coding::Coding;
@@ -293,6 +293,9 @@ pub struct NodeOpts {
     pub local_ips: Vec<Ipv4Addr>,
     /// The same for IPv6.
     pub local_ips6: Vec<Ipv6Addr>,
+    /// The device takes IPv6 packets and has the mesh's IPv6 address (or
+    /// there is no device to ask). `false`: none inside the mesh.
+    pub ipv6_inner: bool,
     /// Subnets of our interfaces: peers' routes overlapping them are skipped.
     pub local_subnets: Vec<(Ipv4Addr, u8)>,
     /// The network of the default route, if known (see
@@ -517,6 +520,7 @@ impl NodeOpts {
             hooks: Arc::new(NoHooks),
             local_ips: Vec::new(),
             local_ips6: Vec::new(),
+            ipv6_inner: true,
             local_subnets: Vec::new(),
             network: None,
             timing: Timing::default(),
@@ -639,6 +643,8 @@ pub struct Status {
     pub name: String,
     pub ip: Ipv4Addr,
     pub prefix: u8,
+    /// Our IPv6 mesh address; `None`: no IPv6 inside the mesh here.
+    pub ip6: Option<Ipv6Addr>,
     pub relay_only: bool,
     pub lighthouse_addr: Option<SocketAddr>,
     pub lighthouse: LighthouseState,
@@ -696,6 +702,9 @@ impl Status {
         let _ = writeln!(s, "pid: {}", self.pid);
         let _ = writeln!(s, "started: {}", self.started);
         let _ = writeln!(s, "node: {} {}/{}", self.name, self.ip, self.prefix);
+        if let Some(a) = self.ip6 {
+            let _ = writeln!(s, "ipv6 address: {a}");
+        }
         if self.relay_only {
             let _ = writeln!(s, "mode: relay only");
         }
@@ -926,6 +935,9 @@ struct Out {
 
 /// Relayed data for a session we do not have starts a handshake with its
 /// sender at most this often.
+/// A session this old on which the peer has said nothing of itself is taken
+/// for one of a program that never does.
+const CAPS_GRACE: Duration = Duration::from_secs(10);
 const UNKNOWN_SESSION_EVERY: Duration = Duration::from_secs(3);
 /// And not while our newest usable session is younger than this: what comes
 /// for another is then late, of one that it replaced. An older one may be
@@ -1036,6 +1048,8 @@ struct Sess {
     last_rx: Instant,
     /// Has an authenticated packet arrived on this session?
     heard: bool,
+    /// What the peer said of itself on it (CAPS).
+    caps: Option<u32>,
     /// Initiator only: HS3, resent until `heard`.
     hs3: Option<Hs3>,
     last_dup_ping: Option<Instant>,
@@ -1126,6 +1140,8 @@ struct Peer {
     remembered: bool,
     /// The newest certificate held for it has ended.
     ended: bool,
+    /// What it last said of itself (CAPS), for its names.
+    caps: u32,
 }
 
 /// A PING sent straight to one address (not through the relay): a PONG proves
@@ -1163,6 +1179,7 @@ impl Peer {
             sessions: Vec::new(),
             remembered: false,
             ended: false,
+            caps: 0,
         }
     }
 
@@ -1286,6 +1303,11 @@ struct Engine {
     /// The port of the IPv6 socket, if there is one.
     port6: Option<u16>,
     local_endpoints6: Vec<SocketAddrV6>,
+    /// The IPv6 addresses of our interfaces, all of them.
+    own6: Vec<Ipv6Addr>,
+    /// We are an exit node and the system carries IPv6 for it (NAT, a
+    /// default route).
+    carries6: bool,
     crl: Option<Crl>,
     lh: LhState,
     /// Which way lighthouse packets go (UDP, TCP or both); see
@@ -1496,6 +1518,8 @@ impl Engine {
             local_endpoints,
             port6: None,
             local_endpoints6: Vec::new(),
+            own6: Vec::new(),
+            carries6: false,
             crl,
             lh: LhState {
                 addr: None,
@@ -1608,6 +1632,12 @@ impl Engine {
             .chain(self.lh.tcp_addr.map(|a| a.ip()))
             .filter(|ip| !(self.allow_loopback && ip.is_loopback()))
             .collect();
+        // (a mesh address would lead into the tunnel itself)
+        if let (SocketAddr::V6(a), Some(p)) = (e, self.policy.prefix6) {
+            if a.ip().octets().starts_with(&p) {
+                return false;
+            }
+        }
         match e {
             SocketAddr::V4(e) => {
                 let lh: Vec<Ipv4Addr> = lh
@@ -2344,6 +2374,7 @@ impl Engine {
                 renew,
                 last_rx: now,
                 heard: false,
+                caps: None,
                 hs3: None,
                 last_dup_ping: Some(now),
                 hs_path: Some(hs1_path),
@@ -2683,6 +2714,7 @@ impl Engine {
                 renew: now + self.timing.rekey_after,
                 last_rx: now,
                 heard: false,
+                caps: None,
                 hs3: Some(Hs3 {
                     pkt: hs3.clone(),
                     tries: 1,
@@ -2796,7 +2828,14 @@ impl Engine {
         }
         match target {
             Target::Lighthouse => self.lh_rx(now, idx, created, confirms, path, msg, out),
-            Target::Peer(ip) => self.peer_rx(now, ip, confirms, idx, counter, path, msg, out),
+            Target::Peer(ip) => {
+                self.peer_rx(now, ip, confirms, idx, counter, path, msg, out);
+                // the first packet heard on a session: now the peer reads
+                // what we send on it, and is told what we take
+                if first && !self.quiet() {
+                    self.send_caps(ip, idx, path, out);
+                }
+            }
         }
     }
 
@@ -3168,6 +3207,7 @@ impl Engine {
 
     /// The machine's IPv6 addresses changed: the lighthouse is told.
     fn set_local6(&mut self, now: Instant, ips: &[Ipv6Addr], out: &mut Out) {
+        self.own6 = ips.to_vec();
         let eps = self.endpoints6(ips);
         if eps != self.local_endpoints6 {
             self.local_endpoints6 = eps;
@@ -3247,6 +3287,12 @@ impl Engine {
                     }
                 }
             }
+            Some(Message::Caps(flags)) => {
+                if let Some(s) = self.sessions.get_mut(&idx) {
+                    s.caps = Some(flags);
+                }
+                self.note_caps(ip, flags);
+            }
             // (a `FlowIp` on a path that is not coded is delivered like any)
             Some(Message::Ip(pkt) | Message::FlowIp { packet: pkt, .. }) => {
                 self.stealth_traffic(now, out);
@@ -3305,8 +3351,78 @@ impl Engine {
         self.send_ping(ip, idx, NetPath::Direct(a), now, out);
     }
 
+    /// Say what we take, on a session the peer's packets have arrived on. A
+    /// meshd of 0.9 or older ignores it.
+    fn send_caps(&mut self, ip: Ipv4Addr, idx: u32, path: NetPath, out: &mut Out) {
+        if self.policy.prefix6.is_none() || !self.peers.contains_key(&ip) {
+            return;
+        }
+        let exit = if self.carries6() { CAPS_IPV6_EXIT } else { 0 };
+        self.send_msg(idx, path, &Message::Caps(CAPS_IPV6 | exit), out);
+    }
+
+    /// Do we carry IPv6 as an exit node?
+    fn carries6(&self) -> bool {
+        self.carries6 && self.policy.exit && self.policy.forward
+    }
+
+    /// The system started or stopped carrying IPv6 for us as an exit node:
+    /// every computer we talk to is told at once.
+    fn set_carries6(&mut self, now: Instant, on: bool, out: &mut Out) {
+        if std::mem::replace(&mut self.carries6, on) == on {
+            return;
+        }
+        let ips: Vec<Ipv4Addr> = self.peers.keys().copied().collect();
+        for ip in ips {
+            let Some(idx) = self.best_session(ip) else {
+                continue;
+            };
+            if !self.sessions.get(&idx).is_some_and(|s| s.heard) {
+                continue;
+            }
+            match self.direct_endpoint(ip, now) {
+                Some(a) if !self.relay_only => {
+                    self.send_caps(ip, idx, NetPath::Direct(a), out);
+                }
+                _ if self.lh_usable() => self.send_caps(ip, idx, NetPath::Relay(ip), out),
+                _ => {}
+            }
+        }
+    }
+
+    /// What the peer takes now; the chosen exit node's word changes routes.
+    fn note_caps(&mut self, ip: Ipv4Addr, caps: u32) {
+        let Some(p) = self.peers.get_mut(&ip) else {
+            return;
+        };
+        if std::mem::replace(&mut p.caps, caps) != caps && self.chosen_exit(ip) {
+            self.dirty = true;
+        }
+    }
+
+    /// What the peer takes: as said on its newest session, or, while that is
+    /// too new for it to have said anything, on an earlier one.
+    fn peer_caps(&self, ip: Ipv4Addr, now: Instant) -> u32 {
+        let Some(p) = self.peers.get(&ip) else {
+            return 0;
+        };
+        let sessions = p.sessions.iter().rev();
+        for s in sessions.filter_map(|i| self.sessions.get(i)) {
+            if let Some(caps) = s.caps {
+                return caps;
+            }
+            if s.heard && now.saturating_duration_since(s.created) >= CAPS_GRACE {
+                break;
+            }
+        }
+        0
+    }
+
     /// Inbound IP packet from an authenticated peer.
     fn deliver(&mut self, ip: Ipv4Addr, pkt: &[u8], out: &mut Out) {
+        if self.policy.prefix6.is_some() && pkt.first().is_some_and(|b| b >> 4 == 6) {
+            return self.deliver6(ip, pkt, out);
+        }
         let Some(info) = routing::parse_ipv4(pkt) else {
             self.ctr.drop_malformed += 1;
             return;
@@ -3324,9 +3440,62 @@ impl Engine {
         }
     }
 
+    fn deliver6(&mut self, ip: Ipv4Addr, pkt: &[u8], out: &mut Out) {
+        let Some(info) = routing::parse_ipv6(pkt) else {
+            self.ctr.drop_malformed += 1;
+            return;
+        };
+        let Some(peer) = self.peers.get(&ip) else {
+            return;
+        };
+        let carry = self.carries6().then_some(&self.own6[..]);
+        match routing::check_inbound6(&self.policy, &peer.cert, carry, info.src, info.dst) {
+            Ok(()) => {
+                self.ctr.rx_ip += 1;
+                out.dev.push(pkt[..info.len].to_vec());
+            }
+            Err(DropReason::SourceNotAllowed) => self.ctr.drop_inbound_src += 1,
+            Err(_) => self.ctr.drop_inbound_dst += 1,
+        }
+    }
+
     // ----- outbound -----
 
+    /// An IPv6 packet from the device: for a mesh address, or nowhere.
+    fn on_device_packet6(&mut self, now: Instant, pkt: &[u8], out: &mut Out) {
+        let Some(info) = routing::parse_ipv6(pkt) else {
+            self.ctr.drop_malformed += 1;
+            return;
+        };
+        let peers = &self.peers;
+        let known = |ip| peers.contains_key(&ip);
+        let exit = self.table.exit.as_ref().filter(|e| e.ipv6).map(|e| e.ip);
+        match routing::select_outbound6(&self.policy, known, exit, info.dst) {
+            Outbound::Peer(ip) => {
+                self.stealth_traffic(now, out);
+                self.send_ip(ip, pkt[..info.len].to_vec(), now, out);
+            }
+            Outbound::Drop(DropReason::UnknownPeer) => {
+                if let Some(ip) = self.policy.mesh4_of(info.dst) {
+                    self.stray_traffic(ip, now, out);
+                }
+                self.ctr.drop_unknown_peer += 1;
+            }
+            // (what the system sends on any interface by itself, to all
+            // computers of a link, is not counted)
+            Outbound::Drop(_) => {
+                let link_local = info.dst.segments()[0] & 0xffc0 == 0xfe80;
+                if !info.dst.is_multicast() && !link_local {
+                    self.ctr.drop_no_route += 1;
+                }
+            }
+        }
+    }
+
     fn on_device_packet(&mut self, now: Instant, pkt: &[u8], out: &mut Out) {
+        if self.policy.prefix6.is_some() && pkt.first().is_some_and(|b| b >> 4 == 6) {
+            return self.on_device_packet6(now, pkt, out);
+        }
         let Some(info) = routing::parse_ipv4(pkt) else {
             self.ctr.drop_malformed += 1;
             return;
@@ -3436,6 +3605,11 @@ impl Engine {
                 return;
             }
         };
+        // IPv6 goes only to a peer that said it takes it
+        if pkt.first().is_some_and(|b| b >> 4 == 6) && self.peer_caps(ip, now) & CAPS_IPV6 == 0 {
+            self.ctr.drop_no_route += 1;
+            return;
+        }
         self.ctr.tx_ip += 1;
         self.send_packet(ip, idx, path, pkt, now, out);
     }
@@ -4011,7 +4185,9 @@ impl Engine {
 
     /// The computers of the mesh by name, this one included, from
     /// certificates that verified.
-    fn names(&self) -> Vec<(Ipv4Addr, String)> {
+    /// The names for `/etc/hosts`: every computer with its IPv4 mesh address,
+    /// and with the IPv6 one too where it is known to take IPv6.
+    fn names(&self) -> Vec<(IpAddr, String)> {
         let unix = now_unix();
         // by name: the newest certificate speaks for it
         let mut by_name: BTreeMap<&str, &Cert> = BTreeMap::new();
@@ -4041,7 +4217,16 @@ impl Engine {
             .map(|c| (c.ip, c.name.clone()))
             .collect();
         v.sort();
-        v
+        let takes6 =
+            |ip| ip == self.cert.ip || self.peers.get(&ip).is_some_and(|p| p.caps & CAPS_IPV6 != 0);
+        let mut all = Vec::with_capacity(2 * v.len());
+        for (ip, name) in v {
+            all.push((IpAddr::V4(ip), name.clone()));
+            if let Some(prefix) = self.policy.prefix6.filter(|_| takes6(ip)) {
+                all.push((IpAddr::V6(routing::mesh6_addr(prefix, ip)), name));
+            }
+        }
+        all
     }
 
     /// The new content of `peers.cache`, if it differs from the last.
@@ -4331,6 +4516,18 @@ impl Engine {
                 }
                 out.udp.push((a, w, PacketKind::Control));
             }
+        }
+        // what we take, again (a CAPS may have been lost)
+        if self.sessions.get(&idx).is_some_and(|s| s.heard) {
+            let path = match direct {
+                Some(a) => Some(NetPath::Direct(a)),
+                None => self.lh_usable().then_some(NetPath::Relay(ip)),
+            };
+            if let Some(path) = path {
+                self.send_caps(ip, idx, path, out);
+            }
+            let caps = self.peer_caps(ip, now);
+            self.note_caps(ip, caps);
         }
         if direct.is_none() && self.lh_usable() {
             // Sealed separately: the receiver drops copies of one packet. Its
@@ -4730,7 +4927,7 @@ impl Engine {
             return;
         }
         self.dirty = false;
-        let table = {
+        let mut table = {
             // (a remembered computer that does not answer must not take
             // traffic: neither its routes nor the exit. The chosen exit node
             // stays, so that nothing leaves directly behind its back.)
@@ -4745,6 +4942,10 @@ impl Engine {
                 .collect();
             routing::build_table(&self.policy, &certs)
         };
+        if let Some(e) = &mut table.exit {
+            e.ipv6 =
+                self.policy.prefix6.is_some() && self.peer_caps(e.ip, now) & CAPS_IPV6_EXIT != 0;
+        }
         for s in &table.skipped {
             if self.warned.insert((s.net, s.prefix, s.peer.clone())) {
                 crate::errln!(
@@ -4843,6 +5044,7 @@ impl Engine {
         });
         Status {
             cert: self.saved_cert.clone(),
+            ip6: self.policy.ip6(),
             stealth,
             repair: self.coding.mode(),
             web: self
@@ -6064,6 +6266,7 @@ impl Node {
             hooks,
             local_ips,
             local_ips6,
+            ipv6_inner,
             local_subnets,
             network,
             timing,
@@ -6102,7 +6305,7 @@ impl Node {
         sock.set_read_timeout(Some(timing.tick))?;
         let addr = sock.local_addr()?;
         let port = addr.port();
-        let sock6 = bind_udp6(port, socket_opts);
+        let sock6 = bind_udp6(port, socket_opts).filter(|_| config.ipv6);
         if let Some(s) = &sock6 {
             s.set_read_timeout(Some(timing.tick))?;
         }
@@ -6144,12 +6347,14 @@ impl Node {
             now: Instant::now(),
         })?;
         let mut engine = engine;
+        engine.policy.prefix6 = (ipv6_inner && config.ipv6).then(|| mesh6_prefix(&ca_pub));
         engine.lh.addr = lighthouse_hint;
         engine.port6 = sock6
             .as_ref()
             .and_then(|s| s.local_addr().ok())
             .map(|a| a.port());
         engine.local_endpoints6 = engine.endpoints6(&local_ips6);
+        engine.own6 = local_ips6;
         engine.lh.addr6 = match lighthouse_hint {
             Some(SocketAddr::V6(a)) => Some(a),
             _ => None,
@@ -6288,7 +6493,7 @@ pub struct NodeHandle {
 impl NodeHandle {
     /// The computers of the mesh that are known, this one included, by mesh
     /// address and name.
-    pub fn names(&self) -> Vec<(Ipv4Addr, String)> {
+    pub fn names(&self) -> Vec<(IpAddr, String)> {
         lock(&self.shared.state).names()
     }
 
@@ -6319,6 +6524,12 @@ impl NodeHandle {
     pub fn set_network(&self, network: &[(Ipv4Addr, u8)]) {
         self.shared
             .with(|e, now, out| e.set_network(now, network.to_vec(), out));
+    }
+
+    /// We are an exit node, and the system now carries (or no longer carries)
+    /// IPv6 to the internet for the mesh.
+    pub fn set_carries6(&self, on: bool) {
+        self.shared.with(|e, now, out| e.set_carries6(now, on, out));
     }
 
     /// [`NodeMode::Rekey`]: the secrets the lighthouse answered with, once it
@@ -6525,6 +6736,7 @@ mod tests {
             name: "n".into(),
             ip: Ipv4Addr::new(10, 77, 0, 2),
             prefix: 24,
+            ip6: None,
             relay_only: false,
             lighthouse_addr: None,
             lighthouse_transport: Some(Transport::Udp),
@@ -9624,6 +9836,7 @@ mod stealth_tests {
                 n.f.e.table.exit = Some(crate::routing::ExitInfo {
                     name: "x".into(),
                     ip,
+                    ipv6: false,
                 });
             }
             let now = at(&n, 70);

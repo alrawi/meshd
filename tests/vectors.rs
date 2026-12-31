@@ -27,10 +27,13 @@ use meshd::cert::{verification_code, Cert, Crl, Kind};
 use meshd::obfs::{Obfs, PacketKind, PadPolicy};
 use meshd::pad::PadData;
 use meshd::repair::Rx;
+use meshd::routing::{mesh6_addr, mesh6_prefix};
 use meshd::secrets::SecretSet;
 use meshd::session::{Initiator, Responder, Session, TrustAnchor};
 use meshd::stream::{Dir, FrameReader, FrameWriter, LenMask};
-use meshd::wire::{list_digest, Have, Message, Packet, Report, SecretBytes, Set};
+use meshd::wire::{
+    list_digest, Have, Message, Packet, Report, SecretBytes, Set, CAPS_IPV6, CAPS_IPV6_EXIT,
+};
 
 const SECRET: [u8; 32] = [0x11; 32];
 const OLD_SECRET: [u8; 32] = [0x12; 32];
@@ -460,6 +463,7 @@ fn messages() -> Vec<(bool, u64, Message)> {
                 endpoints: vec![v6("[2001:db8::9]:40000")],
             },
         ),
+        (node, Message::Caps(CAPS_IPV6 | CAPS_IPV6_EXIT)),
     ];
     let mut counters = [0u64; 2];
     v.drain(..)
@@ -485,6 +489,7 @@ fn fields(m: &Message) -> String {
         Message::Ping(n) => format!("PING nonce={n}"),
         Message::Pong(n) => format!("PONG nonce={n}"),
         Message::Ip(p) => format!("IP packet={}", hex(p)),
+        Message::Caps(flags) => format!("CAPS flags={flags}"),
         Message::Register { epoch, endpoints } => {
             format!("REGISTER epoch={epoch} endpoints={}", list(endpoints))
         }
@@ -879,7 +884,11 @@ fn build() -> String {
     // From 29 on a message may get longer: what follows the known fields is
     // ignored (section 16).
     for (_, _, m) in messages() {
-        if matches!(m, Message::Register6(_) | Message::Peer6 { .. }) {
+        let grows = matches!(
+            m,
+            Message::Register6(_) | Message::Peer6 { .. } | Message::Caps(_)
+        );
+        if grows {
             let mut plain = m.encode().unwrap();
             o.section(&format!("longer_{}", plain[0]));
             plain.extend(AFTER_THE_FIELDS);
@@ -887,6 +896,12 @@ fn build() -> String {
             o.bytes("plain", &plain);
         }
     }
+
+    // The IPv6 mesh address follows from the CA's key and the IPv4 one.
+    o.section("ipv6_address");
+    o.text("mesh_ip", &mesh_ip(2).to_string());
+    let address = mesh6_addr(mesh6_prefix(&ca_pub()), mesh_ip(2));
+    o.text("address", &address.to_string());
 
     o.section("repair");
     let [first, second] = repair_packets();
@@ -1059,11 +1074,11 @@ fn the_code_reads_the_vectors() {
         seen.push(number.parse::<u8>().unwrap());
     }
     seen.sort_unstable();
-    let all: Vec<u8> = [0, 1, 2].into_iter().chain(10..=30).collect();
+    let all: Vec<u8> = [0, 1, 2].into_iter().chain(10..=31).collect();
     assert_eq!(seen, all);
 
     // longer than the fields known here: taken, the rest ignored
-    for number in [29, 30] {
+    for number in [29, 30, 31] {
         let longer = bytes(&format!("longer_{number}"), "plain");
         let m = Message::decode(&longer).unwrap();
         assert_eq!(fields(&m), text(&format!("longer_{number}"), "fields"));

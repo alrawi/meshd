@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek, SeekFrom, Write};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use crate::cert::validate_name;
@@ -33,7 +33,7 @@ fn starts(line: &[u8], marker: &str) -> bool {
 fn is_entry(line: &[u8]) -> bool {
     let line = String::from_utf8_lossy(line);
     let mut f = line.split_whitespace();
-    f.next().is_some_and(|a| a.parse::<Ipv4Addr>().is_ok())
+    f.next().is_some_and(|a| a.parse::<IpAddr>().is_ok())
         && f.next().is_some_and(|n| n.ends_with(".mesh"))
         && f.next().is_none()
 }
@@ -88,7 +88,7 @@ fn defined(lines: &[&[u8]]) -> HashSet<String> {
 
 /// `old` with the block of `tag` holding `names` (none: no block), and the
 /// names left out because the user's own lines define them.
-pub fn rewrite(old: &[u8], tag: &str, names: &[(Ipv4Addr, String)]) -> (Vec<u8>, Vec<String>) {
+pub fn rewrite(old: &[u8], tag: &str, names: &[(IpAddr, String)]) -> (Vec<u8>, Vec<String>) {
     let (keep, at) = outside(old, tag);
     let theirs = defined(&keep);
     let mut left_out = Vec::new();
@@ -99,7 +99,10 @@ pub fn rewrite(old: &[u8], tag: &str, names: &[(Ipv4Addr, String)]) -> (Vec<u8>,
         }
         let full = format!("{name}.mesh");
         if theirs.contains(&full) {
-            left_out.push(full);
+            // (once, though it has two addresses)
+            if !left_out.contains(&full) {
+                left_out.push(full);
+            }
         } else {
             block.push_str(&format!("{ip}\t{full}\n"));
         }
@@ -196,7 +199,7 @@ fn put(f: &mut impl Disk, old: &[u8], new: &[u8], users: usize) -> io::Result<()
 
 /// Bring the block of `tag` in the file at `path` up to date. Returns the
 /// names left out (see [`rewrite`]). Nothing is written if nothing changes.
-pub fn update(path: &Path, tag: &str, names: &[(Ipv4Addr, String)]) -> io::Result<Vec<String>> {
+pub fn update(path: &Path, tag: &str, names: &[(IpAddr, String)]) -> io::Result<Vec<String>> {
     let old = read_all(&mut File::open(path)?)?;
     let (new, left_out) = rewrite(&old, tag, names);
     if new == old {
@@ -240,13 +243,13 @@ impl Keeper {
         k
     }
 
-    pub fn keep(&mut self, names: &[(Ipv4Addr, String)]) {
+    pub fn keep(&mut self, names: &[(IpAddr, String)]) {
         if self.on {
             self.write(names);
         }
     }
 
-    fn write(&mut self, names: &[(Ipv4Addr, String)]) {
+    fn write(&mut self, names: &[(IpAddr, String)]) {
         match update(&self.path, &self.tag, names) {
             Ok(left_out) => {
                 self.failed = false;
@@ -288,7 +291,7 @@ mod tests {
 
     const USER: &str = "127.0.0.1\tlocalhost\n# a comment\n\n192.0.2.7   printer  # mine\n";
 
-    fn names(list: &[(&str, &str)]) -> Vec<(Ipv4Addr, String)> {
+    fn names(list: &[(&str, &str)]) -> Vec<(IpAddr, String)> {
         list.iter()
             .map(|(ip, n)| (ip.parse().unwrap(), (*n).to_owned()))
             .collect()

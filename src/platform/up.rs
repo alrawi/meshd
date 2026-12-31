@@ -16,7 +16,7 @@ use crate::node::{bind_node_socket, initial_lighthouse, Bound, Node, NodeOpts, S
 use crate::platform::cmd::{self, Phase, Runner, SystemRunner};
 use crate::platform::devsel;
 use crate::platform::hosts;
-use crate::platform::iface::{configure_interface, mesh_mtu};
+use crate::platform::iface::{configure_interface, configure_ipv6, mesh_mtu};
 use crate::platform::ifaddrs::{list_interfaces, list_ipv6};
 use crate::platform::loopback::SelfLoop;
 use crate::platform::marks;
@@ -34,6 +34,7 @@ use crate::platform::state::{
 };
 use crate::platform::sys;
 use crate::platform::teardown::Teardown;
+use crate::routing::{mesh6_addr, mesh6_prefix};
 
 /// Does this certificate make the node a router (and not `forward = false`)?
 pub fn should_forward(cert: &Cert, forward: Option<bool>) -> bool {
@@ -523,6 +524,14 @@ fn run_node(
         mesh_mtu(config.repair),
         opened.kind() == "veth",
     )?;
+    // IPv6 inside the mesh, where the machine does IPv6. A veth pair carries
+    // IPv4 alone.
+    let ipv6_inner = config.ipv6 && opened.kind() != "veth" && sys::has_ipv6() && {
+        let ip = mesh6_addr(mesh6_prefix(&config.ca_pub()?), cert.ip);
+        configure_ipv6(&*runner, os, &ifname, ip)
+            .map_err(|e| crate::errln!("meshd: no IPv6 inside the mesh: {e}"))
+            .is_ok()
+    };
     let mesh_net = (network_of(cert.ip, cert.prefix), cert.prefix);
 
     let mut local = enumerate(&ifname)?;
@@ -631,6 +640,7 @@ fn run_node(
     // (without them the lighthouse still has the address it sees)
     let mut local6 = list_ipv6(&ifname).unwrap_or_default();
     opts.local_ips6 = local6.clone();
+    opts.ipv6_inner = ipv6_inner;
     opts.local_subnets = local.subnets.clone();
     let network_of_route = |local: &LocalNets| {
         let gateway = net.default_gateway().ok().flatten()?;

@@ -198,12 +198,19 @@ fn classify(p: &[u8]) -> Class {
         flow: 0,
         udp: false,
     };
-    if p.len() < 20 || p[0] >> 4 != 4 {
-        return other;
-    }
-    let header = usize::from(p[0] & 15) * 4;
-    let fragment = u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0;
-    let (tcp, udp) = (p[9] == 6, p[9] == 17);
+    // header length, whether it is a fragment, protocol, the two addresses.
+    // IPv6 extension headers are not looked behind.
+    let (header, fragment, protocol, addresses) = match p.first().map(|b| b >> 4) {
+        Some(4) if p.len() >= 20 => (
+            usize::from(p[0] & 15) * 4,
+            u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0,
+            p[9],
+            &p[12..20],
+        ),
+        Some(6) if p.len() >= 40 => (40, false, p[6], &p[8..40]),
+        _ => return other,
+    };
+    let (tcp, udp) = (protocol == 6, protocol == 17);
     if !tcp && !udp {
         return other;
     }
@@ -217,9 +224,9 @@ fn classify(p: &[u8]) -> Class {
     // FNV-1a over addresses, protocol and ports (a fragment has none)
     let ports = p.get(header..header + 4).filter(|_| !fragment);
     let mut h = 0x811c_9dc5_u32;
-    for &b in p[12..20]
+    for &b in addresses
         .iter()
-        .chain([&p[9]])
+        .chain([&protocol])
         .chain(ports.unwrap_or_default())
     {
         h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);

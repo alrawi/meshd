@@ -424,16 +424,19 @@ fn malformed_ip_packets_never_leave_the_node() {
     let b = mesh.node("b", NodeCfg::default());
     mesh.wait_peers(&[&a, &b]);
     let good = packet(a.ip(), b.ip(), 1);
-    let mut v6 = good.clone();
-    v6[0] = 0x60;
+    let mut v5 = good.clone();
+    v5[0] = 0x55;
+    // an IPv6 header cut short
+    let mut short6 = good[..39].to_vec();
+    short6[0] = 0x60;
     let mut lying = good.clone();
     lying[2..4].copy_from_slice(&500u16.to_be_bytes());
-    for bad in [&v6, &lying, &good[..10].to_vec(), &vec![]] {
+    for bad in [&v5, &short6, &lying, &good[..10].to_vec(), &vec![]] {
         a.os.inject(bad);
     }
     a.os.inject(&good);
     expect_next(&b.os, &good);
-    assert_eq!(a.status().counters.drop_malformed, 3 + u64::from(false));
+    assert_eq!(a.status().counters.drop_malformed, 4);
     assert!(b.os.try_recv().is_none());
 }
 

@@ -147,6 +147,46 @@ fn classification() {
     assert_eq!(classify(&fragment), classify(&later));
 }
 
+/// An IPv6 packet of `len` bytes with next header `protocol`.
+fn ipv6_packet(protocol: u8, port: u16, len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    p[0] = 0x60;
+    p[6] = protocol;
+    p[8] = 0xfd;
+    p[24] = 0xfd;
+    p[40..42].copy_from_slice(&port.to_be_bytes());
+    p[42..44].copy_from_slice(&5201u16.to_be_bytes());
+    if protocol == 6 {
+        p[52] = 5 << 4;
+        p[53] = 0x10;
+    } else {
+        p[48] = 0x40;
+    }
+    p
+}
+
+#[test]
+fn classification_of_ipv6() {
+    let data = ipv6_packet(6, 1000, 1000);
+    let Class::Protected { flow, udp: false } = classify(&data) else {
+        panic!("{:?}", classify(&data));
+    };
+    assert_ne!(flow, 0);
+    assert_eq!(classify(&ipv6_packet(6, 1000, 90)), classify(&data));
+    assert_ne!(classify(&ipv6_packet(6, 1001, 1000)), classify(&data));
+    assert_eq!(classify(&ipv6_packet(6, 1000, 60)), Class::PureAck);
+    let held = |p: &[u8]| matches!(classify(p), Class::Protected { udp: true, flow } if flow != 0);
+    assert!(held(&ipv6_packet(17, 443, 100)));
+    assert!(!held(&ipv6_packet(17, 9, 100)));
+    // behind an extension header nothing is looked at
+    let other = Class::Protected {
+        flow: 0,
+        udp: false,
+    };
+    assert_eq!(classify(&ipv6_packet(44, 1000, 100)), other);
+    assert_eq!(classify(&data[..39]), other);
+}
+
 #[test]
 fn nothing_new_before_the_peer_has_reported() {
     let mut tx = Tx::new();

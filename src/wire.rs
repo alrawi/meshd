@@ -46,6 +46,12 @@ pub const MSG_REPORT: u8 = 28;
 /// as they ignore every type they do not know.
 pub const MSG_REGISTER6: u8 = 29;
 pub const MSG_PEER6: u8 = 30;
+/// Node to node: what the sender takes and carries beyond 0.9.
+pub const MSG_CAPS: u8 = 31;
+/// Bit of [`Message::Caps`]: IPv6 packets may be sent to me.
+pub const CAPS_IPV6: u32 = 1;
+/// Bit of [`Message::Caps`]: as an exit node, I carry IPv6 as well.
+pub const CAPS_IPV6_EXIT: u32 = 2;
 
 /// The longest silence `ring_in` (of [`Message::Rest`] and
 /// [`Message::RestProbe`]) may ask for, in seconds; the shortest is 1. The
@@ -279,6 +285,9 @@ pub enum Message {
         ip: Ipv4Addr,
         endpoints: Vec<SocketAddrV6>,
     },
+    /// Node to node: the bits [`CAPS_IPV6`] and [`CAPS_IPV6_EXIT`]. Bits not
+    /// known here are ignored.
+    Caps(u32),
     /// Lighthouse to node: another node's endpoints and certificate.
     Peer {
         endpoints: Vec<SocketAddrV4>,
@@ -568,6 +577,10 @@ impl Message {
                 b.extend_from_slice(&ip.octets());
                 put_endpoints6(&mut b, endpoints)?;
             }
+            Message::Caps(flags) => {
+                b.push(MSG_CAPS);
+                b.extend_from_slice(&flags.to_be_bytes());
+            }
             Message::ProbeWait {
                 nonce,
                 ask_in,
@@ -747,6 +760,7 @@ impl Message {
                 let endpoints = get_endpoints6(&mut r)?;
                 Ok(Message::Peer6 { ip, endpoints })
             }
+            MSG_CAPS => Ok(Message::Caps(r.u32()?)),
             MSG_PEER_LIST => {
                 let rest = r.rest();
                 if !rest.len().is_multiple_of(4) || rest.len() > 4 * MAX_PEER_LIST {

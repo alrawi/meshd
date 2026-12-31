@@ -266,7 +266,7 @@ The first byte of the DATA plaintext is the message type.
 | 28 | REPORT | node → node |
 | 29 | REGISTER6 | node → lighthouse |
 | 30 | PEER6 | lighthouse → node |
-| 31 | CAPS | node → node. *To be filled in (M3).* |
+| 31 | CAPS | node → node |
 | 32 | SIGNED_LIST | **Reserved for 1.1**: what the CA says about computers, signed by the CA. No 1.0 program sends it; 1.0 drops it. How it is divided over messages is not said here |
 | 33–255 | unused | |
 
@@ -305,7 +305,15 @@ The receiving node delivers it only if the addresses are allowed:
   routes, or (exit node) an address outside the mesh that is not private or
   special.
 
-*To be filled in (M3): IPv6 packets inside.*
+**IPv6 inside the mesh.** Every computer has an IPv6 mesh address that no
+certificate names, since it follows from what both ends know: `fd`, the first 5
+bytes of BLAKE2s-256 of the ASCII text `meshd-ula-v1` followed by the CA's 32-byte
+public key, 6 zero bytes, and the computer's 4-byte mesh IP. The first 6 bytes
+are the mesh's /48. An IPv6 packet goes in IP (or FLOW_IP) like an IPv4 one,
+told apart by its version nibble, and only to a peer whose CAPS says it takes
+it. The receiver takes it if the source is the sender's IPv6 mesh address and the
+destination its own, and drops it otherwise. A sender's own address in the /48
+is never taken for an underlay address.
 
 ### 10 REGISTER
 
@@ -516,6 +524,27 @@ counts the counters lost while nothing arrived for more than 80 ms, if 8 or more
 were lost in that gap.
 
 A REPORT is about the session it is sealed in.
+
+### 31 CAPS
+
+| offset | size | field |
+| --- | --- | --- |
+| 1 | 4 | flags, u32 |
+
+Bytes after these 5 are ignored, and so are bits that are not known.
+
+| bit | value | meaning |
+| --- | --- | --- |
+| 0 | 1 | IPv6 packets may be sent to me |
+| 1 | 2 | as an exit node, I carry IPv6 as well |
+
+A node that takes IPv6 sends it to a peer when the first packet of the peer
+arrives on a session, and again with the PINGs it sends that peer (never before a
+packet of the peer has arrived on the session). There is no answer. It says what
+holds for the sender now: the latest one on the newest session counts; while
+that session is less than 10 s old and none has come on it, the one of an earlier
+session. A peer that never sends one takes no IPv6 (0.8, 0.9, and `ipv6 =
+false`), and nothing else changes towards it.
 
 ## 7. Lighthouse, relay and paths
 
@@ -961,7 +990,8 @@ to any peer that takes the message at all.
    HS1 or ENROLL_REQUEST. A program must not go back to an older handshake with a
    computer that is known to have the newer one because of silence alone.
 
-*To be filled in (M3): CAPS.*
+**CAPS** is new in 1.0. 0.8 and 0.9 drop it and say nothing, so a 1.0 node sends
+them no IPv6 and speaks IPv4 with them as before.
 
 ### Strings and files
 

@@ -173,6 +173,11 @@ pub struct Config {
     /// the lighthouse.
     #[serde(default)]
     pub relay_only: bool,
+    /// `false`: no IPv6, neither to reach the others nor inside the mesh.
+    /// (IPv6 past an exit node is refused all the same.) A meshd older than
+    /// 1.0 does not start with the line.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub ipv6: bool,
     /// Install subnet routes advertised by peers' certificates.
     #[serde(default = "default_true")]
     pub accept_routes: bool,
@@ -325,6 +330,7 @@ impl Config {
             ca_pubkey: STANDARD.encode(ca_pub),
             listen_port: 0,
             relay_only: false,
+            ipv6: true,
             accept_routes: true,
             exit_node: None,
             forward: None,
@@ -884,6 +890,22 @@ mod tests {
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap(), c);
         assert_eq!(c.ca_pub().unwrap(), ca);
+    }
+
+    #[test]
+    fn ipv6_is_on_unless_the_file_says_off() {
+        let d = tmp();
+        let p = config_path(&d);
+        let mut c = Config::new("vps.example.com:51820", &[7u8; 32]);
+        assert!(c.ipv6);
+        // not written while on: versions before 1.0 refuse unknown keys
+        c.save(&p).unwrap();
+        assert!(!fs::read_to_string(&p).unwrap().contains("ipv6"));
+        assert!(Config::load(&p).unwrap().ipv6);
+        c.ipv6 = false;
+        c.save(&p).unwrap();
+        assert!(fs::read_to_string(&p).unwrap().contains("ipv6 = false"));
+        assert!(!Config::load(&p).unwrap().ipv6);
     }
 
     #[test]

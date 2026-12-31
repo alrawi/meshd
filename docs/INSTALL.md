@@ -1201,6 +1201,26 @@ To turn the names off, put `hosts = false` in
 line: remove it before going back). Containers and programs with their own name
 resolution may not look at `/etc/hosts`.
 
+### IPv6 inside the mesh
+
+Each computer also has an IPv6 mesh address (`ipv6 address:` in `meshd
+status`), and `NAME.mesh` gives both addresses. Nothing has to be set up.
+
+- Another computer's IPv6 address and AAAA name appear once the two have spoken
+  and it has said that it takes IPv6. A computer on a release before 1.0 has
+  none, and IPv4 works with it as before.
+- What listens on every IPv6 address (`::`) is reachable from the mesh, as what
+  listens on `0.0.0.0` already is over IPv4. **A firewall rule of your own for
+  `mesh0` written for IPv4 only does not cover IPv6** (`iptables` as against
+  `ip6tables`; an nft table of family `ip` as against `inet`): add the IPv6
+  one, or turn IPv6 off.
+- Subnet routers carry IPv4 only.
+- A container that runs meshd without `/dev/net/tun` (the veth device) has no
+  IPv6 inside the mesh.
+- `ipv6 = false` in `config.toml` switches meshd's IPv6 off on that computer,
+  inside the mesh and outside it (restart meshd). A release before 1.0 does not
+  start with that line: remove it before going back.
+
 ## Revoking a machine
 
 ```sh
