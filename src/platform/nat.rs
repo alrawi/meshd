@@ -79,17 +79,18 @@ fn cidr(net: (Ipv4Addr, u8)) -> String {
     format!("{}/{}", network_of(net.0, net.1), net.1)
 }
 
-/// For the interfaces that meshd's switching of forwarding opened (never one
-/// that leads to this computer's own guests only, see
-/// [`Host::guests`]: after a restart of meshd a container host started after it
-/// is there from the start): no new
-/// connection that comes in on one of them leaves by another of them. Replies
-/// pass, and so does what was redirected on purpose (DNAT). Within one
-/// interface nothing is dropped (it reaches the same link, and with
-/// `br_netfilter` that is what a bridge does). Interfaces that appear later
-/// are not named.
-pub fn closed_rules_nft(closed: &[String]) -> String {
-    if closed.len() < 2 {
+/// For the network cards that meshd's switching of forwarding opened (see
+/// [`Host::cards`]; guests and tunnels are never among them): a new connection
+/// that comes in on one leaves only by the same one, or into the mesh (which
+/// the rules before these decide). Replies pass, and so does what was
+/// redirected on purpose (DNAT). Within one interface nothing is dropped (it
+/// reaches the same link, and with `br_netfilter` that is what a bridge does).
+///
+/// With `pairs`, a set notes from where to where something was dropped, for
+/// the status. (Its rule is apart from the one that drops: a full set ends
+/// the rule that adds to it.)
+pub fn closed_rules_nft(closed: &[String], pairs: bool) -> String {
+    if closed.is_empty() {
         return String::new();
     }
     let mut out = String::from(
@@ -97,36 +98,30 @@ pub fn closed_rules_nft(closed: &[String]) -> String {
          \t\tct status dnat accept\n",
     );
     for from in closed {
-        let to: Vec<String> = closed
-            .iter()
-            .filter(|d| *d != from)
-            .map(|d| format!("\"{d}\""))
-            .collect();
-        out += &format!(
-            "\t\tiifname \"{from}\" oifname {{ {} }} counter drop\n",
-            to.join(", ")
-        );
+        let rule = format!("\t\tiifname \"{from}\" oifname != \"{from}\"");
+        if pairs {
+            out += &format!("{rule} add @refused {{ iifname . oifname }}\n");
+        }
+        out += &format!("{rule} counter drop\n");
     }
     out
 }
 
-/// The same for iptables: one rule for each pair, from position 4.
+/// The same for iptables: one rule for each card, from position 4.
 fn closed_rules_ipt(mesh_if: &str, closed: &[String]) -> Vec<IptRule> {
     let comment = ipt_tag(mesh_if);
-    let pairs = closed
-        .iter()
-        .flat_map(|a| closed.iter().filter(move |b| *b != a).map(move |b| (a, b)));
     (4..)
-        .zip(pairs)
-        .map(|(pos, (from, to))| IptRule {
+        .zip(closed)
+        .map(|(pos, from)| IptRule {
             table: None,
             chain: "FORWARD",
             pos: Some(pos),
             spec: strs(&[
                 "-i",
                 from,
+                "!",
                 "-o",
-                to,
+                from,
                 "-m",
                 "conntrack",
                 "!",
@@ -139,6 +134,59 @@ fn closed_rules_ipt(mesh_if: &str, closed: &[String]) -> Vec<IptRule> {
                 "-j",
                 "DROP",
             ]),
+        })
+        .collect()
+}
+
+/// What the rules for the cards have dropped, out of the listing of our nft
+/// table: for each card with a count, the count and where it was to go.
+fn refused_nft(listing: &str) -> Vec<(String, u64, Vec<String>)> {
+    let quoted = |text: &str| text.split('"').nth(1).map(str::to_owned);
+    let pairs: Vec<(String, String)> = listing
+        .split_once("elements = {")
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(elements, _)| {
+            elements
+                .split(',')
+                .filter_map(|e| {
+                    let (from, to) = e.split_once(" . ")?;
+                    Some((quoted(from)?, quoted(to)?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    listing
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim().strip_prefix("iifname ")?;
+            let (rule, count) = l.split_once(" counter packets ")?;
+            rule.contains("oifname != ").then_some(())?;
+            let from = quoted(rule)?;
+            let count: u64 = count.split_whitespace().next()?.parse().ok()?;
+            let mut to: Vec<String> = pairs
+                .iter()
+                .filter(|(f, _)| *f == from)
+                .map(|(_, t)| t.clone())
+                .collect();
+            to.sort();
+            (count > 0).then_some((from, count, to))
+        })
+        .collect()
+}
+
+/// The same out of `iptables -L FORWARD -v -x -n`, which does not say where to.
+fn refused_ipt(listing: &str, mesh_if: &str) -> Vec<(String, u64, Vec<String>)> {
+    let tag = format!("/* {} */", ipt_tag(mesh_if));
+    listing
+        .lines()
+        .filter(|l| l.contains(&tag) && l.contains("DNAT"))
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let count: u64 = w.first()?.parse().ok()?;
+            // pkts bytes target prot opt in out ... (`opt` may be empty)
+            let at = w.iter().position(|x| x.starts_with('!') && x.len() > 1)?;
+            let from = w[at].trim_start_matches('!').to_owned();
+            (count > 0).then_some((from, count, Vec::new()))
         })
         .collect()
 }
@@ -164,12 +212,12 @@ fn interfaces(conf: &std::path::Path, mesh_if: &str) -> Vec<String> {
 /// script replace a table that is already there, in one transaction, so that
 /// installing is also how a damaged table is repaired.
 pub fn nft_script(mesh_net: (Ipv4Addr, u8), mesh_if: &str) -> String {
-    nft_script_of("ip", &cidr(mesh_net), mesh_if, &[])
+    nft_script_of("ip", &cidr(mesh_net), mesh_if, &[], false)
 }
 
 /// The same for the mesh's IPv6 /48: an exit node's NAT66 and its firewall.
 pub fn nft6_script(mesh6: [u8; 6], mesh_if: &str) -> String {
-    nft_script_of("ip6", &cidr6(mesh6), mesh_if, &[])
+    nft_script_of("ip6", &cidr6(mesh6), mesh_if, &[], false)
 }
 
 fn cidr6(prefix: [u8; 6]) -> String {
@@ -179,13 +227,19 @@ fn cidr6(prefix: [u8; 6]) -> String {
 }
 
 /// `family` is `ip` or `ip6`, the word for both the table and the address.
-fn nft_script_of(family: &str, net: &str, mesh_if: &str, closed: &[String]) -> String {
+fn nft_script_of(family: &str, net: &str, mesh_if: &str, closed: &[String], pairs: bool) -> String {
     let table = nft_table(mesh_if);
-    let closed = closed_rules_nft(closed);
+    let set = if pairs && !closed.is_empty() {
+        "\tset refused {\n\t\ttype ifname . ifname\n\t\tsize 64\n\t\tflags dynamic\n\t}\n"
+    } else {
+        ""
+    };
+    let closed = closed_rules_nft(closed, pairs);
     format!(
         "add table {family} {table}\n\
          delete table {family} {table}\n\
          table {family} {table} {{\n\
+         {set}\
          \tchain postrouting {{\n\
          \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
          \t\t{family} saddr {net} oifname != \"{mesh_if}\" masquerade\n\
@@ -1015,17 +1069,15 @@ impl State {
                 c.accept_redirects_orig = redirects.clone();
             })?;
             self.restore_redirects = redirects;
-            self.closed = self.not_guests(&conf4(&path));
-            self.closed.retain(|d| !devs.contains(d));
             self.restore_linux_devs = devs;
+            self.closed = self.cards4();
             std::fs::write(&path, "1")
                 .map_err(|e| Error::state(format!("cannot enable IPv4 forwarding: {e}")))?;
             self.restore_linux = Some(prev);
         }
         self.saved.update(|c| c.nft_table = true)?;
-        let script = self.script4();
-        match run_checked(&*self.runner, &nft_install_cmd(&script)) {
-            Ok(_) => {
+        match self.load_nft4() {
+            Ok(()) => {
                 self.nat = Nat::Nft;
                 return Ok(());
             }
@@ -1043,17 +1095,22 @@ impl State {
         Ok(())
     }
 
-    /// The interfaces below `conf` that lead somewhere else than to this
-    /// computer's own guests.
-    fn not_guests(&self, conf: &std::path::Path) -> Vec<String> {
-        let guests = self.host.guests(&*self.runner, &self.mesh_if);
-        let mut devs = interfaces(conf, &self.mesh_if);
-        devs.retain(|d| !guests.contains(d));
-        devs
+    /// The network cards below `conf`.
+    fn cards(&self, conf: &std::path::Path) -> Vec<String> {
+        let devs = interfaces(conf, &self.mesh_if);
+        self.host.cards(&*self.runner, &self.mesh_if, devs)
     }
 
-    fn script4(&self) -> String {
-        nft_script_of("ip", &cidr(self.mesh_net), &self.mesh_if, &self.closed)
+    /// The cards that forward IPv4 only because of us.
+    fn cards4(&self) -> Vec<String> {
+        let mut cards = self.cards(&conf4(&self.ip_forward_path));
+        cards.retain(|d| !self.restore_linux_devs.contains(d));
+        cards
+    }
+
+    fn script4(&self, pairs: bool) -> String {
+        let net = cidr(self.mesh_net);
+        nft_script_of("ip", &net, &self.mesh_if, &self.closed, pairs)
     }
 
     fn rules4(&self) -> Vec<IptRule> {
@@ -1062,8 +1119,89 @@ impl State {
         rules
     }
 
-    fn script6(&self, six: &Six) -> String {
-        nft_script_of("ip6", &cidr6(six.prefix), &self.mesh_if, &six.closed)
+    fn script6(&self, six: &Six, pairs: bool) -> String {
+        let net = cidr6(six.prefix);
+        nft_script_of("ip6", &net, &self.mesh_if, &six.closed, pairs)
+    }
+
+    /// Load an nft table of ours, with the set of what was refused where this
+    /// nft can have it.
+    fn load_nft(&self, closed: &[String], script: impl Fn(bool) -> String) -> Result<()> {
+        let with = self.run(&nft_install_cmd(&script(true)));
+        match with {
+            Ok(_) => Ok(()),
+            Err(_) if !closed.is_empty() => self.run(&nft_install_cmd(&script(false))).map(|_| ()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn load_nft4(&self) -> Result<()> {
+        self.load_nft(&self.closed, |pairs| self.script4(pairs))
+    }
+
+    fn load_nft6(&self, six: &Six) -> Result<()> {
+        self.load_nft(&six.closed, |pairs| self.script6(six, pairs))
+    }
+
+    /// A card that appeared since is closed too, and one that is gone is not
+    /// named any more.
+    fn follow_cards(&mut self) {
+        if self.restore_linux.is_none() {
+            return;
+        }
+        let cards = self.cards4();
+        if cards == self.closed {
+            return;
+        }
+        let was = std::mem::replace(&mut self.closed, cards);
+        let loaded = match self.nat {
+            Nat::Nft => self.load_nft4(),
+            Nat::Iptables => {
+                self.remove_iptables("outdated");
+                self.install_iptables()
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = loaded {
+            crate::errln!("meshd: cannot close a new network card off: {e}");
+            self.closed = was;
+        }
+    }
+
+    /// What the status says of packets the card rules have dropped.
+    fn refused(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut look = |nat: Nat, closed: &[String], nft: Cmd, ipt: &str, v: &str| {
+            if closed.is_empty() {
+                return;
+            }
+            let listed = |cmd: Cmd| self.run_quiet(&cmd).map(|o| o.stdout).unwrap_or_default();
+            let dropped = match nat {
+                Nat::Nft => refused_nft(&listed(nft)),
+                Nat::Iptables => {
+                    let args = ["-w", IPT_WAIT, "-L", "FORWARD", "-v", "-x", "-n"];
+                    refused_ipt(&listed(Cmd::new(ipt, &args)), &self.mesh_if)
+                }
+                _ => Vec::new(),
+            };
+            for (from, count, to) in dropped {
+                let to = match to.join(", ") {
+                    to if to.is_empty() => "another interface".to_owned(),
+                    to => to,
+                };
+                found.push(format!(
+                    "forwarding: {count} {v} packet(s) from {from} to {to} were dropped: these \
+                     did not forward to each other before meshd switched forwarding on"
+                ));
+            }
+        };
+        let cmd = nft_list_cmd(&self.mesh_if);
+        look(self.nat, &self.closed, cmd, "iptables", "IPv4");
+        if let Some(six) = &self.six {
+            let cmd = nft6_list_cmd(&self.mesh_if);
+            look(six.nat, &six.closed, cmd, "ip6tables", "IPv6");
+        }
+        found
     }
 
     /// Insert the iptables rules; on failure the ones already in are removed.
@@ -1108,9 +1246,8 @@ impl State {
                 if intact {
                     return false;
                 }
-                let script = self.script4();
-                match self.run(&nft_install_cmd(&script)) {
-                    Ok(_) => true,
+                match self.load_nft4() {
+                    Ok(()) => true,
                     Err(e) => {
                         crate::errln!("meshd: cannot install the forwarding firewall again: {e}");
                         return false;
@@ -1266,6 +1403,7 @@ impl State {
         if self.forwarding_off {
             lines.push(format!("warning: {FORWARDING_OFF}"));
         }
+        lines.extend(self.refused());
         if self.six.as_ref().is_some_and(|s| s.carries) {
             lines.push("ipv6: carried for the mesh (exit node)".to_owned());
         }
@@ -1276,6 +1414,7 @@ impl State {
         if self.stopped {
             return;
         }
+        self.follow_cards();
         self.reassert_firewall(net);
         self.keep_forwarding();
         self.sync6();
@@ -1446,6 +1585,9 @@ impl State {
             }
         }
         if six.nat != Nat::None {
+            if six.restore_forwarding.is_some() {
+                self.follow_cards6(six)?;
+            }
             self.reassert6(six)?;
             if forwarding != "1" && six.restore_forwarding.is_some() {
                 std::fs::write(six.conf.join("all").join("forwarding"), "1")
@@ -1461,12 +1603,11 @@ impl State {
         }
         // the firewall first: never forwarding without it
         if forwarding != "1" {
-            six.closed = self.not_guests(&six.conf);
+            six.closed = self.cards(&six.conf);
         }
         self.saved.update(|c| c.nft_table6 = true)?;
-        let script = self.script6(six);
-        match run_checked(&*self.runner, &nft_install_cmd(&script)) {
-            Ok(_) => six.nat = Nat::Nft,
+        match self.load_nft6(six) {
+            Ok(()) => six.nat = Nat::Nft,
             Err(nft) => {
                 self.saved.update(|c| {
                     c.nft_table6 = false;
@@ -1511,6 +1652,23 @@ impl State {
         Ok(())
     }
 
+    /// [`State::follow_cards`] for IPv6.
+    fn follow_cards6(&mut self, six: &mut Six) -> Result<()> {
+        let cards = self.cards(&six.conf);
+        if cards == six.closed {
+            return Ok(());
+        }
+        six.closed = cards;
+        if six.nat == Nat::Nft {
+            self.load_nft6(six)
+        } else {
+            if remove_tagged_ip6tables(&*self.runner, "outdated", &ipt_tag(&self.mesh_if)) {
+                self.saved.mark_dirty();
+            }
+            self.install_ip6tables(six)
+        }
+    }
+
     fn reassert6(&mut self, six: &Six) -> Result<()> {
         let intact = match six.nat {
             Nat::Nft => self.still_so(&nft6_list_cmd(&self.mesh_if), |o| {
@@ -1525,7 +1683,7 @@ impl State {
             return Ok(());
         }
         if six.nat == Nat::Nft {
-            self.run(&nft_install_cmd(&self.script6(six)))?;
+            self.load_nft6(six)?;
         } else {
             if remove_tagged_ip6tables(&*self.runner, "damaged", &ipt_tag(&self.mesh_if)) {
                 self.saved.mark_dirty();
@@ -2081,6 +2239,7 @@ mod tests {
             ("eth0", "0"),
             ("eth1", "0"),
             ("wg0", "1"),
+            ("tun7", "0"),
             ("docker0", "0"),
         ];
         for (dev, v) in devs {
@@ -2091,9 +2250,10 @@ mod tests {
         let sys_net = dir.join("sys_net");
         fs::create_dir_all(sys_net.join("docker0").join("bridge")).unwrap();
         fs::create_dir_all(sys_net.join("docker0").join("brif")).unwrap();
-        for dev in ["eth0", "eth1", "wg0"] {
+        for dev in ["eth0", "eth1", "wg0", "tun7"] {
             fs::create_dir_all(sys_net.join(dev)).unwrap();
         }
+        fs::write(sys_net.join("tun7").join("tun_flags"), "0x1001").unwrap();
         let host = Host {
             sys_net,
             procfs: dir.join("proc"),
@@ -2125,24 +2285,88 @@ mod tests {
         let want = "\t\toifname \"mesh0\" counter drop\n\
                     \t\tct state established,related accept\n\
                     \t\tct status dnat accept\n\
-                    \t\tiifname \"eth0\" oifname { \"eth1\" } counter drop\n\
-                    \t\tiifname \"eth1\" oifname { \"eth0\" } counter drop\n\
+                    \t\tiifname \"eth0\" oifname != \"eth0\" add @refused { iifname . oifname }\n\
+                    \t\tiifname \"eth0\" oifname != \"eth0\" counter drop\n\
+                    \t\tiifname \"eth1\" oifname != \"eth1\" add @refused { iifname . oifname }\n\
+                    \t\tiifname \"eth1\" oifname != \"eth1\" counter drop\n\
                     \t}\n";
         assert!(script.contains(want), "{script}");
+        assert!(script.contains("set refused {"), "{script}");
+        // neither containers nor another VPN's tunnel are named
         assert!(!script.contains("docker0"), "{script}");
+        assert!(!script.contains("tun7"), "{script}");
         // forwarding that was on is not meshd's doing
         assert_eq!(installed("1\n"), nft_script(NET, "mesh0"));
-        // iptables: a rule for each pair, behind the three for the mesh
-        let closed = ["eth0", "eth1", "eth2"].map(str::to_owned);
+        // iptables: a rule for each card, behind the three for the mesh
+        let closed = ["eth0", "eth1"].map(str::to_owned);
         let rules = closed_rules_ipt("mesh0", &closed);
-        assert_eq!(rules.len(), 6);
+        assert_eq!(rules.len(), 2);
         assert_eq!(
             iptables_cmd("-I", &rules[0]).to_string(),
-            "iptables -w 5 -I FORWARD 4 -i eth0 -o eth1 -m conntrack ! --ctstate \
+            "iptables -w 5 -I FORWARD 4 -i eth0 ! -o eth0 -m conntrack ! --ctstate \
              RELATED,ESTABLISHED,DNAT -m comment --comment meshd:mesh0 -j DROP"
         );
-        assert!(closed_rules_ipt("mesh0", &closed[..1]).is_empty());
-        assert!(closed_rules_nft(&closed[..1]).is_empty());
+        assert!(closed_rules_ipt("mesh0", &[]).is_empty());
+        assert!(closed_rules_nft(&[], true).is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_card_that_appears_later_is_closed_at_the_next_refresh() {
+        let dir = tmpfile("").with_extension("later");
+        let conf = dir.join("conf");
+        let sys_net = dir.join("sys_net");
+        let add = |dev: &str| {
+            fs::create_dir_all(conf.join(dev)).unwrap();
+            fs::write(conf.join(dev).join("forwarding"), "0").unwrap();
+            fs::create_dir_all(sys_net.join(dev)).unwrap();
+        };
+        add("eth0");
+        let global = dir.join("ip_forward");
+        fs::write(&global, "0").unwrap();
+        let runner = Arc::new(FakeRunner::new());
+        let listed = "\t\tiifname \"eth0\" oifname != \"eth0\" counter packets 3 bytes 180 drop\n\
+            elements = { \"eth0\" . \"docker0\",\n \"eth0\" . \"wg0\" }\n\
+            masquerade iifname \"mesh0\" accept ct state established,related accept \
+            oifname \"mesh0\" counter drop";
+        runner.on(move |c| {
+            (c.to_string() == "nft list table ip meshd-mesh0").then(|| Ok(Output::success(listed)))
+        });
+        let board = Arc::new(StatusBoard::new());
+        let fw = Forwarding::start_on(
+            runner.clone(),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            Arc::new(StateFile::memory()),
+            board.clone(),
+            global,
+            Host {
+                sys_net: sys_net.clone(),
+                procfs: dir.join("proc"),
+                container: false,
+            },
+        )
+        .unwrap();
+        let script = || {
+            let log = runner.log.lock().unwrap();
+            log.iter().rev().find_map(|c| c.stdin.clone()).unwrap()
+        };
+        assert!(!script().contains("eth1"));
+        add("eth1");
+        fw.refresh(&FixedNet(None));
+        assert!(script().contains("iifname \"eth1\" oifname != \"eth1\" counter drop"));
+        assert_eq!(fw.repairs(), 0);
+        let said = board.lines().join("\n");
+        assert!(
+            said.contains("3 IPv4 packet(s) from eth0 to docker0, wg0 were dropped"),
+            "{said}"
+        );
+        fw.stop();
+        let ipt = "  3  180 DROP  all  --  eth0  !eth0  0.0.0.0/0  0.0.0.0/0  \
+                   ! ctstate RELATED,ESTABLISHED,DNAT /* meshd:mesh0 */";
+        assert_eq!(refused_ipt(ipt, "mesh0"), [("eth0".to_owned(), 3, vec![])]);
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -300,6 +300,15 @@ impl Host {
         }
     }
 
+    /// Of `names`, the network cards: what leads away from this computer and
+    /// is no tunnel. See [`is_card`].
+    pub fn cards(&self, runner: &dyn Runner, mesh_if: &str, mut names: Vec<String>) -> Vec<String> {
+        let guests = self.guests(runner, mesh_if);
+        let veths = veths(runner);
+        names.retain(|n| !guests.contains(n) && is_card(&self.sys_net, &veths, n));
+        names
+    }
+
     /// The interfaces that lead to this computer's own guests only.
     pub fn guests(&self, runner: &dyn Runner, mesh_if: &str) -> Vec<String> {
         own_guests(
@@ -341,6 +350,35 @@ fn own_guests(
             }
         })
         .collect()
+}
+
+/// Is this a tunnel (TUN or TAP, WireGuard, an overlay, IP in IP)? A PPP
+/// link is none: it is the line to the provider as often as not.
+fn is_tunnel(sys_net: &Path, name: &str) -> bool {
+    let dir = sys_net.join(name);
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    // (the numbers of include/uapi/linux/if_arp.h: tunnel, tunnel6, sit,
+    // gre, ip6gre, none)
+    dir.join("tun_flags").exists()
+        || ["768", "769", "776", "778", "823", "65534"].contains(&read("type").trim())
+        || read("uevent")
+            .lines()
+            .any(|l| ["DEVTYPE=wireguard", "DEVTYPE=vxlan", "DEVTYPE=geneve"].contains(&l))
+}
+
+/// Is `name`, which is no guest's, a network card, or something that is one as
+/// far as a stranger can tell: a VLAN, a bond, a bridge with one of them, and
+/// in a container the far end of a `veth`? A port of a bridge is not looked
+/// at: its packets come in on the bridge.
+fn is_card(sys_net: &Path, veths: &BTreeSet<String>, name: &str) -> bool {
+    let dir = sys_net.join(name);
+    if is_tunnel(sys_net, name) || dir.join("brport").exists() {
+        return false;
+    }
+    !dir.join("bridge").exists()
+        || dir_names(&dir.join("brif"))
+            .iter()
+            .any(|port| !is_tunnel(sys_net, port) && !veths.contains(port))
 }
 
 /// Is meshd itself inside a container? `root` is `/`.
@@ -765,6 +803,37 @@ mod tests {
             own_guests(&d, &veths, &defaults, true, "mesh0"),
             ["br-empty", "docker0", "virbr0"]
         );
+    }
+
+    #[test]
+    fn what_is_a_card() {
+        let (d, veths) = interfaces();
+        for (dev, file, text) in [
+            ("wg0", "uevent", "DEVTYPE=wireguard\nINTERFACE=wg0\n"),
+            ("gre1", "type", "778\n"),
+            ("tun0", "tun_flags", ""),
+            ("ppp0", "type", "512\n"),
+            ("eth0", "brport", ""),
+            ("br-over", "bridge/id", ""),
+            ("br-over", "brif/vxlan0", ""),
+            ("vxlan0", "uevent", "DEVTYPE=vxlan\n"),
+        ] {
+            put(&d, &format!("{dev}/{file}"));
+            std::fs::write(d.join(dev).join(file), text).unwrap();
+        }
+        let cards: Vec<String> = dir_names(&d)
+            .into_iter()
+            .filter(|n| !["lo", "mesh0"].contains(&n.as_str()))
+            // (what `only_this_computers_own_guests_are_let_by` names)
+            .filter(|n| !["br-empty", "docker0", "veth-own", "virbr0"].contains(&n.as_str()))
+            .filter(|n| is_card(&d, &veths, n))
+            .collect();
+        for card in ["br-lan", "br-vlan", "eth0.5", "ppp0", "veth-up"] {
+            assert!(cards.iter().any(|c| c == card), "{card}: {cards:?}");
+        }
+        for none in ["wg0", "gre1", "tun0", "vnet0", "eth0", "br-over", "vxlan0"] {
+            assert!(!cards.iter().any(|c| c == none), "{none}: {cards:?}");
+        }
     }
 
     #[test]
