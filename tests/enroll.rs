@@ -503,6 +503,37 @@ fn a_certificate_that_does_not_check_out_does_not_end_a_join() {
     assert!(answered.load(Ordering::SeqCst) > 3, "it went on asking");
 }
 
+/// One forged certificate and then the lighthouse's own "pending": the join
+/// ends by saying that nobody approved it.
+#[test]
+fn pending_after_a_junk_certificate_is_what_the_join_says_at_its_end() {
+    let tmp = TempDir::new();
+    let secret = [8u8; 32];
+    let fake = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = fake.local_addr().unwrap();
+    fake.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let fake = Wire::on(fake, &secret);
+    thread::spawn(move || {
+        let mut answer = Packet::EnrollIssued {
+            cert: vec![1, 2, 3],
+        };
+        while let Some((_, from)) = fake.recv() {
+            fake.send_to(&answer.encode().unwrap(), from);
+            answer = Packet::EnrollPending;
+        }
+    });
+    let mut o = JoinOpts::new(
+        &ca::make_join_string(&at.to_string(), &[7; 32], &secret),
+        "laptop",
+        tmp.join("node"),
+    );
+    o.poll_interval = Duration::from_millis(100);
+    o.timeout = Duration::from_secs(2);
+    let err = enroll::join(&o, |_| {}).expect_err("never approved");
+    assert!(err.to_string().contains("without approval"), "{err}");
+}
+
 /// A join string with the wrong mesh secret gets no answer at all, and the
 /// lighthouse learns of it only as datagrams it could not authenticate: no
 /// request is queued, nothing is written to `pending/`.

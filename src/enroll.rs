@@ -400,6 +400,8 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                 match Packet::decode(&opened.packet) {
                     Ok(Packet::EnrollPending) => {
                         pending_this_poll = true;
+                        // (then what came before was not the lighthouse's)
+                        bad_cert = None;
                         if !announced_pending {
                             announced_pending = true;
                             progress(JoinEvent::Pending);
