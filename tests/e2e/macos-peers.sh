@@ -83,6 +83,28 @@ info "names"
 eventually "ping of peer.mesh is answered" 20 ping1 peer.mesh
 ok "/etc/hosts names the peer" grep -q "^$PEER.peer\.mesh$" /etc/hosts
 
+# ---- the mesh address from another link -------------------------------------
+# Linux takes a packet for any of its addresses on any interface, and meshd has
+# a rule against that. Does a Mac that is no router? Asked here over a feth
+# pair; what comes out is printed, not judged. (The control, an address of the
+# receiving end, must be reached: else the question was not asked.)
+info "is the mesh address reached from another link? (net.inet.ip.forwarding=$(sysctl -n net.inet.ip.forwarding))"
+if ifconfig feth5 create && ifconfig feth6 create && ifconfig feth5 peer feth6 &&
+  ifconfig feth5 inet 10.201.0.1/24 up && ifconfig feth5 inet6 2001:db8:c9::1 prefixlen 64 && ifconfig feth6 up; then
+  sleep 3 # (the IPv6 address is tentative for a moment)
+  ether() { ifconfig "$1" | awk '$1 == "ether" { print $2 }'; }
+  over_link() { python3 -I "$HERE/macos_link.py" feth6 "$(ether feth5)" "$(ether feth6)" "$1" "$2" 2>&1 | tail -1; }
+  ok "(control) the probe over the feth pair arrives" test "$(over_link 10.201.0.1 10.201.0.2)" = reached
+  MAC6=$(status | sed -n 's/^ipv6 address: //p')
+  echo "Y1 macOS: $MAC from the link's network: $(over_link "$MAC" 10.201.0.2)"
+  echo "Y1 macOS: $MAC in a peer's name: $(over_link "$MAC" "$PEER")"
+  [ -n "$MAC6" ] && echo "Y1 macOS: $MAC6 from the link's network: $(over_link "$MAC6" 2001:db8:c9::2)"
+else
+  fail "(setup) no second feth pair"
+fi
+ifconfig feth5 destroy 2>/dev/null
+ifconfig feth6 destroy 2>/dev/null
+
 # ---- a subnet route, there and back -----------------------------------------
 info "a subnet route through a played router"
 eventually "a host behind the router answers ping" 30 ping1 10.99.0.7
