@@ -99,7 +99,7 @@ The receiver does, in this order:
    later version. meshd sends zeros.
 4. Only for HS1 and ENROLL_REQUEST: drop if `ts` differs from the own clock by
    more than 120 s (wrapping 32-bit difference). Drop if the nonce was accepted
-   before. Accepted nonces are remembered for 245 s, at most 65 536 of them;
+   before. Accepted nonces are remembered for 245 s, at most 131 072 of them;
    when the cache is full, new HS1s and requests are dropped.
 
 **The mark: whom a request is for.** From 1.0, a sender may say in an HS1 or

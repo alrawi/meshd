@@ -428,13 +428,15 @@ no reply and no state change). 245 s because the window is 120 s either side
 of the receiver's clock, so a datagram can be accepted for 240 s (and, the
 window being inclusive and judged in whole seconds, 241): the entry outlives
 the last moment the datagram could pass the `ts` check, so one datagram is
-never accepted twice. The cache holds at most 65 536 nonces (a few MB); when
+never accepted twice. The cache holds at most 131 072 nonces (about 35 MB at
+the most, 40 while it grows, measured with each from another IPv6 /48); when
 it is full, *new* HS1s and enrollment requests are dropped and counted
 (`obfs_replay_full`) rather than evicting live entries, which would reopen
 the replay. Only secret-holders can add to it, and no one source can fill it:
 before a nonce is remembered its source (an IPv4 address, an IPv6 /64; over
 HTTPS the forwarded one) is asked for a limit with the numbers of the HS1
-limit, and may hold at most 2048 entries, an IPv6 /48 at most 8192 in all. A
+limit, and may hold at most 8192 entries, an IPv6 /48 at most 16 384 in all
+(a source that keeps to the limit adds at most 7904 in 245 s). A
 datagram refused there is not remembered (counted among the limited); a repeat
 is a repeat whatever the limit says. What is left: many sources, or addresses
 made up in the UDP header, can still fill it. A first message relayed by the

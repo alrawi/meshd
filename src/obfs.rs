@@ -81,7 +81,7 @@ pub const REPLAY_TTL: Duration = Duration::from_secs(2 * TS_WINDOW_SECS as u64 +
 /// Nonces remembered at most. When the cache is full, new HS1s and
 /// enrollment requests are dropped (and counted); live entries are never
 /// evicted.
-pub const REPLAY_CAPACITY: usize = 65_536;
+pub const REPLAY_CAPACITY: usize = 131_072;
 /// HS1 and enrollment requests are refused when their `ts` is further than
 /// this from the receiver's clock.
 pub const TS_WINDOW_SECS: u32 = 120;
@@ -529,9 +529,12 @@ pub enum Replay {
 }
 
 /// Nonces one source (an IPv4 address, an IPv6 /64) may hold at once, so that
-/// none can fill the cache. Thirty computers behind one address, all joining
-/// or starting together, stay well below.
-pub const REPLAY_SOURCE_SHARE: usize = REPLAY_CAPACITY / 32;
+/// none can fill the cache. More than the lighthouse's limit of 32 a second
+/// after 64 at once can bring in [`REPLAY_TTL`] (7,904), so that whoever keeps
+/// to the limit is never refused for the share. (Computers that wait for
+/// approval count too, one request every 3 s: thirty behind one address are
+/// 2,450.)
+pub const REPLAY_SOURCE_SHARE: usize = REPLAY_CAPACITY / 16;
 /// The same for an IPv6 /48 in all.
 pub const REPLAY_NET_SHARE: usize = REPLAY_CAPACITY / 8;
 /// Nonces of one's own requests remembered at once, beside the others and
@@ -1313,6 +1316,24 @@ mod tests {
             c.check_from(&nonce(REPLAY_NET_SHARE), other, t0),
             Replay::Fresh
         );
+    }
+
+    /// A source that keeps to the lighthouse's limit is never refused for its
+    /// share, however long it does.
+    #[test]
+    fn the_share_is_more_than_the_allowed_rate_can_fill() {
+        let limit = crate::lighthouse::Timing::default().handshake_per_ip;
+        let mut c = ReplayCache::new(REPLAY_CAPACITY, REPLAY_TTL);
+        c.limit_sources(limit);
+        let (t0, a) = (Instant::now(), Some("198.51.100.1".parse().unwrap()));
+        let burst = limit.burst as u64;
+        for i in 0..burst + 600 * limit.per_sec as u64 {
+            let mut nonce = [0u8; NONCE_LEN];
+            nonce[..8].copy_from_slice(&i.to_be_bytes());
+            let at = (i + 1).saturating_sub(burst) as f64 / limit.per_sec;
+            let at = t0 + Duration::from_secs_f64(at + 0.001);
+            assert_eq!(c.check_from(&nonce, a, at), Replay::Fresh, "{i}");
+        }
     }
 
     /// The limit is asked before the nonce is remembered; thirty computers
