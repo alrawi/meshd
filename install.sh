@@ -1592,6 +1592,12 @@ caddy_put() { # CONTENT FILE [validate]
   priv cp "$1" "$cp_new" || { priv rm -f "$cp_new"; return 1; }
   if [ -n "${3:-}" ] && ! caddy_validate "$cp_new"; then priv rm -f "$cp_new"; return 1; fi
   priv mv -f "$cp_new" "$2" || { priv rm -f "$cp_new"; return 1; }
+  cp "$1" "$tmp/web/put"  # what this run wrote last
+}
+# FILE is still what this run read, or wrote last: nobody edited it meanwhile.
+# Asked just before each write: this run waits for minutes in places.
+caddy_mine() { # FILE
+  if [ -f "$tmp/web/put" ]; then web_same "$tmp/web/put" "$1"; else web_same "$tmp/web/now" "$1"; fi
 }
 
 # The status the website gives for PATH, asked on this server with the domain
@@ -1652,7 +1658,11 @@ web_rollback() {
   else say "Putting everything back as it was..."; fi
   rb_cf=$(caddyfile_path)
   WEB_FIX=""; WEB_KEEP=""
-  if ! web_same "$tmp/web/Caddyfile" "$rb_cf"; then
+  rb_theirs=0
+  if ! web_same "$tmp/web/Caddyfile" "$rb_cf" && ! caddy_mine "$rb_cf"; then
+    rb_theirs=1
+    warn "$rb_cf was changed by somebody else meanwhile, so I left it alone. If it has lines under 'meshd: HTTPS fallback', delete them."
+  elif ! web_same "$tmp/web/Caddyfile" "$rb_cf"; then
     caddy_put "$tmp/web/Caddyfile" "$rb_cf"
     web_same "$tmp/web/Caddyfile" "$rb_cf" || web_keep "$tmp/web/Caddyfile" "$rb_cf"
   fi
@@ -1700,6 +1710,8 @@ web_rollback() {
   elif [ -n "$WEB_OLD" ] && ! web_old_answers; then
     bad "the files are as they were and your website answers, but the HTTPS fallback, which worked before, does not answer now"
     END_NEXT="sudo systemctl restart $LH_UNIT caddy"
+  elif [ "$rb_theirs" = 1 ]; then
+    warn "everything else is as it was before"
   elif [ "$WEB_CADDY_WAS" = 1 ] && [ -n "$WEB_BEFORE" ]; then
     ok "everything is as it was before; your website answers"
   else
@@ -1879,6 +1891,7 @@ web_on() { # DOMAIN[:PORT]
   case "$WEB_D" in *:*) WEB_P=${WEB_D#*:}; WEB_D=${WEB_D%%:*} ;; esac
   web_read || die "cannot read the setting from $STATE_DIR/mesh.toml; nothing was changed"
   mkdir -p "$tmp/web"
+  rm -f "$tmp/web/put"
   priv cat "$WEB_CF" > "$tmp/web/now" || die "cannot read $WEB_CF; nothing was changed"
   caddy_strip "$tmp/web/now" "$tmp/web/bare" || die "cannot read $WEB_CF; nothing was changed"
   wo_at_same=0
@@ -2077,6 +2090,7 @@ web_on() { # DOMAIN[:PORT]
     fi
   fi
   if ! cmp -s "$tmp/web/first" "$tmp/web/now"; then
+    caddy_mine "$WEB_CF" || web_fail "$WEB_CF was changed while this ran; your change is kept, run this again"
     web_backup "$WEB_CF"
     caddy_put "$tmp/web/first" "$WEB_CF" validate || web_fail "Caddy does not accept the file with the new line"
     ok "added the line to $WEB_CF (your old file: $WEB_BACKUP)"
@@ -2131,12 +2145,17 @@ web_drop_old() { # who was connected, who of all had the old address
     [ -z "$WEB_UNHEARD" ] || warn "these have not taken the new address:$WEB_UNHEARD. Each needs to connect once over UDP, or a new join string"
   fi
   if cmp -s "$tmp/web/want" "$tmp/web/first"; then return 0; fi
+  if ! caddy_mine "$WEB_CF"; then
+    warn "$WEB_CF was changed meanwhile; the old line is still in it. Run this again later"
+    return 0
+  fi
   if caddy_put "$tmp/web/want" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1 &&
     { [ -z "$WEB_BEFORE" ] || poll 10 web_answers_like "$WEB_D" "$WEB_P" "$WEB_BEFORE"; } &&
     poll 10 web_upgrades "$WEB_D" "$WEB_P" "$WEB_PATH"; then
     ok "took the old line out of $WEB_CF"
   else
-    caddy_put "$tmp/web/first" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1
+    ! caddy_mine "$WEB_CF" ||
+      { caddy_put "$tmp/web/first" "$WEB_CF" validate && priv systemctl reload caddy >/dev/null 2>&1; }
     warn "could not take the old line out of $WEB_CF; both lines are there. Run this again later"
   fi
 }
@@ -2195,6 +2214,7 @@ web_off() {
   WEB_CF=$(caddyfile_path)
   web_read || die "cannot read the setting from $STATE_DIR/mesh.toml; nothing was changed"
   mkdir -p "$tmp/web"
+  rm -f "$tmp/web/put"
   : > "$tmp/web/now"
   ! test_p -e "$WEB_CF" || priv cat "$WEB_CF" > "$tmp/web/now" || die "cannot read $WEB_CF; nothing was changed"
   caddy_strip "$tmp/web/now" "$tmp/web/bare" || die "cannot read $WEB_CF; nothing was changed"
@@ -2236,6 +2256,7 @@ web_off_caddy() {
   if ! cmp -s "$tmp/web/bare" "$tmp/web/now"; then
     wc_why=""
     if ! have caddy; then wc_why="Caddy is not installed here"
+    elif ! caddy_mine "$WEB_CF"; then wc_why="it was changed while this ran"
     elif test_p -L "$WEB_CF"; then wc_why="it is a link"
     elif ! caddy_validate "$WEB_CF"; then wc_why="Caddy does not accept the file as it is now"
     fi
@@ -2285,6 +2306,7 @@ web_uninstall() {
   wu_cf=$(caddyfile_path)
   test_p -e "$wu_cf" || return 0
   mkdir -p "$tmp/web"
+  rm -f "$tmp/web/put"
   priv cat "$wu_cf" > "$tmp/web/now" 2>/dev/null || return 0
   grep -Fq -- "$WEB_MARK" "$tmp/web/now" || return 0
   caddy_strip "$tmp/web/now" "$tmp/web/bare" || return 0
