@@ -686,7 +686,7 @@ fn ask_lighthouse(
     // anyway)
     let marked = SocketOpts {
         fwmark: cfg!(target_os = "linux").then_some(cfg.fwmark),
-        bound_if: None,
+        bound: Default::default(),
     };
     let (sock, socket_opts) = match bind_socket(0, marked) {
         Ok(s) => (s, marked),

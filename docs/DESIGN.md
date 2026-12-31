@@ -432,7 +432,8 @@ on the command line, and in a lighthouse's advertisement). Padding never
 takes a datagram past **1472** bytes. For a bucket size that does not divide
 1472 the datagrams that are longer than the last multiple of `N` are sent as
 1472 bytes, a bucket of their own (with `N = 256` the buckets are 256, 512,
-768, 1024, 1280 and 1472).
+768, 1024, 1280 and 1472). On an IPv6 path the limit is **1452** bytes, for
+the padding inside a RELAY too.
 
 *Constant size* is the largest datagram the tunnel MTU (1300) allows on the
 link: **1368 bytes** to another node (a full-MTU IP packet: 1300 + 1 message
@@ -1383,10 +1384,30 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     the connmark rules it is not needed and is not used. The blackhole alone,
     with the connmark rules in place and `rp_filter` at 1 and at 2, keeps the
     lighthouse session up in the end-to-end test.
+
+    **The same for IPv6, where only a firewall checks.** The kernel has no
+    reverse-path filter for IPv6, but firewalls do (firewalld's
+    `IPv6_rpfilter`, on by default: `fib saddr . mark . iif oif missing drop`,
+    ahead of connection tracking in some versions). With IPv6 refused, that
+    lookup for a reply to meshd's sockets ends at the refusal unless the reply
+    already carries the mark. So while the refusal is in, an nft table
+    `ip6 meshd-mark-<if>` (prerouting, priority -310) gives a packet for a
+    socket with meshd's mark that mark (`socket mark <fwmark> meta mark set
+    <fwmark>`); without `nft`, `ip6tables -t raw` rules tagged `meshd:<if>`
+    with `-m socket --nowildcard --restore-skmark`, which do the same for
+    whatever socket the packet is for. No conntrack entry and no port is
+    involved, so it serves the UDP socket, the TCP fallback and the name
+    lookup alike. It goes with the refusal, is put back at a refresh, and a
+    leftover is removed by the next start. If it cannot be installed (no
+    socket match in the kernel), meshd warns and goes on.
   - **macOS: interface binding.** The UDP socket is bound to the default
     interface's index (`IP_BOUND_IF`, via `socket2`), re-bound when the default
     interface changes (the 30 s refresh) and immediately after a
-    `ENETUNREACH`/`EHOSTUNREACH` send error. Subnet routes and the exit halves
+    `ENETUNREACH`/`EHOSTUNREACH` send error. The IPv6
+    sockets are bound to the interface of IPv6's own default route
+    (`IPV6_BOUND_IF`): the one IPv4 uses if that one has IPv6, else the first
+    that is no tunnel, else IPv4's. A bound socket sends past the reject route
+    of the IPv6 refusal. Subnet routes and the exit halves
     `0.0.0.0/1`, `128.0.0.0/1` are `route -n add` (never `change`, so a route
     that another interface holds is skipped with a warning, and for a half of
     the exit route the exit is refused), and recorded in the state file.

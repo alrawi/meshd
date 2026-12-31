@@ -216,6 +216,13 @@ impl PadPolicy {
         }
     }
 
+    /// The same padding, stopping short of a datagram of `max` bytes: what
+    /// the path carries in one piece.
+    pub fn within(self, kind: PacketKind, base: usize, max: usize) -> PadPolicy {
+        let extra = self.amount(kind, base).min(max.saturating_sub(base));
+        PadPolicy::To(u16::try_from(base + extra).unwrap_or(u16::MAX))
+    }
+
     fn resolve(self, kind: PacketKind) -> PadPolicy {
         match (self, kind) {
             (PadPolicy::Auto { .. }, PacketKind::Sized) => PadPolicy::None,

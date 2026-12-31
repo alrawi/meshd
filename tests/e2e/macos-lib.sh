@@ -454,8 +454,10 @@ lighthouse_away() {
 sends_through() { # interface
   local idx
   idx=$(python3 -I -c 'import socket, sys; print(socket.if_nametoindex(sys.argv[1]))' "$1") || return 1
-  [ "$(grep 'now sending through interface index' "$WORK/up.log" | tail -n 1)" = \
-    "meshd: now sending through interface index Some($idx)" ]
+  case $(grep 'now sending through interface index' "$WORK/up.log" | tail -n 1) in
+    "meshd: now sending through interface index Some($idx)"*) return 0 ;;
+  esac
+  return 1
 }
 
 # A capture on the uplink that is to stay empty counts only if it was alive:

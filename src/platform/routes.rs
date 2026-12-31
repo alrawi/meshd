@@ -53,8 +53,8 @@ use crate::node::{ExitInfo, Hooks, RouteEntry};
 use crate::platform::cmd::{failure_text, Cmd, Output, Runner};
 use crate::platform::marks::Marks;
 use crate::platform::net::{
-    macos_primary, parse_linux_default, parse_macos_defaults, parse_macos_routes,
-    prefix_to_netmask, Gateway, MacDefault, MacRoute,
+    macos_ipv6_interface, macos_primary, parse_linux_default, parse_macos_defaults,
+    parse_macos_routes, prefix_to_netmask, Gateway, MacDefault, MacRoute,
 };
 use crate::platform::state::{Changes, StateFile, StatusBoard};
 
@@ -200,6 +200,11 @@ pub const MAC_BLOCK6: [&str; 2] = ["2000::/3", "64:ff9b::/32"];
 pub trait RouteNet: Send + Sync {
     /// The machine's real default route (never the mesh interface's).
     fn default_gateway(&self) -> Result<Option<Gateway>>;
+    /// macOS: the interface to bind IPv6 sockets to, `v4` being the one of
+    /// IPv4's default route. `None`: IPv6 has no default of its own.
+    fn ipv6_interface(&self, _v4: Option<&str>) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Make the machine match `want`; return what is installed afterwards.
     /// Must be safe to call at any time, any number of times.
     fn sync(&self, want: &Want) -> Installed;
@@ -1127,7 +1132,23 @@ impl RouteNet for LinuxNet {
             have.clat = self.uplink().filter(|i| i.starts_with("clat"));
             block = have.clat.is_none();
         }
+        // a firewall's reverse-path check must see meshd's replies marked
+        // before the refusal is there to meet
+        if block && self.ipv6_stack() {
+            if let Err(e) = self.marks.ensure6() {
+                self.say_once("marks6-unavailable", || {
+                    format!(
+                        "WARNING: the IPv6 mark rule could not be installed ({e}). A firewall \
+                         that checks the reverse path (firewalld's IPv6_rpfilter) would drop the \
+                         replies to meshd's own IPv6 packets while the exit node is in use"
+                    )
+                });
+            }
+        }
         let done = self.block_ipv6(block);
+        if !(block && done) {
+            self.marks.remove6();
+        }
         have.ipv6_blocked = block && done && self.ipv6_stack();
         have.ipv6_open = block && !done && self.has_ipv6();
         // ---- the earlier strict run's rules go once ours hold (or this run
@@ -2144,6 +2165,15 @@ impl MacNet {
 impl RouteNet for MacNet {
     fn default_gateway(&self) -> Result<Option<Gateway>> {
         Ok(macos_primary(&self.table()?.defaults, &self.mesh_if))
+    }
+
+    fn ipv6_interface(&self, v4: Option<&str>) -> Result<Option<String>> {
+        let o = crate::platform::cmd::run_checked(
+            &*self.runner,
+            &Cmd::new("netstat", &["-rn", "-f", "inet6"]),
+        )?;
+        let defaults = parse_macos_defaults(&o.stdout);
+        Ok(macos_ipv6_interface(&defaults, v4, &self.mesh_if))
     }
 
     fn retry_soon(&self) -> bool {
@@ -3206,6 +3236,8 @@ mod tests {
         taken_addr: Arc<Mutex<Option<(String, String)>>>,
         /// The connmark nft table, as `nft list table` would show it.
         nft_marks: Arc<Mutex<Option<String>>>,
+        /// The IPv6 mark table, the same way.
+        nft_marks6: Arc<Mutex<Option<String>>>,
         /// nft and iptables refuse to install the connmark rules.
         marks_broken: Arc<Mutex<bool>>,
         /// `ip rule add` of a rule for this priority fails.
@@ -3234,7 +3266,7 @@ mod tests {
                 let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
                 let ok = |s: &str| Some(Ok(Output::success(s)));
                 let err = |s: &str| Some(Ok(Output::failure(s)));
-                if c.prog == "iptables" {
+                if c.prog == "iptables" || c.prog == "ip6tables" {
                     return if *k.marks_broken.lock().unwrap() {
                         err("iptables: no such table")
                     } else {
@@ -3254,7 +3286,12 @@ mod tests {
                                     !l.starts_with("add table") && !l.starts_with("delete table")
                                 })
                                 .collect();
-                            *k.nft_marks.lock().unwrap() = Some(body.join("\n"));
+                            let table = if text.starts_with("add table ip6 ") {
+                                &k.nft_marks6
+                            } else {
+                                &k.nft_marks
+                            };
+                            *table.lock().unwrap() = Some(body.join("\n"));
                             ok("")
                         }
                         ["list", "table", "ip", _] => match &*k.nft_marks.lock().unwrap() {
@@ -3265,6 +3302,16 @@ mod tests {
                             Some(_) => ok(""),
                             None => err("Error: No such file or directory"),
                         },
+                        ["list", "table", "ip6", _] => match &*k.nft_marks6.lock().unwrap() {
+                            Some(t) => ok(t),
+                            None => err("Error: No such file or directory"),
+                        },
+                        ["delete", "table", "ip6", _] => {
+                            match k.nft_marks6.lock().unwrap().take() {
+                                Some(_) => ok(""),
+                                None => err("Error: No such file or directory"),
+                            }
+                        }
                         _ => None,
                     };
                 }
@@ -4278,6 +4325,60 @@ mod tests {
         assert_eq!(rules6(&k), blocked6());
         let have = net.sync(&want(&[], false, false));
         assert!(!have.ipv6_blocked && rules6(&k).is_empty(), "{have:?}");
+    }
+
+    #[test]
+    fn linux_marks_ipv6_replies_exactly_while_ipv6_is_refused() {
+        let (net, k, runner, _) = linux6();
+        net.sync(&want(&["192.168.50.0/24"], false, false));
+        assert!(k.nft_marks6.lock().unwrap().is_none());
+        assert!(net.sync(&want(&[], true, false)).ipv6_blocked);
+        let table = k.nft_marks6.lock().unwrap().clone().unwrap();
+        assert!(
+            table.contains("socket mark 0xca6c meta mark set 0xca6c"),
+            "{table}"
+        );
+        // it is there before the refusal is
+        let lines = runner.lines();
+        let refusal = lines
+            .iter()
+            .position(|l| l.contains("-6 rule add priority 31902"))
+            .unwrap();
+        let load = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| *i < refusal && l.starts_with("nft -f -"))
+            .count();
+        assert_eq!(load, 2, "both tables: {lines:?}");
+        // `nft flush ruleset`: back at the next look
+        *k.nft_marks6.lock().unwrap() = None;
+        net.sync(&want(&[], true, false));
+        assert!(k.nft_marks6.lock().unwrap().is_some());
+        net.sync(&want(&["192.168.50.0/24"], false, false));
+        assert!(
+            k.nft_marks6.lock().unwrap().is_none(),
+            "gone with the refusal"
+        );
+        // and at a stop with the exit in use
+        net.sync(&want(&[], true, false));
+        assert!(net.remove_all());
+        assert!(k.nft_marks6.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn linux_an_exit_goes_in_when_only_the_ipv6_mark_rule_cannot() {
+        let (net, k, runner, _) = linux6();
+        let kernel = k.handler();
+        runner.on(move |c| {
+            let ipv6 = c.stdin.as_deref().is_some_and(|t| t.contains("table ip6 "));
+            if ipv6 || c.prog == "ip6tables" {
+                return Some(Ok(Output::failure("Error: no socket match")));
+            }
+            kernel(c)
+        });
+        let have = net.sync(&want(&[], true, false));
+        assert!(have.exit && have.ipv6_blocked, "{have:?}");
+        assert!(have.refused.is_none());
     }
 
     #[test]

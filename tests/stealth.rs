@@ -90,7 +90,7 @@ fn dialer(mesh: &Mesh, id: &Ident, target: SocketAddrV4) -> Dialer {
         other: None,
         web: None,
         fwmark: None,
-        bound_if: None,
+        bound: Default::default(),
         timing: ClientTiming::default(),
     }
 }

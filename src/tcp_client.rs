@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use rand::Rng;
 
+use crate::node::Bound;
 use crate::obfs::StreamKey;
 use crate::platform::sys;
 use crate::stream::{Dir, FrameReader, FrameWriter, LenMask};
@@ -132,7 +133,7 @@ struct State {
     /// The next connection goes that way.
     use_other: bool,
     fwmark: Option<u32>,
-    bound_if: Option<u32>,
+    bound: Bound,
     /// The HTTPS fallback: connections are TLS and an upgrade of this.
     web: Option<WebRoute>,
     /// Why the last attempt by HTTPS failed; cleared when one works.
@@ -336,11 +337,11 @@ impl TcpClient {
 
     /// Socket options for the next connection (and a reconnect if they
     /// changed).
-    pub fn set_socket_opts(&self, fwmark: Option<u32>, bound_if: Option<u32>) {
+    pub fn set_socket_opts(&self, fwmark: Option<u32>, bound: Bound) {
         let mut st = self.inner.lock();
-        if st.fwmark != fwmark || st.bound_if != bound_if {
+        if st.fwmark != fwmark || st.bound != bound {
             st.fwmark = fwmark;
-            st.bound_if = bound_if;
+            st.bound = bound;
             st.generation += 1;
             st.changed += 1;
             st.ready = None;
@@ -499,7 +500,7 @@ impl TcpClient {
     /// and nothing is closed before the new one is there (or has failed).
     pub fn replace(&self) {
         let inner = &self.inner;
-        let (made, fwmark, bound_if, generation) = {
+        let (made, fwmark, bound, generation) = {
             let mut st = inner.lock();
             let (Some(target), true) = (st.target, st.wanted) else {
                 return;
@@ -529,14 +530,14 @@ impl TcpClient {
                 },
             };
             st.trying = true;
-            (made, st.fwmark, st.bound_if, st.generation)
+            (made, st.fwmark, st.bound, st.generation)
         };
         let inner2 = inner.clone();
         let spawned = thread::Builder::new()
             .name("meshd-tcp-new".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                let res = dial(&inner2, &made, fwmark, bound_if);
+                let res = dial(&inner2, &made, fwmark, bound);
                 let mut st = inner2.lock();
                 st.trying = false;
                 // the settings or the connection may have moved on meanwhile
@@ -635,7 +636,7 @@ fn jittered(d: Duration) -> Duration {
 fn connect(
     addr: SocketAddr,
     fwmark: Option<u32>,
-    bound_if: Option<u32>,
+    bound: Bound,
     t: Duration,
 ) -> io::Result<TcpStream> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -646,7 +647,7 @@ fn connect(
             .map_err(|e| io::Error::new(e.kind(), format!("cannot set SO_MARK {mark}: {e}")))?;
     }
     #[cfg(target_os = "macos")]
-    if let Some(i) = bound_if {
+    if let Some(i) = bound.to(addr) {
         let i4 = std::num::NonZeroU32::new(i);
         match addr {
             SocketAddr::V4(_) => s.bind_device_by_index_v4(i4),
@@ -654,7 +655,7 @@ fn connect(
         }
         .map_err(|e| io::Error::new(e.kind(), format!("cannot bind to interface {i}: {e}")))?;
     }
-    let _ = (fwmark, bound_if);
+    let _ = (fwmark, bound);
     s.connect_timeout(&addr.into(), t)?;
     let stream: TcpStream = s.into();
     let _ = stream.set_nodelay(true);
@@ -677,7 +678,7 @@ fn manager(inner: &Arc<Inner>) {
     );
     let mut last_err_log: Option<Instant> = None;
     while !inner.stop.load(Ordering::Relaxed) {
-        let (made, fwmark, bound_if, generation, changed, ready) = {
+        let (made, fwmark, bound, generation, changed, ready) = {
             let mut st = inner.lock();
             let ready = st.ready.take();
             let made = st.target.filter(|_| st.wanted).map(|target| {
@@ -694,14 +695,7 @@ fn manager(inner: &Arc<Inner>) {
                     },
                 }
             });
-            (
-                made,
-                st.fwmark,
-                st.bound_if,
-                st.generation,
-                st.changed,
-                ready,
-            )
+            (made, st.fwmark, st.bound, st.generation, st.changed, ready)
         };
         let Some(made) = made else {
             inner.wait(POLL);
@@ -713,7 +707,7 @@ fn manager(inner: &Arc<Inner>) {
         let ready = ready.filter(|(_, a)| *a == authority);
         let res = match ready {
             Some((dialled, _)) => Ok(dialled),
-            None => dial(inner, &made, fwmark, bound_if),
+            None => dial(inner, &made, fwmark, bound),
         };
         inner.lock().connecting = None;
         let (lived, mut at_once) = match res {
@@ -822,13 +816,8 @@ struct Dialled {
 
 /// Connect to what `made` says: the TCP connection and, for HTTPS, the
 /// handshake and the upgrade.
-fn dial(
-    inner: &Inner,
-    made: &Made,
-    fwmark: Option<u32>,
-    bound_if: Option<u32>,
-) -> io::Result<Dialled> {
-    let stream = connect(made.addr, fwmark, bound_if, inner.timing.connect_timeout)?;
+fn dial(inner: &Inner, made: &Made, fwmark: Option<u32>, bound: Bound) -> io::Result<Dialled> {
+    let stream = connect(made.addr, fwmark, bound, inner.timing.connect_timeout)?;
     let sock = stream.try_clone().ok();
     let (link, early) = link(inner, stream, made.web.as_ref())?;
     Ok(Dialled { link, early, sock })
@@ -837,7 +826,7 @@ fn dial(
 /// While the plain stream is in use and HTTPS has never worked: try HTTPS
 /// beside it, now and then. What it makes takes over.
 fn maybe_try_web(inner: &Arc<Inner>) {
-    let (made, fwmark, bound_if) = {
+    let (made, fwmark, bound) = {
         let mut st = inner.lock();
         let due = st.next_trial.is_none_or(|t| Instant::now() >= t);
         let (Some(w), Some(target)) = (&st.web, st.target) else {
@@ -851,19 +840,19 @@ fn maybe_try_web(inner: &Arc<Inner>) {
             web: Some(w.addr.clone()),
         };
         st.trying = true;
-        (made, st.fwmark, st.bound_if)
+        (made, st.fwmark, st.bound)
     };
     let inner2 = inner.clone();
     let spawned = thread::Builder::new()
         .name("meshd-tcp-try".into())
         .stack_size(512 * 1024)
         .spawn(move || {
-            let res = dial(&inner2, &made, fwmark, bound_if);
+            let res = dial(&inner2, &made, fwmark, bound);
             let mut st = inner2.lock();
             st.trying = false;
             st.next_trial = Some(Instant::now() + jittered(inner2.timing.web_retry));
             // the settings may have moved on meanwhile
-            if !made.fits(&st) || st.fwmark != fwmark || st.bound_if != bound_if {
+            if !made.fits(&st) || st.fwmark != fwmark || st.bound != bound {
                 return;
             }
             match (res, &made.web) {

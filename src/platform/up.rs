@@ -12,7 +12,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
-use crate::node::{bind_node_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
+use crate::node::{bind_node_socket, initial_lighthouse, Bound, Node, NodeOpts, SocketOpts};
 use crate::platform::cmd::{self, Phase, Runner, SystemRunner};
 use crate::platform::devsel;
 use crate::platform::hosts;
@@ -326,6 +326,21 @@ fn followed_if_index(
     }
 }
 
+/// What IPv6 sockets are bound to: the interface of IPv6's default route,
+/// else the one IPv4 uses. A table that could not be read changes nothing.
+fn followed_if_index6(
+    net: &dyn RouteNet,
+    index: impl Fn(&str) -> Option<u32>,
+    v4: Option<u32>,
+    bound: Option<u32>,
+) -> Option<u32> {
+    let primary = net.default_gateway().ok().flatten().map(|g| g.iface);
+    match net.ipv6_interface(primary.as_deref()) {
+        Ok(i) => i.and_then(|i| index(&i)).or(v4),
+        Err(_) => bound,
+    }
+}
+
 /// The interface index of the default route (macOS binds the socket to it).
 fn default_if_index(net: &dyn RouteNet) -> Option<u32> {
     net.default_gateway()
@@ -570,14 +585,20 @@ fn run_node(
     // Bind the UDP socket before any route is installed: a route that
     // exists while the socket is not yet kept off the tunnel would carry
     // meshd's own packets into it.
-    let mut bound_if = if os == Os::MacOs {
+    let bound_if = if os == Os::MacOs {
         default_if_index(&*net)
     } else {
         None
     };
+    let mut bound = Bound {
+        v4: bound_if,
+        v6: (os == Os::MacOs)
+            .then(|| followed_if_index6(&*net, sys::if_index, bound_if, bound_if))
+            .flatten(),
+    };
     let socket_opts = SocketOpts {
         fwmark: (os == Os::Linux).then_some(config.fwmark),
-        bound_if,
+        bound,
     };
     let sock = bind_node_socket(dir, config.listen_port, socket_opts)
         .map_err(|e| Error::state(format!("cannot bind the UDP socket: {e}")))?;
@@ -741,20 +762,28 @@ fn run_node(
         // *before* the socket is unbound and comes back only after it is
         // bound again.
         if os == Os::MacOs {
-            let idx = followed_if_index(net.default_gateway(), sys::if_index, bound_if);
-            if idx != bound_if {
-                if idx.is_none() {
+            let v4 = followed_if_index(net.default_gateway(), sys::if_index, bound.v4);
+            let now = Bound {
+                v4,
+                v6: followed_if_index6(&*net, sys::if_index, v4, bound.v6),
+            };
+            if now != bound {
+                if now.v4.is_none() {
                     routes.set_bound(false);
                 }
-                match handle.bind_interface(idx) {
+                match handle.bind_interfaces(now) {
                     Ok(()) => {
-                        crate::errln!("meshd: now sending through interface index {idx:?}");
-                        bound_if = idx;
+                        crate::errln!(
+                            "meshd: now sending through interface index {:?} (IPv6: {:?})",
+                            now.v4,
+                            now.v6
+                        );
+                        bound = now;
                     }
-                    Err(e) => crate::errln!("meshd: cannot bind to interface {idx:?}: {e}"),
+                    Err(e) => crate::errln!("meshd: cannot bind to interface {:?}: {e}", now.v4),
                 }
             }
-            routes.set_bound(bound_if.is_some());
+            routes.set_bound(bound.v4.is_some());
         }
         // re-assert rules and routes, whatever the interfaces did
         refresh_and_look(
@@ -967,6 +996,49 @@ mod tests {
         // `forward = true` does not bypass the engine's certificate checks;
         // here it only turns the OS side on
         assert!(should_forward(&plain, Some(true)));
+    }
+
+    #[test]
+    fn ipv6_follows_its_own_default_route() {
+        use crate::platform::routes::{Installed, Want};
+        struct Net(Option<&'static str>, bool);
+        impl RouteNet for Net {
+            fn default_gateway(&self) -> Result<Option<Gateway>> {
+                Ok(self.0.map(|i| Gateway {
+                    ip: None,
+                    iface: i.to_owned(),
+                }))
+            }
+            fn ipv6_interface(&self, v4: Option<&str>) -> Result<Option<String>> {
+                if self.1 {
+                    return Err(Error::state("netstat failed"));
+                }
+                // en0 has IPv6 beside IPv4; else en5 is where IPv6 goes
+                Ok(match v4 {
+                    Some("en0") => Some("en0".to_owned()),
+                    Some("en7") => None,
+                    _ => Some("en5".to_owned()),
+                })
+            }
+            fn sync(&self, _: &Want) -> Installed {
+                Installed::default()
+            }
+            fn remove_stale(&self, _: Option<&Changes>) -> bool {
+                false
+            }
+            fn remove_all(&self) -> bool {
+                true
+            }
+        }
+        let index = |i: &str| Some(i[2..].parse::<u32>().unwrap() + 10);
+        let at = |n: Net, v4, was| followed_if_index6(&n, index, v4, was);
+        assert_eq!(at(Net(Some("en0"), false), Some(10), None), Some(10));
+        // no IPv4 network at all
+        assert_eq!(at(Net(None, false), None, None), Some(15));
+        // IPv6 has no default: as IPv4
+        assert_eq!(at(Net(Some("en7"), false), Some(17), Some(15)), Some(17));
+        // not to be read: nothing changes
+        assert_eq!(at(Net(Some("en0"), true), Some(10), Some(15)), Some(15));
     }
 
     #[test]

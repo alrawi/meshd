@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::cert::{now_unix, Crl, Kind};
 use crate::error::Error;
+use crate::node::Bound;
 use crate::obfs::{kind_of_message, Obfs, PacketKind};
 use crate::pad::{Link, PadData};
 use crate::session::{Initiator, Session, TrustAnchor};
@@ -34,7 +35,7 @@ pub struct Dialer {
     pub other: Option<(Ipv4Addr, Ipv6Addr)>,
     pub web: Option<WebRoute>,
     pub fwmark: Option<u32>,
-    pub bound_if: Option<u32>,
+    pub bound: Bound,
     pub timing: ClientTiming,
 }
 
@@ -75,7 +76,7 @@ impl LhStream {
         let cover = d.obfs.clone();
         client.set_cover(move || cover.cover_datagram());
         client.set_silent(silent);
-        client.set_socket_opts(d.fwmark, d.bound_if);
+        client.set_socket_opts(d.fwmark, d.bound);
         client.set_other(d.other);
         client.set_route(Some(d.target), d.web.clone());
         client.set_wanted(true);
