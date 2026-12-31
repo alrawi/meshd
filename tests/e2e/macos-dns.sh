@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Where does macOS's own resolver send the questions for a name server of the
-# network service while an exit node is in use? It looks, and prints lines
-# "DNS look: ...". Run as root on a Mac:
+# macOS's own resolver asks a public name server of the network service through
+# the exit node, and not by its card (unlike systemd-resolved on Linux): this
+# keeps it so, and prints what it saw in lines "DNS look: ...". As root on a Mac:
 #
 #     cargo build && cargo build --example player && sudo tests/e2e/macos-dns.sh
 #

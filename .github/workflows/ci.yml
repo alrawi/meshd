@@ -177,30 +177,6 @@ jobs:
           sudo apt-get install -y iproute2 nftables iputils-ping curl python3 faketime
           sudo -E env "PATH=$PATH" COMPAT_CACHE="$HOME/.cache/meshd-released" tests/e2e/compat.sh ${{ matrix.release }}
 
-  # Where macOS's resolver asks while an exit node is in use (prints
-  # "DNS look:" lines).
-  macos-dns:
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout (SHA-256 repository)
-        env:
-          TOKEN: ${{ github.token }}
-          REF: ${{ github.ref }}
-        run: |
-          git init --object-format=sha256 .
-          git remote add origin "https://github.com/${{ github.repository }}"
-          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "$REF"
-          git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build meshd and the played computers
-        run: cargo build --locked && cargo build --locked --example player
-      - name: The system resolver and an exit node
-        timeout-minutes: 7
-        run: sudo tests/e2e/macos-dns.sh
-
   # A real utun interface on a real macOS: `meshd up`, routes, pf, SIGTERM,
   # and round trips with played computers. A job of its own: with `cargo test`
   # it would take too long.
@@ -248,6 +224,11 @@ jobs:
         if: success() || failure()
         timeout-minutes: 10
         run: sudo tests/e2e/macos-smoke.sh
+      # The system resolver asks a public name server through the exit node.
+      - name: End-to-end, macOS resolver and an exit node
+        if: success() || failure()
+        timeout-minutes: 5
+        run: sudo tests/e2e/macos-dns.sh
 
   # The HTTPS fallback's ClientHello against Chrome's: see fingerprint.yml.
   fingerprint:
