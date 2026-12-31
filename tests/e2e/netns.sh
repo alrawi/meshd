@@ -818,6 +818,7 @@ nsx wl sh -c 'echo 1 >/proc/sys/net/ipv4/conf/all/arp_announce'
 mkdir -p "$WORK/real" "$WORK/impostor"
 echo real >"$WORK/real/who"; echo impostor >"$WORK/impostor/who"
 ip netns exec "$P-wl" python3 -m http.server 8091 --bind 0.0.0.0 --directory "$WORK/impostor" >"$LOG/wl-who.log" 2>&1 &
+WL_WEB=$!
 EXTRA_PIDS+=($!)
 ip netns exec "$P-b" python3 -m http.server 8091 --bind "$B_IP" --directory "$WORK/real" >"$LOG/b-who.log" 2>&1 &
 EXTRA_PIDS+=($!)
@@ -908,6 +909,7 @@ start_node f
 # (f is known to A once the two have been in touch: f calls A)
 eventually "Y23: f reaches A" 60 nsx f ping -c1 -W2 "$A_IP"
 ip netns exec "$P-f" python3 -m http.server 8091 --bind "$F_IP" --directory "$WORK/real" >"$LOG/f-who.log" 2>&1 &
+F_WEB=$!
 EXTRA_PIDS+=($!)
 eventually "Y23: once f is known, its address is f's" 20 who "$F_IP" real
 
@@ -922,6 +924,9 @@ kill -TERM "${PID[f]}"; wait "${PID[f]}" 2>/dev/null; unset 'PID[f]'
 "$MESHD" revoke f --dir "$WORK/lh" >"$LOG/revoke-f.log" 2>&1
 eventually "Y23: once f is revoked, its address is that network's again" 60 who "$F_IP" impostor
 ok "Y23: ... while B's stays B's" who "$B_IP" real
+# (a server left running would keep its namespace, and the link to the WAN)
+kill "$F_WEB" "$WL_WEB"; wait "$F_WEB" "$WL_WEB" 2>/dev/null
+ip -n "$P-inet" link del i-f
 ip netns del "$P-f"
 ip netns del "$P-wl"
 ip -n "$P-a" link del v-w 2>/dev/null
@@ -1290,7 +1295,7 @@ eventually "both instances have their rules: a's table rule at 31901 and a2's at
 ok "N5: a2 (a router) has its own forwarding table, named after its interface" nsx a nft list table ip meshd-mesh1
 sleep 12
 RULES_A=$(rule_text a | grep -c fwmark)
-ok "N5: after two refreshes both instances still have exactly their rules ($RULES_A fwmark rules)" test "$RULES_A" = 2
+ok "N5: after two refreshes both instances still have exactly their rules ($RULES_A fwmark rules)" test "$RULES_A" = 4
 ok "N5: a's routes are in table 51900 and a2's in 51901" bash -c "ip netns exec $P-a ip -4 route show table 51900 | grep -q 'dev mesh0' && ip netns exec $P-a ip -4 route show table 51901 | grep -q 'dev mesh1'"
 ok "N5: a still pings C" has_ping a "$C_IP"
 ip netns exec "$P-a" "$MESHD" up --dir "$WORK/nodes/a2" >"$LOG/a2-second.log" 2>&1
@@ -1356,6 +1361,13 @@ ok "S8: strict: ... and the table holds no default or blackhole route (a blackho
 ok "S8: strict: the web target is unreachable (blocked, not leaked)" bash -c "! ip netns exec $P-a curl -s --max-time 4 http://$WEB_IP:$WEB_PORT/"
 ok "S8: strict: the lighthouse session still works (meshd's own packets are marked)" lh_up a
 ok "S8: strict: the uplink's own subnet is still reachable (main's connected route wins)" has_ping a 10.1.0.1
+# (the rule for the known computers looks into the same table, but the refusal
+# is a rule of its own behind the others: it must stay so)
+ip -n "$P-a" addr add 10.77.0.249/29 dev a-n1
+ip -n "$P-nat1" addr add 10.77.0.250/29 dev n1-a
+eventually "S8: strict: ... and so is an address of the uplink's subnet inside the mesh range that is no member's" 20 has_ping a 10.77.0.250
+ip -n "$P-a" addr del 10.77.0.249/29 dev a-n1
+ip -n "$P-nat1" addr del 10.77.0.250/29 dev n1-a
 kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
 sleep 1
 ok "S8: strict: after kill -9 the blackhole rule is still there (fails closed, not open)" blackhole_rule a

@@ -295,7 +295,7 @@ The first byte of the DATA plaintext is the message type.
 | 29 | REGISTER6 | node → lighthouse |
 | 30 | PEER6 | lighthouse → node |
 | 31 | CAPS | node → node |
-| 32 | SIGNED_LIST | **Reserved for 1.1**: what the CA says about computers, signed by the CA. No 1.0 program sends it; 1.0 drops it. How it is divided over messages is not said here |
+| 32 | SIGNED_LIST | **Reserved for 1.1**: what the CA says about computers, signed by the CA. No 1.0 program sends it; 1.0 drops it. How it is divided over messages is not said here. It will also tell a node of every computer of the mesh: 1.0 holds an address against a local network only for a computer it has been in touch with |
 | 33–255 | unused | |
 
 An unknown type, or a message that does not have the form below, is dropped. The
