@@ -2798,6 +2798,49 @@ if [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null; then
 fi
 fi
 
+if want Z20; then
+REAL_BEFORE_Z20="$REAL_MESHD"; REAL_MESHD="${MESHD_NEW:-$ROOT/target/debug/meshd}"; export REAL_MESHD
+[ -x "$REAL_MESHD" ] || { echo "set MESHD_NEW to a meshd built from this tree"; exit 1; }
+z20_stop() { [ ! -f "$T/fake/pid.meshd-lighthouse" ] || stop_bg "$(cat "$T/fake/pid.meshd-lighthouse")"; }
+z20_lh() { # a lighthouse on port $P, its start line then as AWK rewrites it
+  FAKE_RUN=1; export FAKE_RUN; P2=$((P + 2000))
+  run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+  a_rc 0 "a lighthouse"
+  awk "$1" "$T/units/meshd-lighthouse.service" > "$T/u" && cp "$T/u" "$T/units/meshd-lighthouse.service"
+  a_grep '\\$' "$T/units/meshd-lighthouse.service" "(the line is continued)"
+}
+# shellcheck disable=SC2016
+for form in flag address; do
+  new_test "Z20: a move rewrites the port on a continued start line ($form on the next line)"
+  if [ "$form" = flag ]; then
+    z20_lh '/^ExecStart=/ { i = index($0, " --listen "); print substr($0, 1, i - 1) " \\"; print "# the port \\"; print " " substr($0, i); next } { print }'
+  else
+    z20_lh '/^ExecStart=/ { i = index($0, " --listen "); print substr($0, 1, i + 8) " \\"; print "  " substr($0, i + 10); next } { print }'
+  fi
+  run_installer --lighthouse "127.0.0.1:$P2" --yes
+  a_rc 0 "moved"
+  a_grep ":$P2\$" "$T/units/meshd-lighthouse.service" "the new port is in the file"
+  a_nogrep ":$P\$" "$T/units/meshd-lighthouse.service" "the old one is not"
+  a_grep "^endpoint = \"127.0.0.1:$P2\"" "$T/lh/mesh.toml" "and in the join strings"
+  z20_stop
+done
+
+new_test "Z20: an error before the service file leaves mesh.toml alone"
+FAKE_RUN=1; export FAKE_RUN; P2=$((P + 2000))
+run_installer --role lighthouse --endpoint "127.0.0.1:$P" --yes
+a_rc 0 "a lighthouse"
+mark_group "$T/units"
+run_installer --lighthouse "127.0.0.1:$P2" --yes
+a_rc 1 "stops"
+a_grep "^endpoint = \"127.0.0.1:$P\"" "$T/lh/mesh.toml" "join strings still give the old address"
+mark_clear
+run_installer --lighthouse "127.0.0.1:$P2" --yes
+a_rc 0 "(control) with a safe directory it moves"
+a_grep "^endpoint = \"127.0.0.1:$P2\"" "$T/lh/mesh.toml" "(control) and mesh.toml with it"
+z20_stop
+REAL_MESHD="$REAL_BEFORE_Z20"; export REAL_MESHD
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

@@ -2481,7 +2481,32 @@ merge_plist() { # NEW OLD
     f && /<\/array>/ { n = split(ENVIRON["EXTRA"], a, "\n"); for (i = 1; i <= n; i++) print "        <string>" a[i] "</string>"; f = 0 }
     { print }' "$1" > "$1.merged" && mv "$1.merged" "$1"
 }
-unit_port() { [ ! -f "$1" ] || joined "$1" | sed -n 's/^ExecStart=.*--listen[= ][^ ]*:\([0-9][0-9]*\).*/\1/p' | tail -n 1; }
+unit_port() { [ ! -f "$1" ] || joined "$1" | sed -n 's/^ExecStart=.*--listen[= ] *[^ ]*:\([0-9][0-9]*\).*/\1/p' | tail -n 1; }
+# FILE with the port of --listen changed from WAS to NEW, also where the start
+# line goes on over several lines
+listen_port() { # FILE WAS NEW
+  awk -v was="$2" -v new="$3" '
+    /^[ \t]*[#;]/ { print; next }
+    /^ExecStart=/ { inside = 1; listen = 0 }
+    inside {
+      out = ""; rest = $0
+      while (match(rest, /[^ \t]+/)) {
+        out = out substr(rest, 1, RSTART - 1); word = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        bare = word; tail = ""
+        if (sub(/\\$/, "", bare)) tail = "\\"
+        if (bare == "--listen") listen = 1
+        else if (bare != "" && (listen || bare ~ /^--listen=/)) {
+          if (bare ~ (":" was "$")) { sub(/[0-9]+$/, "", bare); word = bare new tail }
+          listen = 0
+        }
+        out = out word
+      }
+      if ($0 !~ /\\$/) inside = 0
+      $0 = out rest
+    }
+    { print }' "$1"
+}
 # Do two service files differ in nothing but comment and blank lines?
 only_comments_differ() { # NEW OLD
   grep -vE '^[[:space:]]*(#|$)' "$1" > "$tmp/unit.new.bare" || return 1
@@ -4281,23 +4306,25 @@ move_here() {
       die "UDP port $mh_port is already in use${mh_who:+ by $mh_who}; nothing was changed. Stop that program, or choose another port."
     fi
   fi
-  # asked before the first change: nothing waits between it and the restart
-  if [ "$mh_moves" = 1 ] && [ "$HAVE_SYSTEMD" = 1 ] && svc_active "$LH_UNIT"; then
-    firewall_step "$mh_port" udp
-  fi
-  priv "$PROG" lighthouse endpoint "$MOVE_ADDR" --dir "$STATE_DIR" >/dev/null 2>&1 ||
-    die "could not change the address in $STATE_DIR/mesh.toml"
-  ok "new join strings give $MOVE_ADDR (it was $mh_old)"
+  # the new service file is made and looked at, and everything that can fail or
+  # asks is done, before the first change
   if [ "$mh_moves" = 1 ]; then
-    sed -e "/^ExecStart=/s/\(--listen[= ][^ ]*\):$mh_was\$/\1:$mh_port/" \
-      -e "/^ExecStart=/s/\(--listen[= ][^ ]*\):$mh_was /\1:$mh_port /" "$mh_unit" > "$tmp/move.service"
+    listen_port "$mh_unit" "$mh_was" "$mh_port" > "$tmp/move.service"
+    [ "$(unit_port "$tmp/move.service")" = "$mh_port" ] ||
+      die "cannot change the port in $mh_unit; nothing was changed" "write --listen ADDRESS:PORT on the line that starts with ExecStart=, then run this again"
     # (a port below 1024 needs the capability, which the wizard leaves out otherwise)
     tcp_ports
     # shellcheck disable=SC2086
     set_bind_cap "$tmp/move.service" "$mh_port" $TCP_LISTEN
     check_unit_dir
+    if [ "$HAVE_SYSTEMD" = 1 ] && svc_active "$LH_UNIT"; then firewall_step "$mh_port" udp; fi
     mh_bak="$mh_unit.bak-$(date +%Y%m%d-%H%M%S)"
-    priv cp -p "$mh_unit" "$mh_bak" || die "could not back up $mh_unit"
+    priv cp -p "$mh_unit" "$mh_bak" || die "could not back up $mh_unit; nothing was changed"
+  fi
+  priv "$PROG" lighthouse endpoint "$MOVE_ADDR" --dir "$STATE_DIR" >/dev/null 2>&1 ||
+    die "could not change the address in $STATE_DIR/mesh.toml"
+  ok "new join strings give $MOVE_ADDR (it was $mh_old)"
+  if [ "$mh_moves" = 1 ]; then
     priv cp "$tmp/move.service" "$mh_unit" || die "could not write $mh_unit"
     if [ "$HAVE_SYSTEMD" = 1 ]; then
       priv systemctl daemon-reload || die "systemctl daemon-reload failed"
