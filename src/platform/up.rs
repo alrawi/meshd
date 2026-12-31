@@ -555,13 +555,15 @@ fn run_node(
             net: mesh_net,
             v6,
         };
-        let guard = Arc::new(Guard::new(
+        let mut guard = Guard::new(
             runner.clone(),
             &ifname,
             protect,
             saved.clone(),
             board.clone(),
-        ));
+        );
+        guard.veth_owner = (opened.kind() == "veth").then(|| owner.clone());
+        let guard = Arc::new(guard);
         let (g, s) = (guard.clone(), saved.clone());
         td.push("inbound guard", move || {
             if !g.remove() {

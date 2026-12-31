@@ -386,6 +386,27 @@ fn own_guests(
         .collect()
 }
 
+/// Is `name` the mesh interface of another meshd in the same mesh? The alias
+/// says which mesh, but a card that was lent to a container and came back
+/// keeps one: it counts on a TUN only, or on a `veth` with the hardware address
+/// that the meshd of the noted owner gives its pair.
+fn is_other_mesh(sys_net: &Path, name: &str, alias: &str) -> bool {
+    let dir = sys_net.join(name);
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let theirs = read("ifalias");
+    let theirs = theirs.trim_end_matches('\n');
+    if theirs == alias {
+        return dir.join("tun_flags").exists();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(owner) = theirs.strip_prefix(alias).and_then(|r| r.strip_prefix(' ')) {
+        let (mac, _) = crate::platform::veth::macs(owner, name);
+        let mac: Vec<String> = mac.iter().map(|b| format!("{b:02x}")).collect();
+        return read("address").trim() == mac.join(":");
+    }
+    false
+}
+
 /// Is this a tunnel (TUN or TAP, WireGuard, an overlay, IP in IP)? A PPP
 /// link is none: it is the line to the provider as often as not.
 fn is_tunnel(sys_net: &Path, name: &str) -> bool {
@@ -457,6 +478,9 @@ pub struct Guard {
     pub sys_net: PathBuf,
     pub procfs: PathBuf,
     pub container: bool,
+    /// The owner of our pair (see `veth::owner_of`), where the mesh
+    /// interface is one: noted in its alias for [`is_other_mesh`].
+    pub veth_owner: Option<String>,
     /// The addresses of this computer's interfaces.
     pub addrs: Box<dyn Fn() -> Vec<IfEntry> + Send + Sync>,
     veths: Arc<Veths>,
@@ -481,6 +505,7 @@ impl Guard {
             sys_net: Host::real().sys_net,
             procfs: Host::real().procfs,
             container: Host::real().container,
+            veth_owner: None,
             addrs: Box::new(|| list_interfaces().unwrap_or_default()),
             veths: Arc::default(),
             inner: Mutex::new(Inner::default()),
@@ -506,9 +531,8 @@ impl Guard {
         let alias = self.alias();
         let mut meshes = dir_names(&self.sys_net);
         meshes.retain(|n| {
-            let theirs = std::fs::read_to_string(self.sys_net.join(n).join("ifalias"));
             *n != self.mesh_if
-                && theirs.is_ok_and(|a| a.trim() == alias)
+                && is_other_mesh(&self.sys_net, n, &alias)
                 && crate::config::validate_interface(n).is_ok()
         });
         let (mesh, mesh_len) = self.protect.net;
@@ -576,7 +600,10 @@ impl Guard {
             .update(|c| c.guard = true)
             .map_err(|e| e.to_string())?;
         // (an `ip` that cannot: another meshd here then drops what we receive)
-        let alias = self.alias();
+        let mut alias = self.alias();
+        if let Some(owner) = &self.veth_owner {
+            alias = format!("{alias} {owner}");
+        }
         let mark = ["link", "set", "dev", &self.mesh_if, "alias", &alias];
         let _ = ran(&*self.runner, &Cmd::new("ip", &mark));
         let script = nft_guard_script(&self.mesh_if, &self.protect, seen);
@@ -964,6 +991,7 @@ mod tests {
         assert!(g.board.lines()[0].contains("lies inside the network of eth0 (10.0.0.0/8)"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn another_meshd_in_the_same_mesh_is_let_by() {
         let r = Arc::new(FakeRunner::new());
@@ -972,9 +1000,24 @@ mod tests {
             ("mesh1", "meshd 10.77.0.0/24\n"),
             ("mesh2", "meshd 10.88.0.0/24\n"),
             ("eth0", "\n"),
+            // a card that keeps the alias, and two pairs of another meshd
+            ("eth1", "meshd 10.77.0.0/24\n"),
+            ("mdpr", "meshd 10.77.0.0/24 /run/other\n"),
+            ("fake", "meshd 10.77.0.0/24 /run/other\n"),
         ] {
             put(&g.sys_net, &format!("{dev}/ifalias"));
             std::fs::write(g.sys_net.join(dev).join("ifalias"), alias).unwrap();
+        }
+        put(&g.sys_net, "mesh1/tun_flags");
+        put(&g.sys_net, "mesh2/tun_flags");
+        let (mac, _) = crate::platform::veth::macs("/run/other", "mdpr");
+        let mac: Vec<String> = mac.iter().map(|b| format!("{b:02x}")).collect();
+        for (dev, mac) in [
+            ("mdpr", mac.join(":")),
+            ("fake", "02:00:00:00:00:01".to_owned()),
+        ] {
+            put(&g.sys_net, &format!("{dev}/address"));
+            std::fs::write(g.sys_net.join(dev).join("address"), mac + "\n").unwrap();
         }
         g.sync();
         assert!(r
@@ -983,7 +1026,7 @@ mod tests {
         let log = r.log.lock().unwrap();
         let script = log.iter().find_map(|c| c.stdin.clone()).unwrap();
         assert!(
-            script.contains("iifname { \"lo\", \"mesh0\", \"mesh1\" } accept"),
+            script.contains("iifname { \"lo\", \"mesh0\", \"mdpr\", \"mesh1\" } accept"),
             "{script}"
         );
     }
