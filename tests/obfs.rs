@@ -343,11 +343,17 @@ fn a_fresh_hs1_is_answered_once_and_its_copies_from_many_sockets_are_not() {
     }
     // an answer to a copy may arrive late: look again at every socket
     settle();
-    for s in &socks {
-        s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
-        let mut buf = [0u8; 2048];
-        if s.recv_from(&mut buf).is_ok() {
-            answers += 1;
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        for s in &socks {
+            s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+            let mut buf = [0u8; 2048];
+            if s.recv_from(&mut buf).is_ok() {
+                answers += 1;
+            }
+        }
+        if answers > 0 || std::time::Instant::now() >= end {
+            break;
         }
     }
     assert_eq!(answers, 1, "only the first copy is answered");

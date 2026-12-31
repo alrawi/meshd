@@ -211,8 +211,14 @@ fn packets_during_the_handshake_are_queued_up_to_sixteen() {
     assert!(c.drop_queue_full >= 1, "{c:?}");
     // everything that was not dropped arrived intact and in order
     let mut got = Vec::new();
-    while let Some(p) = b.os.recv_timeout(Duration::from_millis(500)) {
-        got.push(p);
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match b.os.recv_timeout(Duration::from_millis(500)) {
+            Some(p) => got.push(p),
+            // quiet: the end, unless some are still to come
+            None if got.len() as u64 >= c.tx_ip || Instant::now() >= end => break,
+            None => {}
+        }
     }
     assert_eq!(got.len() as u64, c.tx_ip, "{c:?}");
     assert!(got.len() >= 16, "the queued packets must be delivered");

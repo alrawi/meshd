@@ -189,6 +189,13 @@ fn handshake_and_enrollment_datagrams_share_one_length_range() {
             }
         }
     }
+    // one that came after its turn is still on its way, or in the socket
+    let end = Instant::now() + Duration::from_secs(5);
+    while got < 320 && Instant::now() < end {
+        if let Some(Message::Relay { .. }) = y.recv(Duration::from_millis(100)) {
+            got += 1;
+        }
+    }
     assert_eq!(got, 320, "relayed handshakes that arrived");
     let leg_in: Vec<usize> = x.capture.borrow()[before_x..]
         .iter()

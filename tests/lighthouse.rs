@@ -1016,6 +1016,15 @@ fn a_flood_of_tiny_relays_gets_padding_only_from_the_budget() {
             full += usize::from(len > 1000);
         }
     }
+    // a stall longer than the reader's wait: the rest is still to come
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while received < N && std::time::Instant::now() < end {
+        for (len, natural) in y.recv_lengths(Duration::from_millis(100)) {
+            received += 1;
+            added += len - natural;
+            full += usize::from(len > 1000);
+        }
+    }
     let elapsed = t0.elapsed().as_secs_f64();
     let st = s.lh.stats();
     println!(
