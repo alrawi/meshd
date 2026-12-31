@@ -2175,7 +2175,7 @@ unset SUDO_UID SUDO_GID FAKE_UID
 a_rc 0 "--backup as an ordinary user: exit 0"
 a_log "chown -h 1000:$(id -g) $T/second.backup" "given to them"
 run_installer --restore "$T/mesh.backup" --password-file "$T/pw" --yes
-a_out "mv $T/lh $T/lh.old" "the command that moves the lighthouse aside"
+a_out "mv $T/lh /root/meshd.old" "the command that moves the lighthouse aside"
 stop_fake_lh
 
 new_test "backup: --restore moves aside a service file that has another port"
@@ -2634,6 +2634,58 @@ a_noout "Approve zz" "not offered"
 a_out "Approve laptop?" "(control) the other one is"
 unset FAKE_LEFT_OUT
 stop_bg "$LH_PID"
+fi
+
+if want X3; then
+new_test "X3: a state directory is put aside where the service cannot look, and hidden beside it too"
+FAKE_RUN=; export FAKE_RUN
+run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+a_grep "^InaccessiblePaths=-$T/lh.old\$" "$T/units/meshd-lighthouse.service" "the old advice's place is hidden too"
+: > "$T/b"; printf 'a long enough password\n' > "$T/pw"; chmod 600 "$T/pw" "$T/b"
+run_installer --restore "$T/b" --password-file "$T/pw" --yes
+a_rc 1 "restore over a lighthouse: refused"
+a_out "mv $T/lh /root/meshd.old" "advises a place under /root"
+a_out "holds the CA key: delete it" "and says what it holds"
+fi
+
+# the lighthouse service file as 0.9.0 shipped it: this release's without what 1.0 added
+unit_090() { # FILE
+  sed -i.tmp -e '/^InaccessiblePaths=.*\.old$/d' -e '/run\/dbus/d' -e '/^ProtectProc/d' -e '/^SystemCall/d' "$1" && rm -f "$1.tmp"
+}
+old_lh() { # an installed lighthouse, its service file then as 0.9.0 wrote it
+  FAKE_RUN=; export FAKE_RUN
+  run_installer --role lighthouse --endpoint "203.0.113.5:$P" --yes
+  u="$T/units/meshd-lighthouse.service"; cp "$u" "$T/new.unit"; unit_090 "$u"
+}
+if want unitage; then
+new_test "a service file that is just an older release's is replaced without a question"
+old_lh
+sed -i.tmp "s/^\(ExecStart=.*--listen [^ ]*\)\$/\1 --pad-data 256/" "$u"; rm -f "$u.tmp"
+printf 'y\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_rc 0 "exit 0"
+a_noout "Replace it?" "not asked"
+a_out "is as an older release wrote it" "says so"
+a_grep '^ProtectProc=invisible$' "$u" "the new file is installed"
+a_grep ' --pad-data 256$' "$u" "the owner's option stays"
+a_out "your old file is saved as $u.bak-" "with a backup"
+new_test "... one with the capability for a low port and no TCP options too"
+old_lh
+sed -i.tmp 's/^CapabilityBoundingSet=$/CapabilityBoundingSet=CAP_NET_BIND_SERVICE/' "$u"; rm -f "$u.tmp"
+printf 'y\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_noout "Replace it?" "not asked"
+a_grep '^ProtectProc=invisible$' "$u" "the new file is installed"
+for edit in 's/^RestartSec=5/RestartSec=9/' 's/^CapabilityBoundingSet=.*/CapabilityBoundingSet=CAP_NET_ADMIN/' 's/^ProtectHome=yes/ProtectHome=read-only/' 's/^ExecStart=.*/&\nExecStart=\/bin\/true/'; do
+  new_test "(control) an edited one is still asked about: $edit"
+  old_lh
+  sed -i.tmp "$edit" "$u"; rm -f "$u.tmp"; cp "$u" "$T/mine"
+  printf 'y\nn\nn\n' > "$T/ans"
+  run_answers "$T/ans" --role lighthouse
+  a_out "Replace it? (your file is kept as a backup) [Y/n]" "asked, Enter means yes"
+  a_out "can no longer reach the system bus, systemd or other processes" "one sentence says what changes"
+  cmp -s "$u" "$T/mine" && pass "n keeps it" || fail "changed" "$(diff "$T/mine" "$u")"
+done
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

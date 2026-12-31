@@ -1751,7 +1751,12 @@ same directory (two writers of the secrets file) does not start.
 service, and `meshd lighthouse renew` by `meshd-renew.service` (no network,
 no capabilities, only the state directory writable). There is no separate `meshd` user and no group-ownership scheme:
 the key is hidden from the daemon by systemd instead of by file modes, so a
-bug in the daemon cannot leak it.
+daemon that merely misbehaves cannot read it. The daemon still runs as root,
+and the limits are not a wall against an intruder who runs code in it
+(docs/SECURITY.md): the service also hides the system bus, systemd's own
+socket and other processes, and allows no debugging calls, which makes the way
+out longer but does not close it (the daily renewal is a process of root with
+fewer rights than the daemon, and it reads `ca.key`).
 
 ## Commands and files
 

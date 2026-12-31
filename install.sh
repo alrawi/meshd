@@ -2458,15 +2458,42 @@ only_comments_differ() { # NEW OLD
   grep -vE '^[[:space:]]*(#|$)' "$2" > "$tmp/unit.old.bare" || return 1
   cmp -s "$tmp/unit.new.bare" "$tmp/unit.old.bare"
 }
+# Is this a lighthouse service file as an older release shipped it, with nothing
+# changed but what this installer changes itself (the program's and the state
+# directory's paths, the port, the capability) and what is carried over (the options on
+# the start line)? Then there is nothing of the owner's to ask about. Told by
+# the checksum of its lines without comments; anything else counts as edited.
+# (One sum: with those undone, the files of releases 0.3.0 to 0.9.0 are alike.)
+OLDER_LH_UNITS="
+fead624a8844108013a30365ca89fa900fead00085adb2c1f2da34de6b239dfd
+"
+older_shipped_unit() { # FILE
+  joined "$1" |
+    sed -e "s|$MESHD|/usr/local/bin/meshd|g" -e "s|$STATE_DIR|/var/lib/meshd|g" \
+      -e 's|^\(ExecStart=/usr/local/bin/meshd lighthouse run --dir /var/lib/meshd\) .*$|\1 --listen 0.0.0.0:443|' \
+      -e 's|^CapabilityBoundingSet=$|CapabilityBoundingSet=CAP_NET_BIND_SERVICE|' |
+    grep -vE '^[[:space:]]*(#|$)' > "$tmp/unit.asshipped" || return 1
+  osu_sum=$(sha256 "$tmp/unit.asshipped")
+  case "$OLDER_LH_UNITS" in *"
+$osu_sum
+"*) return 0 ;; esac
+  return 1
+}
 # Install a service file. One that differs is kept as a backup; if it differs in
 # more than comments, that is shown and the user may keep theirs. Sets CHANGED.
 put_unit() { # NEW DEST
   CHANGED=0
   check_unit_dir
   if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
-    if ! only_comments_differ "$1" "$2"; then
+    if only_comments_differ "$1" "$2"; then :
+    elif [ "$2" = "$UNIT_DIR/$LH_UNIT.service" ] && older_shipped_unit "$2"; then
+      say "  $2 is as an older release wrote it: replaced by this release's"
+    else
       say "  $2 is different from the one this release ships"
       say "  (your extra options on its start line are carried over):"
+      if grep -q '^ProtectProc=' "$1" && ! grep -q '^ProtectProc=' "$2"; then
+        say "  (new in this release: the lighthouse can no longer reach the system bus, systemd or other processes)"
+      fi
       diff -u "$2" "$1" 2>/dev/null | sed -n '3,$p' | grep '^[-+]' | sed 's/^/      /' || true
       if ! ask_yn "Replace it? (your file is kept as a backup)" y; then say "  kept your file"; return 0; fi
     fi
@@ -4127,7 +4154,9 @@ restore_check() {
   [ "$OS" = Linux ] || die "a lighthouse needs an always-on Linux server with a public address"
   [ -r "$RESTORE_FILE" ] || [ -e "$RESTORE_FILE" ] || die "no such file: $RESTORE_FILE"
   ensure_root
-  ! lh_exists || die "this machine is a lighthouse already (keys in $STATE_DIR); a backup is restored on a server that has none. To put this one aside:  sudo sh -c 'systemctl stop $LH_UNIT; mv $STATE_DIR $STATE_DIR.old'"
+  # (under root's home, which the service cannot see: it holds a CA key)
+  rs_aside=/root/meshd.old; [ "$OS" != Darwin ] || rs_aside=/var/root/meshd.old
+  ! lh_exists || die "this machine is a lighthouse already (keys in $STATE_DIR); a backup is restored on a server that has none. To put this one aside:  sudo sh -c 'systemctl stop $LH_UNIT; mv $STATE_DIR $rs_aside'  That copy holds the CA key: delete it when the mesh works (sudo rm -r $rs_aside)"
 }
 do_restore() {
   need_program lighthouse restore

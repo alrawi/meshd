@@ -52,6 +52,17 @@ ProtectSystem=strict
 ExecStartPre=+/usr/local/bin/meshd lighthouse migrate --dir /var/lib/meshd
 ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock /var/lib/meshd/secrets
 InaccessiblePaths=-/var/lib/meshd/ca.key
+# A state directory put aside holds a CA key too (put it under /root, which
+# ProtectHome hides; this covers the place meshd used to advise).
+InaccessiblePaths=-/var/lib/meshd.old
+# Root asks the system bus or systemd to run anything unconfined, and reads
+# other processes through /proc: take those ways away. They make the box
+# harder to leave; they are not a wall (see docs/SECURITY.md). An older systemd
+# warns about a line it does not know and ignores it.
+InaccessiblePaths=-/run/dbus -/run/systemd/private
+ProtectProc=invisible
+SystemCallFilter=~@debug process_vm_readv process_vm_writev
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # A port below 1024 (the default UDP 443, and TCP 443): the daemon runs as
 # root, but an empty bounding set takes every capability away, binding low

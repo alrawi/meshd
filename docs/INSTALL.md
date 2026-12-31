@@ -1378,7 +1378,9 @@ the same addresses, and what is revoked on one is still let in by the other.
 
 The restore needs a server without a lighthouse; where one was set up there by
 mistake, `sudo sh -c 'systemctl stop meshd-lighthouse; mv /var/lib/meshd
-/var/lib/meshd.old'` puts it aside. Where the backup names an IP address that is
+/root/meshd.old'` puts it aside (macOS: `/var/root/meshd.old`). Put it under
+root's home, which the service cannot see, not beside `/var/lib/meshd`: the copy
+holds the CA key, so delete it once the mesh works. Where the backup names an IP address that is
 not the new server's, the restore asks for the new one (with `--yes` it takes
 this server's address if that is a public one; `--endpoint HOST[:PORT]` says
 which).
