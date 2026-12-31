@@ -84,7 +84,9 @@ getent passwd systemd-resolve >/dev/null || {
 [ ! -e /etc/systemd/resolved.conf ] || mount --bind /dev/null /etc/systemd/resolved.conf
 [ ! -d /etc/systemd/resolved.conf.d ] || mount -t tmpfs tmpfs /etc/systemd/resolved.conf.d
 mkdir -p /run/dbus /run/systemd/resolve /run/systemd/resolved.conf.d
-chown systemd-resolve: /run/systemd/resolve || die "resolved's directory"
+# (user and group by name or number: `chown user:` leaves the group as it is
+# with the coreutils of some systems, and resolved then refuses the directory)
+chown "$(id -u systemd-resolve):$(id -g systemd-resolve)" /run/systemd/resolve || die "resolved's directory"
 RESOLV=$(readlink -f /etc/resolv.conf)
 case "$RESOLV" in
   /run/*) mkdir -p "${RESOLV%/*}"; echo 'nameserver 127.0.0.53' >"$RESOLV" ;;
@@ -180,7 +182,10 @@ start_resolved() {
   "$RESOLVED" >>"$WORK/resolved.log" 2>&1 &
   RESOLVED_PID=$!
   PIDS+=("$RESOLVED_PID")
-  eventually "resolved answers" 20 timeout 5 "$RESOLVECTL" status
+  eventually "resolved answers" 20 timeout 5 "$RESOLVECTL" status || {
+    cat "$WORK/resolved.log" >&2
+    die "systemd-resolved does not answer"
+  }
 }
 start_resolved
 
