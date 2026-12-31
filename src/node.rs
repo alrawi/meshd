@@ -9715,8 +9715,8 @@ mod tests {
         fn new(seed: u64, rekey: Duration) -> Sim {
             use rand::SeedableRng;
             let mut p = TwoNodes::new(seed);
-            for i in 0..2 {
-                p.nodes[i].0.e.timing.rekey_after = rekey;
+            for node in &mut p.nodes {
+                node.0.e.timing.rekey_after = rekey;
             }
             Sim {
                 p,
