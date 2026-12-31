@@ -57,11 +57,12 @@ InaccessiblePaths=-/var/lib/meshd/ca.key
 # ProtectHome hides; this covers the place meshd used to advise).
 InaccessiblePaths=-/var/lib/meshd.old
 # Root asks the system bus or systemd to run anything unconfined, and reads
-# other processes through /proc: take those ways away. They make the box
+# other processes through /proc: take those ways away. (ptraceable, not
+# invisible: the latter hides nothing from a process of root.) They make the box
 # harder to leave; they are not a wall (see docs/SECURITY.md). An older systemd
 # warns about a line it does not know and ignores it.
 InaccessiblePaths=-/run/dbus -/run/systemd/private
-ProtectProc=invisible
+ProtectProc=ptraceable
 SystemCallFilter=~@debug process_vm_readv process_vm_writev
 SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

@@ -755,19 +755,19 @@ upgraded_checks 0.5.0
 old_stop
 
 new_test "--upgrade: one command installs the latest release and restarts, without the menu"
-old_install; make_real_release v0.9.0 "$MESHD_NEW"; echo v0.9.0 > "$T/srv/latest"
+old_install; make_real_release v1.0.0 "$MESHD_NEW"; echo v1.0.0 > "$T/srv/latest"
 printf '\n\n' > "$T/ans"   # (Enter, should the service file differ)
 RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
 a_rc 0 "exit 0"
-upgraded_checks 0.9.0
+upgraded_checks 1.0.0
 a_noout "What next?" "no menu"
 a_noout "Upgrade this machine now" "no question about upgrading"
 old_stop
 
 new_test "--web on a machine with an older meshd upgrades it without asking"
-old_install; make_real_release v0.9.0 "$MESHD_NEW"; echo v0.9.0 > "$T/srv/latest"
+old_install; make_real_release v1.0.0 "$MESHD_NEW"; echo v1.0.0 > "$T/srv/latest"
 run_dl --web mesh.example.org --yes
-a_out "upgraded meshd 0.5.0 -> 0.9.0" "upgraded"
+a_out "upgraded meshd 0.5.0 -> 1.0.0" "upgraded"
 a_out "needs a newer one" "and says why"
 # (this machine has no Caddy: it stops there)
 a_rc 1 "exit 1"
@@ -788,11 +788,11 @@ a_log "meshd join - --name one" "and passed to meshd"
 unset FAKE_JOIN
 
 new_test "safe: upgrading a 0.5.0 layout moves it"
-old_install; make_real_release v0.9.0 "$MESHD_NEW"
-run_dl --role lighthouse --version v0.9.0 --yes
+old_install; make_real_release v1.0.0 "$MESHD_NEW"
+run_dl --role lighthouse --version v1.0.0 --yes
 a_rc 0 "exit 0"
-upgraded_checks 0.9.0
-a_out "upgraded meshd 0.5.0 -> 0.9.0" "upgraded"
+upgraded_checks 1.0.0
+a_out "upgraded meshd 0.5.0 -> 1.0.0" "upgraded"
 a_out "is running the new version" "verified"
 old_stop
 
@@ -2067,7 +2067,7 @@ echo v0.5.0 > "$T/srv/latest"; FAKE_RUN=1; export FAKE_RUN
 run_dl --role lighthouse --endpoint "127.0.0.1:$P" --yes
 a_rc 0 "set up with v0.5.0"
 a_nofile "$(timer)" "which has no timer"
-make_real_release v0.9.0 "$MESHD_NEW"; echo v0.9.0 > "$T/srv/latest"
+make_real_release v1.0.0 "$MESHD_NEW"; echo v1.0.0 > "$T/srv/latest"
 printf '\n\n' > "$T/ans"
 RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
 a_rc 0 "upgrade: exit 0"
@@ -2371,9 +2371,14 @@ new_test "Z1: a server that says nothing does not keep the run waiting for ever"
 node_on_old
 touch "$T/srv/stall"
 began=$(date +%s)
-RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" timeout 90 sh "$SCRIPT" --dir "$T/bin" --upgrade --yes
+# (a limit of the test's own, so that a fault does not hang it: macOS has no
+# `timeout`; 124 as that one says it)
+limit='import subprocess, sys
+try: sys.exit(subprocess.call(sys.argv[1:], timeout=90))
+except subprocess.TimeoutExpired: sys.exit(124)'
+RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" python3 -I -c "$limit" sh "$SCRIPT" --dir "$T/bin" --upgrade --yes
 a_rc 1 "it gives up by itself"
-[ $(($(date +%s) - began)) -lt 80 ] && pass "within its own limit" || fail "within its own limit"
+[ "$RC" = 1 ] && [ $(($(date +%s) - began)) -lt 80 ] && pass "within its own limit" || fail "within its own limit (exit $RC)"
 fi
 
 if want Z2; then
@@ -2677,7 +2682,7 @@ run_answers "$T/ans" --role lighthouse
 a_rc 0 "exit 0"
 a_noout "Replace it?" "not asked"
 a_out "is as an older release wrote it" "says so"
-a_grep '^ProtectProc=invisible$' "$u" "the new file is installed"
+a_grep '^ProtectProc=ptraceable$' "$u" "the new file is installed"
 a_grep ' --pad-data 256$' "$u" "the owner's option stays"
 a_out "your old file is saved as $u.bak-" "with a backup"
 new_test "... one with the capability for a low port and no TCP options too"
@@ -2686,11 +2691,16 @@ sed -i.tmp 's/^CapabilityBoundingSet=$/CapabilityBoundingSet=CAP_NET_BIND_SERVIC
 printf 'y\nn\n' > "$T/ans"
 run_answers "$T/ans" --role lighthouse
 a_noout "Replace it?" "not asked"
-a_grep '^ProtectProc=invisible$' "$u" "the new file is installed"
-for edit in 's/^RestartSec=5/RestartSec=9/' 's/^CapabilityBoundingSet=.*/CapabilityBoundingSet=CAP_NET_ADMIN/' 's/^ProtectHome=yes/ProtectHome=read-only/' 's/^ExecStart=.*/&\nExecStart=\/bin\/true/'; do
+a_grep '^ProtectProc=ptraceable$' "$u" "the new file is installed"
+for edit in 's/^RestartSec=5/RestartSec=9/' 's/^CapabilityBoundingSet=.*/CapabilityBoundingSet=CAP_NET_ADMIN/' 's/^ProtectHome=yes/ProtectHome=read-only/' 'a second start line'; do
   new_test "(control) an edited one is still asked about: $edit"
   old_lh
-  sed -i.tmp "$edit" "$u"; rm -f "$u.tmp"; cp "$u" "$T/mine"
+  case "$edit" in
+    s/*) sed "$edit" "$u" > "$T/mine" ;;
+    *) awk '{ print } /^ExecStart=/ { print "ExecStart=/bin/true" }' "$u" > "$T/mine" ;;
+  esac
+  cmp -s "$u" "$T/mine" && fail "(the edit changed nothing)"
+  cp "$T/mine" "$u"
   printf 'y\nn\nn\n' > "$T/ans"
   run_answers "$T/ans" --role lighthouse
   a_out "Replace it? (your file is kept as a backup) [Y/n]" "asked, Enter means yes"

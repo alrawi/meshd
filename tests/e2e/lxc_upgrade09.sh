@@ -85,7 +85,7 @@ upgrade_lighthouse() {
   upgrade $LH
   ok "the lighthouse runs $VER" runs $LH "$VER" meshd-lighthouse
   ok "its old service file was known for what it is" grep -q 'is as an older release wrote it' "$WORK/upgrade-$LH.log"
-  ok "and the new one is in place" in_ct $LH 'grep -q "^ProtectProc=invisible" /etc/systemd/system/meshd-lighthouse.service'
+  ok "and the new one is in place" in_ct $LH 'grep -q "^ProtectProc=ptraceable" /etc/systemd/system/meshd-lighthouse.service'
 }
 upgrade_computer() {
   upgrade "$1"
