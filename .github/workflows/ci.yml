@@ -224,6 +224,11 @@ jobs:
         if: success() || failure()
         timeout-minutes: 10
         run: sudo tests/e2e/macos-smoke.sh
+      # The system resolver asks a public name server through the exit node.
+      - name: End-to-end, macOS resolver and an exit node
+        if: success() || failure()
+        timeout-minutes: 5
+        run: sudo tests/e2e/macos-dns.sh
 
   # The HTTPS fallback's ClientHello against Chrome's: see fingerprint.yml.
   fingerprint:

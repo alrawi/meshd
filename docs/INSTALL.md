@@ -1151,7 +1151,10 @@ network wider than /16 and a public IPv6 one wider than /64 that claim to be on
 the link. A public network of ordinary size on the link cannot be told from the local network's own.
 On Linux `exit_strict` does not stop these routes either.
 
-**What goes around the exit on macOS.** New connections go into the tunnel.
+**What goes around the exit on macOS.** New connections go into the tunnel, and
+so do the questions of macOS's own resolver to a public name server of the
+network service, encrypted or not (seen on macOS 26.7.3; one on your own network
+is asked directly).
 Programs that bind their socket to the network interface itself, as some VPN
 clients do, always go out directly with your own address. For TCP connections
 that were open before the exit came up, and programs that bind to the
