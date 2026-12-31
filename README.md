@@ -184,7 +184,7 @@ macOS (Apple Silicon and Intel), each with a `.sha256` file. To install only the
 program with the script, add `--role binary`; a specific release is
 `... | sh -s -- --version vX.Y.Z`. Run the same release on every machine unless
 [docs/INSTALL.md](docs/INSTALL.md#upgrading) says two work together (0.5 to
-0.9 do).
+1.0 do).
 
 The repository is public, so plain `curl` works, with no GitHub
 account or tools needed:
@@ -208,7 +208,7 @@ machine, and the macOS note for downloads made in a browser, are in
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
 **Run the same release on the lighthouse and every node** unless the upgrade
-notes say that two work together (0.5 to 0.9 do). The wire format changes
+notes say that two work together (0.5 to 1.0 do). The wire format changes
 between some releases (0.2.0 changed it), and machines whose releases differ in
 it refuse each other's datagrams. To upgrade, replace the binary on
 every machine and restart, lighthouse first; keys, certificates and the join

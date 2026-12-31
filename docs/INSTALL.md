@@ -1467,7 +1467,7 @@ that a renewal replaced, so its `revoke` leaves them valid. Before going back,
 on 0.8 after its certificate had been renewed, run `sudo meshd revoke NAME`
 again once the lighthouse is on 0.9.
 
-**0.5 to 0.9 work together** (the wire format is the same), so upgrade
+**0.5 to 1.0 work together** (the wire format is the same), so upgrade
 the lighthouse and the computers in any order. What 0.8.0 adds (stealth, repair of
 lost packets, a restarted computer reached again within seconds) works between
 machines that both run it. 0.7.0 fixes exit nodes on macOS:
