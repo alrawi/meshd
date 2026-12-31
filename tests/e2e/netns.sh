@@ -588,6 +588,34 @@ ip -n "$P-gl" link set gl up
 ip -n "$P-gl" route add default via 10.66.0.1
 ip -n "$P-inet" route add 10.66.0.0/24 via 198.51.100.10
 eventually "a guest behind a bridge made after meshd reaches out through C" 15 nsx gl ping -c1 -W1 198.51.100.9
+ok "... but a stranger does not reach it directly" bash -c "! ip netns exec $P-inet ping -c2 -W1 10.66.0.2"
+eventually "C's status says what was not let through" 40 status_has c 'packet(s) from c-i to'
+# another VPN's server on C: its tunnel is there when meshd starts again, and
+# what its clients send goes on to C's network
+nsx c ip tuntap add dev tun9 mode tun
+nsx c ip addr add 10.55.0.1/24 dev tun9
+nsx c ip link set tun9 up
+TUN_PY='
+import fcntl, os, select, socket, struct, sys
+f = os.open("/dev/net/tun", os.O_RDWR)
+fcntl.ioctl(f, 0x400454ca, struct.pack("16sH22x", b"tun9", 0x1001))
+def ck(b):
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xffff)
+    return ~(s + (s >> 16)) & 0xffff
+src, dst = socket.inet_aton("10.55.0.2"), socket.inet_aton(sys.argv[1])
+icmp = struct.pack("!BBHHH", 8, 0, 0, 1, 1)
+icmp = struct.pack("!BBHHH", 8, 0, ck(icmp), 1, 1)
+ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 28, 1, 0, 64, 1, 0, src, dst)
+ip = ip[:10] + struct.pack("!H", ck(ip)) + ip[12:]
+for _ in range(10):
+    os.write(f, ip + icmp)
+    while select.select([f], [], [], 1)[0]:
+        d = os.read(f, 2000)
+        if d[12:16] == dst and d[20] == 0:
+            sys.exit(0)
+sys.exit(1)
+'
 # meshd started again finds the bridge there: still nobody's to close
 kill -TERM "${PID[c]}"; wait "${PID[c]}" 2>/dev/null; unset 'PID[c]'
 ok "C's forwarding is off while meshd is stopped" test "$(c_ip_forward)" = 0
@@ -595,6 +623,8 @@ start_node c
 eventually "C is back" 30 lh_up c
 eventually "... and the guest behind the bridge reaches out again" 15 nsx gl ping -c1 -W1 198.51.100.9
 ok "... while the stranger still does not reach C's network" bash -c "! ip netns exec $P-inet curl -s --max-time 4 http://$LAN_HOST:8082/"
+ok "... and the other VPN's client reaches C's network" nsx c python3 -c "$TUN_PY" "$LAN_HOST"
+nsx c ip link del tun9
 eventually "... and A reaches it through C as before" 40 has_ping a "$LAN_HOST"
 nsx c ip link del br-late
 ip netns del "$P-gl"
@@ -701,6 +731,7 @@ SAY_PY='import socket,sys
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((sys.argv[1],0)); s.sendto(sys.argv[3].encode(),(sys.argv[2],5140))'
 ip netns exec "$P-a" python3 -c "$UDP_PY" "$A_IP" >"$LOG/a-udp.log" 2>&1 &
 EXTRA_PIDS+=($!)
+UDP_PID=$!
 sleep 1
 nsx nat1 python3 -c "$SAY_PY" "$B_IP" "$A_IP" forged
 nsx b python3 -c "$SAY_PY" "$B_IP" "$A_IP" genuine
@@ -718,6 +749,16 @@ ip -n "$P-g" addr add 172.30.0.2/24 dev eth0
 ip -n "$P-g" link set eth0 up
 ip -n "$P-g" route add default via 172.30.0.1
 eventually "a container behind a bridge of A reaches A's mesh address" 15 on_mesh_ip g
+ip -n "$P-g" addr add "$B_IP/32" dev lo
+kill "$UDP_PID" 2>/dev/null; wait "$UDP_PID" 2>/dev/null
+ip netns exec "$P-a" python3 -c "$UDP_PY" "$A_IP" >"$LOG/a-udp-guest.log" 2>&1 &
+EXTRA_PIDS+=($!)
+sleep 1
+nsx g python3 -c "$SAY_PY" "$B_IP" "$A_IP" forged
+nsx b python3 -c "$SAY_PY" "$B_IP" "$A_IP" genuine
+eventually "what B sends arrives (again)" 10 grep -q "^$B_IP genuine" "$LOG/a-udp-guest.log"
+ok "what A's container sends in B's name does not" bash -c "! grep -q forged '$LOG/a-udp-guest.log'"
+ip -n "$P-g" addr del "$B_IP/32" dev lo
 # ... and on a veth of its own, except where A is itself a container (the far
 # end of a veth is then its link, and cannot be told from a guest's)
 ip -n "$P-a" link add v-r type veth peer name eth1 netns "$P-g"
@@ -734,6 +775,24 @@ fi
 ip netns del "$P-g"
 ip -n "$P-a" link del br-g
 ip -n "$P-a" link del v-r 2>/dev/null
+# A network of A's own that lies inside the mesh network: A is not cut off from
+# it. (The second default route makes the link no guest's.)
+ip netns add "$P-wl" && ip -n "$P-wl" link set lo up
+ip -n "$P-a" link add v-w type veth peer name eth0 netns "$P-wl"
+ip -n "$P-a" addr add 10.77.0.193/28 dev v-w
+ip -n "$P-a" link set v-w up
+ip -n "$P-wl" addr add 10.77.0.194/28 dev eth0
+ip -n "$P-wl" link set eth0 up
+ip -n "$P-wl" route add "$A_IP/32" via 10.77.0.193
+ip -n "$P-a" route add default via 10.77.0.194 dev v-w metric 999
+ip netns exec "$P-wl" python3 -m http.server 8083 --bind 10.77.0.194 --directory "$WORK/www" >"$LOG/wl-web.log" 2>&1 &
+EXTRA_PIDS+=($!)
+eventually "A reaches a host of its own network inside the mesh network" 15 curl_ok a http://10.77.0.194:8083/
+ok "that host does not reach A's mesh address" bash -c "! ip netns exec $P-wl curl -s -o /dev/null --max-time 3 http://$A_IP:8090/"
+eventually "A's status says that the two overlap" 15 status_has a 'lies inside the mesh network'
+ok "B still reaches A" on_mesh_ip b
+ip netns del "$P-wl"
+ip -n "$P-a" link del v-w 2>/dev/null
 # the table is put back when something removes it, and goes at stop
 guard_in() { nsx a nft list table inet meshd-in-mesh0 >/dev/null 2>&1; }
 ok "A has its table for what comes in" guard_in
@@ -742,6 +801,34 @@ eventually "it is put back after it was removed" 40 guard_in
 ok "... and it holds again" bash -c "! ip netns exec $P-nat1 curl -s -o /dev/null --max-time 3 http://$A_IP:8090/"
 stop_node a
 ok "the table goes at stop" bash -c "! ip netns exec $P-a nft list tables | grep -q meshd-in-"
+# the table is in before the address is, and goes after it
+ORDERBIN=$WORK/order-bin ORDER=$WORK/order
+mkdir -p "$ORDERBIN"
+cat >"$ORDERBIN/ip" <<SH
+#!/bin/sh
+case "\$1 \$2" in
+"addr add") echo "address in" >>"$ORDER" ;;
+"addr flush") echo "address out" >>"$ORDER" ;;
+esac
+exec $(command -v ip) "\$@"
+SH
+cat >"$ORDERBIN/nft" <<SH
+#!/bin/sh
+if [ "\$1" = -f ]; then
+  t=\$(cat)
+  case \$t in *meshd-in-*) echo "table in" >>"$ORDER" ;; esac
+  printf '%s\n' "\$t" | $(command -v nft) "\$@"
+  exit
+fi
+[ "\$*" = "delete table inet meshd-in-mesh0" ] && echo "table out" >>"$ORDER"
+exec $(command -v nft) "\$@"
+SH
+chmod +x "$ORDERBIN/ip" "$ORDERBIN/nft"
+start_node_path "$ORDERBIN:$PATH" a
+eventually "A is connected (its tools watched)" 30 lh_up a
+stop_node a
+ok "the table was in before the address" test "$(grep -E '^(table|address) in' "$ORDER" | head -1)" = "table in"
+ok "the address was gone before the table went" test "$(grep -E ' out$' "$ORDER" | tail -2 | tr '\n' ,)" = "address out,table out,"
 kill_guard_leftover() { kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset "PID[a]"; }
 start_node a
 eventually "A is connected again" 30 lh_up a

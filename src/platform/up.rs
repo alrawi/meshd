@@ -539,27 +539,10 @@ fn run_node(
         saved.update(|c| c.interface_ip = Some(ip.clone()))?;
     }
 
-    configure_interface(
-        &*runner,
-        os,
-        &ifname,
-        cert.ip,
-        cert.prefix,
-        mesh_mtu(config.repair),
-        opened.kind() == "veth",
-    )?;
-    // IPv6 inside the mesh, where the machine does IPv6. A veth pair carries
-    // IPv4 alone.
     let cert_ca = config.ca_pub()?;
-    let ipv6_inner = config.ipv6 && opened.kind() != "veth" && sys::has_ipv6() && {
-        let ip = mesh6_addr(mesh6_prefix(&config.ca_pub()?), cert.ip);
-        configure_ipv6(&*runner, os, &ifname, ip)
-            .map_err(|e| crate::errln!("meshd: no IPv6 inside the mesh: {e}"))
-            .is_ok()
-    };
     let mesh_net = (network_of(cert.ip, cert.prefix), cert.prefix);
-    // nothing reaches the mesh address but through the mesh; in before any
-    // packet of the mesh is carried, out after the routes
+    // nothing reaches the mesh address but through the mesh: in before the
+    // address is, out after it is gone
     let guard = if os == Os::Linux {
         let v6 = sys::has_ipv6().then(|| {
             let prefix = mesh6_prefix(&cert_ca);
@@ -586,11 +569,33 @@ fn run_node(
             }
         });
         guard.sync();
+        // (steps run last first: the address goes, then the rules)
+        let (r, dev) = (runner.clone(), ifname.clone());
+        td.push("mesh address", move || {
+            let _ = r.run(&cmd::Cmd::new("ip", &["addr", "flush", "dev", &dev]));
+        });
         Some(guard)
     } else {
         None
     };
 
+    configure_interface(
+        &*runner,
+        os,
+        &ifname,
+        cert.ip,
+        cert.prefix,
+        mesh_mtu(config.repair),
+        opened.kind() == "veth",
+    )?;
+    // IPv6 inside the mesh, where the machine does IPv6. A veth pair carries
+    // IPv4 alone.
+    let ipv6_inner = config.ipv6 && opened.kind() != "veth" && sys::has_ipv6() && {
+        let ip = mesh6_addr(mesh6_prefix(&config.ca_pub()?), cert.ip);
+        configure_ipv6(&*runner, os, &ifname, ip)
+            .map_err(|e| crate::errln!("meshd: no IPv6 inside the mesh: {e}"))
+            .is_ok()
+    };
     let mut local = enumerate(&ifname)?;
     let routes = OsRoutes::new(
         net.clone(),
