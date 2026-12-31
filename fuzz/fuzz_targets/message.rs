@@ -1,5 +1,5 @@
 #![no_main]
-//! The message inside a DATA packet, types 0 to 30.
+//! The message inside a DATA packet, types 0 to 31.
 use libfuzzer_sys::fuzz_target;
 use meshd::wire::Message;
 use meshd_fuzz::bounded;

@@ -7,6 +7,7 @@ Standard library only. What a target takes is said at its head
 (fuzz_targets/<target>.rs).
 """
 
+import hashlib
 import pathlib
 import struct
 import tomllib
@@ -47,6 +48,23 @@ def main():
     for m in messages:
         if m[0] == 1:
             add("ip_packet", m[1:])
+
+    # IPv6 as it goes inside the mesh, between the two computers of the target
+    # (CA key of ones): extension headers, a length that lies either way, a
+    # source that is not the sender's
+    prefix = b"\xfd" + hashlib.blake2s(b"meshd-ula-v1" + b"\1" * 32).digest()[:5]
+    a, x, other = (prefix + bytes(6) + bytes([10, 77, 0, n]) for n in (2, 3, 9))
+    far = bytes.fromhex("20010db8000900000000000000000001")
+
+    def six(src, dst, protocol=17, body=bytes(16), length=None):
+        length = len(body) if length is None else length
+        return struct.pack(">IHBB", 0x60000000, length, protocol, 64) + src + dst + body
+
+    hop = bytes([17, 0, 1, 4, 0, 0, 0, 0])
+    add("ip_packet", six(a, x), six(x, a), six(a, far), six(far, a), six(other, x), six(a, other))
+    add("ip_packet", six(a, x, 0, hop + bytes(16)), six(a, x, 44, bytes(24)))
+    add("ip_packet", six(a, x, length=17), six(a, x, length=0), six(a, x, length=0xFFFF))
+    add("ip_packet", six(a, x)[:39])
 
     def record(message, step=1):
         return struct.pack(">BbH", 5, step, len(message)) + message
