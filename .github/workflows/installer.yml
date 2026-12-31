@@ -343,10 +343,14 @@ jobs:
           sudo chmod go-w /usr/local /usr/local/bin
           sudo apt-get update
           sudo apt-get install -y faketime
+          udp=$(tests/e2e/free-port.sh udp)
+          tcp=$(tests/e2e/free-port.sh tcp)
+          echo "the lighthouse of this job: UDP $udp, TCP $tcp"
+          printf 'UDP_PORT=%s\nTCP_PORT=%s\n' "$udp" "$tcp" >> "$GITHUB_ENV"
           sh install.sh --binary target/release/meshd --packaging packaging \
-            --role lighthouse --endpoint 127.0.0.1:443 --tcp-port 443 --yes
+            --role lighthouse --endpoint "127.0.0.1:$udp" --tcp-port "$tcp" --yes
       - name: It works, and what it cannot reach
-        run: sudo BOX_NEEDS="/run/docker.sock /run/containerd/containerd.sock" tests/e2e/service-box.sh
+        run: sudo UDP_PORT="$UDP_PORT" TCP_PORT="$TCP_PORT" BOX_NEEDS="/run/docker.sock /run/containerd/containerd.sock" tests/e2e/service-box.sh
 
   real-macos:
     name: real launchd (macos)
@@ -597,7 +601,7 @@ jobs:
           sleep 20
           systemctl is-active meshd-lighthouse
           [ "$(systemctl show -p InvocationID --value meshd-lighthouse)" = "$started" ]
-      - name: Moved to port 443, then refused a port that is taken
+      - name: Moved to a low port (443 if free), then refused a port that is taken
         run: |
           set -eu
           listens_on() {
@@ -606,15 +610,17 @@ jobs:
             sudo ss -ulnp | grep -E "[:.]$1[[:space:]].*meshd"
             sudo grep "^endpoint = \"127.0.0.1:$1\"" /var/lib/meshd/mesh.toml
           }
-          sh install.sh --lighthouse 127.0.0.1:443 --yes
-          listens_on 443
+          low=$(tests/e2e/free-port.sh udp)
+          echo "moving to UDP $low"
+          sh install.sh --lighthouse "127.0.0.1:$low" --yes
+          listens_on "$low"
           python3 -I -c 'import socket,time; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 5443)); time.sleep(120)' &
           holder=$!
           sleep 1
           if sh install.sh --lighthouse 127.0.0.1:5443 --yes > taken.out 2>&1; then cat taken.out; exit 1; fi
           cat taken.out
           grep -q 'already in use' taken.out
-          listens_on 443
+          listens_on "$low"
           kill "$holder"
       - name: Logs on failure
         if: failure()

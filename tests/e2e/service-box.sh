@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # The lighthouse service under a real systemd, as the wizard installed it with
-# UDP and TCP 443: it starts and listens, a computer enrolls through it and has
+# a UDP and a TCP port below 1024 (UDP_PORT, TCP_PORT; 443 both): it starts and listens, a computer enrolls through it and has
 # its certificate renewed, and from inside the service neither the system bus,
 # nor any socket of systemd, nor other processes, nor ca.key can be reached. Run as
 # root on a machine that may be changed (a CI runner or container) after
 #
-#     sh install.sh ... --role lighthouse --endpoint 127.0.0.1:443 --tcp-port 443 --yes
+#     sh install.sh ... --role lighthouse --endpoint 127.0.0.1:$UDP_PORT --tcp-port $TCP_PORT --yes
 #
 # Needs: iproute2, python3, faketime, nsenter and setpriv.
 set -u
 
 UNIT=meshd-lighthouse
+UDP_PORT=${UDP_PORT:-443}
+TCP_PORT=${TCP_PORT:-443}
 LH=/var/lib/meshd
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
 for t in meshd ss python3 faketime nsenter setpriv busctl systemctl; do
@@ -68,8 +70,8 @@ echo "---- it runs and listens"
 ok "the service is active" systemctl is-active "$UNIT"
 PID=$(systemctl show -p MainPID --value "$UNIT")
 [ "${PID:-0}" -gt 1 ] || { fail "it has a process"; exit 1; }
-ok "it listens on UDP 443" bash -c "ss -ulnp | grep -E '[:.]443[[:space:]].*pid=$PID,'"
-ok "it listens on TCP 443" bash -c "ss -tlnp | grep -E '[:.]443[[:space:]].*pid=$PID,'"
+ok "it listens on UDP $UDP_PORT" bash -c "ss -ulnp | grep -E '[:.]$UDP_PORT[[:space:]].*pid=$PID,'"
+ok "it listens on TCP $TCP_PORT" bash -c "ss -tlnp | grep -E '[:.]$TCP_PORT[[:space:]].*pid=$PID,'"
 ok "it has a system call filter" grep -q '^Seccomp:[[:space:]]*2' "/proc/$PID/status"
 systemctl show -p ProtectProc -p InaccessiblePaths "$UNIT"
 
