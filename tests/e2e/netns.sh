@@ -1480,6 +1480,23 @@ eventually "N2: ... and so is the exit" 90 status_has a '^exit: ACTIVE'
 eventually "N2: ... and the web target sees C" 40 sees a 198.51.100.10
 stop_node a
 
+# not strict, after a kill, with a resolver that does not answer: the lookup
+# takes 5 s, and the killed run's table stays in until it is over
+sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
+start_node a
+eventually "N2: not strict, resolver dead: a connects" 40 lh_up a
+kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+nsx inet nft add table ip mute
+nsx inet nft add chain ip mute i '{ type filter hook input priority 0; policy accept; }'
+nsx inet nft add rule ip mute i udp dport 53 drop
+start_node a
+sleep 2
+ok "N2: ... after kill -9 the table is still in while the name is looked up" guard_in
+eventually "N2: ... and a connects" 40 lh_up a
+nsx inet nft delete table ip mute
+stop_node a
+sed -i 's|^exit_strict = .*|exit_strict = true|' "$WORK/nodes/a/config.toml"
+
 # A17: the exit node is dead and the lighthouse has a new address. The system's
 # lookup goes into the dead tunnel; meshd asks the name server by itself. (The
 # new address is one the lighthouse's host answers on by rewriting it, and the

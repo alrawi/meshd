@@ -495,17 +495,18 @@ fn run_node(
     } else {
         Some(forget)
     };
+    // With an address to fall back on, the lighthouse is looked up while a
+    // killed run's rules are all still in: the lookup can take seconds, and
+    // between removing them and putting ours in neither `exit_strict` nor the
+    // members' addresses may be open.
+    let resolve = || initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
+    let early = config::load_last_lighthouse(dir, &config.lighthouse).and_then(|_| resolve());
     if let Some(prev) = &prev {
         recover(&*runner, os, prev);
     }
     if unusable {
         recover_unidentified(&*runner, os, &ifname);
     }
-    // With an address to fall back on, the lighthouse is looked up while a
-    // killed run's rules are still in: the lookup can take seconds, and
-    // between removing them and putting ours in `exit_strict` must not be open.
-    let resolve = || initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
-    let early = config::load_last_lighthouse(dir, &config.lighthouse).and_then(|_| resolve());
     if config.exit_strict && config.exit_node.is_some() {
         net.hold_strict();
     }
