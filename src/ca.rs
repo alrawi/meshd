@@ -1064,8 +1064,12 @@ fn read_pending(dir: &Path, name: &str) -> Result<Option<PendingRequest>> {
         Err(e) if is_missing(&e) => return Ok(None),
         Err(e) => return Err(io_ctx(&path, e)),
     };
-    let f: PendingFile = toml::from_str(&s)
-        .map_err(|e| Error::state(format!("{}: bad pending file: {e}", path.display())))?;
+    // The daemon writes this file, and the owner reads what it says on a
+    // terminal: nothing from it goes there as it is.
+    let f: PendingFile = toml::from_str(&s).map_err(|e| {
+        let what = e.message().escape_default().to_string();
+        Error::state(format!("{}: bad pending file: {what}", path.display()))
+    })?;
     let pubkey = STANDARD
         .decode(&f.pubkey)
         .ok()
@@ -1074,7 +1078,10 @@ fn read_pending(dir: &Path, name: &str) -> Result<Option<PendingRequest>> {
     Ok(Some(PendingRequest {
         name: name.to_owned(),
         pubkey,
-        source: f.source,
+        source: match f.source.parse::<SocketAddr>() {
+            Ok(a) => a.to_string(),
+            Err(_) => f.source.escape_default().take(60).collect(),
+        },
         requested_at: f.requested_at,
     }))
 }
@@ -1174,15 +1181,23 @@ pub fn write_pending_at(
 
 /// Pending requests, oldest first.
 pub fn list_pending(dir: &Path) -> Result<Vec<PendingRequest>> {
+    Ok(list_pending_and_bad(dir)?.0)
+}
+
+/// [`list_pending`], and why each request that cannot be read was left out:
+/// one bad file does not hide the others.
+pub fn list_pending_and_bad(dir: &Path) -> Result<(Vec<PendingRequest>, Vec<String>)> {
     check_format(dir)?;
-    let mut v = Vec::new();
+    let (mut v, mut bad) = (Vec::new(), Vec::new());
     for name in pending_names(dir)? {
-        if let Some(r) = read_pending(dir, &name)? {
-            v.push(r);
+        match read_pending(dir, &name) {
+            Ok(Some(r)) => v.push(r),
+            Ok(None) => {}
+            Err(e) => bad.push(e.to_string()),
         }
     }
     v.sort_by(|a, b| (a.requested_at, &a.name).cmp(&(b.requested_at, &b.name)));
-    Ok(v)
+    Ok((v, bad))
 }
 
 pub fn deny(dir: &Path, name: &str) -> Result<()> {
@@ -3090,6 +3105,29 @@ mod tests {
         approve(&d, "studio", again).unwrap();
     }
 
+    #[test]
+    fn a_pending_file_puts_nothing_of_its_own_on_the_terminal() {
+        let (d, _) = setup();
+        enroll(&d, "a", 1);
+        enroll(&d, "b", 2);
+        enroll(&d, "c", 3);
+        let file = |n: &str| d.join("pending").join(format!("{n}.req"));
+        let good = fs::read_to_string(file("a")).unwrap();
+        let source = good.lines().find(|l| l.starts_with("source")).unwrap();
+        let nasty = good.replace(source, "source = \"\\u001b[2Jx\\n\"");
+        fs::write(file("b"), nasty).unwrap();
+        fs::write(file("c"), "source = \u{1b}[31m").unwrap();
+        let (list, bad) = list_pending_and_bad(&d).unwrap();
+        let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("c.req"), "{bad:?}");
+        let said = list.iter().map(|r| &r.source).chain(&bad);
+        for text in said {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+    }
+
     // ----- S2: revoked addresses stay reserved -----
 
     #[test]
@@ -3554,8 +3592,9 @@ mod tests {
         let err = load_crl(&d).unwrap_err().to_string();
         assert!(err.contains("crl"), "{err}");
         fs::write(d.join("pending/b.req"), "not toml ===").unwrap();
-        let err = list_pending(&d).unwrap_err().to_string();
-        assert!(err.contains("b.req"), "{err}");
+        let (rest, bad) = list_pending_and_bad(&d).unwrap();
+        assert!(rest.is_empty() && bad.len() == 1, "{bad:?}");
+        assert!(bad[0].contains("b.req"), "{bad:?}");
     }
 
     /// A certificate file in `revoked/` as an earlier `revoke` would have

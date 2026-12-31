@@ -879,7 +879,10 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
         Command::Pending(d) => {
-            let reqs = ca::list_pending(&d.dir)?;
+            let (reqs, bad) = ca::list_pending_and_bad(&d.dir)?;
+            for why in &bad {
+                errln!("meshd: left out: {why}");
+            }
             if reqs.is_empty() {
                 outln!("No pending requests.");
             }
