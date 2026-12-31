@@ -2591,7 +2591,7 @@ start_release_server; printf '#!/bin/sh\nexit 126\n' > "$T/no"; make_real_releas
 run_dl --role binary --yes
 a_rc 1 "stops"
 a_out "noexec" "names the likely cause"
-a_out "TMPDIR=/var/tmp" "and what to do"
+a_out "TMPDIR=DIR" "and what to do"
 fi
 
 # a request is waiting on a lighthouse of the test's own: its code in $CODE
@@ -2743,6 +2743,59 @@ for edit in 's/^RestartSec=5/RestartSec=9/' 's/^CapabilityBoundingSet=.*/Capabil
   a_out "can no longer reach the system bus, systemd or other processes" "one sentence says what changes"
   cmp -s "$u" "$T/mine" && pass "n keeps it" || fail "changed" "$(diff "$T/mine" "$u")"
 done
+fi
+
+if want Z19; then
+# (the kernel's own word for it, so Linux only)
+if [ -d /proc/self ]; then
+new_test "Z19: a program replaced by hand while the service runs: --upgrade restarts it"
+node_on_old
+run_dl --upgrade --yes
+a_rc 0 "upgraded"
+: > "$FAKE_LOG"
+MESHD_PROC=/proc; export MESHD_PROC
+cp "$(command -v sleep)" "$T/old-program"; "$T/old-program" 300 & old=$!; BGPIDS="$BGPIDS $old"
+echo "$old" > "$T/fake/main.meshd"
+run_dl --upgrade --yes
+a_rc 0 "(control) the program the service runs is still there: exit 0"
+a_nolog "systemctl restart" "(control) no restart"
+a_out "Nothing was replaced, so nothing was restarted" "and says just that"
+a_noout "services that were running run it" "nothing is claimed about the services"
+rm "$T/old-program"
+run_dl --upgrade --yes
+a_rc 0 "replaced: exit 0"
+a_out "still runs a program that has been replaced" "says so"
+a_log "systemctl restart meshd" "and restarts it"
+kill "$old" 2>/dev/null
+fi
+
+new_test "Z19b: root's own directory is under /var/tmp where nothing runs from /tmp"
+{
+  echo 'die() { echo "$*"; exit 1; }'
+  sed -n '/^runs_from() {/p; /^root_tmp() {/,/^}/p' "$SCRIPT"
+  # shellcheck disable=SC2016
+  echo 'mktemp() { echo "${2%.XXXXXX}"; }; rm() { :; }'
+  # shellcheck disable=SC2016
+  echo 'runs_from() { case "$1" in /tmp/*) [ "$TMP_RUNS" = 1 ] ;; *) return 0 ;; esac; }'
+  # shellcheck disable=SC2016
+  echo 'root_tmp; echo "$tmp"'
+} > "$T/dir.sh"
+TMP_RUNS=1 sh "$T/dir.sh" > "$T/out" 2>&1 || true
+a_grep '^/tmp/meshd-install$' "$T/out" "(control) /tmp where programs run from it"
+TMP_RUNS=0 sh "$T/dir.sh" > "$T/out" 2>&1 || true
+a_grep '^/var/tmp/meshd-install$' "$T/out" "/var/tmp where they do not"
+# the question itself, asked of the machine
+# shellcheck disable=SC2016
+sed -n '/^runs_from() {/p' "$SCRIPT" > "$T/runs.sh"
+# shellcheck disable=SC2016
+echo 'runs_from "$1"' >> "$T/runs.sh"
+mkdir "$T/d"; sh "$T/runs.sh" "$T/d" && pass "a program runs from a plain directory" || fail "a program runs from a plain directory"
+if [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null; then
+  RC=0
+  # shellcheck disable=SC2016
+  unshare -m sh -c 'mount -t tmpfs -o noexec tmpfs "$2" && sh "$1" "$2"' sh "$T/runs.sh" "$T/d" >/dev/null 2>&1 || RC=$?
+  [ "$RC" != 0 ] && pass "and not from a noexec one" || fail "and not from a noexec one"
+fi
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

@@ -822,7 +822,7 @@ If release $VERSION was published in the last few minutes, its binaries are stil
   [ -f "$ARCHIVE_BIN" ] || die "archive does not contain $fa_name/meshd"
   chmod 0755 "$ARCHIVE_BIN"
   "$ARCHIVE_BIN" --version >/dev/null 2>&1 || die "the downloaded binary does not run on this machine" \
-    "if ${TMPDIR:-/tmp} is mounted noexec, give another directory:  TMPDIR=/var/tmp, then the same command"
+    "if the temporary directory is mounted noexec: not as root, give another one with TMPDIR=DIR; as root, /tmp or /var/tmp must allow programs to run"
   [ -n "$PKG_DIR" ] || PKG_DIR="$tmp/$fa_name/packaging"
   if [ -n "$KEEP" ]; then
     rm -rf "./$fa_name"
@@ -1039,8 +1039,26 @@ upgrade_begins() { # OLD VERSION
   ensure_root
   put_file "$tmp/upgrading" "$BIN_DIR/.upgrading" || die "could not write $BIN_DIR/.upgrading"
 }
+# UNIT's process was started from a file that has been replaced since (by hand,
+# or by a run with another --dir)
+runs_replaced() {
+  [ "$HAVE_SYSTEMD" = 1 ] && [ -f "$UNIT_DIR/$1.service" ] && svc_active "$1" || return 1
+  rr_pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null) || return 1
+  case "$rr_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+  rr_exe=$(readlink "$PROC_DIR/$rr_pid/exe" 2>/dev/null) ||
+    { can_be_root && rr_exe=$(priv readlink "$PROC_DIR/$rr_pid/exe" 2>/dev/null); } || return 1
+  case "$rr_exe" in *" (deleted)") return 0 ;; esac
+  return 1
+}
 upgrade_left() {
-  [ -z "$BIN_CHANGED_FROM" ] && test_p -e "$BIN_DIR/.upgrading" || return 0
+  [ -z "$BIN_CHANGED_FROM" ] || return 0
+  if ! test_p -e "$BIN_DIR/.upgrading"; then
+    if runs_replaced "$LH_UNIT" || runs_replaced "$NODE_UNIT"; then
+      BIN_CHANGED_FROM=unknown
+      say "  a service still runs a program that has been replaced; it is restarted now"
+    fi
+    return 0
+  fi
   BIN_CHANGED_FROM=$(head -n 1 "$BIN_DIR/.upgrading" 2>/dev/null) || BIN_CHANGED_FROM=""
   [ -n "$BIN_CHANGED_FROM" ] || BIN_CHANGED_FROM=unknown
   say "  an earlier upgrade was stopped before the services were restarted; going on with it"
@@ -4348,6 +4366,15 @@ try_address() { # [OPTION...]
 }
 
 # --- main --------------------------------------------------------------------------------------------------
+# May a program be run from there? (The downloaded one is, once, for its version.)
+runs_from() { printf '#!/bin/sh\n' > "$1/run" && chmod 700 "$1/run" && "$1/run" 2>/dev/null; }
+# root's scratch directory, into tmp: /tmp, or /var/tmp where /tmp is noexec
+root_tmp() {
+  tmp=$(mktemp -d /tmp/meshd-install.XXXXXX) || die "cannot make a directory in /tmp"
+  ! runs_from "$tmp" || return 0
+  rm -rf "$tmp"
+  tmp=$(mktemp -d /var/tmp/meshd-install.XXXXXX) || die "cannot make a directory in /var/tmp"
+}
 main() {
   # directories and files made here are never writable by others
   umask 022
@@ -4411,7 +4438,7 @@ main() {
   fi
 
   # as root never under $TMPDIR: its owner could swap the directory out
-  if [ "$MY_UID" = 0 ]; then tmp=$(mktemp -d /tmp/meshd-install.XXXXXX)
+  if [ "$MY_UID" = 0 ]; then root_tmp
   else tmp=$(mktemp -d 2>/dev/null || mktemp -d -t meshd-install); fi
   trap on_exit EXIT
   trap 'exit 130' INT TERM
@@ -4458,7 +4485,10 @@ main() {
   renew_timer_step
 
   if [ -n "$UPGRADE" ] && [ -z "$ROLE$WEB_OPT$STEALTH_OPT$REPAIR_OPT" ]; then
-    [ -n "$END_STATE" ] || say "meshd $("$MESHD" --version | awk 'NR==1{print $2}') is installed, and services that were running run it."
+    mn_v=$("$MESHD" --version | awk 'NR==1{print $2}')
+    if [ -n "$END_STATE" ]; then :
+    elif [ -n "$BIN_CHANGED_FROM" ]; then say "meshd $mn_v is installed, and services that were running run it."
+    else say "meshd $mn_v is installed. Nothing was replaced, so nothing was restarted."; fi
     print_summary
     mn_rc=0
     [ "$END_STATE" != failed ] || mn_rc=1
