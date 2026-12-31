@@ -129,8 +129,8 @@ fn old_names<'a>(config: &'a config::Config, prev: Option<&'a Changes>) -> Vec<&
 }
 
 /// Remove what a killed `meshd up` or probe left (for `uninstall`): routes,
-/// rules (the refusal of IPv6 among them, which stays until then), veth pairs
-/// and the names in `/etc/hosts`.
+/// rules (the refusal of IPv6 among them, which stays until then), a router's
+/// forwarding and firewall, veth pairs and the names in `/etc/hosts`.
 /// Nothing is touched while a meshd runs with this node's runtime directory.
 pub fn remove_leftovers(dir: &Path) -> Result<()> {
     remove_leftovers_with(dir, Os::current(), Arc::new(SystemRunner))
@@ -157,6 +157,11 @@ fn remove_leftovers_with(dir: &Path, os: Os, shared: Arc<dyn Runner>) -> Result<
     // an unusable state file only means that there are no older names
     let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
     remove_stale_routes(os, shared.clone(), &config, prev.as_ref());
+    // a killed run's forwarding, firewall and settings, as the next start
+    // would undo them: after an uninstall there is none
+    if let Some(p) = &prev {
+        recover(runner, os, p);
+    }
     if os != Os::Linux {
         return Ok(());
     }
@@ -1018,6 +1023,30 @@ mod tests {
             "{:?}",
             runner.lines()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_uninstall_removes_includes_a_killed_routers_firewall() {
+        let dir = std::env::temp_dir().join(format!("meshd-left-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = config::Config::new("lighthouse.example:51820", &[1; 32]);
+        config.runtime_dir = dir.join("run");
+        config.save(&config::config_path(&dir)).unwrap();
+        drop(acquire_lock(&config.runtime_dir).unwrap());
+        // (no sysctl values: those would be written to this computer's /proc)
+        StateFile::new(config.runtime_dir.join(STATE_FILE), "mesh0")
+            .update(|c| {
+                c.nft_table = true;
+                c.nft_table6 = true;
+            })
+            .unwrap();
+        let runner = Arc::new(crate::platform::cmd::FakeRunner::new());
+        remove_leftovers_with(&dir, Os::Linux, runner.clone()).unwrap();
+        for table in ["ip", "ip6"] {
+            let delete = format!("nft delete table {table} meshd-mesh0");
+            assert!(runner.lines().contains(&delete), "{:?}", runner.lines());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
