@@ -1684,3 +1684,26 @@ fn nothing_is_delivered_to_or_from_a_computer_whose_certificate_has_ended() {
     }
     assert!(a.status().peer("b").is_none_or(|p| p.sessions == 0));
 }
+
+/// A computer whose clock is behind its certificate is told so, and not sent
+/// to join again.
+#[test]
+fn a_clock_in_the_past_is_named_at_the_start() {
+    let mesh = Mesh::new();
+    let (mut cert, key) = issue(&mesh.ca_dir, "pi", &[], false);
+    cert.not_before = meshd::cert::now_unix() + 2 * 86_400;
+    cert.sign(&meshd::ca::load_ca_key(&mesh.ca_dir).unwrap())
+        .unwrap();
+    let (dev, _os) = meshd::device::mem_pair("mem-pi");
+    let config = meshd::config::Config::new(&mesh.lh_addr.to_string(), &mesh.ca_pub);
+    let set = meshd::secrets::SecretSet::initial(mesh.secret);
+    let dir = mesh.tmp.join("pi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = meshd::node::NodeOpts::new(dir, config, cert, key, set, dev);
+    let Err(e) = meshd::node::Node::start(opts) else {
+        panic!("it started");
+    };
+    let text = e.to_string();
+    assert!(text.contains("clock of this computer is behind"), "{text}");
+    assert!(!text.contains("meshd join"), "{text}");
+}

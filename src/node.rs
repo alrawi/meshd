@@ -6335,13 +6335,24 @@ impl Node {
             ));
         }
         let crl = load_saved_crl(&engine_dir, &ca_pub);
-        cert.verify(&ca_pub, now_unix(), crl.as_ref())
-            .map_err(|e| {
-                Error::state(format!(
-                    "this node's certificate is not usable ({e}); re-run `meshd join` and have \
+        let now = now_unix();
+        cert.verify(&ca_pub, now, crl.as_ref()).map_err(|e| {
+            // nothing needs joining: a computer without a clock battery
+            // starts before its clock is set
+            if let Error::NotYetValid = e {
+                return Error::state(format!(
+                    "the clock of this computer is behind: it says {}, and this node's \
+                     certificate begins {}. Set the clock (or turn on time synchronization); \
+                     nothing needs joining again",
+                    crate::cert::format_time(now),
+                    crate::cert::format_time(cert.not_before),
+                ));
+            }
+            Error::state(format!(
+                "this node's certificate is not usable ({e}); re-run `meshd join` and have \
                  the operator approve it again"
-                ))
-            })?;
+            ))
+        })?;
 
         let sock = match bound_socket {
             Some(s) => s,
