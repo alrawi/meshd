@@ -735,7 +735,9 @@ missing `CAP_NET_BIND_SERVICE`, a port in use) the lighthouse logs an error
 naming the cause, keeps serving UDP, retries the bind periodically and shows
 `tcp: NOT LISTENING` in the SIGUSR1 statistics. Datagrams that come from TCP
 connections have a bounded share of the lighthouse's input queue of their
-own, so a connection that floods valid frames cannot crowd out UDP nodes.
+own, so a connection that floods valid frames cannot crowd out UDP nodes. The
+share is one for all of them: such a connection does crowd out the other TCP
+nodes, which lose datagrams while it lasts.
 
 ### Scope and threat model
 
