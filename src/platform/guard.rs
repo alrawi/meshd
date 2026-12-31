@@ -7,17 +7,31 @@
 //! `wg-quick` has had a rule against since 2019); and a router forwards a
 //! stranger's IPv6 packet into the mesh with its own address as the source.
 //!
-//! So, before connection tracking (`raw` priority), what comes in neither on
-//! the mesh interface nor on `lo` and is *for* our mesh address, or *from* the
-//! mesh network, is dropped: an nft table `inet meshd-in-<interface>`, or
-//! without nft a chain of that name in the `raw` table of iptables and
-//! ip6tables.
+//! So, before connection tracking (`raw` priority), an nft table
+//! `inet meshd-in-<interface>`, or without nft a chain of that name in the
+//! `raw` table of iptables and ip6tables, says in this order of what comes in:
 //!
-//! This computer's own containers and network namespaces go on using its mesh
-//! address: what comes from a bridge that leads to nothing but virtual
-//! interfaces, or from a `veth` outside a container, is left alone, as long as
-//! no default route goes through it. The list is looked at again as interfaces
-//! and routes change.
+//! 1. on `lo`, the mesh interface, or the mesh interface of another meshd of
+//!    this computer in the same mesh: it passes;
+//! 2. on an interface whose own network lies inside the mesh network, from
+//!    that network: it passes, but not to our mesh address (a guest's may);
+//! 3. *from* the mesh network: dropped;
+//! 4. on a guest's interface: it passes;
+//! 5. *for* our mesh address: dropped.
+//!
+//! Guests are this computer's own containers and network namespaces, which go
+//! on using its mesh address: a bridge that leads to nothing but virtual
+//! interfaces, or a `veth` outside a container, as long as no default route
+//! goes through it.
+//!
+//! Rule 2 is for a mesh made as wide as, say, 192.168.0.0/16: the local
+//! network is then part of it, its route being the narrower one wins, and
+//! without the exception the computer would be cut off from its own router.
+//! IPv6 has no such case: nobody has a network inside the mesh's `fd..` /48 by
+//! chance. A local network that is *wider* than the mesh network needs none
+//! either: the addresses they share lead into the mesh as it is.
+//!
+//! Interfaces, addresses and routes are looked at again as they change.
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -26,6 +40,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::platform::cmd::{answer, Cmd, Runner};
+use crate::platform::ifaddrs::list_interfaces;
+use crate::platform::net::{local_nets, network_of, IfEntry};
 use crate::platform::state::{StateFile, StatusBoard};
 
 /// What the rules are about.
@@ -43,32 +59,60 @@ pub fn guard_name(mesh_if: &str) -> String {
     format!("meshd-in-{mesh_if}")
 }
 
+/// What the rules depend on besides [`Protected`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// The mesh interfaces of other meshds of this computer in the same mesh.
+    pub meshes: Vec<String>,
+    /// The interfaces that lead to this computer's own guests only.
+    pub guests: Vec<String>,
+    /// Networks of interfaces that lie inside the mesh network.
+    pub inside: Vec<(String, Ipv4Addr, u8)>,
+    /// Networks of interfaces that the mesh network lies inside (no rule, but
+    /// said).
+    pub around: Vec<(String, Ipv4Addr, u8)>,
+}
+
 /// The nft script (replacing a table that is already there, atomically).
-pub fn nft_guard_script(mesh_if: &str, p: &Protected, own: &[String]) -> String {
+pub fn nft_guard_script(mesh_if: &str, p: &Protected, seen: &Seen) -> String {
     let t = guard_name(mesh_if);
-    let through: Vec<String> = ["lo", mesh_if]
-        .into_iter()
-        .chain(own.iter().map(String::as_str))
-        .map(|i| format!("\"{i}\""))
-        .collect();
-    let mut drops = format!(
-        "\t\tip daddr {} drop\n\t\tip saddr {}/{} drop\n",
-        p.ip, p.net.0, p.net.1
-    );
-    if let Some((ip, prefix)) = p.v6 {
-        drops += &format!("\t\tip6 daddr {ip} drop\n\t\tip6 saddr {prefix}/48 drop\n");
+    let set = |names: &mut dyn Iterator<Item = &str>| {
+        let names: Vec<String> = names.map(|i| format!("\"{i}\"")).collect();
+        format!("iifname {{ {} }} accept", names.join(", "))
+    };
+    let meshes = seen.meshes.iter().map(String::as_str);
+    let mut rules = vec![set(&mut ["lo", mesh_if].into_iter().chain(meshes))];
+    for (dev, net, len) in &seen.inside {
+        let but = if seen.guests.contains(dev) {
+            String::new()
+        } else {
+            format!(" ip daddr != {}", p.ip)
+        };
+        rules.push(format!(
+            "iifname \"{dev}\" ip saddr {net}/{len}{but} accept"
+        ));
     }
+    rules.push(format!("ip saddr {}/{} drop", p.net.0, p.net.1));
+    if let Some((_, prefix)) = p.v6 {
+        rules.push(format!("ip6 saddr {prefix}/48 drop"));
+    }
+    if !seen.guests.is_empty() {
+        rules.push(set(&mut seen.guests.iter().map(String::as_str)));
+    }
+    rules.push(format!("ip daddr {} drop", p.ip));
+    if let Some((ip, _)) = p.v6 {
+        rules.push(format!("ip6 daddr {ip} drop"));
+    }
+    let rules: String = rules.iter().map(|r| format!("\t\t{r}\n")).collect();
     format!(
         "add table inet {t}\n\
          delete table inet {t}\n\
          table inet {t} {{\n\
          \tchain prerouting {{\n\
          \t\ttype filter hook prerouting priority -300; policy accept;\n\
-         \t\tiifname {{ {} }} accept\n\
-         {drops}\
+         {rules}\
          \t}}\n\
-         }}\n",
-        through.join(", ")
+         }}\n"
     )
 }
 
@@ -86,28 +130,49 @@ fn ipt(prog: &str, args: &[&str]) -> Cmd {
     Cmd::new(prog, &a)
 }
 
-/// The rules of the chain for one family, in order.
-fn chain_rules(mesh_if: &str, ip: &str, net: &str, own: &[String]) -> Vec<Vec<String>> {
+/// The rules of the chain for one family, in the order of the module comment.
+fn chain_rules(
+    mesh_if: &str,
+    ip: &str,
+    net: &str,
+    seen: &Seen,
+    inside: &[(String, Ipv4Addr, u8)],
+) -> Vec<Vec<String>> {
     let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-    ["lo", mesh_if]
+    let pass = |i: &str| s(&["-i", i, "-j", "RETURN"]);
+    let meshes = seen.meshes.iter().map(String::as_str);
+    let mut rules: Vec<_> = ["lo", mesh_if]
         .into_iter()
-        .chain(own.iter().map(String::as_str))
-        .map(|i| s(&["-i", i, "-j", "RETURN"]))
-        .chain([s(&["-d", ip, "-j", "DROP"]), s(&["-s", net, "-j", "DROP"])])
-        .collect()
+        .chain(meshes)
+        .map(pass)
+        .collect();
+    for (dev, from, len) in inside {
+        let from = format!("{from}/{len}");
+        let mut rule = s(&["-i", dev, "-s", &from]);
+        if !seen.guests.contains(dev) {
+            rule.extend(s(&["!", "-d", ip]));
+        }
+        rule.extend(s(&["-j", "RETURN"]));
+        rules.push(rule);
+    }
+    rules.push(s(&["-s", net, "-j", "DROP"]));
+    rules.extend(seen.guests.iter().map(|g| pass(g)));
+    rules.push(s(&["-d", ip, "-j", "DROP"]));
+    rules
 }
 
 /// The program and the chain's rules for each family.
-fn families(mesh_if: &str, p: &Protected, own: &[String]) -> Vec<(&'static str, Vec<Vec<String>>)> {
+fn families(mesh_if: &str, p: &Protected, seen: &Seen) -> Vec<(&'static str, Vec<Vec<String>>)> {
     let net = format!("{}/{}", p.net.0, p.net.1);
     let mut v = vec![(
         "iptables",
-        chain_rules(mesh_if, &p.ip.to_string(), &net, own),
+        chain_rules(mesh_if, &p.ip.to_string(), &net, seen, &seen.inside),
     )];
     if let Some((ip, prefix)) = p.v6 {
+        let net = format!("{prefix}/48");
         v.push((
             "ip6tables",
-            chain_rules(mesh_if, &ip.to_string(), &format!("{prefix}/48"), own),
+            chain_rules(mesh_if, &ip.to_string(), &net, seen, &[]),
         ));
     }
     v
@@ -297,7 +362,7 @@ enum Backend {
 
 struct Installed {
     backend: Backend,
-    own: Vec<String>,
+    seen: Seen,
     /// How it was listed right after it went in.
     listing: Option<String>,
 }
@@ -306,6 +371,7 @@ struct Installed {
 struct Inner {
     installed: Option<Installed>,
     failed: bool,
+    overlaps: Vec<String>,
 }
 
 /// The rules of one meshd instance.
@@ -319,6 +385,8 @@ pub struct Guard {
     pub sys_net: PathBuf,
     pub procfs: PathBuf,
     pub container: bool,
+    /// The addresses of this computer's interfaces.
+    pub addrs: Box<dyn Fn() -> Vec<IfEntry> + Send + Sync>,
     inner: Mutex<Inner>,
     repairs: AtomicU32,
 }
@@ -340,6 +408,7 @@ impl Guard {
             sys_net: Host::real().sys_net,
             procfs: Host::real().procfs,
             container: Host::real().container,
+            addrs: Box::new(|| list_interfaces().unwrap_or_default()),
             inner: Mutex::new(Inner::default()),
             repairs: AtomicU32::new(0),
         }
@@ -350,28 +419,54 @@ impl Guard {
         self.repairs.load(Ordering::SeqCst)
     }
 
-    fn guests(&self) -> Vec<String> {
+    fn seen(&self) -> Seen {
         let host = Host {
             sys_net: self.sys_net.clone(),
             procfs: self.procfs.clone(),
             container: self.container,
         };
-        let mut own = host.guests(&*self.runner, &self.mesh_if);
+        let guests = host.guests(&*self.runner, &self.mesh_if);
         // the mesh interface of another meshd of this computer in the same
         // mesh: what comes in there comes from the mesh too
         let alias = self.alias();
-        own.extend(dir_names(&self.sys_net).into_iter().filter(|n| {
+        let mut meshes = dir_names(&self.sys_net);
+        meshes.retain(|n| {
             let theirs = std::fs::read_to_string(self.sys_net.join(n).join("ifalias"));
             *n != self.mesh_if
                 && theirs.is_ok_and(|a| a.trim() == alias)
                 && crate::config::validate_interface(n).is_ok()
-        }));
-        own.sort();
-        own.dedup();
-        own
+        });
+        let (mesh, mesh_len) = self.protect.net;
+        let (mut inside, mut around) = (Vec::new(), Vec::new());
+        for entry in (self.addrs)() {
+            let dev = entry.name.clone();
+            if dev == self.mesh_if
+                || meshes.contains(&dev)
+                || crate::config::validate_interface(&dev).is_err()
+            {
+                continue;
+            }
+            for (net, len) in local_nets(&[entry], &self.mesh_if).subnets {
+                if len >= mesh_len && network_of(net, mesh_len) == network_of(mesh, mesh_len) {
+                    inside.push((dev.clone(), net, len));
+                } else if len < mesh_len && network_of(mesh, len) == net {
+                    around.push((dev.clone(), net, len));
+                }
+            }
+        }
+        for list in [&mut inside, &mut around] {
+            list.sort();
+            list.dedup();
+        }
+        Seen {
+            meshes,
+            guests,
+            inside,
+            around,
+        }
     }
 
-    /// What a mesh interface is marked with, for [`Guard::guests`] of others.
+    /// What a mesh interface is marked with, for [`Guard::seen`] of others.
     fn alias(&self) -> String {
         let (net, prefix) = self.protect.net;
         format!("meshd {net}/{prefix}")
@@ -386,7 +481,7 @@ impl Guard {
             Backend::Iptables => {
                 let chain = guard_name(&self.mesh_if);
                 let mut all = String::new();
-                for (prog, _) in families(&self.mesh_if, &self.protect, &[]) {
+                for (prog, _) in families(&self.mesh_if, &self.protect, &Seen::default()) {
                     let jump = ipt(prog, &["-C", "PREROUTING", "-j", &chain]);
                     if said(jump)?.is_none() {
                         return Some(None);
@@ -401,7 +496,7 @@ impl Guard {
         }
     }
 
-    fn put_in(&self, own: &[String]) -> std::result::Result<Backend, String> {
+    fn put_in(&self, seen: &Seen) -> std::result::Result<Backend, String> {
         self.state
             .update(|c| c.guard = true)
             .map_err(|e| e.to_string())?;
@@ -409,33 +504,59 @@ impl Guard {
         let alias = self.alias();
         let mark = ["link", "set", "dev", &self.mesh_if, "alias", &alias];
         let _ = ran(&*self.runner, &Cmd::new("ip", &mark));
-        let script = nft_guard_script(&self.mesh_if, &self.protect, own);
+        let script = nft_guard_script(&self.mesh_if, &self.protect, seen);
         let nft = Cmd::new("nft", &["-f", "-"]).stdin(script);
         let Err(nft) = ran(&*self.runner, &nft) else {
             // (a chain from before, if iptables did it then)
-            for (prog, _) in families(&self.mesh_if, &self.protect, &[]) {
+            for (prog, _) in families(&self.mesh_if, &self.protect, &Seen::default()) {
                 remove_chain(&*self.runner, prog, &self.mesh_if);
             }
             return Ok(Backend::Nft);
         };
         let _ = ran(&*self.runner, &nft_delete(&self.mesh_if));
-        for (prog, rules) in families(&self.mesh_if, &self.protect, own) {
+        for (prog, rules) in families(&self.mesh_if, &self.protect, seen) {
             install_chain(&*self.runner, prog, &self.mesh_if, &rules)
                 .map_err(|e| format!("{nft}; {e}"))?;
         }
         Ok(Backend::Iptables)
     }
 
-    fn install(&self, g: &mut Inner, own: Vec<String>) {
-        match self.put_in(&own) {
+    /// What the status says where the mesh network and a local one overlap.
+    fn overlaps(&self, seen: &Seen) -> Vec<String> {
+        let (net, len) = self.protect.net;
+        let inside = seen.inside.iter().map(|(dev, n, l)| {
+            format!(
+                "warning: the network of {dev} ({n}/{l}) lies inside the mesh network \
+                 ({net}/{len}): what comes from it is let in, and computers of the mesh with \
+                 an address in it cannot be reached from here"
+            )
+        });
+        let around = seen.around.iter().map(|(dev, n, l)| {
+            format!(
+                "warning: the mesh network ({net}/{len}) lies inside the network of {dev} \
+                 ({n}/{l}): the addresses they share lead into the mesh, not to that network"
+            )
+        });
+        inside.chain(around).collect()
+    }
+
+    fn install(&self, g: &mut Inner, seen: Seen) {
+        let overlaps = self.overlaps(&seen);
+        if overlaps != g.overlaps {
+            for line in &overlaps {
+                crate::errln!("meshd: {line}");
+            }
+            g.overlaps.clone_from(&overlaps);
+        }
+        match self.put_in(&seen) {
             Ok(backend) => {
                 g.installed = Some(Installed {
                     listing: self.listing(backend).flatten(),
                     backend,
-                    own,
+                    seen,
                 });
                 g.failed = false;
-                self.board.set("guard", Vec::new());
+                self.board.set("guard", overlaps);
             }
             Err(e) => {
                 g.installed = None;
@@ -458,16 +579,16 @@ impl Guard {
     /// Follow the interfaces and routes (cheap: nothing is done while they
     /// stay as they were).
     pub fn sync(&self) {
-        let own = self.guests();
+        let seen = self.seen();
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.installed.as_ref().is_none_or(|i| i.own != own) {
-            self.install(&mut g, own);
+        if g.installed.as_ref().is_none_or(|i| i.seen != seen) {
+            self.install(&mut g, seen);
         }
     }
 
     /// [`Guard::sync`], and put the rules back if something removed them.
     pub fn refresh(&self) {
-        let own = self.guests();
+        let seen = self.seen();
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = &mut g.installed {
             let intact = match self.listing(i.backend) {
@@ -479,7 +600,7 @@ impl Guard {
                 }
                 Some(now) => now.is_some() && now == i.listing,
             };
-            if intact && i.own == own {
+            if intact && i.seen == seen {
                 return;
             }
             if !intact {
@@ -490,7 +611,7 @@ impl Guard {
                 self.repairs.fetch_add(1, Ordering::SeqCst);
             }
         }
-        self.install(&mut g, own);
+        self.install(&mut g, seen);
     }
 
     /// [`Guard::remove`] on the way out of a hung process: no lock is waited
@@ -538,7 +659,11 @@ mod tests {
 
     #[test]
     fn what_is_dropped_and_what_is_let_by() {
-        let script = nft_guard_script("mesh0", &protect(true), &["br-g".to_owned()]);
+        let seen = Seen {
+            guests: vec!["br-g".to_owned()],
+            ..Seen::default()
+        };
+        let script = nft_guard_script("mesh0", &protect(true), &seen);
         assert!(
             script.contains("priority -300"),
             "before connection tracking"
@@ -551,15 +676,17 @@ mod tests {
         assert_eq!(
             chain,
             [
-                "iifname { \"lo\", \"mesh0\", \"br-g\" } accept",
-                "ip daddr 10.77.0.2 drop",
+                "iifname { \"lo\", \"mesh0\" } accept",
                 "ip saddr 10.77.0.0/24 drop",
-                "ip6 daddr fd12:3456:789a::a4d:2 drop",
                 "ip6 saddr fd12:3456:789a::/48 drop",
+                "iifname { \"br-g\" } accept",
+                "ip daddr 10.77.0.2 drop",
+                "ip6 daddr fd12:3456:789a::a4d:2 drop",
             ]
         );
-        assert!(!nft_guard_script("mesh0", &protect(false), &[]).contains("ip6"));
-        let rules = families("mesh0", &protect(true), &[]);
+        let none = Seen::default();
+        assert!(!nft_guard_script("mesh0", &protect(false), &none).contains("ip6"));
+        let rules = families("mesh0", &protect(true), &none);
         assert_eq!(rules[0].0, "iptables");
         assert_eq!(rules[1].0, "ip6tables");
         let text: Vec<String> = rules[1].1.iter().map(|r| r.join(" ")).collect();
@@ -568,8 +695,8 @@ mod tests {
             [
                 "-i lo -j RETURN",
                 "-i mesh0 -j RETURN",
-                "-d fd12:3456:789a::a4d:2 -j DROP",
                 "-s fd12:3456:789a::/48 -j DROP",
+                "-d fd12:3456:789a::a4d:2 -j DROP",
             ]
         );
     }
@@ -680,7 +807,55 @@ mod tests {
             Arc::new(StatusBoard::new()),
         );
         (g.sys_net, g.procfs, g.container) = (tmp(), tmp(), false);
+        g.addrs = Box::new(Vec::new);
         g
+    }
+
+    /// A mesh as wide as the local network is part of: what comes from that
+    /// network is let in (but not to the mesh address), and it is said.
+    #[test]
+    fn a_local_network_inside_the_mesh_network_is_not_cut_off() {
+        let r = Arc::new(FakeRunner::new());
+        let mut g = guard(&r);
+        let entry = |name: &str, ip: [u8; 4], mask: [u8; 4]| IfEntry {
+            name: name.to_owned(),
+            ip: ip.into(),
+            mask: mask.into(),
+            up: true,
+            loopback: false,
+        };
+        let have = Arc::new(Mutex::new(vec![
+            entry("mesh0", [10, 77, 0, 2], [255, 255, 255, 0]),
+            entry("eth1", [192, 0, 2, 1], [255, 255, 255, 0]),
+        ]));
+        let h = have.clone();
+        g.addrs = Box::new(move || h.lock().unwrap().clone());
+        let script = || {
+            let log = r.log.lock().unwrap();
+            log.iter().rev().find_map(|c| c.stdin.clone()).unwrap()
+        };
+        g.sync();
+        assert!(!script().contains("eth"), "{}", script());
+        assert!(g.board.lines().is_empty());
+        // an address comes: in at the next look
+        have.lock()
+            .unwrap()
+            .push(entry("eth0", [10, 77, 0, 200], [255, 255, 255, 128]));
+        g.sync();
+        let want = "\t\tiifname \"eth0\" ip saddr 10.77.0.128/25 ip daddr != 10.77.0.2 accept\n\
+                    \t\tip saddr 10.77.0.0/24 drop\n";
+        assert!(script().contains(want), "{}", script());
+        assert!(g.board.lines()[0].contains("eth0 (10.77.0.128/25) lies inside"));
+        let rules = &families("mesh0", &g.protect, &g.seen())[0].1;
+        assert!(rules
+            .iter()
+            .any(|r| r.join(" ") == "-i eth0 -s 10.77.0.128/25 ! -d 10.77.0.2 -j RETURN"));
+        // a wider local network needs no exception (what is in the mesh
+        // network leads into the mesh), and is said
+        have.lock().unwrap()[2] = entry("eth0", [10, 1, 1, 1], [255, 0, 0, 0]);
+        g.sync();
+        assert!(!script().contains("eth0"), "{}", script());
+        assert!(g.board.lines()[0].contains("lies inside the network of eth0 (10.0.0.0/8)"));
     }
 
     #[test]
