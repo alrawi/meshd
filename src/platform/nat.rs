@@ -32,10 +32,12 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::cert::net_contains;
 use crate::error::{Error, Result};
 use crate::platform::cmd::{answer, is_gone, run_checked, Cmd, Runner};
 use crate::platform::guard::Host;
-use crate::platform::net::network_of;
+use crate::platform::ifaddrs::list_interfaces;
+use crate::platform::net::{network_of, IfEntry};
 use crate::platform::routes::RouteNet;
 use crate::platform::state::{Changes, StateFile, StatusBoard};
 
@@ -455,18 +457,39 @@ pub fn stale_iptables_deletes(save: &str, table: Option<&'static str>, tag: &str
 /// open connections to mesh addresses through this node. (Replies to what
 /// the mesh started match their NAT state and never reach the block.)
 ///
+/// `own` are this Mac's addresses on other interfaces that lie inside the mesh
+/// network (a local network with addresses of that range): what is for them is
+/// not for the mesh, and is left out of the block, with the rest of that
+/// network's traffic with this Mac (its name server, DHCP, its way out).
+///
 /// `(if:0)` is the interface's own address: a bare `(if)` takes its aliases
 /// in turn too, and replies to those may never come back.
-pub fn pf_rules(egresses: &[&str], mesh_if: &str, mesh_net: (Ipv4Addr, u8)) -> String {
+pub fn pf_rules(
+    egresses: &[&str],
+    mesh_if: &str,
+    mesh_net: (Ipv4Addr, u8),
+    own: &[Ipv4Addr],
+) -> String {
     let net = cidr(mesh_net);
+    // (a list in braces would become one rule for each entry, and `!own` alone
+    // matches nearly everything: a table has the meaning)
+    let (table, blocked) = if own.is_empty() {
+        (String::new(), net.clone())
+    } else {
+        let not: String = own.iter().map(|ip| format!(", !{ip}")).collect();
+        (
+            format!("table <meshd_mesh> const {{ {net}{not} }}\n"),
+            "<meshd_mesh>".to_owned(),
+        )
+    };
     let nat: String = egresses
         .iter()
         .map(|e| format!("nat on {e} inet from {net} to any -> ({e}:0)\n"))
         .collect();
     format!(
-        "{nat}\
+        "{table}{nat}\
          pass in quick on {mesh_if} inet from {net} to any keep state\n\
-         block drop in quick on ! {mesh_if} inet from any to {net}\n"
+         block drop in quick on ! {mesh_if} inet from any to {blocked}\n"
     )
 }
 
@@ -558,6 +581,9 @@ struct State {
     /// than `egress` that lies behind.
     routes: Vec<(Ipv4Addr, u8)>,
     behind: Vec<String>,
+    /// macOS: see `own` of [`pf_rules`]; and where they are read.
+    own: Vec<Ipv4Addr>,
+    addrs: Box<dyn Fn() -> Vec<IfEntry> + Send>,
     pf_token: Option<String>,
     /// The drop-policy warning currently shown, if any.
     warned: Option<String>,
@@ -937,6 +963,8 @@ impl Forwarding {
                 egress: None,
                 routes: Vec::new(),
                 behind: Vec::new(),
+                own: Vec::new(),
+                addrs: Box::new(|| list_interfaces().unwrap_or_default()),
                 pf_token: None,
                 warned: None,
                 repairs: 0,
@@ -1330,6 +1358,7 @@ impl State {
             .map(|g| g.iface)
             .ok_or_else(|| Error::state("no default route: nothing to NAT mesh traffic out of"))?;
         self.saved.update(|c| c.pf_anchor = true)?;
+        self.own = self.own_in_mesh();
         self.load_pf(&egress)?;
         self.egress = Some(egress);
         let out = self.run(&Cmd::new("pfctl", &["-E"]))?;
@@ -1354,9 +1383,21 @@ impl State {
                 .map(String::as_str)
                 .filter(|i| *i != egress),
         );
-        let rules = pf_rules(&egresses, &self.mesh_if, self.mesh_net);
+        let rules = pf_rules(&egresses, &self.mesh_if, self.mesh_net, &self.own);
         self.run(&Cmd::new("pfctl", &["-a", PF_ANCHOR, "-f", "-"]).stdin(rules))
             .map(|_| ())
+    }
+
+    fn own_in_mesh(&self) -> Vec<Ipv4Addr> {
+        let (net, len) = self.mesh_net;
+        let mut own: Vec<Ipv4Addr> = (self.addrs)()
+            .iter()
+            .filter(|e| e.name != self.mesh_if && !e.loopback && net_contains(net, len, e.ip))
+            .map(|e| e.ip)
+            .collect();
+        own.sort();
+        own.dedup();
+        own
     }
 
     /// Warn about another firewall that would drop what we forward.
@@ -1497,19 +1538,25 @@ impl State {
         let mut behind = self.interfaces_behind();
         behind.retain(|i| *i != gw.iface);
         let moved = self.egress.as_deref() != Some(gw.iface.as_str());
-        if !moved && behind == self.behind {
+        let own = self.own_in_mesh();
+        let renumbered = own != self.own;
+        if !moved && !renumbered && behind == self.behind {
             return;
         }
-        if moved {
+        if renumbered {
+            crate::errln!("meshd: this Mac's addresses inside the mesh network are {own:?} now");
+        } else if moved {
             crate::errln!("meshd: egress interface is now {}; reloading NAT", gw.iface);
         } else {
             crate::errln!("meshd: advertised networks lie behind {behind:?} now; reloading NAT");
         }
         let was = std::mem::replace(&mut self.behind, behind);
+        let had = std::mem::replace(&mut self.own, own);
         if self.load_pf(&gw.iface).is_ok() {
             self.egress = Some(gw.iface);
         } else {
             self.behind = was;
+            self.own = had;
         }
     }
 
@@ -1899,10 +1946,57 @@ mod tests {
         assert!(stale_iptables_deletes("", None, "meshd:mesh9").is_empty());
     }
 
+    /// A Mac that is a router, on a network with addresses of the mesh range:
+    /// its own address there is not what the block is for.
+    #[test]
+    fn macos_pf_leaves_out_its_own_addresses_in_the_mesh_network() {
+        let runner = Arc::new(FakeRunner::new());
+        runner.script("sysctl -n net.inet.ip.forwarding", Output::success("0\n"));
+        // (the rules are there when looked at)
+        for _ in 0..2 {
+            let shown = Output::success("block drop in quick on ! utun4 inet\n");
+            runner.script("pfctl -a com.apple/meshd -s rules", shown);
+        }
+        let fw = start_with(
+            runner.clone(),
+            Os::MacOs,
+            "utun4",
+            NET,
+            &en0(),
+            PathBuf::from("/nonexistent"),
+        )
+        .unwrap();
+        let entry = |name: &str, ip: [u8; 4]| IfEntry {
+            name: name.to_owned(),
+            ip: ip.into(),
+            mask: [255, 255, 255, 0].into(),
+            up: true,
+            loopback: false,
+        };
+        let addrs = vec![
+            entry("utun4", [10, 77, 0, 2]),
+            entry("en0", [10, 77, 0, 50]),
+            entry("en1", [192, 168, 1, 9]),
+        ];
+        lock(&fw.st).addrs = Box::new(move || addrs.clone());
+        runner.clear();
+        fw.refresh(&en0());
+        let log = runner.log.lock().unwrap().clone();
+        let loaded = log.iter().rev().find_map(|c| c.stdin.clone());
+        let text = loaded.expect("loaded again");
+        let own = [Ipv4Addr::new(10, 77, 0, 50)];
+        assert_eq!(text, pf_rules(&["en0"], "utun4", NET, &own));
+        assert!(text.starts_with("table <meshd_mesh> const { 10.77.0.0/24, !10.77.0.50 }\n"));
+        assert!(text.ends_with("on ! utun4 inet from any to <meshd_mesh>\n"));
+        runner.clear();
+        fw.refresh(&en0());
+        assert!(runner.log.lock().unwrap().iter().all(|c| c.stdin.is_none()));
+    }
+
     #[test]
     fn pf_text_and_token() {
         assert_eq!(
-            pf_rules(&["en0"], "utun4", NET),
+            pf_rules(&["en0"], "utun4", NET, &[]),
             "nat on en0 inet from 10.77.0.0/24 to any -> (en0:0)\n\
              pass in quick on utun4 inet from 10.77.0.0/24 to any keep state\n\
              block drop in quick on ! utun4 inet from any to 10.77.0.0/24\n"
@@ -2777,7 +2871,7 @@ mod tests {
         assert_eq!(load.to_string(), "pfctl -a com.apple/meshd -f - <stdin>");
         assert_eq!(
             load.stdin.as_deref(),
-            Some(pf_rules(&["en0"], "utun4", NET).as_str())
+            Some(pf_rules(&["en0"], "utun4", NET, &[]).as_str())
         );
         let load_at = lines.iter().position(|l| l.contains(" -f -")).unwrap();
         let enable_at = lines.iter().position(|l| l == "pfctl -E").unwrap();
@@ -2798,7 +2892,7 @@ mod tests {
     #[test]
     fn macos_translates_on_every_interface_an_advertised_subnet_lies_behind() {
         assert_eq!(
-            pf_rules(&["en0", "en7"], "utun4", NET),
+            pf_rules(&["en0", "en7"], "utun4", NET, &[]),
             "nat on en0 inet from 10.77.0.0/24 to any -> (en0:0)\n\
              nat on en7 inet from 10.77.0.0/24 to any -> (en7:0)\n\
              pass in quick on utun4 inet from 10.77.0.0/24 to any keep state\n\
@@ -2838,13 +2932,13 @@ mod tests {
             load.and_then(|c| c.stdin.clone())
         };
         fw.nat_behind(&routes, &en0());
-        assert_eq!(loaded(), Some(pf_rules(&["en0", "en7"], "utun4", NET)));
+        assert_eq!(loaded(), Some(pf_rules(&["en0", "en7"], "utun4", NET, &[])));
         runner.clear();
         fw.refresh(&en0());
         assert_eq!(loaded(), None, "nothing moved");
         *shared.lock().unwrap() = "en8".into();
         fw.refresh(&en0());
-        assert_eq!(loaded(), Some(pf_rules(&["en0", "en8"], "utun4", NET)));
+        assert_eq!(loaded(), Some(pf_rules(&["en0", "en8"], "utun4", NET, &[])));
     }
 
     #[test]
@@ -2877,7 +2971,7 @@ mod tests {
         let load = runner.log.lock().unwrap().last().cloned().unwrap();
         assert_eq!(
             load.stdin.as_deref(),
-            Some(pf_rules(&["en1"], "utun4", NET).as_str())
+            Some(pf_rules(&["en1"], "utun4", NET, &[]).as_str())
         );
         runner.clear();
         fw.stop();
@@ -3279,7 +3373,7 @@ table ip filter {\n\
             .expect("rules loaded again");
         assert_eq!(
             load.stdin.as_deref(),
-            Some(pf_rules(&["en0"], "utun4", NET).as_str())
+            Some(pf_rules(&["en0"], "utun4", NET, &[]).as_str())
         );
     }
 

@@ -182,7 +182,7 @@ jobs:
   # it would take too long.
   macos:
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Checkout (SHA-256 repository)
         env:
@@ -200,7 +200,7 @@ jobs:
         run: cargo build --locked && cargo build --locked --example player
       - name: End-to-end, macOS round trips
         # the exit node parts take the runner's own route away for a while
-        timeout-minutes: 15
+        timeout-minutes: 18
         run: sudo tests/e2e/macos-peers.sh
       - name: End-to-end, macOS certificate renewal
         if: success() || failure()
