@@ -50,6 +50,9 @@ pub fn ipt_tag(mesh_if: &str) -> String {
     format!("meshd:{mesh_if}")
 }
 
+const FORWARDING_OFF: &str =
+    "ip_forward is 0: this computer forwards nothing for the mesh, whatever it says it is";
+
 pub const PF_ANCHOR: &str = "com.apple/meshd";
 pub const LINUX_IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
 /// The directory of Linux's IPv6 settings, one below it per interface.
@@ -504,6 +507,11 @@ struct State {
     /// How often the firewall had to be installed again because something
     /// removed it (a firewall reload, `iptables-restore`).
     repairs: u32,
+    /// Linux: `ip_forward` is off and not meshd's to switch on.
+    forwarding_off: bool,
+    /// How often forwarding was switched off by something else and on again
+    /// by us.
+    switched_on: u32,
     stopped: bool,
     /// Linux, an exit node: IPv6 too.
     six: Option<Six>,
@@ -874,6 +882,8 @@ impl Forwarding {
                 pf_token: None,
                 warned: None,
                 repairs: 0,
+                forwarding_off: false,
+                switched_on: 0,
                 stopped: false,
                 six: None,
             }),
@@ -1245,6 +1255,16 @@ impl State {
                 self.repairs
             ));
         }
+        if self.switched_on > 0 {
+            lines.push(format!(
+                "warning: forwarding was switched off behind meshd's back and was switched on \
+                 again {} time(s)",
+                self.switched_on
+            ));
+        }
+        if self.forwarding_off {
+            lines.push(format!("warning: {FORWARDING_OFF}"));
+        }
         if self.six.as_ref().is_some_and(|s| s.carries) {
             lines.push("ipv6: carried for the mesh (exit node)".to_owned());
         }
@@ -1256,10 +1276,40 @@ impl State {
             return;
         }
         self.reassert_firewall(net);
+        self.keep_forwarding();
         self.sync6();
         self.check_other_firewalls();
         self.publish();
         self.follow_egress(net);
+    }
+
+    /// Linux: something else (`sysctl --system` with a line for it, another
+    /// meshd that stopped) can switch forwarding off, and nothing would say
+    /// so. Where meshd had switched it on, it is switched on again; else it is
+    /// only said.
+    fn keep_forwarding(&mut self) {
+        if self.os != Os::Linux || self.nat == Nat::None {
+            return;
+        }
+        let path = &self.ip_forward_path;
+        let off = std::fs::read_to_string(path).is_ok_and(|v| v.trim() == "0");
+        let was = std::mem::replace(&mut self.forwarding_off, false);
+        if !off {
+            return;
+        }
+        if self.restore_linux.is_some() && std::fs::write(path, "1").is_ok() {
+            self.switched_on += 1;
+            crate::errln!(
+                "meshd: WARNING: ip_forward was switched off by something else; switched it on \
+                 again ({} time(s) so far)",
+                self.switched_on
+            );
+            return;
+        }
+        self.forwarding_off = true;
+        if !was {
+            crate::errln!("meshd: WARNING: {FORWARDING_OFF}");
+        }
     }
 
     /// The interfaces that what we advertise lies behind.
@@ -1395,6 +1445,16 @@ impl State {
         }
         if six.nat != Nat::None {
             self.reassert6(six)?;
+            if forwarding != "1" && six.restore_forwarding.is_some() {
+                std::fs::write(six.conf.join("all").join("forwarding"), "1")
+                    .map_err(|e| Error::state(format!("cannot enable IPv6 forwarding: {e}")))?;
+                self.switched_on += 1;
+                crate::errln!(
+                    "meshd: WARNING: IPv6 forwarding was switched off by something else; \
+                     switched it on again"
+                );
+                return Ok(true);
+            }
             return Ok(forwarding == "1");
         }
         // the firewall first: never forwarding without it
@@ -1899,6 +1959,13 @@ mod tests {
         assert!(fw.carries_ipv6());
         assert_eq!(saved.snapshot().forwarding6_devs, ["br0", "default"]);
         spread("1");
+        // IPv6 forwarding switched off by something else is on again
+        fw.refresh(&FixedNet(None));
+        set("all", "0");
+        fw.refresh(&FixedNet(None));
+        assert_eq!(on("all"), "1");
+        assert_eq!(lock(&fw.st).switched_on, 1);
+        assert!(fw.carries_ipv6());
         // the write of `all` at the stop switches every one of them off
         spread("0");
         fw.stop();
@@ -1919,6 +1986,45 @@ mod tests {
             ..Changes::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn forwarding_switched_off_by_something_else() {
+        let f = tmpfile("0\n");
+        let fw = start_with(
+            Arc::new(FakeRunner::new()),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            f.clone(),
+        )
+        .unwrap();
+        fs::write(&f, "0\n").unwrap();
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "1");
+        assert_eq!(lock(&fw.st).switched_on, 1);
+        fw.stop();
+        // not meshd's doing: left, and said
+        fs::write(&f, "1\n").unwrap();
+        let board = Arc::new(StatusBoard::new());
+        let fw = Forwarding::start_with(
+            Arc::new(FakeRunner::new()),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            Arc::new(StateFile::memory()),
+            board.clone(),
+            f.clone(),
+        )
+        .unwrap();
+        fs::write(&f, "0\n").unwrap();
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "0\n");
+        let said = format!("{:?}", board.lines());
+        assert!(said.contains("warning: ip_forward is 0"), "{said}");
+        let _ = fs::remove_file(f);
     }
 
     #[test]
