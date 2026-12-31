@@ -1454,6 +1454,16 @@ fn read_loop(
                                 previous: o.previous,
                             });
                         }
+                        // no fault of this connection: its source is past
+                        // its limit, there is no room, or the request is not
+                        // for this side. It is dropped, as over UDP, and the
+                        // session on the connection goes on.
+                        Err(
+                            r @ (Reject::Limited { .. } | Reject::ReplayFull | Reject::NotForUs),
+                        ) => {
+                            last_rx = Instant::now();
+                            inner.drops.count(r);
+                        }
                         Err(r) => {
                             // the secret this stream was opened under has
                             // just been retired: what no longer opens is the

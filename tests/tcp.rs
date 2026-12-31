@@ -1598,3 +1598,82 @@ fn a_flood_on_a_tcp_connection_cannot_fill_the_queue_of_the_udp_nodes() {
     exchange(&a, &b, 20);
     drop(s);
 }
+
+/// A node on TCP renews its session by a first message on the connection it
+/// has. Past its source's limit the message may be dropped; the connection and
+/// the session on it stay, also while somebody behind the same address sends
+/// more than the limit over UDP.
+#[test]
+fn a_renewal_past_the_limit_leaves_the_tcp_connection_alone() {
+    let mesh = Mesh::with_tcp_custom(meshd::tcp::TcpLimits::default(), |t| {
+        t.handshake_per_ip = meshd::limiter::Limit {
+            burst: 2.0,
+            per_sec: 0.01,
+        };
+    });
+    let mut timing = fast_timing();
+    timing.rekey_after = Duration::from_millis(1500);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(timing),
+            ..NodeCfg::tcp()
+        },
+    );
+    wait_until("a up over tcp", WAIT, || up(&a));
+    let flood = Wire::bind(&mesh.secret);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(6) {
+        flood.send_to(
+            &hs1_with_index(&fresh_msg1(), rand::random::<u32>() | 1),
+            mesh.lh_addr,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(up(&a), "the node lost the lighthouse");
+    }
+    let st = mesh.lh().stats();
+    assert!(st.handshakes_limited > 0, "the limit was not reached");
+    assert_eq!(st.tcp_violations, 0, "{st:?}");
+}
+
+/// A request that is marked for somebody else is dropped, over TCP as over
+/// UDP.
+#[test]
+fn a_request_for_somebody_else_leaves_the_tcp_connection_alone() {
+    use meshd::obfs::{now_ts, Addressee, PacketKind, PadPolicy};
+    let mesh = Mesh::with_tcp();
+    let obfs = Arc::new(meshd::obfs::Obfs::new(&mesh.secret));
+    let keys = obfs.clone();
+    let client = meshd::tcp_client::TcpClient::start(
+        meshd::tcp_client::ClientTiming::default(),
+        move || Some(keys.newest_stream_key()),
+        |_| {},
+    )
+    .unwrap();
+    client.set_target(Some(mesh.tcp_addr()));
+    client.set_wanted(true);
+    let request = |to| {
+        let p = meshd::wire::Packet::Hs1 {
+            init_idx: rand::random::<u32>() | 1,
+            msg: fresh_msg1(),
+        };
+        let pad = PadPolicy::Auto { pad_data: 0 };
+        let bytes = p.encode().unwrap();
+        obfs.seal_out(None, PacketKind::Handshake, &bytes, pad, now_ts(), Some(to))
+            .unwrap()
+    };
+    let first = request(Addressee::Lighthouse);
+    wait_until("the client is connected", WAIT, || {
+        client.send(first.clone(), false)
+    });
+    wait_until("the lighthouse has the connection", WAIT, || {
+        mesh.lh().stats().tcp_accepted == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let other = Addressee::Node(std::net::Ipv4Addr::new(10, 77, 0, 9));
+    assert!(client.send(request(other), false));
+    std::thread::sleep(Duration::from_millis(700));
+    let st = mesh.lh().stats();
+    assert_eq!(st.tcp_violations, 0, "{st:?}");
+    client.shutdown();
+}
