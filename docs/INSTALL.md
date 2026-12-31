@@ -917,10 +917,12 @@ name of a member.
 
 **A mesh network that holds your local network** (a mesh made with
 `--network 192.168.0.0/16` while the computer is on 192.168.1.0/24, say) is best
-avoided: computers of the mesh that have an address in the local network cannot
-be reached from there, and the local network can send in their names. meshd
-still lets the local network reach the computer (not on its mesh address), and
-`meshd status` says that the two overlap.
+avoided: an address that both have belongs to the computer of the mesh, if this
+one knows it (the two have been in touch), and to whoever has it on the local
+network otherwise. The local machine with a known computer's address cannot be
+reached from here; where that is the router, what goes through it still goes on.
+meshd lets the rest of the local network reach the computer (not on its mesh
+address), and `meshd status` names the addresses it holds for the mesh.
 
 A Mac that is no router needs no such rule: as tested on macOS 26.7.3 (other
 versions may differ), a packet for its mesh address that arrives on another
@@ -1927,6 +1929,7 @@ sudo ip rule del priority 31901 not fwmark 0xcabc lookup 51900
 sudo ip rule del priority 31902 not fwmark 0xcabc blackhole         # exit_strict
 sudo ip -6 rule del priority 31902                                  # IPv6 refusal
 sudo ip -6 rule del priority 31900
+sudo ip rule del priority 5099                                      # known computers' rule
 sudo ip rule del priority 5100                                      # mesh network's rule
 sudo ip -6 rule del priority 5100                                   # the same, IPv6
 sudo ip route flush table 51900

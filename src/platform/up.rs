@@ -12,7 +12,9 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
-use crate::node::{bind_node_socket, initial_lighthouse, Bound, Node, NodeOpts, SocketOpts};
+use crate::node::{
+    bind_node_socket, initial_lighthouse, Bound, Hooks as _, Node, NodeOpts, SocketOpts,
+};
 use crate::platform::cmd::{self, Phase, Runner, SystemRunner};
 use crate::platform::devsel;
 use crate::platform::guard::{self, Guard, Protected};
@@ -732,10 +734,16 @@ fn run_node(
     if os == Os::MacOs {
         routes.set_bound(bound_if.is_some());
     }
+    if let Some(g) = &guard {
+        let g = g.clone();
+        routes.also_on_members(Box::new(move |members| g.set_members(members)));
+    }
     routes.start()?;
     board.set("device", opened.status_lines());
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
+    // the computers that are remembered, before the engine has said anything
+    routes.on_members_changed(&handle.members());
     // an exit node with IPv6 of its own carries that too (Linux)
     if let Some(fw) = &forwarding {
         if cert.exit && ipv6_inner && os == Os::Linux {

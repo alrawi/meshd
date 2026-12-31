@@ -90,7 +90,9 @@ pub fn servers_of_links(root: &Path, mesh_if: &str) -> Vec<(IpAddr, String)> {
     let links = std::fs::read_dir(root.join("sys/class/net"));
     for entry in links.into_iter().flatten().flatten() {
         let dev = entry.file_name().to_string_lossy().into_owned();
-        if dev == "lo" || dev == mesh_if {
+        // (another VPN's tunnel does not ask with this computer's own address)
+        let sys_net = root.join("sys/class/net");
+        if dev == "lo" || dev == mesh_if || super::guard::is_tunnel(&sys_net, &dev) {
             continue;
         }
         let index = read(root, &format!("sys/class/net/{dev}/ifindex"));
@@ -104,8 +106,14 @@ pub fn servers_of_links(root: &Path, mesh_if: &str) -> Vec<(IpAddr, String)> {
         words(&networkd, "DNS", &mut servers);
         words(&set, "DOMAINS", &mut domains);
         words(&networkd, "ROUTE_DOMAINS", &mut domains);
+        // (`DNSDefaultRoute=no`: asked for its own domains only; what was
+        // set over the bus goes before what networkd has)
+        let mut default = Vec::new();
+        words(&networkd, "DNS_DEFAULT_ROUTE", &mut default);
+        words(&set, "DEFAULT_ROUTE", &mut default);
+        let never = default.last() == Some(&"no");
         // (a link that wants every name is asked beside a global server)
-        if others_answer && !domains.iter().any(|d| *d == "~." || *d == ".") {
+        if (others_answer || never) && !domains.iter().any(|d| *d == "~." || *d == ".") {
             continue;
         }
         found.extend(
@@ -184,6 +192,22 @@ mod tests {
             "DNS=198.51.100.53\nROUTE_DOMAINS=.\n",
         );
         assert_eq!(found(&root), ["198.51.100.53 eth0"]);
+        std::fs::remove_file(root.join(drop_in)).unwrap();
+        // a link that is asked for its own domains only, unless it wants all
+        let no = "DNS=198.51.100.53\nDNS_DEFAULT_ROUTE=no\n";
+        put(&root, "run/systemd/netif/links/2", no);
+        put(
+            &root,
+            "run/systemd/resolve/netif/3",
+            "SERVERS=203.0.113.9\nDEFAULT_ROUTE=no\n",
+        );
+        assert!(found(&root).is_empty());
+        let wants = format!("{no}ROUTE_DOMAINS=.\n");
+        put(&root, "run/systemd/netif/links/2", &wants);
+        assert_eq!(found(&root), ["198.51.100.53 eth0"]);
+        // another VPN's tunnel
+        put(&root, "sys/class/net/eth0/tun_flags", "0x1001");
+        assert!(found(&root).is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 }

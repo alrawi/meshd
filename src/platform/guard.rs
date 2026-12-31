@@ -13,27 +13,35 @@
 //!
 //! 1. on `lo`, the mesh interface, or the mesh interface of another meshd of
 //!    this computer in the same mesh: it passes;
-//! 2. on an interface whose own network lies inside the mesh network, from
-//!    that network: it passes, but not to our mesh address (a guest's may);
-//! 3. *from* the mesh network: dropped;
-//! 4. on a guest's interface: it passes;
-//! 5. *for* our mesh address: dropped.
+//! 2. from the address of a computer of the mesh that is known here, where a
+//!    local network holds it too: dropped, but for a DHCP server's answer
+//!    (UDP 67 to 68, not to our mesh address) on that network's interface;
+//! 3. on an interface with a network inside the mesh network (its own, or one
+//!    that a route of `main` leads to by it), from that network: it passes,
+//!    but not to our mesh address (a guest's may);
+//! 4. *from* the mesh network: dropped;
+//! 5. on a guest's interface: it passes;
+//! 6. *for* our mesh address: dropped.
 //!
 //! Guests are this computer's own containers and network namespaces, which go
 //! on using its mesh address: a bridge that leads to nothing but virtual
 //! interfaces, or a `veth` outside a container, as long as no default route
 //! goes through it.
 //!
-//! Rule 2 is for a mesh made as wide as, say, 192.168.0.0/16: the local
+//! Rule 3 is for a mesh made as wide as, say, 192.168.0.0/16: the local
 //! network is then part of it, its route being the narrower one wins, and
 //! without the exception the computer would be cut off from its own router.
+//! Rule 2 keeps that from being a way in: whoever hands out addresses of the
+//! mesh range (a café's router) still does not speak for a computer of the
+//! mesh. (Where such a network is *reached* is the business of the routes: see
+//! `linux_member_rule_cmd`.)
 //! IPv6 has no such case: nobody has a network inside the mesh's `fd..` /48 by
 //! chance. A local network that is *wider* than the mesh network needs none
 //! either: the addresses they share lead into the mesh as it is.
 //!
 //! Interfaces, addresses and routes are looked at again as they change.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -66,8 +74,12 @@ pub struct Seen {
     pub meshes: Vec<String>,
     /// The interfaces that lead to this computer's own guests only.
     pub guests: Vec<String>,
-    /// Networks of interfaces that lie inside the mesh network.
+    /// Networks behind interfaces that lie inside the mesh network.
     pub inside: Vec<(String, Ipv4Addr, u8)>,
+    /// The known computers of the mesh whose address one of those holds too.
+    pub held: Vec<(Ipv4Addr, String)>,
+    /// Routers (interface, address) that have the address of one of them.
+    pub routers: Vec<(String, Ipv4Addr, String)>,
     /// Networks of interfaces that the mesh network lies inside (no rule, but
     /// said).
     pub around: Vec<(String, Ipv4Addr, u8)>,
@@ -82,6 +94,16 @@ pub fn nft_guard_script(mesh_if: &str, p: &Protected, seen: &Seen) -> String {
     };
     let meshes = seen.meshes.iter().map(String::as_str);
     let mut rules = vec![set(&mut ["lo", mesh_if].into_iter().chain(meshes))];
+    for (dev, ip) in dhcp_servers(seen) {
+        rules.push(format!(
+            "iifname \"{dev}\" ip saddr {ip} ip daddr != {} udp sport 67 udp dport 68 accept",
+            p.ip
+        ));
+    }
+    if !seen.held.is_empty() {
+        let held: Vec<String> = seen.held.iter().map(|(ip, _)| ip.to_string()).collect();
+        rules.push(format!("ip saddr {{ {} }} drop", held.join(", ")));
+    }
     for (dev, net, len) in &seen.inside {
         let but = if seen.guests.contains(dev) {
             String::new()
@@ -116,6 +138,22 @@ pub fn nft_guard_script(mesh_if: &str, p: &Protected, seen: &Seen) -> String {
     )
 }
 
+/// The held addresses, each with the interfaces of the networks that hold it.
+fn dhcp_servers(seen: &Seen) -> Vec<(&str, Ipv4Addr)> {
+    let mut v: Vec<(&str, Ipv4Addr)> = seen
+        .inside
+        .iter()
+        .flat_map(|(dev, net, len)| {
+            let held = seen.held.iter().map(|(ip, _)| *ip);
+            held.filter(|ip| network_of(*ip, *len) == *net)
+                .map(|ip| (dev.as_str(), ip))
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 fn nft_list(mesh_if: &str) -> Cmd {
     Cmd::new("nft", &["list", "table", "inet", &guard_name(mesh_if)])
 }
@@ -146,6 +184,19 @@ fn chain_rules(
         .chain(meshes)
         .map(pass)
         .collect();
+    // (IPv6 has no exception, and so nothing to hold back from one)
+    if !inside.is_empty() {
+        for (dev, from) in dhcp_servers(seen) {
+            let from = from.to_string();
+            rules.push(s(&[
+                "-i", dev, "-s", &from, "!", "-d", ip, "-p", "udp", "--sport", "67", "--dport",
+                "68", "-j", "RETURN",
+            ]));
+        }
+        for (held, _) in &seen.held {
+            rules.push(s(&["-s", &held.to_string(), "-j", "DROP"]));
+        }
+    }
     for (dev, from, len) in inside {
         let from = format!("{from}/{len}");
         let mut rule = s(&["-i", dev, "-s", &from]);
@@ -234,6 +285,35 @@ pub fn remove_stale_guard(runner: &dyn Runner, mesh_if: &str) {
     }
     remove_chain(runner, "iptables", mesh_if);
     remove_chain(runner, "ip6tables", mesh_if);
+}
+
+struct MainRoute {
+    dev: String,
+    net: Ipv4Addr,
+    len: u8,
+    gateway: Option<Ipv4Addr>,
+}
+
+/// The routes of the main table, from `/proc/net/route` (no program is run).
+fn main_routes(procfs: &Path) -> Vec<MainRoute> {
+    let text = std::fs::read_to_string(procfs.join("net/route")).unwrap_or_default();
+    let address = |hex: &str| {
+        let n = u32::from_str_radix(hex, 16).ok()?;
+        Some(Ipv4Addr::from(n.to_ne_bytes()))
+    };
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let gateway = address(w.get(2)?)?;
+            Some(MainRoute {
+                dev: w[0].to_owned(),
+                net: address(w.get(1)?)?,
+                len: u32::from(address(w.get(7)?)?).count_ones() as u8,
+                gateway: (!gateway.is_unspecified()).then_some(gateway),
+            })
+        })
+        .collect()
 }
 
 /// The interfaces that default routes of the main table go through.
@@ -409,7 +489,7 @@ fn is_other_mesh(sys_net: &Path, name: &str, alias: &str) -> bool {
 
 /// Is this a tunnel (TUN or TAP, WireGuard, an overlay, IP in IP)? A PPP
 /// link is none: it is the line to the provider as often as not.
-fn is_tunnel(sys_net: &Path, name: &str) -> bool {
+pub(crate) fn is_tunnel(sys_net: &Path, name: &str) -> bool {
     let dir = sys_net.join(name);
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
     // (the numbers of include/uapi/linux/if_arp.h: tunnel, tunnel6, sit,
@@ -484,6 +564,8 @@ pub struct Guard {
     /// The addresses of this computer's interfaces.
     pub addrs: Box<dyn Fn() -> Vec<IfEntry> + Send + Sync>,
     veths: Arc<Veths>,
+    /// The other computers known here.
+    members: Mutex<BTreeMap<Ipv4Addr, String>>,
     inner: Mutex<Inner>,
     repairs: AtomicU32,
 }
@@ -508,9 +590,17 @@ impl Guard {
             veth_owner: None,
             addrs: Box::new(|| list_interfaces().unwrap_or_default()),
             veths: Arc::default(),
+            members: Mutex::default(),
             inner: Mutex::new(Inner::default()),
             repairs: AtomicU32::new(0),
         }
+    }
+
+    /// The computers of the mesh that are known here, as they are now.
+    pub fn set_members(&self, members: &[(Ipv4Addr, String)]) {
+        *self.members.lock().unwrap_or_else(PoisonError::into_inner) =
+            members.iter().cloned().collect();
+        self.sync();
     }
 
     /// How many times the rules had to be installed again.
@@ -536,31 +626,70 @@ impl Guard {
                 && crate::config::validate_interface(n).is_ok()
         });
         let (mesh, mesh_len) = self.protect.net;
+        let members = self
+            .members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let within = |net: Ipv4Addr, len: u8| {
+            len >= mesh_len && network_of(net, mesh_len) == network_of(mesh, mesh_len)
+        };
+        let elsewhere = |dev: &str| {
+            dev != self.mesh_if
+                && dev != "lo"
+                && !meshes.iter().any(|m| m == dev)
+                && crate::config::validate_interface(dev).is_ok()
+        };
         let (mut inside, mut around) = (Vec::new(), Vec::new());
         for entry in (self.addrs)() {
             let dev = entry.name.clone();
-            if dev == self.mesh_if
-                || meshes.contains(&dev)
-                || crate::config::validate_interface(&dev).is_err()
-            {
+            if !elsewhere(&dev) {
                 continue;
             }
             for (net, len) in local_nets(&[entry], &self.mesh_if).subnets {
-                if len >= mesh_len && network_of(net, mesh_len) == network_of(mesh, mesh_len) {
+                if within(net, len) {
                     inside.push((dev.clone(), net, len));
                 } else if len < mesh_len && network_of(mesh, len) == net {
                     around.push((dev.clone(), net, len));
                 }
             }
         }
+        // and what the routes lead to by an interface: a network behind a
+        // router is as local as one's own
+        let mut routers = Vec::new();
+        for r in main_routes(&self.procfs) {
+            if !elsewhere(&r.dev) {
+                continue;
+            }
+            if let Some(name) = r.gateway.and_then(|g| members.get(&g)) {
+                let gateway = r.gateway.unwrap_or(r.net);
+                routers.push((r.dev.clone(), gateway, name.clone()));
+            }
+            // (never one for a member's address alone)
+            if r.len > 0 && within(r.net, r.len) && !(r.len == 32 && members.contains_key(&r.net)) {
+                inside.push((r.dev, r.net, r.len));
+            }
+        }
         for list in [&mut inside, &mut around] {
             list.sort();
             list.dedup();
         }
+        routers.sort();
+        routers.dedup();
+        let held = members
+            .into_iter()
+            .filter(|(ip, _)| {
+                inside
+                    .iter()
+                    .any(|(_, net, len)| network_of(*ip, *len) == *net)
+            })
+            .collect();
         Seen {
             meshes,
             guests,
             inside,
+            held,
+            routers,
             around,
         }
     }
@@ -627,10 +756,28 @@ impl Guard {
     fn overlaps(&self, seen: &Seen) -> Vec<String> {
         let (net, len) = self.protect.net;
         let inside = seen.inside.iter().map(|(dev, n, l)| {
+            let held: Vec<String> = seen
+                .held
+                .iter()
+                .filter(|(ip, _)| network_of(*ip, *l) == *n)
+                .map(|(ip, name)| format!("{ip} ({name})"))
+                .collect();
+            let held = match held.len() {
+                0 => "none".to_owned(),
+                1..=8 => held.join(", "),
+                more => format!("{} and {} more", held[..8].join(", "), more - 8),
+            };
             format!(
-                "warning: the network of {dev} ({n}/{l}) lies inside the mesh network \
-                 ({net}/{len}): what comes from it is let in, and computers of the mesh with \
-                 an address in it cannot be reached from here"
+                "warning: a network of {dev} ({n}/{l}) lies inside the mesh network \
+                 ({net}/{len}): what comes from it is let in. Held for the computers of the \
+                 mesh, whatever is there: {held}. An address of a computer not yet known here \
+                 may be answered by somebody else"
+            )
+        });
+        let routers = seen.routers.iter().map(|(dev, ip, name)| {
+            format!(
+                "warning: the router on {dev} has the address {ip} of {name}: what goes through \
+                 the router goes on, what is sent to {ip} goes to {name}"
             )
         });
         let around = seen.around.iter().map(|(dev, n, l)| {
@@ -639,7 +786,7 @@ impl Guard {
                  ({n}/{l}): the addresses they share lead into the mesh, not to that network"
             )
         });
-        inside.chain(around).collect()
+        inside.chain(routers).chain(around).collect()
     }
 
     fn install(&self, g: &mut Inner, seen: Seen) {
@@ -989,6 +1136,72 @@ mod tests {
         g.sync();
         assert!(!script().contains("eth0"), "{}", script());
         assert!(g.board.lines()[0].contains("lies inside the network of eth0 (10.0.0.0/8)"));
+    }
+
+    /// Whoever holds an address of a computer of the mesh there does not
+    /// speak for it, and a network behind a router is let in like one's own.
+    #[test]
+    fn a_computer_of_the_mesh_is_not_spoken_for_by_a_local_network() {
+        let r = Arc::new(FakeRunner::new());
+        let mut g = guard(&r);
+        g.addrs = Box::new(|| {
+            vec![IfEntry {
+                name: "eth0".to_owned(),
+                ip: [10, 77, 0, 50].into(),
+                mask: [255, 255, 255, 192].into(),
+                up: true,
+                loopback: false,
+            }]
+        });
+        // the routes: a default by 10.77.0.1, a network of the mesh range
+        // behind it, and one address of a member of it
+        std::fs::create_dir_all(g.procfs.join("net")).unwrap();
+        let hex = |a: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(a));
+        let route = |net: [u8; 4], gw: [u8; 4], mask: [u8; 4]| {
+            format!("eth0 {} {} 0003 0 0 0 {}\n", hex(net), hex(gw), hex(mask))
+        };
+        let gw = [10, 77, 0, 1];
+        let table = "head\n".to_owned()
+            + &route([0; 4], gw, [0; 4])
+            + &route([10, 77, 0, 128], gw, [255, 255, 255, 192])
+            + &route([10, 77, 0, 4], gw, [255; 4]);
+        std::fs::write(g.procfs.join("net/route"), table).unwrap();
+        let script = || {
+            let log = r.log.lock().unwrap();
+            log.iter().rev().find_map(|c| c.stdin.clone()).unwrap()
+        };
+        g.sync();
+        assert!(!script().contains("sport"), "{}", script());
+        assert!(script().contains("ip saddr 10.77.0.128/26 ip daddr != 10.77.0.2 accept"));
+        let members: Vec<(Ipv4Addr, String)> = [(1, "nas"), (4, "b"), (130, "c"), (200, "far")]
+            .map(|(d, n)| (Ipv4Addr::new(10, 77, 0, d), n.to_owned()))
+            .to_vec();
+        g.set_members(&members);
+        let text = script();
+        let dhcp = "iifname \"eth0\" ip saddr 10.77.0.1 ip daddr != 10.77.0.2 udp sport 67 \
+                    udp dport 68 accept";
+        let drop = "ip saddr { 10.77.0.1, 10.77.0.4, 10.77.0.130 } drop";
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}\n{text}"));
+        assert!(at(dhcp) < at(drop));
+        assert!(at(drop) < at("ip saddr 10.77.0.0/26 ip daddr"));
+        assert!(
+            !text.contains("10.77.0.4/32"),
+            "never an exception for a member's address"
+        );
+        let lines = g.board.lines().join("\n");
+        assert!(lines.contains("10.77.0.1 (nas), 10.77.0.4 (b)."), "{lines}");
+        assert!(lines.contains("the router on eth0 has the address 10.77.0.1 of nas"));
+        let rules: Vec<String> = families("mesh0", &g.protect, &g.seen())[0]
+            .1
+            .iter()
+            .map(|r| r.join(" "))
+            .collect();
+        let at = |what: &str| rules.iter().position(|r| r == what).expect(what);
+        let reply = "-i eth0 -s 10.77.0.4 ! -d 10.77.0.2 -p udp --sport 67 --dport 68 -j RETURN";
+        assert!(at(reply) < at("-s 10.77.0.4 -j DROP"));
+        assert!(
+            at("-s 10.77.0.4 -j DROP") < at("-i eth0 -s 10.77.0.0/26 ! -d 10.77.0.2 -j RETURN")
+        );
     }
 
     #[cfg(target_os = "linux")]

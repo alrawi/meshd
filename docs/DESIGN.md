@@ -1294,6 +1294,13 @@ that a restart wakes no resting node.
     of such a client's rules, which come before `main` (Tailscale: table 52 at
     5270). Where the machine has IPv6 inside the mesh, the same rule for the
     mesh's /48: the names lead to both addresses.
+    A local network may hold addresses of the mesh range (a café's router
+    hands them out), and its routes in `main` are narrower than the mesh's.
+    Each known computer (the list the names come from) therefore has a /32
+    route through the mesh interface in meshd's table, and one rule ahead of
+    the one above (`to <mesh network> lookup <table>
+    suppress_prefixlength 0`, 5099) looks there first. A lookup for one card
+    (a DHCP client's) passes over those routes.
   - macOS: beside the mesh network's route meshd always has its two halves
     (`/25`, `/25` for a `/24`) through its interface. They are more specific,
     so they win when the whole route is taken over or removed. None are added
@@ -1588,9 +1595,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   `src/platform/guard.rs`. It is in before the address is put on the interface
   and goes after the address is gone, and it follows interfaces, addresses and
   routes as they change (a new address within a quarter of a second). The other
-  rules need no exception of that kind: the policy rule for the mesh network
-  looks in `main`, where the narrower route of a local network wins, and only
-  public routes can go round an exit node.
+  rules need no exception of that kind: only public routes can go round an exit
+  node.
 - **Crash recovery and the state file.** `<runtime_dir>/state` (TOML) records
   what a run has changed: the original forwarding and `src_valid_mark` values
   (only if meshd changed them), the nft tables, iptables rules and pf anchor

@@ -234,6 +234,10 @@ impl Default for Timing {
 pub trait Hooks: Send + Sync {
     /// The set of accepted subnet routes changed.
     fn on_routes_changed(&self, _routes: &[RouteEntry]) {}
+    /// The mesh addresses of the other computers that are known here (those
+    /// with a name: listed or remembered, neither revoked nor expired). They
+    /// are theirs whatever the local network says.
+    fn on_members_changed(&self, _members: &[(Ipv4Addr, String)]) {}
     /// The exit node was resolved, changed, or went away.
     fn on_exit_changed(&self, _exit: Option<&ExitInfo>) {}
     /// The set of underlay addresses meshd talks to outside the tunnel
@@ -1025,6 +1029,9 @@ fn compute_hs2(creds: &Creds, msg: &[u8]) -> Option<(Responder, Vec<u8>)> {
 }
 
 enum HookEvent {
+    /// Not held back like the others: the route to a new computer goes in as
+    /// it becomes known.
+    Members(Vec<(Ipv4Addr, String)>),
     Routes(Vec<RouteEntry>),
     Exit(Option<ExitInfo>),
     Endpoints(Vec<Ipv4Addr>),
@@ -1345,6 +1352,8 @@ struct Engine {
     dirty: bool,
     warned: HashSet<(Ipv4Addr, u8, String)>,
     notified_endpoints: Vec<Ipv4Addr>,
+    notified_members: Vec<(Ipv4Addr, String)>,
+    members_due: Option<Instant>,
     events: Option<Sender<HookEvent>>,
     ctr: Counters,
     last_refusal_log: Option<Instant>,
@@ -1586,6 +1595,8 @@ impl Engine {
             dirty: false,
             warned: HashSet::new(),
             notified_endpoints: Vec::new(),
+            notified_members: Vec::new(),
+            members_due: None,
             events,
             ctr: Counters::default(),
             last_refusal_log: None,
@@ -4955,8 +4966,33 @@ impl Engine {
         }
     }
 
+    /// See [`Hooks::on_members_changed`].
+    fn members(&self) -> Vec<(Ipv4Addr, String)> {
+        self.names()
+            .into_iter()
+            .filter_map(|(ip, name)| match ip {
+                IpAddr::V4(ip) if ip != self.cert.ip => Some((ip, name)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tell_members(&mut self) {
+        let members = self.members();
+        if members != self.notified_members {
+            self.notified_members.clone_from(&members);
+            self.send_event(HookEvent::Members(members));
+        }
+    }
+
     /// Recompute routes and notify hooks, if peers or addresses changed.
     fn finish(&mut self, now: Instant) {
+        // (a list of revocations or the clock changes names without touching a
+        // peer: looked at every second besides)
+        if self.dirty || self.members_due.is_none_or(|due| now >= due) {
+            self.members_due = Some(now + Duration::from_secs(1));
+            self.tell_members();
+        }
         if !self.dirty {
             return;
         }
@@ -6261,12 +6297,18 @@ fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>, debounce: Duration)
         let Ok(first) = rx.recv() else {
             break;
         };
-        let mut batch = vec![first];
+        let mut batch = Vec::new();
         let deadline = Instant::now() + debounce;
+        let mut next = Some(first);
         loop {
+            match next.take() {
+                Some(HookEvent::Members(v)) => hooks.on_members_changed(&v),
+                Some(ev) => batch.push(ev),
+                None => {}
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
-                Ok(ev) => batch.push(ev),
+                Ok(ev) => next = Some(ev),
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => {
                     open = false;
@@ -6278,6 +6320,7 @@ fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>, debounce: Duration)
         let (mut r, mut x, mut e) = (None, None, None);
         for ev in batch {
             match ev {
+                HookEvent::Members(_) => {}
                 HookEvent::Routes(v) => r = Some(v),
                 HookEvent::Exit(v) => x = Some(v),
                 HookEvent::Endpoints(v) => e = Some(v),
@@ -6561,6 +6604,12 @@ impl NodeHandle {
     /// address and name.
     pub fn names(&self) -> Vec<(IpAddr, String)> {
         lock(&self.shared.state).names()
+    }
+
+    /// See [`Hooks::on_members_changed`]: for the start, before the engine has
+    /// said anything.
+    pub fn members(&self) -> Vec<(Ipv4Addr, String)> {
+        lock(&self.shared.state).members()
     }
 
     /// A snapshot of the node's state.
@@ -10011,6 +10060,27 @@ mod tests {
 
     pub(super) fn ip(d: u8) -> Ipv4Addr {
         Ipv4Addr::new(203, 0, 113, d)
+    }
+
+    #[test]
+    fn the_members_are_not_held_back_with_the_rest() {
+        let (tx, rx) = channel();
+        let (seen_tx, seen) = channel();
+        struct Told(Mutex<std::sync::mpsc::Sender<usize>>);
+        impl Hooks for Told {
+            fn on_members_changed(&self, m: &[(Ipv4Addr, String)]) {
+                self.0.lock().unwrap().send(m.len()).unwrap();
+            }
+        }
+        let hooks: Arc<dyn Hooks> = Arc::new(Told(Mutex::new(seen_tx)));
+        let t = thread::spawn(move || hook_loop(rx, hooks, Duration::from_secs(3600)));
+        // behind an event that is held for an hour
+        tx.send(HookEvent::Endpoints(vec![ip(1)])).unwrap();
+        tx.send(HookEvent::Members(vec![(ip(2), "b".to_owned())]))
+            .unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(10)), Ok(1));
+        drop(tx);
+        t.join().unwrap();
     }
 
     #[test]

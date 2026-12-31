@@ -81,6 +81,11 @@ pub struct Want {
     /// The exit node carries IPv6: global IPv6 goes into the tunnel too
     /// (Linux; macOS goes on refusing it).
     pub exit6: bool,
+    /// The other computers known here, by mesh address. Each address gets a
+    /// route of its own into the tunnel, ahead of the local network: a
+    /// network that hands out addresses of the mesh range must not be able to
+    /// answer in their names.
+    pub members: BTreeMap<Ipv4Addr, String>,
 }
 
 /// What a backend found installed (and effective) after a sync.
@@ -344,6 +349,44 @@ pub fn linux_mesh_rule6_cmd(action: &str, net: Ipv6Addr, prio: u32) -> Cmd {
     c.args[0] = "-6".into();
     c.args[6] = format!("{net}/48");
     c
+}
+
+/// `ip -4 rule add|del priority P not fwmark M to NET table T
+/// suppress_prefixlength 0`, `P` one ahead of [`mesh_rule_priority`]: the
+/// routes of meshd's table (the members, each a /32) come before whatever
+/// `main` says about the mesh network. meshd's own packets carry the mark.
+pub fn linux_member_rule_cmd(
+    action: &str,
+    net: (Ipv4Addr, u8),
+    prio: u32,
+    fwmark: u32,
+    table: u32,
+) -> Cmd {
+    Cmd::with_args(
+        "ip",
+        [
+            "-4",
+            "rule",
+            action,
+            "priority",
+            &prio.to_string(),
+            "not",
+            "fwmark",
+            &fwmark.to_string(),
+            "to",
+            &cidr_text(net.0, net.1),
+            "table",
+            &table.to_string(),
+            "suppress_prefixlength",
+            "0",
+        ]
+        .map(String::from)
+        .to_vec(),
+    )
+}
+
+fn member_rule_prio(rule_priority: u32) -> u32 {
+    mesh_rule_priority(rule_priority).saturating_sub(1).max(1)
 }
 
 fn mesh_rule_text((net, p): (Ipv4Addr, u8)) -> String {
@@ -658,7 +701,11 @@ pub fn parse_table(text: &str, mesh_if: &str) -> (Vec<Entry>, bool) {
         let entry = if first == "default" && dev == Some(mesh_if) {
             Some(Entry::Default)
         } else if dev == Some(mesh_if) {
-            crate::cert::parse_cidr(first)
+            // (`ip` leaves out the /32 of a single address)
+            first
+                .parse()
+                .map(|a| (a, 32))
+                .or_else(|_| crate::cert::parse_cidr(first))
                 .ok()
                 .map(|(n, p)| Entry::Subnet(n, p))
         } else {
@@ -1016,6 +1063,7 @@ impl LinuxNet {
                 });
             }
         }
+        self.keep_member_rule(rules, net);
         // one address in each half: a VPN may hold only a part of the network
         let parts = halves(net).map_or_else(|| vec![net], |h| h.to_vec());
         let taken: Vec<((Ipv4Addr, u8), String)> = parts
@@ -1035,6 +1083,43 @@ impl LinuxNet {
             cidr_text(what.0, what.1),
             self.mesh_if
         ))
+    }
+
+    /// The rule of [`linux_member_rule_cmd`]. (The mesh network and the
+    /// priority are in the state file with the mesh rule's.)
+    fn keep_member_rule(&self, rules: &[(u32, String)], net: (Ipv4Addr, u8)) {
+        let prio = member_rule_prio(self.rule_priority);
+        let to = format!("to {} ", cidr_text(net.0, net.1));
+        let ours = |t: &String| {
+            t.starts_with("not ")
+                && t.contains(&to)
+                && t.contains(&format!("fwmark {:#x} ", self.fwmark))
+                && t.ends_with("suppress_prefixlength 0")
+        };
+        if rules.iter().any(|(p, t)| *p == prio && ours(t)) {
+            lock_set(&self.in_place).insert((false, prio));
+            return;
+        }
+        let add = linux_member_rule_cmd("add", net, prio, self.fwmark, self.table);
+        if !(self.record_table() && self.add_rule(&add)) {
+            self.say_once("member-rule", || {
+                format!(
+                    "warning: cannot install the policy rule for the computers of the mesh \
+                     (`{add}`); a local network with addresses of the mesh could answer for them"
+                )
+            });
+        }
+    }
+
+    fn delete_member_rule(
+        &self,
+        net: (Ipv4Addr, u8),
+        mesh_prio: u32,
+        fwmark: u32,
+        table: u32,
+    ) -> bool {
+        let prio = mesh_prio.saturating_sub(1).max(1);
+        self.del_rule(&linux_member_rule_cmd("del", net, prio, fwmark, table))
     }
 
     /// The other interface that an address of `net` leads through, if one
@@ -1400,6 +1485,7 @@ impl RouteNet for LinuxNet {
             .iter()
             .map(|&(n, p)| Entry::Subnet(n, p))
             .collect();
+        wanted.extend(want.members.keys().map(|&ip| Entry::Subnet(ip, 32)));
         if want.exit {
             wanted.insert(Entry::Default);
         }
@@ -1455,7 +1541,26 @@ impl RouteNet for LinuxNet {
         // behind the rules that keep the LAN and the subnet routes ahead of
         // them: if those are not in place, nothing is steered into the
         // tunnel and the machine stays on its normal path.
-        for e in wanted.difference(&present).cloned().collect::<Vec<_>>() {
+        // (many at once at a start: one `ip` for all)
+        let mut missing: Vec<Entry> = wanted.difference(&present).cloned().collect();
+        let members: Vec<Entry> = missing
+            .iter()
+            .filter(|e| matches!(e, Entry::Subnet(n, 32) if want.members.contains_key(n)))
+            .cloned()
+            .collect();
+        if members.len() > 1 && self.record_table() {
+            let mut batch = String::new();
+            for e in &members {
+                let cmd = linux_route_cmd("add", e, &self.mesh_if, self.table);
+                batch += &(cmd.args[1..].join(" ") + "\n");
+            }
+            let cmd = Cmd::new("ip", &["-4", "-force", "-batch", "-"]).stdin(batch);
+            if self.run(&cmd).is_some() {
+                missing.retain(|e| !members.contains(e));
+                present.extend(members);
+            }
+        }
+        for e in missing {
             if matches!(e, Entry::Default) && !(suppress && table_rule) {
                 continue;
             }
@@ -1472,7 +1577,7 @@ impl RouteNet for LinuxNet {
         // Without the table rule nothing sends traffic to the routes.
         for e in &present {
             match e {
-                Entry::Subnet(n, p) if table_rule => {
+                Entry::Subnet(n, p) if table_rule && want.subnets.contains(&(*n, *p)) => {
                     have.subnets.insert((*n, *p));
                 }
                 Entry::Default => have.exit = table_rule && suppress,
@@ -1580,6 +1685,9 @@ impl RouteNet for LinuxNet {
             if let (Some(net), Some(prio)) = (&c.mesh_rule, c.mesh_rule_priority) {
                 if let Ok(net) = crate::cert::parse_cidr(net) {
                     found |= self.delete_mesh_rule(net, prio);
+                    let mark = c.policy_fwmark.unwrap_or(self.fwmark);
+                    let table = c.policy_table.unwrap_or(self.table);
+                    found |= self.delete_member_rule(net, prio, mark, table);
                 }
             }
             let net6 = c.mesh_rule6.as_ref().and_then(|n| n.strip_suffix("/48"));
@@ -1651,7 +1759,9 @@ impl RouteNet for LinuxNet {
         let mut clean = true;
         let base = *lock_set(&self.base);
         if let Some(net) = base {
-            self.delete_mesh_rule(net, mesh_rule_priority(self.rule_priority));
+            let prio = mesh_rule_priority(self.rule_priority);
+            self.delete_mesh_rule(net, prio);
+            self.delete_member_rule(net, prio, self.fwmark, self.table);
         }
         let base6 = *lock_set(&self.base6);
         if let Some(net) = base6 {
@@ -3092,6 +3202,8 @@ struct Inner {
     via: Vec<RouteEntry>,
     /// The lighthouse and proven direct peer addresses.
     endpoints: BTreeSet<Ipv4Addr>,
+    /// See [`Want::members`].
+    members: BTreeMap<Ipv4Addr, String>,
     gateway: Option<Gateway>,
     have: Installed,
     closed: bool,
@@ -3143,7 +3255,11 @@ pub struct OsRoutes {
     board: Arc<StatusBoard>,
     /// The same backend as in `inner`, reachable without its lock.
     net: Arc<dyn RouteNet>,
+    also_on_members: std::sync::OnceLock<MembersHook>,
 }
+
+/// Who else is told of the members, after their routes.
+pub type MembersHook = Box<dyn Fn(&[(Ipv4Addr, String)]) + Send + Sync>;
 
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -3170,6 +3286,7 @@ impl OsRoutes {
                 exit: None,
                 via: Vec::new(),
                 endpoints: BTreeSet::new(),
+                members: BTreeMap::new(),
                 gateway: None,
                 have: Installed::default(),
                 closed: false,
@@ -3180,6 +3297,7 @@ impl OsRoutes {
                 refused: Vec::new(),
             }),
             board,
+            also_on_members: Default::default(),
         });
         lock(&os.inner).publish(&os.board);
         os
@@ -3199,6 +3317,11 @@ impl OsRoutes {
     /// `exit_strict` the blackhole goes in at start. An error if
     /// `exit_strict` cannot be enforced on this machine (meshd then refuses
     /// to run rather than run unprotected).
+    /// Tell `also` too of every new list of members.
+    pub fn also_on_members(&self, also: MembersHook) {
+        let _ = self.also_on_members.set(also);
+    }
+
     pub fn start(&self) -> Result<()> {
         let mut g = lock(&self.inner);
         g.reconcile(&self.board);
@@ -3378,6 +3501,7 @@ impl Inner {
             blackhole: strict && can_exit,
             exit_chosen: self.exit.is_some(),
             exit6: can_exit && self.exit.as_ref().is_some_and(|e| e.ipv6),
+            members: self.members.clone(),
         };
         let before = std::mem::take(&mut self.have.mesh_route);
         let was_open = self.have.ipv6_open;
@@ -3609,6 +3733,19 @@ impl Hooks for OsRoutes {
         g.subnets = set;
         g.via = routes.to_vec();
         g.reconcile(&self.board);
+    }
+
+    fn on_members_changed(&self, members: &[(Ipv4Addr, String)]) {
+        let mut g = lock(&self.inner);
+        if g.closed {
+            return;
+        }
+        g.members = members.iter().cloned().collect();
+        g.reconcile(&self.board);
+        drop(g);
+        if let Some(tell) = self.also_on_members.get() {
+            tell(members);
+        }
     }
 
     fn on_exit_changed(&self, exit: Option<&ExitInfo>) {
@@ -4135,6 +4272,29 @@ mod tests {
                             None => err("RTNETLINK answers: No such file or directory"),
                         }
                     }
+                    ["-4", "rule", action @ ("add" | "del"), "priority", p, "not", "fwmark", m, "to", to, "table", t, ..] =>
+                    {
+                        let m: u32 = m.parse().unwrap();
+                        let want = (
+                            p.parse::<u32>().unwrap(),
+                            format!(
+                                "not from all to {to} fwmark {m:#x} lookup {t} \
+                                 suppress_prefixlength 0"
+                            ),
+                        );
+                        let mut g = k.rules.lock().unwrap();
+                        match g.iter().position(|r| *r == want) {
+                            Some(i) if *action == "del" => {
+                                g.remove(i);
+                                ok("")
+                            }
+                            None if *action == "add" => {
+                                g.push(want);
+                                ok("")
+                            }
+                            _ => err("RTNETLINK answers: No such file or directory"),
+                        }
+                    }
                     ["-4", "rule", "add", "priority", p, "not", "fwmark", m, "table", t, tail @ ..] =>
                     {
                         let p: u32 = p.parse().unwrap();
@@ -4160,7 +4320,7 @@ mod tests {
                         err("RTNETLINK answers: No such file or directory")
                     }
                     ["-4", "route", "show", "table", t] => {
-                        let mut out = k.table(t).join("\n");
+                        let mut out = k.table(t).join("\n").replace("/32 ", " ");
                         if !out.is_empty() {
                             out.push('\n');
                         }
@@ -4168,6 +4328,18 @@ mod tests {
                     }
                     ["-4", "route", "flush", "table", t] => {
                         k.tables.lock().unwrap().remove(*t);
+                        ok("")
+                    }
+                    ["-4", "-force", "-batch", "-"] => {
+                        for line in c.stdin.as_deref().unwrap_or_default().lines() {
+                            let w: Vec<&str> = line.split_whitespace().collect();
+                            let ["route", "add", dest, "dev", d, "table", t] = w.as_slice() else {
+                                return err("bad batch");
+                            };
+                            let mut g = k.tables.lock().unwrap();
+                            let tab = g.entry((*t).to_owned()).or_default();
+                            tab.push(format!("{dest} dev {d} scope link "));
+                        }
                         ok("")
                     }
                     ["-4", "route", "add", spec @ .., "table", t] => {
@@ -4283,6 +4455,7 @@ mod tests {
             blackhole,
             exit_chosen: exit,
             exit6: false,
+            members: BTreeMap::new(),
         }
     }
 
@@ -4786,14 +4959,16 @@ mod tests {
         let (net, k, _) = linux();
         net.set_base_route(cidr("10.77.0.0/24"));
         let have = net.sync(&want(&[], false, false));
-        assert_eq!(k.rules(), vec![(5100, MESH_RULE.to_owned())]);
+        // (and the members' rule ahead of it)
+        assert_eq!(k.rules().len(), 2);
+        assert!(k.rules().contains(&(5100, MESH_RULE.to_owned())));
         assert_eq!(have.mesh_route, None);
         // once only; and back when removed
         net.sync(&want(&[], false, false));
-        assert_eq!(k.rules().len(), 1);
+        assert_eq!(k.rules().len(), 2);
         k.rules.lock().unwrap().clear();
         net.sync(&want(&[], false, false));
-        assert_eq!(k.rules().len(), 1);
+        assert_eq!(k.rules().len(), 2);
         // a rule ahead of ours still takes it: said
         *k.taken_by.lock().unwrap() = Some("tailscale0".into());
         let line = net.sync(&want(&[], false, false)).mesh_route.unwrap();
@@ -5235,11 +5410,62 @@ mod tests {
     }
 
     #[test]
+    fn linux_each_known_computer_has_a_route_of_its_own_ahead_of_main() {
+        let (net, k, runner, _) = linux6();
+        net.set_base_route((Ipv4Addr::new(10, 77, 0, 0), 24));
+        let with = |members: std::ops::Range<u8>| Want {
+            members: members
+                .map(|d| (Ipv4Addr::new(10, 77, 0, d), format!("n{d}")))
+                .collect(),
+            ..want(&[], false, false)
+        };
+        let calls = |want: &Want| {
+            let before = runner.lines().len();
+            let have = net.sync(want);
+            // (a member's route is no subnet route)
+            assert_eq!(have.subnets, want.subnets, "{have:?}");
+            runner.lines()[before..].to_vec()
+        };
+        calls(&with(3..3));
+        let without = calls(&with(3..3));
+        // fifty at once: one `ip`
+        let first = calls(&with(3..53));
+        let adds = first
+            .iter()
+            .filter(|l| l.contains("route add") || l.contains("-batch"));
+        assert_eq!(adds.count(), 1, "{first:?}");
+        assert_eq!(k.table("51900").len(), 50, "{:?}", k.table("51900"));
+        let rule = "not from all to 10.77.0.0/24 fwmark 0xca6c lookup 51900 \
+                    suppress_prefixlength 0";
+        assert!(
+            k.rules().iter().any(|r| r.0 == 5099 && r.1.contains(rule)),
+            "{:?}",
+            k.rules()
+        );
+        // and a refresh starts no program more than without them
+        assert_eq!(calls(&with(3..53)), without);
+        // one is revoked
+        calls(&with(3..52));
+        assert_eq!(k.table("51900").len(), 49);
+        // a single address that was asked for as a subnet is no foreign line
+        let one = want(&["192.168.50.7/32"], false, false);
+        calls(&one);
+        assert!(!calls(&one).iter().any(|l| l.contains("flush")));
+        calls(&with(3..52));
+        assert!(net.remove_all());
+        assert!(
+            k.rules().is_empty() && k.table("51900").is_empty(),
+            "{:?}",
+            k.rules()
+        );
+    }
+
+    #[test]
     fn linux_rules_are_the_kernels_own_and_come_back_with_a_word() {
         let (net, k, runner, _) = linux6();
         net.set_base_route((Ipv4Addr::new(10, 77, 0, 0), 24));
         net.sync(&want(&["192.168.50.0/24"], true, true));
-        assert_eq!(k.rules().len(), 5);
+        assert_eq!(k.rules().len(), 6);
         assert_eq!(rules6(&k).len(), 2);
         let lines = runner.lines();
         assert!(lines
@@ -5248,19 +5474,19 @@ mod tests {
             .all(|l| l.ends_with(" protocol kernel")));
         // systemd-networkd starts: it takes the others' rules only
         k.networkd_starts();
-        assert_eq!((k.rules().len(), rules6(&k).len()), (5, 2));
+        assert_eq!((k.rules().len(), rules6(&k).len()), (6, 2));
         // somebody takes them all the same: back at the next look, and said
         assert_eq!(net.put_back.load(Ordering::Relaxed), 0);
         k.rules.lock().unwrap().clear();
         k.rules6.lock().unwrap().clear();
         k.protected.lock().unwrap().clear();
         net.sync(&want(&["192.168.50.0/24"], true, true));
-        assert_eq!((k.rules().len(), rules6(&k).len()), (5, 2));
-        assert_eq!(net.put_back.load(Ordering::Relaxed), 7);
+        assert_eq!((k.rules().len(), rules6(&k).len()), (6, 2));
+        assert_eq!(net.put_back.load(Ordering::Relaxed), 8);
         // taken out on purpose is not "had been removed"
         net.sync(&want(&[], false, false));
         net.sync(&want(&["192.168.50.0/24"], true, true));
-        assert_eq!(net.put_back.load(Ordering::Relaxed), 7);
+        assert_eq!(net.put_back.load(Ordering::Relaxed), 8);
         let n = runner.lines().len();
         assert!(net.remove_all());
         assert!(k.rules().is_empty() && rules6(&k).is_empty());
