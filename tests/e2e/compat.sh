@@ -96,7 +96,7 @@ P=mc                       # namespace name prefix
 LH_IP=203.0.113.1
 WEB_IP=203.0.113.80
 LAN_HOST=192.168.50.7
-SPACES="inet nat1 nat2 a b c lan d r1 r2"
+SPACES="inet nat1 nat2 a b c lan d r1 r2 wl"
 
 WORK=$(mktemp -d /tmp/meshd-compat.XXXXXX)
 LOG=$WORK/log
@@ -777,18 +777,59 @@ upgrade() {
   eventually "kill -9 of the new a, then $OLD: connected" 40 lh_up a
   eventually "... and out through the exit node" 40 sees a 198.51.100.10
   stop a
-  ok "... after stopping it no policy rule of meshd is left" bash -c "! ip netns exec $P-a ip -4 rule show | grep -Eq 'fwmark 0xcabc|51900'"
+  # The release knows nothing of this build's rule for the known computers, nor
+  # of its refusal of IPv6: a known limit of going back after a crash. A start
+  # and stop of this build, its remove-device, or a reboot removes them.
+  echo "  NOTE: IPv4 rules left after $OLD started and stopped: $(rules4)"
+  ok "... after stopping it that one rule of meshd's is left, and no other (known)" only_the_members_rule
   ok "... and no interface" bash -c "! ip -n $P-a link show mesh0 >/dev/null 2>&1"
   if [ "$HAVE_V6" = 1 ]; then
-    # The release knows nothing of them: a known limit of going back after a
-    # crash. A start and stop of this build (or a reboot) removes them.
     echo "  NOTE: IPv6 rules left after $OLD started and stopped: $(rules6)"
     ok "... $OLD leaves the IPv6 rules of the killed new a in place (known)" test "$(rules6)" = 2
-    up a new
-    eventually "... this build starts" 40 lh_up a
-    stop a
-    ok "... and has removed them" test "$(rules6)" = 0
   fi
+  # it does no harm: with it left behind, a member, the exit and a local network
+  # inside the mesh range are reached
+  ip netns add "$P-wl" && ip -n "$P-wl" link set lo up
+  ip -n "$P-a" link add v-w type veth peer name eth0 netns "$P-wl"
+  ip -n "$P-a" addr add 10.77.0.201/29 dev v-w
+  ip -n "$P-a" link set v-w up
+  ip -n "$P-wl" addr add 10.77.0.200/29 dev eth0
+  ip -n "$P-wl" link set eth0 up
+  up a old --exit-node c
+  eventually "with the rule left behind, $OLD reaches a member" 40 reach a b
+  eventually "... and the exit" 40 sees a 198.51.100.10
+  # (a local network inside the mesh range: whatever $OLD does with it, it does
+  # the same without the rule)
+  sleep 6
+  local with without
+  with=$(lan_as_seen)
+  ok "... with the rule there all along" test "$(rules4 | grep -c '^5099:')" = 1
+  ip -n "$P-a" rule del priority 5099
+  sleep 6
+  without=$(lan_as_seen)
+  echo "  NOTE: the local network under $OLD with the rule: $with; without: $without"
+  ok "... and a local network inside the mesh range is reached as without it" test "$with" = "$without"
+  stop a
+  ip netns del "$P-wl"
+  ip -n "$P-a" link del v-w 2>/dev/null
+  up a new
+  eventually "... this build starts" 40 lh_up a
+  stop a
+  ok "... and after its stop no policy rule of meshd is left" test -z "$(rules4)"
+  [ "$HAVE_V6" = 0 ] || ok "... nor an IPv6 one" test "$(rules6)" = 0
+  # the same, removed without a start: with the release's clean stop there is
+  # no record of the killed run
+  up a new --exit-node c
+  eventually "new a again" 40 lh_up a
+  eventually "... and out through the exit node" 40 sees a 198.51.100.10
+  kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+  up a old --exit-node c
+  eventually "kill -9 of the new a again, then $OLD" 40 lh_up a
+  stop a
+  ok "... the rule is left again" only_the_members_rule
+  ok "remove-device of this build" nsx a "$(bin new)" remove-device --dir "$M/a"
+  ok "... removes it" test -z "$(rules4)"
+  [ "$HAVE_V6" = 0 ] || ok "... and the IPv6 ones" test "$(rules6)" = 0
   up a old --exit-node c
   eventually "$OLD a again" 40 lh_up a
   kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
@@ -799,6 +840,20 @@ upgrade() {
   ok "... after stopping it no policy rule of meshd is left" bash -c "! ip netns exec $P-a ip -4 rule show | grep -Eq 'fwmark 0xcabc|51900'"
 }
 
+# a's IPv4 policy rules of meshd, and whether all of them are the one for the
+# known computers (mesh 10.77.0.0/24, the default table and mark)
+rules4() { nsx a ip -4 rule show | grep -E 'fwmark 0xcabc|51900'; }
+only_the_members_rule() {
+  local left
+  left=$(rules4)
+  [ "$(grep -c . <<<"$left")" = 1 ] &&
+    grep -Eq '^5099:[[:space:]]+not from all to 10\.77\.0\.0/24 fwmark 0xcabc lookup 51900 suppress_prefixlength 0 *$' <<<"$left"
+}
+lan_as_seen() {
+  local answers=no
+  ping_ip a 10.77.0.200 >/dev/null 2>&1 && answers=yes
+  echo "$(nsx a ip -4 route get 10.77.0.200 | head -1 | grep -o 'dev [^ ]*'), answers: $answers"
+}
 # a's IPv6 policy rules of meshd (none on a kernel without IPv6)
 rules6() { nsx a ip -6 rule show 2>/dev/null | grep -Ec '^319(00|02):'; }
 HAVE_V6=0; [ -e /proc/net/if_inet6 ] && HAVE_V6=1
