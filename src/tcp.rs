@@ -55,6 +55,11 @@ pub struct TcpLimits {
     /// hotel NAT puts many nodes behind one address).
     pub max_auth: usize,
     pub auth_per_ip: usize,
+    /// Connections that only did an enrollment exchange, in all and per
+    /// source, within the two above: anybody with the join string can make
+    /// them, and each lives for `enroll_lifetime`.
+    pub max_enroll: usize,
+    pub enroll_per_ip: usize,
     /// Connections one node (one certificate) may hold at a time; a newer one
     /// replaces the oldest.
     pub per_node: usize,
@@ -99,6 +104,8 @@ impl Default for TcpLimits {
             unauth_per_ip: 8,
             max_auth: 1024,
             auth_per_ip: 32,
+            max_enroll: 64,
+            enroll_per_ip: 8,
             per_node: 2,
             handshake_deadline: (Duration::from_secs(10), Duration::from_secs(15)),
             enroll_lifetime: Duration::from_secs(60),
@@ -283,6 +290,8 @@ pub struct Caps {
     auth: HashMap<IpAddr, usize>,
     /// The waiting connections of each IPv6 /48.
     unauth_net: HashMap<IpAddr, usize>,
+    enroll: HashMap<IpAddr, usize>,
+    enroll_total: usize,
     unauth_total: usize,
     auth_total: usize,
 }
@@ -294,6 +303,8 @@ impl Caps {
             unauth: HashMap::new(),
             auth: HashMap::new(),
             unauth_net: HashMap::new(),
+            enroll: HashMap::new(),
+            enroll_total: 0,
             unauth_total: 0,
             auth_total: 0,
         }
@@ -333,6 +344,31 @@ impl Caps {
         *self.auth.entry(ip).or_insert(0) += 1;
         self.auth_total += 1;
         Ok(())
+    }
+
+    /// An authenticated connection that is an enrollment's.
+    pub fn admit_enroll(&mut self, ip: impl Into<IpAddr>) -> Result<(), CapKind> {
+        let ip = source_key(ip);
+        if self.enroll_total >= self.limits.max_enroll {
+            return Err(CapKind::AuthTotal);
+        }
+        if self.enroll.get(&ip).copied().unwrap_or(0) >= self.limits.enroll_per_ip {
+            return Err(CapKind::AuthPerIp);
+        }
+        *self.enroll.entry(ip).or_insert(0) += 1;
+        self.enroll_total += 1;
+        Ok(())
+    }
+
+    pub fn release_enroll(&mut self, ip: impl Into<IpAddr>) {
+        let ip = source_key(ip);
+        if let Some(n) = self.enroll.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                self.enroll.remove(&ip);
+            }
+            self.enroll_total -= 1;
+        }
     }
 
     pub fn release_unauth(&mut self, ip: impl Into<IpAddr>) {
@@ -500,6 +536,8 @@ pub struct Conn {
     life: Mutex<Option<Instant>>,
     /// It was bound as a node's (never has a bounded life again).
     node: AtomicBool,
+    /// It is counted among the enrollment connections (under the `caps` lock).
+    enrolling: AtomicBool,
     /// It was bound as a probe's: counted against no authenticated cap.
     probe: AtomicBool,
     /// [`TcpEvent::Closed`] has been sent.
@@ -796,6 +834,23 @@ impl TcpHub {
         let mut caps = lock(&self.inner.caps);
         if c.closed.load(Ordering::Relaxed) {
             return false;
+        }
+        // (one count for both listeners, under `caps`)
+        if what != Bind::Enroll {
+            if c.enrolling.swap(false, Ordering::Relaxed) {
+                caps.release_enroll(c.peer.ip());
+            }
+        } else if !c.bound.load(Ordering::Relaxed) && !c.enrolling.load(Ordering::Relaxed) {
+            if caps.admit_enroll(c.peer.ip()).is_err() {
+                drop(caps);
+                self.inner
+                    .stats
+                    .rejected_cap
+                    .fetch_add(1, Ordering::Relaxed);
+                c.shut();
+                return false;
+            }
+            c.enrolling.store(true, Ordering::Relaxed);
         }
         if what == Bind::Probe {
             if !c.probe.swap(true, Ordering::Relaxed) {
@@ -1297,6 +1352,7 @@ fn serve_stream(
         deadline,
         life: Mutex::new(None),
         node: AtomicBool::new(false),
+        enrolling: AtomicBool::new(false),
         probe: AtomicBool::new(false),
         told: AtomicBool::new(false),
         key_epoch: authed.key.epoch,
@@ -1336,6 +1392,9 @@ fn serve_stream(
         // `TcpHub::bind` holds this one while it promotes either kind
         let mut caps = lock(&inner.caps);
         let bound = conn.bound.load(Ordering::Relaxed);
+        if conn.enrolling.swap(false, Ordering::Relaxed) {
+            caps.release_enroll(ip);
+        }
         match web {
             _ if conn.probe.load(Ordering::Relaxed) => {}
             Some(_) if bound => lock(&inner.web_caps).release_auth(ip),
@@ -1684,6 +1743,25 @@ mod tests {
         assert!(t.join().unwrap().is_none());
         assert!(!q.push(d(10, 1), true).queued);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn enrollment_connections_have_a_cap_of_their_own() {
+        let mut c = Caps::new(TcpLimits {
+            max_enroll: 3,
+            enroll_per_ip: 2,
+            ..TcpLimits::default()
+        });
+        let ip = |n: u8| IpAddr::from([198, 51, 100, n]);
+        assert!(c.admit_enroll(ip(1)).is_ok());
+        assert!(c.admit_enroll(ip(1)).is_ok());
+        assert_eq!(c.admit_enroll(ip(1)), Err(CapKind::AuthPerIp));
+        assert!(c.admit_enroll(ip(2)).is_ok());
+        assert_eq!(c.admit_enroll(ip(3)), Err(CapKind::AuthTotal));
+        c.release_enroll(ip(1));
+        assert!(c.admit_enroll(ip(3)).is_ok());
+        // nodes are not counted here
+        assert!(c.admit(ip(1)).is_ok() && c.promote(ip(1)).is_ok());
     }
 
     #[test]

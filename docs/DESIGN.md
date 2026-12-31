@@ -813,7 +813,8 @@ ClientHello and an HTTP request are tested to get zero bytes back.
 Limits (`TcpLimits`): unauthenticated connections (including those that sent a
 valid first frame and are not bound yet) 256 in all, 8 per source IP and 32
 per IPv6 /48;
-authenticated (bound) 1024 and 32 per IP; 2 per node (a newer connection closes
+authenticated (bound) 1024 and 32 per IP, of which those that only did an
+enrollment exchange 64 in all and 8 per IP; 2 per node (a newer connection closes
 the oldest); idle authenticated connections close after 90 s (nodes send
 something every 5-10 s); a write that stalls 15 s ends the connection.
 Connections above a cap are closed at accept, before any thread is made.
@@ -2052,9 +2053,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   reply still grows with the number of online nodes, as it always did); and
   1:1 beyond that. The in/out length correlation of a relayed packet for an
   observer of both legs is separate and not hidden (see "The relayed leg").
-- **Certificate expiry and lighthouse restarts.** A certificate is checked when
-  a session is established (and again at each rekey), not while it runs, so a
-  session outlives its certificate by up to an hour. A restarted lighthouse
+- **Lighthouse restarts.** A restarted lighthouse
   has no sessions; nodes notice only after 35 s of silence and then
   re-handshake. An "unknown session" reply would shorten that.
 - **Endpoint proof (resolved).** "Proven direct" used to mean only that an

@@ -582,7 +582,9 @@ packet of an older session is carried all the same.
 **Endpoints.** Lighthouse and node both drop an endpoint with port 0, or an
 address in 0.0.0.0/8, loopback, 169.254/16, multicast, 240/4, the mesh network,
 or the lighthouse's own address. For the lighthouse those are the address it
-listens on, if it is a specific one, and what the endpoint in `mesh.toml` names.
+listens on, if it is a specific one, and what the endpoint in `mesh.toml` names,
+both IPv4: the lighthouse does not look for its own IPv6 addresses (a node
+drops the one it knows the lighthouse by).
 
 **Direct paths.** A node PINGs a peer's endpoints every 5 s (±20 %). The peer is
 direct only after a PONG arrives **directly**, from an address a PING was sent
