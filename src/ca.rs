@@ -1110,8 +1110,14 @@ pub enum EnrollStatus {
     NameTaken,
 }
 
-fn check_enroll_name(name: &str) -> Result<()> {
+/// A name that may become a new certificate. One that begins with `-` would be
+/// read as an option by the commands it is typed or passed to. (Certificates
+/// that have such a name still verify and renew.)
+pub(crate) fn check_enroll_name(name: &str) -> Result<()> {
     validate_name(name)?;
+    if name.starts_with('-') {
+        return Err(Error::invalid("a name may not begin with \"-\""));
+    }
     if name == LIGHTHOUSE_NAME {
         return Err(Error::invalid("the name \"lighthouse\" is reserved"));
     }
@@ -2018,7 +2024,7 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
         });
     }
     for name in names {
-        let due = check_enroll_name(&name)
+        let due = validate_name(&name)
             .and_then(|()| lookup_issued(dir, &name))
             .map_err(|e| e.to_string())
             .and_then(|c| c.ok_or_else(|| "no certificate is issued for it".to_owned()))
@@ -3142,6 +3148,18 @@ mod tests {
         for text in said {
             assert!(!text.chars().any(char::is_control), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_new_name_does_not_begin_with_a_dash() {
+        let (d, _) = setup();
+        let from = "203.0.113.9:4000".parse().unwrap();
+        for name in ["--help", "-a"] {
+            assert!(write_pending(&d, name, &[9; 32], from).is_err(), "{name}");
+            assert!(approve(&d, name, ApproveOpts::default()).is_err(), "{name}");
+        }
+        assert!(list_pending(&d).unwrap().is_empty());
+        enroll(&d, "a-b-", 1);
     }
 
     // ----- S2: revoked addresses stay reserved -----

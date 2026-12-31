@@ -469,8 +469,6 @@ impl Drops {
         self.replayed.load(Ordering::Relaxed)
     }
 
-    /// Authentic, fresh HS1 / enrollment requests refused because the replay
-    /// cache was full.
     /// Handshakes and enrollment requests refused for their source's limit
     /// or share of the replay cache.
     pub fn limited(&self) -> (u64, u64) {
@@ -480,6 +478,8 @@ impl Drops {
         )
     }
 
+    /// Authentic, fresh HS1 / enrollment requests refused because the replay
+    /// cache was full.
     pub fn replay_full(&self) -> u64 {
         self.replay_full.load(Ordering::Relaxed)
     }

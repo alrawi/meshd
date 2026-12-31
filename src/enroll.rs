@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::ca::parse_join_string;
-use crate::cert::{now_unix, validate_name, verification_code, Cert, Kind};
+use crate::cert::{now_unix, verification_code, Cert, Kind};
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
@@ -187,7 +187,7 @@ const TAKEN_POLLS: u32 = 3;
 /// is written only after it verified against the CA key from the join string,
 /// is bound to our key and carries our name.
 pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert> {
-    validate_name(&opts.name)?;
+    crate::ca::check_enroll_name(&opts.name)?;
     let info = parse_join_string(&opts.join_string)?;
     // refuse early what `save` would refuse at the end
     plan_secrets(&opts.dir, &info)?;

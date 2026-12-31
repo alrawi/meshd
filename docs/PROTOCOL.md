@@ -755,7 +755,7 @@ meshd join                               lighthouse
                                      ←   ENROLL_TAKEN     name belongs to another key
 ```
 
-- `name` matches `[a-z0-9-]{1,32}`. A request with any other name, or with bytes
+- `name` matches `[a-z0-9-]{1,32}` and does not begin with `-`. A request with any other name, or with bytes
   after the name, is dropped. The name `lighthouse` is reserved: no answer.
 - Each request is a new datagram. The node gives up after 1 hour, and on
   3 polls in a row that brought ENROLL_TAKEN and no ENROLL_PENDING.
