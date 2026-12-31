@@ -298,6 +298,8 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     // whoever can spoof the lighthouse's address could. It takes this many
     // polls in a row (a real lighthouse repeats it every poll).
     let mut taken_streak = 0u32;
+    // why the last certificate that came was not taken
+    let mut bad_cert: Option<Error> = None;
     let mut buf = vec![0u8; 2048];
     // sealed afresh every time: new nonce, timestamp and padding
     let seal_request = || {
@@ -404,10 +406,17 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
                         }
                     }
                     Ok(Packet::EnrollTaken) => taken_this_poll = true,
+                    // one that does not check out does not end the join:
+                    // whoever can spoof the lighthouse's address could, with
+                    // one packet. The real one comes with the next poll.
                     Ok(Packet::EnrollIssued { cert }) => {
-                        let cert = check_issued(&cert, &info.ca_pub, &public, &opts.name)?;
-                        save(opts, &info, &cert)?;
-                        return Ok(cert);
+                        match check_issued(&cert, &info.ca_pub, &public, &opts.name) {
+                            Ok(cert) => {
+                                save(opts, &info, &cert)?;
+                                return Ok(cert);
+                            }
+                            Err(e) => bad_cert = Some(e),
+                        }
                     }
                     _ => {}
                 }
@@ -434,11 +443,13 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
             taken_streak = 0;
         }
     }
-    Err(Error::state(format!(
-        "gave up after {}s without approval; ask the operator to run `meshd approve {}`",
-        opts.timeout.as_secs(),
-        opts.name
-    )))
+    Err(bad_cert.unwrap_or_else(|| {
+        Error::state(format!(
+            "gave up after {}s without approval; ask the operator to run `meshd approve {}`",
+            opts.timeout.as_secs(),
+            opts.name
+        ))
+    }))
 }
 
 /// What `join` does with the mesh secrets of the node directory.
