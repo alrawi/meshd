@@ -1792,7 +1792,10 @@ sysctl net.inet.ip.forwarding                 # 1
 The anchor also holds the filter rules: a stateful `pass in quick on <utun>
 inet from <mesh network>` for traffic that comes from the mesh, and a
 `block drop in quick on ! <utun> inet from any to <mesh network>` for new
-connections into the mesh from elsewhere. If another tool (a VPN client, an "Internet Sharing" setup, a hand-written
+connections into the mesh from elsewhere. Both are `quick`, and they are read
+where the `anchor "com.apple/*"` line stands: a rule of your own that keeps the
+mesh from a service of this Mac works only if it is `block ... quick` and
+stands before that line. If another tool (a VPN client, an "Internet Sharing" setup, a hand-written
 `pf.conf`) replaced the main ruleset so that it no longer has the
 `com.apple/*` anchors, the rule is loaded but never used: add
 `nat-anchor "com.apple/*"` and `anchor "com.apple/*"` to the ruleset you load,
