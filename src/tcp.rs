@@ -291,6 +291,8 @@ pub struct Caps {
     /// The waiting connections of each IPv6 /48.
     unauth_net: HashMap<IpAddr, usize>,
     enroll: HashMap<IpAddr, usize>,
+    /// The enrollment connections of each IPv6 /48.
+    enroll_net: HashMap<IpAddr, usize>,
     enroll_total: usize,
     unauth_total: usize,
     auth_total: usize,
@@ -304,6 +306,7 @@ impl Caps {
             auth: HashMap::new(),
             unauth_net: HashMap::new(),
             enroll: HashMap::new(),
+            enroll_net: HashMap::new(),
             enroll_total: 0,
             unauth_total: 0,
             auth_total: 0,
@@ -355,6 +358,14 @@ impl Caps {
         if self.enroll.get(&ip).copied().unwrap_or(0) >= self.limits.enroll_per_ip {
             return Err(CapKind::AuthPerIp);
         }
+        if let Some(net) = wide_key(ip) {
+            let share = self.limits.enroll_per_ip.saturating_mul(NET_SHARES);
+            let held = self.enroll_net.entry(net).or_insert(0);
+            if *held >= share {
+                return Err(CapKind::AuthPerIp);
+            }
+            *held += 1;
+        }
         *self.enroll.entry(ip).or_insert(0) += 1;
         self.enroll_total += 1;
         Ok(())
@@ -368,6 +379,14 @@ impl Caps {
                 self.enroll.remove(&ip);
             }
             self.enroll_total -= 1;
+            if let Some(net) = wide_key(ip) {
+                if let Some(held) = self.enroll_net.get_mut(&net) {
+                    *held -= 1;
+                    if *held == 0 {
+                        self.enroll_net.remove(&net);
+                    }
+                }
+            }
         }
     }
 
@@ -1790,6 +1809,24 @@ mod tests {
             .is_ok());
         c.release_unauth(in48(0));
         assert!(c.admit(in48(9)).is_ok());
+    }
+
+    #[test]
+    fn the_sources_of_one_ipv6_48_share_the_enrollment_places() {
+        let mut c = Caps::new(TcpLimits {
+            enroll_per_ip: 2,
+            ..TcpLimits::default()
+        });
+        let in48 = |net: u16| IpAddr::from([0x2001, 0xdb8, 1, net, 0, 0, 0, 1]);
+        for i in 0..8 {
+            assert!(c.admit_enroll(in48(i / 2)).is_ok(), "{i}");
+        }
+        assert_eq!(c.admit_enroll(in48(9)), Err(CapKind::AuthPerIp));
+        assert!(c
+            .admit_enroll(IpAddr::from([0x2001, 0xdb8, 2, 0, 0, 0, 0, 1]))
+            .is_ok());
+        c.release_enroll(in48(0));
+        assert!(c.admit_enroll(in48(9)).is_ok());
     }
 
     #[test]
