@@ -356,7 +356,25 @@ impl Guard {
             procfs: self.procfs.clone(),
             container: self.container,
         };
-        host.guests(&*self.runner, &self.mesh_if)
+        let mut own = host.guests(&*self.runner, &self.mesh_if);
+        // the mesh interface of another meshd of this computer in the same
+        // mesh: what comes in there comes from the mesh too
+        let alias = self.alias();
+        own.extend(dir_names(&self.sys_net).into_iter().filter(|n| {
+            let theirs = std::fs::read_to_string(self.sys_net.join(n).join("ifalias"));
+            *n != self.mesh_if
+                && theirs.is_ok_and(|a| a.trim() == alias)
+                && crate::config::validate_interface(n).is_ok()
+        }));
+        own.sort();
+        own.dedup();
+        own
+    }
+
+    /// What a mesh interface is marked with, for [`Guard::guests`] of others.
+    fn alias(&self) -> String {
+        let (net, prefix) = self.protect.net;
+        format!("meshd {net}/{prefix}")
     }
 
     fn listing(&self, backend: Backend) -> Option<String> {
@@ -379,6 +397,10 @@ impl Guard {
         self.state
             .update(|c| c.guard = true)
             .map_err(|e| e.to_string())?;
+        // (an `ip` that cannot: another meshd here then drops what we receive)
+        let alias = self.alias();
+        let mark = ["link", "set", "dev", &self.mesh_if, "alias", &alias];
+        let _ = ran(&*self.runner, &Cmd::new("ip", &mark));
         let script = nft_guard_script(&self.mesh_if, &self.protect, own);
         let nft = Cmd::new("nft", &["-f", "-"]).stdin(script);
         let Err(nft) = ran(&*self.runner, &nft) else {
@@ -643,6 +665,30 @@ mod tests {
         );
         (g.sys_net, g.procfs, g.container) = (tmp(), tmp(), false);
         g
+    }
+
+    #[test]
+    fn another_meshd_in_the_same_mesh_is_let_by() {
+        let r = Arc::new(FakeRunner::new());
+        let g = guard(&r);
+        for (dev, alias) in [
+            ("mesh1", "meshd 10.77.0.0/24\n"),
+            ("mesh2", "meshd 10.88.0.0/24\n"),
+            ("eth0", "\n"),
+        ] {
+            put(&g.sys_net, &format!("{dev}/ifalias"));
+            std::fs::write(g.sys_net.join(dev).join("ifalias"), alias).unwrap();
+        }
+        g.sync();
+        assert!(r
+            .lines()
+            .contains(&"ip link set dev mesh0 alias meshd 10.77.0.0/24".to_owned()));
+        let log = r.log.lock().unwrap();
+        let script = log.iter().find_map(|c| c.stdin.clone()).unwrap();
+        assert!(
+            script.contains("iifname { \"lo\", \"mesh0\", \"mesh1\" } accept"),
+            "{script}"
+        );
     }
 
     #[test]
