@@ -44,7 +44,15 @@ pub struct HalfOpen<T> {
     key: Hs1Key,
     src: IpAddr,
     resp_idx: u32,
+    /// Third messages that did not fit.
+    failures: u8,
 }
+
+/// A half-open handshake is let go after this many third messages that do not
+/// fit. Each costs Diffie-Hellman work, which only the first message is
+/// limited for. Somebody who can put wrong ones in the way of the right one
+/// can drop it just as well, so nothing is lost.
+pub const HS3_TRIES: u8 = 4;
 
 impl<T> HalfOpen<T> {
     /// The Noise state, to be consumed by reading msg3. Hand it back with
@@ -167,6 +175,7 @@ impl<T> HalfOpenTable<T> {
             key,
             src,
             resp_idx,
+            failures: 0,
         });
         true
     }
@@ -180,8 +189,12 @@ impl<T> HalfOpenTable<T> {
     /// Return an entry that was taken but whose msg3 turned out to be
     /// garbage, so a stray datagram cannot cancel a real handshake. Keeps the
     /// original creation time, so it still expires on schedule.
-    pub fn put_back(&mut self, h: HalfOpen<T>) {
-        self.put(h);
+    /// After [`HS3_TRIES`] such tries it stays out.
+    pub fn put_back(&mut self, mut h: HalfOpen<T>) {
+        h.failures = h.failures.saturating_add(1);
+        if h.failures < HS3_TRIES {
+            self.put(h);
+        }
     }
 
     pub fn take(&mut self, resp_idx: u32) -> Option<HalfOpen<T>> {
@@ -242,6 +255,24 @@ mod tests {
         assert_eq!((h.init_idx, h.ctx), (5, 42));
         assert!(t.cached_hs2(&k).is_none());
         assert!(t.take(50).is_none());
+    }
+
+    #[test]
+    fn a_handshake_has_a_few_tries_at_its_third_message() {
+        let t0 = Instant::now();
+        let mut t: HalfOpenTable<()> = HalfOpenTable::new(4, 4, Duration::from_secs(10));
+        let k = hs1_key(5, b"x");
+        t.insert(50, k, SRC, responder(), vec![1], t0, ());
+        for tried in 1..HS3_TRIES {
+            let h = t.take(50).unwrap();
+            t.put_back(h);
+            assert!(t.contains(50), "after {tried}");
+        }
+        let h = t.take(50).unwrap();
+        t.put_back(h);
+        assert!(!t.contains(50));
+        assert!(t.cached_hs2(&k).is_none());
+        assert_eq!((t.held_by(SRC), t.len()), (0, 0));
     }
 
     #[test]
