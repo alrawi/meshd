@@ -901,8 +901,8 @@ in `config.toml` to opt out, `forward = false` on the router to keep meshd
 from touching forwarding and NAT (then you set them up yourself).
 
 A certificate cannot be changed after it is issued. To change a node's routes,
-revoke it and enroll it again (see [Revoking](#revoking-a-machine)); it gets a
-new mesh address, because the revoked certificate's address stays reserved until
+revoke it and enroll it again (see [Revoking](#revoking-a-machine); the second
+`approve` needs `--again`); it gets a new mesh address, because the revoked certificate's address stays reserved until
 that certificate would have expired.
 
 ## An exit node
@@ -1268,7 +1268,9 @@ would have expired, because a machine that has not yet received the list still
 trusts the old certificate.
 
 To let a machine back in under the same name, run `meshd join` on it again and
-approve the new request; it gets a new certificate and a new address.
+approve the new request with `--again`: it has the key that was revoked, and
+`approve` refuses such a key without it. It gets a new certificate and a new
+address.
 
 ## Certificates and their renewal
 

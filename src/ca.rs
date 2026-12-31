@@ -1229,6 +1229,37 @@ pub fn list_revoked(dir: &Path) -> Result<Vec<Cert>> {
     read_certs(&dir.join("revoked"))
 }
 
+/// The name under which `pubkey` was revoked, and when, if it was: the latest
+/// such time, `None` for a revocation that did not note it. The time is in the
+/// file's name (`<name>.<serial>.<time>.cert`), so a backup keeps it.
+fn revoked_with_key(dir: &Path, pubkey: &[u8; 32]) -> Result<Option<(String, Option<u64>)>> {
+    let path = dir.join("revoked");
+    let rd = match fs::read_dir(&path) {
+        Ok(rd) => rd,
+        Err(e) if is_missing(&e) => return Ok(None),
+        Err(e) => return Err(io_ctx(&path, e)),
+    };
+    let mut found: Option<(String, Option<u64>)> = None;
+    for entry in rd {
+        let entry = entry.map_err(|e| io_ctx(&path, e))?;
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') || !fname.ends_with(".cert") {
+            continue;
+        }
+        let file = entry.path();
+        let cert = Cert::decode(&read_file(&file)?).map_err(|e| file_ctx(&file, e))?;
+        if &cert.pubkey != pubkey {
+            continue;
+        }
+        // (a name has no dots)
+        let when = fname.split('.').nth(2).and_then(|t| t.parse::<u64>().ok());
+        if found.as_ref().is_none_or(|(_, w)| when > *w) {
+            found = Some((cert.name, when));
+        }
+    }
+    Ok(found)
+}
+
 /// Certificates that were replaced after they expired.
 pub fn list_expired(dir: &Path) -> Result<Vec<Cert>> {
     read_certs(&dir.join("expired"))
@@ -1445,6 +1476,8 @@ pub struct ApproveOpts {
     /// If set, refuse unless the pending request's key has this verification
     /// code (case-insensitive, dashes optional).
     pub expect_code: Option<String>,
+    /// Issue a certificate although the request's key has been revoked.
+    pub again: bool,
 }
 
 impl Default for ApproveOpts {
@@ -1455,6 +1488,7 @@ impl Default for ApproveOpts {
             exit: false,
             days: DEFAULT_DAYS,
             expect_code: None,
+            again: false,
         }
     }
 }
@@ -1586,6 +1620,17 @@ pub fn approve_at(dir: &Path, name: &str, opts: ApproveOpts, now: u64) -> Result
                 "verification code does not match the pending request for {name:?}; \
                  its key may have been replaced (check `meshd pending` and the code \
                  shown on the machine)"
+            )));
+        }
+    }
+    if !opts.again {
+        if let Some((was, when)) = revoked_with_key(dir, &req.pubkey)? {
+            let when = when.map_or_else(String::new, |t| {
+                format!(", on {}", crate::cert::format_time(t))
+            });
+            return Err(Error::state(format!(
+                "the key in this request was revoked (as {was:?}{when}): nothing is issued \
+                 unless you approve it with --again"
             )));
         }
     }
@@ -1814,7 +1859,7 @@ fn revoke_matching(
     ensure_dir(&dir.join("revoked"))?;
     let moved = |c: &Cert| {
         dir.join("revoked")
-            .join(format!("{name}.{}.cert", c.serial))
+            .join(format!("{name}.{}.{now}.cert", c.serial))
     };
     // (the issued one last: it is what a re-run starts from)
     for c in &older {
@@ -3018,6 +3063,33 @@ mod tests {
         assert_eq!(verification_code(&c.name, &c.pubkey), new_code);
     }
 
+    #[test]
+    fn a_revoked_key_is_not_certified_again_unless_told() {
+        let (d, _) = setup();
+        enroll(&d, "studio", 1);
+        approve(&d, "studio", ApproveOpts::default()).unwrap();
+        revoke(&d, "studio").unwrap();
+        // the same key, under its name or another, and nothing is issued
+        for name in ["studio", "laptop"] {
+            enroll(&d, name, 1);
+            let said = approve(&d, name, ApproveOpts::default())
+                .unwrap_err()
+                .to_string();
+            let day = crate::cert::format_date(now_unix());
+            assert!(said.contains("was revoked (as \"studio\", on "), "{said}");
+            assert!(said.contains(&day) && said.contains("--again"), "{said}");
+        }
+        assert!(list_issued(&d).unwrap().is_empty());
+        // another key is nobody's business
+        enroll(&d, "nas", 2);
+        approve(&d, "nas", ApproveOpts::default()).unwrap();
+        let again = ApproveOpts {
+            again: true,
+            ..ApproveOpts::default()
+        };
+        approve(&d, "studio", again).unwrap();
+    }
+
     // ----- S2: revoked addresses stay reserved -----
 
     #[test]
@@ -3602,6 +3674,7 @@ mod tests {
                 exit: true,
                 days: 400,
                 expect_code: None,
+                again: false,
             },
             now - 320 * SECS_PER_DAY,
         )

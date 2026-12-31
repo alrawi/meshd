@@ -94,6 +94,10 @@ above the old list's, above a floor kept in `crl.version`, and above the number
 of revocations on record, so losing or rolling back `crl` can neither un-revoke
 a serial nor make a version number repeat.
 
+A revoked certificate moves to `revoked/<name>.<serial>.<time>.cert`, and
+`approve` refuses a request whose key is in one of those files (naming it and
+the time) unless `--again` is given.
+
 An issued certificate past its `not_after` counts as absent: `join` with a new
 key gets "pending" rather than "name taken", and `approve` accepts it. On
 approval the expired certificate moves to `expired/<name>.<serial>.cert`; it is

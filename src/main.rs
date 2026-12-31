@@ -100,6 +100,9 @@ enum Command {
         /// refuse to sign if the pending key's code differs
         #[arg(long)]
         code: Option<String>,
+        /// Issue a certificate although this key has been revoked before
+        #[arg(long)]
+        again: bool,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -899,6 +902,7 @@ fn run(cli: Cli) -> Result<()> {
             exit,
             days,
             code,
+            again,
             dir,
         } => {
             let cert = ca::approve(
@@ -910,6 +914,7 @@ fn run(cli: Cli) -> Result<()> {
                     exit,
                     days,
                     expect_code: code,
+                    again,
                 },
             )?;
             outln!("Issued: {}", describe(&cert));
