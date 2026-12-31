@@ -43,7 +43,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -398,7 +398,9 @@ pub fn parse_rules(text: &str) -> Vec<(u32, String)> {
     text.lines()
         .filter_map(|l| {
             let (p, rest) = l.split_once(':')?;
-            Some((p.trim().parse().ok()?, rest.trim().to_owned()))
+            let rest = rest.trim();
+            let rest = rest.strip_suffix(" proto kernel").unwrap_or(rest);
+            Some((p.trim().parse().ok()?, rest.to_owned()))
         })
         .collect()
 }
@@ -460,6 +462,21 @@ pub fn classify_rule(text: &str, fwmark: u32, table: u32) -> Option<RuleKind> {
         (t, false) if t == table.to_string() => Some(RuleKind::Table),
         _ => None,
     }
+}
+
+/// `cmd` (an `ip rule add|del`) with `protocol kernel`. systemd-networkd, when
+/// it starts, deletes every policy rule it did not make, except those of the
+/// kernel: meshd's rules say they are.
+pub fn with_protocol(cmd: &Cmd) -> Cmd {
+    let mut c = cmd.clone();
+    c.args.extend(["protocol".into(), "kernel".into()]);
+    c
+}
+
+/// Family and priority of an `ip rule add|del` command.
+fn rule_key(cmd: &Cmd) -> Option<(bool, u32)> {
+    let prio = cmd.args.get(4)?.parse().ok()?;
+    Some((cmd.args.first()? == "-6", prio))
 }
 
 /// The routes of `ip -4 route show table T`, and whether there was a line
@@ -540,6 +557,10 @@ pub struct LinuxNet {
     held: Mutex<Vec<Held>>,
     /// The mesh network.
     base: Mutex<Option<(Ipv4Addr, u8)>>,
+    /// The rules this run has in place, as [`rule_key`] names them.
+    in_place: Mutex<BTreeSet<(bool, u32)>>,
+    /// How often one of them had gone without meshd and was added again.
+    put_back: AtomicU32,
 }
 
 impl LinuxNet {
@@ -565,6 +586,8 @@ impl LinuxNet {
             hold_strict: AtomicBool::new(false),
             held: Mutex::new(Vec::new()),
             base: Mutex::new(None),
+            in_place: Mutex::new(BTreeSet::new()),
+            put_back: AtomicU32::new(0),
         }
     }
 
@@ -623,10 +646,35 @@ impl LinuxNet {
             .is_some()
     }
 
+    /// Add a rule, without the protocol where `ip` does not know the word.
+    fn add_rule(&self, cmd: &Cmd) -> bool {
+        let added = self.quiet(&with_protocol(cmd)).is_some() || self.run(cmd).is_some();
+        if let (true, Some(key)) = (added, rule_key(cmd)) {
+            if !lock_set(&self.in_place).insert(key) {
+                self.put_back.fetch_add(1, Ordering::Relaxed);
+                crate::errln!(
+                    "meshd: the {} policy rule at priority {} had been removed (systemd-networkd \
+                     does that to rules it did not make); it is back",
+                    if key.0 { "IPv6" } else { "IPv4" },
+                    key.1
+                );
+            }
+        }
+        added
+    }
+
+    /// Delete a rule by the words it was added with, or else without the
+    /// protocol: the rules of an earlier version have none.
+    fn del_rule(&self, cmd: &Cmd) -> bool {
+        if let Some(key) = rule_key(cmd) {
+            lock_set(&self.in_place).remove(&key);
+        }
+        self.quiet(&with_protocol(cmd)).is_some() || self.quiet(cmd).is_some()
+    }
+
     /// Delete one rule of ours, naming all of its selectors.
     fn delete_rule(&self, prio: u32, kind: RuleKind, fwmark: u32, table: u32) -> bool {
-        self.quiet(&linux_rule_cmd("del", kind, prio, fwmark, table))
-            .is_some()
+        self.del_rule(&linux_rule_cmd("del", kind, prio, fwmark, table))
     }
 
     /// Delete every rule that is ours (this table and mark, whatever its
@@ -672,6 +720,22 @@ impl LinuxNet {
         if !found.iter().any(|h| h.kind == RuleKind::Blackhole) {
             return;
         }
+        // one without the protocol (an earlier version's) gets a twin that has
+        // it and then goes: without the word, the older of the two is deleted.
+        // Where the rule has it already, the twin is refused.
+        for h in &found {
+            let cmd = |action| {
+                let rule = if h.v6 {
+                    linux_rule6_cmd
+                } else {
+                    linux_rule_cmd
+                };
+                rule(action, h.kind, h.prio, h.fwmark, h.table)
+            };
+            if self.quiet(&with_protocol(&cmd("add"))).is_some() {
+                self.quiet(&cmd("del"));
+            }
+        }
         rules.retain(|(p, t)| !found.iter().any(|h| h.prio == *p && h.text == *t));
         lock_set(&self.held).extend(found);
     }
@@ -696,7 +760,7 @@ impl LinuxNet {
             }
             clean &= if h.v6 {
                 let del = linux_rule6_cmd("del", h.kind, h.prio, h.fwmark, h.table);
-                self.quiet(&del).is_some()
+                self.del_rule(&del)
             } else {
                 self.delete_rule(h.prio, h.kind, h.fwmark, h.table)
             };
@@ -755,13 +819,13 @@ impl LinuxNet {
             for _ in 1..ours {
                 self.delete_rule(prio, kind, self.fwmark, self.table);
             }
+            lock_set(&self.in_place).insert((false, prio));
             return true;
         }
         if !self.record_table() {
             return false;
         }
-        self.run(&linux_rule_cmd("add", kind, prio, self.fwmark, self.table))
-            .is_some()
+        self.add_rule(&linux_rule_cmd("add", kind, prio, self.fwmark, self.table))
     }
 
     /// Keep the rule for the mesh network in. `Some`: traffic for it leads
@@ -776,7 +840,7 @@ impl LinuxNet {
                 c.mesh_rule_priority = Some(prio);
             });
             let add = linux_mesh_rule_cmd("add", net, prio);
-            if recorded.is_err() || self.quiet(&add).is_none() {
+            if recorded.is_err() || !self.add_rule(&add) {
                 self.say_once("mesh-rule", || {
                     format!(
                         "warning: cannot install the policy rule for the mesh network (`{add}`); \
@@ -829,7 +893,7 @@ impl LinuxNet {
 
     /// Delete the rule for `net`, naming all of it. `true`: it was there.
     fn delete_mesh_rule(&self, net: (Ipv4Addr, u8), prio: u32) -> bool {
-        self.quiet(&linux_mesh_rule_cmd("del", net, prio)).is_some()
+        self.del_rule(&linux_mesh_rule_cmd("del", net, prio))
     }
 
     /// Does the host have a global IPv6 address or a default IPv6 route?
@@ -878,7 +942,7 @@ impl LinuxNet {
             if let Some(kind) = classify_rule6(text, fwmark, table) {
                 found += 1;
                 let del = linux_rule6_cmd("del", kind, *prio, fwmark, table);
-                if self.quiet(&del).is_none() {
+                if !self.del_rule(&del) {
                     failed += 1;
                 }
             }
@@ -919,8 +983,9 @@ impl LinuxNet {
             }
             if ours > 0 && foreign.is_none() {
                 for _ in 1..ours {
-                    self.quiet(&linux_rule6_cmd("del", kind, prio, self.fwmark, self.table));
+                    self.del_rule(&linux_rule6_cmd("del", kind, prio, self.fwmark, self.table));
                 }
+                lock_set(&self.in_place).insert((true, prio));
                 continue;
             }
             let ok = if let Some(t) = foreign {
@@ -933,15 +998,13 @@ impl LinuxNet {
                 false
             } else {
                 self.record_table()
-                    && self
-                        .run(&linux_rule6_cmd("add", kind, prio, self.fwmark, self.table))
-                        .is_some()
+                    && self.add_rule(&linux_rule6_cmd("add", kind, prio, self.fwmark, self.table))
             };
             if !ok {
                 // never the refusal without the rule that spares the LAN
                 if kind == RuleKind::MainSuppress {
                     let prio = RuleKind::Blackhole.priority(self.rule_priority);
-                    self.quiet(&linux_rule6_cmd(
+                    self.del_rule(&linux_rule6_cmd(
                         "del",
                         RuleKind::Blackhole,
                         prio,
@@ -995,7 +1058,7 @@ impl LinuxNet {
         };
         if !wanted {
             if have_rule {
-                self.quiet(&rule("del"));
+                self.del_rule(&rule("del"));
             }
             if have_route {
                 self.quiet(&route("del"));
@@ -1006,6 +1069,7 @@ impl LinuxNet {
             return false;
         }
         if have_rule {
+            lock_set(&self.in_place).insert((true, prio));
             return true;
         }
         if let Some(t) = at.iter().find(|t| !self.is_held(true, prio, t)) {
@@ -1017,7 +1081,7 @@ impl LinuxNet {
             });
             return false;
         }
-        self.run(&rule("add")).is_some()
+        self.add_rule(&rule("add"))
     }
 
     /// Where the kernel would send a packet of meshd's users to `addr`;
@@ -3334,6 +3398,11 @@ mod tests {
         marks_broken: Arc<Mutex<bool>>,
         /// `ip rule add` of a rule for this priority fails.
         fail_rule_prio: Arc<Mutex<Option<u32>>>,
+        /// The rules that have `protocol kernel`: the command without
+        /// `add|del`.
+        protected: Arc<Mutex<Vec<String>>>,
+        /// `ip` does not know the word `protocol`.
+        no_protocol_word: Arc<Mutex<bool>>,
     }
 
     impl Kernel {
@@ -3350,7 +3419,60 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         }
+        /// The rules as `protocol kernel` leaves them: what networkd's start
+        /// does to the others.
+        fn networkd_starts(&self) {
+            let kept = self.protected.lock().unwrap().clone();
+            let has = |family: &str, p: u32| {
+                let start = format!("{family} rule priority {p} ");
+                kept.iter().any(|k| k.starts_with(&start))
+            };
+            self.rules.lock().unwrap().retain(|r| has("-4", r.0));
+            self.rules6.lock().unwrap().retain(|r| has("-6", r.0));
+        }
         fn handler(
+            &self,
+        ) -> impl Fn(&Cmd) -> Option<std::io::Result<Output>> + Send + Sync + 'static {
+            let k = self.clone();
+            let rules = self.handler_without_protocol();
+            move |c| {
+                if c.prog != "ip" || c.args.get(1).map(String::as_str) != Some("rule") {
+                    return rules(c);
+                }
+                let err = |s: &str| Some(Ok(Output::failure(s)));
+                let mut c = c.clone();
+                let with = c.args.ends_with(&["protocol".into(), "kernel".into()]);
+                if with {
+                    if *k.no_protocol_word.lock().unwrap() {
+                        return err("Error: argument \"protocol\" is wrong");
+                    }
+                    c.args.truncate(c.args.len() - 2);
+                }
+                let add = c.args.get(2).map(String::as_str) == Some("add");
+                let del = c.args.get(2).map(String::as_str) == Some("del");
+                let mut key = c.args.clone();
+                if add || del {
+                    key.remove(2);
+                }
+                let key = key.join(" ");
+                let has = k.protected.lock().unwrap().contains(&key);
+                if with && add && has {
+                    return err("RTNETLINK answers: File exists");
+                }
+                if with && del && !has {
+                    return err("RTNETLINK answers: No such file or directory");
+                }
+                let out = rules(&c);
+                let done = matches!(&out, Some(Ok(o)) if o.ok);
+                if done && with && add {
+                    k.protected.lock().unwrap().push(key);
+                } else if done && with && del {
+                    k.protected.lock().unwrap().retain(|p| *p != key);
+                }
+                out
+            }
+        }
+        fn handler_without_protocol(
             &self,
         ) -> impl Fn(&Cmd) -> Option<std::io::Result<Output>> + Send + Sync + 'static {
             let k = self.clone();
@@ -4556,6 +4678,81 @@ mod tests {
         let have = net.sync(&want(&[], false, true));
         assert!(have.blackhole && have.ipv6_blocked, "{have:?}");
         assert_eq!(rules6(&k), blocked6());
+    }
+
+    #[test]
+    fn linux_rules_are_the_kernels_own_and_come_back_with_a_word() {
+        let (net, k, runner, _) = linux6();
+        net.set_base_route((Ipv4Addr::new(10, 77, 0, 0), 24));
+        net.sync(&want(&["192.168.50.0/24"], true, true));
+        assert_eq!(k.rules().len(), 5);
+        assert_eq!(rules6(&k).len(), 2);
+        let lines = runner.lines();
+        assert!(lines
+            .iter()
+            .filter(|l| l.contains(" rule add "))
+            .all(|l| l.ends_with(" protocol kernel")));
+        // systemd-networkd starts: it takes the others' rules only
+        k.networkd_starts();
+        assert_eq!((k.rules().len(), rules6(&k).len()), (5, 2));
+        // somebody takes them all the same: back at the next look, and said
+        assert_eq!(net.put_back.load(Ordering::Relaxed), 0);
+        k.rules.lock().unwrap().clear();
+        k.rules6.lock().unwrap().clear();
+        k.protected.lock().unwrap().clear();
+        net.sync(&want(&["192.168.50.0/24"], true, true));
+        assert_eq!((k.rules().len(), rules6(&k).len()), (5, 2));
+        assert_eq!(net.put_back.load(Ordering::Relaxed), 7);
+        // taken out on purpose is not "had been removed"
+        net.sync(&want(&[], false, false));
+        net.sync(&want(&["192.168.50.0/24"], true, true));
+        assert_eq!(net.put_back.load(Ordering::Relaxed), 7);
+        let n = runner.lines().len();
+        assert!(net.remove_all());
+        assert!(k.rules().is_empty() && rules6(&k).is_empty());
+        assert!(runner.lines()[n..]
+            .iter()
+            .filter(|l| l.contains(" rule del "))
+            .all(|l| l.ends_with(" protocol kernel")));
+    }
+
+    #[test]
+    fn linux_rules_where_ip_does_not_know_the_protocol() {
+        let (net, k, _, _) = linux6();
+        *k.no_protocol_word.lock().unwrap() = true;
+        let have = net.sync(&want(&[], true, false));
+        assert!(have.exit && have.ipv6_blocked, "{have:?}");
+        assert_eq!((k.rules().len(), rules6(&k).len()), (3, 2));
+        assert!(net.remove_all());
+        assert!(k.rules().is_empty() && rules6(&k).is_empty());
+    }
+
+    /// The rules of an earlier version have no protocol.
+    #[test]
+    fn linux_rules_of_an_earlier_version() {
+        let old = |k: &Kernel| {
+            *k.rules.lock().unwrap() = all_three();
+            k.rules
+                .lock()
+                .unwrap()
+                .push((31902, BLACKHOLE_RULE.to_owned()));
+            *k.rules6.lock().unwrap() = blocked6();
+        };
+        let (net, k, _, _) = linux6();
+        old(&k);
+        assert!(net.remove_stale(None));
+        assert!(k.rules().is_empty() && rules6(&k).is_empty());
+        // a strict start keeps what holds it closed: from then on as its own
+        let (net, k, _, _) = linux6();
+        old(&k);
+        net.hold_strict();
+        net.remove_stale(None);
+        assert_eq!((k.rules().len(), rules6(&k).len()), (2, 2));
+        k.networkd_starts();
+        assert_eq!((k.rules().len(), rules6(&k).len()), (2, 2));
+        net.sync(&want(&[], false, true));
+        k.networkd_starts();
+        assert_eq!((k.rules().len(), rules6(&k).len()), (4, 2));
     }
 
     #[test]
