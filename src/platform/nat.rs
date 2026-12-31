@@ -546,6 +546,9 @@ struct State {
     restore_redirects: Option<String>,
     /// Linux: interfaces that only forward because of us.
     closed: Vec<String>,
+    /// Our nft table and the IPv6 one as they were listed at this refresh:
+    /// what they dropped is in there, so no program more is started for it.
+    listed: [String; 2],
     host: Host,
     /// macOS: the value to put back; `None` if we did not change it.
     restore_mac: Option<String>,
@@ -927,6 +930,7 @@ impl Forwarding {
                 restore_linux_devs: Vec::new(),
                 restore_redirects: None,
                 closed: Vec::new(),
+                listed: Default::default(),
                 host,
                 restore_mac: None,
                 nat: Nat::None,
@@ -1171,13 +1175,13 @@ impl State {
     /// What the status says of packets the card rules have dropped.
     fn refused(&self) -> Vec<String> {
         let mut found = Vec::new();
-        let mut look = |nat: Nat, closed: &[String], nft: Cmd, ipt: &str, v: &str| {
+        let mut look = |nat: Nat, closed: &[String], nft: &str, ipt: &str, v: &str| {
             if closed.is_empty() {
                 return;
             }
             let listed = |cmd: Cmd| self.run_quiet(&cmd).map(|o| o.stdout).unwrap_or_default();
             let dropped = match nat {
-                Nat::Nft => refused_nft(&listed(nft)),
+                Nat::Nft => refused_nft(nft),
                 Nat::Iptables => {
                     let args = ["-w", IPT_WAIT, "-L", "FORWARD", "-v", "-x", "-n"];
                     refused_ipt(&listed(Cmd::new(ipt, &args)), &self.mesh_if)
@@ -1195,11 +1199,10 @@ impl State {
                 ));
             }
         };
-        let cmd = nft_list_cmd(&self.mesh_if);
-        look(self.nat, &self.closed, cmd, "iptables", "IPv4");
+        let [four, v6] = &self.listed;
+        look(self.nat, &self.closed, four, "iptables", "IPv4");
         if let Some(six) = &self.six {
-            let cmd = nft6_list_cmd(&self.mesh_if);
-            look(six.nat, &six.closed, cmd, "ip6tables", "IPv6");
+            look(six.nat, &six.closed, v6, "ip6tables", "IPv6");
         }
         found
     }
@@ -1235,14 +1238,23 @@ impl State {
         answer(&*self.runner, cmd).is_none_or(|o| o.is_some_and(|o| holds(&o)))
     }
 
+    /// [`State::still_so`] for an nft table of ours, with the listing.
+    fn listed_intact(&self, list: &Cmd) -> (bool, String) {
+        let listed = std::cell::RefCell::new(String::new());
+        let intact = self.still_so(list, |o| {
+            listed.borrow_mut().clone_from(&o.stdout);
+            nft_table_intact(&o.stdout, &self.mesh_if)
+        });
+        (intact, listed.into_inner())
+    }
+
     /// Make sure our own firewall is still there; install it again if
     /// something removed it. Returns whether it had to.
     fn reassert_firewall(&mut self, net: &dyn RouteNet) -> bool {
         let reinstalled = match self.nat {
             Nat::Nft => {
-                let intact = self.still_so(&nft_list_cmd(&self.mesh_if), |o| {
-                    nft_table_intact(&o.stdout, &self.mesh_if)
-                });
+                let (intact, listed) = self.listed_intact(&nft_list_cmd(&self.mesh_if));
+                self.listed[0] = listed;
                 if intact {
                     return false;
                 }
@@ -1671,9 +1683,11 @@ impl State {
 
     fn reassert6(&mut self, six: &Six) -> Result<()> {
         let intact = match six.nat {
-            Nat::Nft => self.still_so(&nft6_list_cmd(&self.mesh_if), |o| {
-                nft_table_intact(&o.stdout, &self.mesh_if)
-            }),
+            Nat::Nft => {
+                let (intact, listed) = self.listed_intact(&nft6_list_cmd(&self.mesh_if));
+                self.listed[1] = listed;
+                intact
+            }
             _ => self
                 .ip6_rules(six)
                 .iter()
@@ -2258,6 +2272,7 @@ mod tests {
             sys_net,
             procfs: dir.join("proc"),
             container: false,
+            veths: Default::default(),
         };
         let global = dir.join("ip_forward");
         let installed = |was: &str| {
@@ -2346,6 +2361,7 @@ mod tests {
                 sys_net: sys_net.clone(),
                 procfs: dir.join("proc"),
                 container: false,
+                veths: Default::default(),
             },
         )
         .unwrap();
@@ -2355,7 +2371,10 @@ mod tests {
         };
         assert!(!script().contains("eth1"));
         add("eth1");
+        runner.log.lock().unwrap().clear();
         fw.refresh(&FixedNet(None));
+        let lists = |l: &&String| l.as_str() == "nft list table ip meshd-mesh0";
+        assert_eq!(runner.lines().iter().filter(lists).count(), 1);
         assert!(script().contains("iifname \"eth1\" oifname != \"eth1\" counter drop"));
         assert_eq!(fw.repairs(), 0);
         let said = board.lines().join("\n");

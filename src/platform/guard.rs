@@ -276,10 +276,41 @@ fn veth_names(listing: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The `veth` interfaces of this machine.
-fn veths(runner: &dyn Runner) -> BTreeSet<String> {
-    let cmd = Cmd::new("ip", &["-o", "link", "show", "type", "veth"]);
-    veth_names(&ran(runner, &cmd).unwrap_or_default())
+/// The `veth` interfaces of this machine, as `ip` last listed them. Only `ip`
+/// can tell, and it is asked only when the interfaces are others than then (by
+/// name and number: a name can come back): a daemon at rest starts no program.
+#[derive(Debug, Default)]
+pub struct Veths(Mutex<Option<Listed>>);
+
+/// The interfaces (name, number) of the last look, and the veths among them.
+type Listed = (Vec<(String, String)>, BTreeSet<String>);
+
+impl Veths {
+    fn get(&self, runner: &dyn Runner, sys_net: &Path) -> BTreeSet<String> {
+        let have: Vec<(String, String)> = dir_names(sys_net)
+            .into_iter()
+            .map(|n| {
+                let index = std::fs::read_to_string(sys_net.join(&n).join("ifindex"));
+                (n, index.unwrap_or_default())
+            })
+            .collect();
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((of, veths)) = &*last {
+            if *of == have {
+                return veths.clone();
+            }
+        }
+        let cmd = Cmd::new("ip", &["-o", "link", "show", "type", "veth"]);
+        match ran(runner, &cmd) {
+            Ok(listing) => {
+                let veths = veth_names(&listing);
+                *last = Some((have, veths.clone()));
+                veths
+            }
+            // (asked again at the next look)
+            Err(_) => BTreeSet::new(),
+        }
+    }
 }
 
 /// What tells this computer's own guests from what leads away from it:
@@ -289,6 +320,8 @@ pub struct Host {
     pub sys_net: PathBuf,
     pub procfs: PathBuf,
     pub container: bool,
+    /// The `veth` interfaces, kept from one look to the next.
+    pub veths: Arc<Veths>,
 }
 
 impl Host {
@@ -297,6 +330,7 @@ impl Host {
             sys_net: "/sys/class/net".into(),
             procfs: "/proc".into(),
             container: in_container(Path::new("/")),
+            veths: Arc::default(),
         }
     }
 
@@ -304,7 +338,7 @@ impl Host {
     /// is no tunnel. See [`is_card`].
     pub fn cards(&self, runner: &dyn Runner, mesh_if: &str, mut names: Vec<String>) -> Vec<String> {
         let guests = self.guests(runner, mesh_if);
-        let veths = veths(runner);
+        let veths = self.veths.get(runner, &self.sys_net);
         names.retain(|n| !guests.contains(n) && is_card(&self.sys_net, &veths, n));
         names
     }
@@ -313,7 +347,7 @@ impl Host {
     pub fn guests(&self, runner: &dyn Runner, mesh_if: &str) -> Vec<String> {
         own_guests(
             &self.sys_net,
-            &veths(runner),
+            &self.veths.get(runner, &self.sys_net),
             &default_route_devs(&self.procfs),
             self.container,
             mesh_if,
@@ -425,6 +459,7 @@ pub struct Guard {
     pub container: bool,
     /// The addresses of this computer's interfaces.
     pub addrs: Box<dyn Fn() -> Vec<IfEntry> + Send + Sync>,
+    veths: Arc<Veths>,
     inner: Mutex<Inner>,
     repairs: AtomicU32,
 }
@@ -447,6 +482,7 @@ impl Guard {
             procfs: Host::real().procfs,
             container: Host::real().container,
             addrs: Box::new(|| list_interfaces().unwrap_or_default()),
+            veths: Arc::default(),
             inner: Mutex::new(Inner::default()),
             repairs: AtomicU32::new(0),
         }
@@ -462,6 +498,7 @@ impl Guard {
             sys_net: self.sys_net.clone(),
             procfs: self.procfs.clone(),
             container: self.container,
+            veths: self.veths.clone(),
         };
         let guests = host.guests(&*self.runner, &self.mesh_if);
         // the mesh interface of another meshd of this computer in the same
@@ -1012,6 +1049,26 @@ mod tests {
         assert!(r
             .lines()
             .contains(&"nft delete table inet meshd-in-mesh0".to_owned()));
+    }
+
+    #[test]
+    fn nothing_is_started_while_nothing_changes() {
+        let r = Arc::new(FakeRunner::new());
+        r.on(|c| (c.prog == "nft").then(|| Ok(Output::success("table"))));
+        let g = guard(&r);
+        put(&g.sys_net, "eth0/ifindex");
+        g.sync();
+        let started = r.lines().len();
+        for _ in 0..10 {
+            g.sync();
+        }
+        assert_eq!(r.lines().len(), started, "{:?}", r.lines());
+        // the same name with another number is another interface
+        std::fs::write(g.sys_net.join("eth0/ifindex"), "7\n").unwrap();
+        g.sync();
+        assert!(r.lines()[started..]
+            .iter()
+            .any(|l| l == "ip -o link show type veth"));
     }
 
     #[test]
