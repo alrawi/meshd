@@ -8,7 +8,12 @@
 # says how much was run. TIMEOUT_EXITCODE=0 (CI, a shared machine): an input
 # that took too long is kept but does not fail the run. FUZZ_TOOLCHAIN: another
 # toolchain than "nightly".
+#
+# Run it as a normal user, as CI does: backup_restore and enrollment write
+# files, and root is stopped by no file mode, so a run as root does not see what
+# goes wrong over one.
 set -u
+[ "$(id -u)" != 0 ] || echo "note: as root, what goes wrong over file modes is not seen (backup_restore, enrollment)" >&2
 TOOLCHAIN=+${FUZZ_TOOLCHAIN:-nightly}
 
 FUZZ=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
