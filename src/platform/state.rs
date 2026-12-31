@@ -41,6 +41,9 @@ pub struct Changes {
     /// `net.inet.ip.forwarding` before meshd enabled it. `None`: meshd did
     /// not change it, so nobody must restore it.
     pub forwarding_orig: Option<String>,
+    /// Linux: interfaces that forwarded IPv4 by a setting of their own while
+    /// `ip_forward` was off: writing it back switches them off too.
+    pub forwarding_devs: Vec<String>,
     /// The nft forwarding table `ip meshd-<interface>` was (about to be)
     /// installed.
     pub nft_table: bool,
@@ -148,6 +151,9 @@ impl Changes {
             if !part(dev) || value != "1" {
                 return Err(format!("accept_ra {dev:?} = {value:?} is not as written"));
             }
+        }
+        if let Some(dev) = self.forwarding_devs.iter().find(|d| !part(d)) {
+            return Err(format!("forwarding_devs holds {dev:?}"));
         }
         if let Some(dev) = self.forwarding6_devs.iter().find(|d| !part(d)) {
             return Err(format!("forwarding6_devs holds {dev:?}"));

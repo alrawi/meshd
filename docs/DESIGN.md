@@ -311,7 +311,8 @@ IPv4 frames only.
 
 **Through an exit node** (Linux both ends). A Linux exit node with an IPv6
 default route turns on IPv6 forwarding, sets `accept_ra` of that route's
-interface to 2 first (forwarding drops advertised routes at once otherwise),
+interfaces, and of those with a route by advertisement, to 2 first (forwarding
+drops advertised routes at once otherwise),
 and masquerades the /48 (`table ip6`, the same forward chain as for IPv4; or
 `ip6tables`). Everything is recorded in the state file before it is changed.
 Then its CAPS has bit 1. It forwards to global unicast (`2000::/3`) outside the
@@ -1554,7 +1555,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   each change and removed by a clean shutdown (last, so that a failed cleanup
   leaves it for the next start). At start, meshd first undoes what a dead run's
   state file lists: restores forwarding to the recorded value if it is still
-  1, releases the pf token and flushes the anchor, removes the nft table and
+  1 (and switches forwarding on again for the Linux interfaces that had it by
+  a setting of their own, which the write takes away), releases the pf token and flushes the anchor, removes the nft table and
   tagged iptables rules, and removes the stale rules and table (or the macOS
   routes). Every value read back is validated (a table id may not be 0, 253,
   254 or 255; marks are non-zero; interface names follow the config rule;

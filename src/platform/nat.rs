@@ -398,6 +398,8 @@ struct State {
     board: Arc<StatusBoard>,
     /// Linux: the value to put back; `None` if we did not change it.
     restore_linux: Option<String>,
+    /// Linux: interfaces that forwarded by their own setting before we did.
+    restore_linux_devs: Vec<String>,
     /// macOS: the value to put back; `None` if we did not change it.
     restore_mac: Option<String>,
     nat: Nat,
@@ -462,6 +464,7 @@ pub fn restore_saved_forwarding(
                     crate::errln!("meshd: cannot restore ip_forward to {orig}: {e}");
                     return false;
                 }
+                switch_on_again(&conf4(path), &prev.forwarding_devs);
                 crate::errln!(
                     "meshd: restored ip_forward to {orig} (an earlier meshd that ended \
                      without cleaning up had enabled it)"
@@ -526,15 +529,28 @@ fn forwarding_devs(conf: &std::path::Path, mesh_if: &str) -> Vec<String> {
     devs
 }
 
+/// IPv4's settings directory, beside `ip_forward`.
+fn conf4(ip_forward: &std::path::Path) -> PathBuf {
+    ip_forward.with_file_name("conf")
+}
+
+/// Forwarding for those of `devs` that the write of the global setting has
+/// switched off.
+fn switch_on_again(conf: &std::path::Path, devs: &[String]) -> bool {
+    let mut ok = true;
+    for dev in devs {
+        ok &= put_back(conf, dev, "forwarding", "0", "1");
+    }
+    ok
+}
+
 /// Put `all/forwarding` back to `prev`. The kernel carries that write to every
 /// interface, so those of `devs` are switched on again after it.
 fn put_forwarding_back(conf: &std::path::Path, prev: &str, devs: &[String]) -> bool {
     let mut ok = put_back(conf, "all", "forwarding", "1", prev);
     let all = std::fs::read_to_string(conf.join("all").join("forwarding"));
     if all.is_ok_and(|v| v.trim() == prev) {
-        for dev in devs {
-            ok &= put_back(conf, dev, "forwarding", "0", "1");
-        }
+        ok &= switch_on_again(conf, devs);
     }
     ok
 }
@@ -704,6 +720,7 @@ impl Forwarding {
                 saved,
                 board,
                 restore_linux: None,
+                restore_linux_devs: Vec::new(),
                 restore_mac: None,
                 nat: Nat::None,
                 egress: None,
@@ -834,8 +851,12 @@ impl State {
         if prev != "1" {
             // note the original value first: if we die after the write, the
             // next start must know what to put back
-            self.saved
-                .update(|c| c.forwarding_orig = Some(prev.clone()))?;
+            let devs = forwarding_devs(&conf4(&path), &self.mesh_if);
+            self.saved.update(|c| {
+                c.forwarding_orig = Some(prev.clone());
+                c.forwarding_devs = devs.clone();
+            })?;
+            self.restore_linux_devs = devs;
             std::fs::write(&path, "1")
                 .map_err(|e| Error::state(format!("cannot enable IPv4 forwarding: {e}")))?;
             self.restore_linux = Some(prev);
@@ -1120,7 +1141,12 @@ impl State {
 
     /// The interfaces of the IPv6 default routes.
     fn uplinks6(&self) -> Vec<String> {
-        let cmd = Cmd::new("ip", &["-6", "route", "show", "default"]);
+        self.devs6(&["-6", "route", "show", "default"])
+    }
+
+    /// The interfaces that `ip` names in the routes it shows for `args`.
+    fn devs6(&self, args: &[&str]) -> Vec<String> {
+        let cmd = Cmd::new("ip", args);
         let text = self.run_quiet(&cmd).map(|o| o.stdout).unwrap_or_default();
         let words: Vec<&str> = text.split_whitespace().collect();
         let mut devs: Vec<String> = words
@@ -1182,7 +1208,9 @@ impl State {
         // before forwarding, which drops such routes at once, and only where
         // the switching is ours.
         if six.restore_forwarding.is_some() || (six.nat == Nat::None && forwarding != "1") {
-            for dev in uplinks {
+            // and every interface that holds a route by advertisement now
+            let advertised = self.devs6(&["-6", "route", "show", "proto", "ra"]);
+            for dev in uplinks.iter().chain(&advertised) {
                 if six.restore_ra.iter().any(|(d, _)| d == dev) || read(dev, "accept_ra")? != "1" {
                     continue;
                 }
@@ -1346,6 +1374,8 @@ impl State {
             } else if let Err(e) = std::fs::write(&self.ip_forward_path, &prev) {
                 crate::errln!("meshd: cannot restore ip_forward to {prev}: {e}");
                 failed = true;
+            } else {
+                failed |= !switch_on_again(&conf4(&self.ip_forward_path), &self.restore_linux_devs);
             }
         }
         if let Some(prev) = self.restore_mac.take() {
@@ -1710,6 +1740,100 @@ mod tests {
             ..Changes::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn interfaces_that_forwarded_ipv4_by_themselves_still_do_after_the_stop() {
+        let dir = tmpfile("").with_extension("ipv4");
+        let conf = dir.join("conf");
+        let set = |dev: &str, v: &str| fs::write(conf.join(dev).join("forwarding"), v).unwrap();
+        let on = |dev: &str| get(&conf, &format!("{dev}/forwarding"));
+        for (dev, v) in [
+            ("eth0", "0"),
+            ("br0", "1"),
+            ("default", "1"),
+            ("mesh0", "1"),
+        ] {
+            fs::create_dir_all(conf.join(dev)).unwrap();
+            set(dev, v);
+        }
+        let global = dir.join("ip_forward");
+        fs::write(&global, "0\n").unwrap();
+        // what the kernel does with a write to `ip_forward`
+        let spread = |v: &str| ["eth0", "br0", "default"].map(|dev| set(dev, v));
+        let saved = Arc::new(StateFile::memory());
+        let fw = Forwarding::start_with(
+            Arc::new(FakeRunner::new()),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            saved.clone(),
+            Arc::new(StatusBoard::new()),
+            global.clone(),
+        )
+        .unwrap();
+        let prev = saved.snapshot();
+        assert_eq!(prev.forwarding_devs, ["br0", "default"]);
+        spread("1");
+        // the write at the stop switches every one of them off
+        spread("0");
+        fw.stop();
+        assert_eq!(
+            (on("br0"), on("default"), on("eth0")),
+            ("1".into(), "1".into(), "0".into())
+        );
+        // the same after a kill
+        fs::write(&global, "1\n").unwrap();
+        spread("0");
+        let runner = FakeRunner::new();
+        assert!(restore_saved_forwarding(&runner, Os::Linux, &global, &prev));
+        assert_eq!(
+            (on("br0"), on("default"), on("eth0")),
+            ("1".into(), "1".into(), "0".into())
+        );
+        let bad = Changes {
+            forwarding_devs: vec!["../x".into()],
+            ..Changes::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn an_exit_node_keeps_advertisements_wherever_a_route_came_by_one() {
+        let advertised = Arc::new(Mutex::new(
+            "2001:db8:5::/64 dev eth1 proto ra metric 100\n".to_owned(),
+        ));
+        let runner = Arc::new(FakeRunner::new());
+        let (ra, script) = (advertised.clone(), nft6_script(PREFIX6, "mesh0"));
+        runner.on(move |c| match c.to_string().as_str() {
+            "ip -6 route show default" => {
+                Some(Ok(Output::success("default via fe80::1 dev eth0\n")))
+            }
+            "ip -6 route show proto ra" => Some(Ok(Output::success(&ra.lock().unwrap()))),
+            "nft list table ip6 meshd-mesh0" => Some(Ok(Output::success(&script))),
+            _ => None,
+        });
+        let f = tmpfile("1\n");
+        let fw = start_with(runner, Os::Linux, "mesh0", NET, &FixedNet(None), f).unwrap();
+        let devs = [("eth0", "1"), ("eth1", "1"), ("eth2", "1"), ("eth3", "0")];
+        let conf = conf6("0", &devs);
+        fw.carry_ipv6(PREFIX6, conf.clone());
+        let ra = |dev: &str| get(&conf, &format!("{dev}/accept_ra"));
+        assert_eq!([ra("eth0"), ra("eth1"), ra("eth2")], ["2", "2", "1"]);
+        // one that shows a route later is taken in then; one that took no
+        // advertisements is left as it is
+        advertised
+            .lock()
+            .unwrap()
+            .push_str("2001:db8:6::/64 dev eth2 proto ra\n2001:db8:7::/64 dev eth3 proto ra\n");
+        fw.refresh(&FixedNet(None));
+        assert_eq!([ra("eth2"), ra("eth3")], ["2", "0"]);
+        fw.stop();
+        assert_eq!(
+            [ra("eth0"), ra("eth1"), ra("eth2"), ra("eth3")],
+            ["1", "1", "1", "0"]
+        );
     }
 
     #[test]

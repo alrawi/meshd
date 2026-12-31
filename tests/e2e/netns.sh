@@ -1584,6 +1584,10 @@ eventually "a is connected again (plain)" 30 lh_up a
 info "B3: kill -9 of a router"
 stop_node c
 ok "C starts from ip_forward=0" test "$(c_ip_forward)" = 0
+# an interface of C's that forwards by a setting of its own
+nsx c ip link add own0 type veth peer name own1
+nsx c sh -c 'echo 1 > /proc/sys/net/ipv4/conf/own0/forwarding'
+c_own_forward() { nsx c cat /proc/sys/net/ipv4/conf/own0/forwarding; }
 start_node c
 eventually "c is connected" 30 lh_up c
 ok "while running C has forwarding on" test "$(c_ip_forward)" = 1
@@ -1597,6 +1601,8 @@ eventually "c is up again" 30 lh_up c
 ok "the restart said it restored from the dead run's state file" log_new c "restored ip_forward to 0"
 stop_node c
 ok "B3: after a clean stop ip_forward is 0 again (the original), not 1" test "$(c_ip_forward)" = 0
+ok "... and the interface that forwarded by itself still does" test "$(c_own_forward)" = 1
+nsx c ip link del own0
 info "ip_forward already 1 before meshd starts stays 1"
 nsx c sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
 start_node c
