@@ -73,9 +73,11 @@ encrypt your disks.
   is as unprotected as it would be from that machine.
 - Hiding that you use a server, or traffic analysis by someone who watches it.
 - With an exit node: IPv6 is not carried (it is refused while the exit is in
-  use); if the exit is not available the computer goes out directly, unless
-  `exit_strict = true` (Linux). DNS is not managed: a name server on your own
-  network is asked directly.
+  use), and DNS is not managed: a name server on your own network is asked
+  directly. An exit that was in use and falls silent stays chosen, and nothing
+  goes out directly. Traffic does go out directly if the exit never came up,
+  after a restart or stop of meshd, or when it is no longer allowed
+  (`exit_strict = true`, Linux, blocks that while meshd runs).
 - Revocation reaching a computer that cannot reach the lighthouse. Until it gets
   the new list it still trusts the old certificate.
 - Flooding and other ways of simply stopping it.

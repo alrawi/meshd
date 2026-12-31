@@ -9,7 +9,8 @@ fuzz_target!(|data: &[u8]| {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
     };
-    if let Ok(j) = bounded(8 * s.len() + 1024, || parse_join_string(s)) {
+    // a refusal quotes the web address escaped ({:?}, up to 6 characters for one), and twice
+    if let Ok(j) = bounded(16 * s.len() + 1024, || parse_join_string(s)) {
         // written again from its parts, it says the same
         let mut again =
             make_join_string_tcp(&j.endpoint, &j.ca_pub, &j.secret, j.epoch, j.tcp.as_deref());

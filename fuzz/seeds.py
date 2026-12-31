@@ -67,6 +67,20 @@ def main():
     add("config_text", b"\1lighthouse = \"vps.example.com:51820\"\nca_pubkey = \"AAAA\"\n"
         b"listen_port = 0\nrelay_only = true\nadvertise_routes = [\"192.168.7.0/24\"]\n")
 
+    # what stopped CI once, and the shapes that allocate the most per byte
+    add("join_string", b"meshd://meshuIV_TqoWE8YV10?tcp=8443&web=mesh.e" + b"." * 74
+        + b"xample.com/" + b"A" * 24)
+    # control characters in the address: the refusal escapes each of them
+    add("join_string", b"meshd://a?web=" + b"\x01" * 297 + b"/" + b"A" * 24)
+    add("join_string", b"meshd://a?web=" + b"\x7f" * 251 + b"/" + b"A" * 24)
+    add("join_string", b"meshd://a?tcp=8443&web=" + b"a." * 150 + b"com/" + b"A" * 24)
+    add("config_text", b"'r7vi0.3.r8.790.3.or8.790x0.3.r8.790.3.08= 5")
+    nested = "{a=" * 78 + "1" + "}" * 78
+    for which in range(4):
+        add("config_text", bytes([which]) + f"a={nested}\n".encode())
+        add("config_text", bytes([which]) + ("x=[" + ",".join([nested] * 25) + "]").encode())
+    add("config_text", b"\1" + "".join(f"{k}.a.a.a.a.a.a.a.a=1\n" for k in "bcdefgh").encode())
+
     plain = h(v["backup"]["plain"])
     add("backup_plain", plain)
     add("backup_restore", b"\1" + plain, b"\0" + h(v["backup"]["file"]))

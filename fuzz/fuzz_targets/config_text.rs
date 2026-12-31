@@ -12,8 +12,8 @@ fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(rest) else {
         return;
     };
-    // (the TOML reader keeps a tree of what it read)
-    let limit = 256 * text.len() + 4096;
+    // the TOML reader's tree, linear: worst measured 754 a byte, inline tables nested (x={a={a=1}})
+    let limit = 1024 * text.len() + 4096;
     match which % 4 {
         0 => {
             if let Ok(s) = bounded(limit, || SecretSet::from_toml(text)) {
