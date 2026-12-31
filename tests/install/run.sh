@@ -2726,7 +2726,7 @@ fi
 
 # the lighthouse service file as 0.9.0 shipped it: this release's without what 1.0 added
 unit_090() { # FILE
-  sed -i.tmp -e '/^InaccessiblePaths=.*\.old$/d' -e '/run\/dbus/d' -e '/run\/systemd/d' -e '/^ProtectProc/d' -e '/^SystemCall/d' "$1" && rm -f "$1.tmp"
+  sed -i.tmp -e '/^InaccessiblePaths=.*\.old$/d' -e '/^TemporaryFileSystem/d' -e '/^BindReadOnlyPaths/d' -e '/^ProtectProc/d' -e '/^SystemCall/d' "$1" && rm -f "$1.tmp"
 }
 old_lh() { # an installed lighthouse, its service file then as 0.9.0 wrote it
   FAKE_RUN=; export FAKE_RUN

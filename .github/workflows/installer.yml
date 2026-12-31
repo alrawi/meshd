@@ -346,7 +346,7 @@ jobs:
           sh install.sh --binary target/release/meshd --packaging packaging \
             --role lighthouse --endpoint 127.0.0.1:443 --tcp-port 443 --yes
       - name: It works, and what it cannot reach
-        run: sudo tests/e2e/service-box.sh
+        run: sudo BOX_NEEDS="/run/docker.sock /run/containerd/containerd.sock" tests/e2e/service-box.sh
 
   real-macos:
     name: real launchd (macos)

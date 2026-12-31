@@ -56,16 +56,19 @@ InaccessiblePaths=-/var/lib/meshd/ca.key
 # A state directory put aside holds a CA key too (put it under /root, which
 # ProtectHome hides; this covers the place meshd used to advise).
 InaccessiblePaths=-/var/lib/meshd.old
-# Root asks the system bus or systemd to run anything unconfined, and reads
-# other processes through /proc: take those ways away. (ptraceable, not
-# invisible: the latter hides nothing from a process of root.) They make the box
-# harder to leave; they are not a wall (see docs/SECURITY.md). An older systemd
-# warns about a line it does not know and ignores it.
-InaccessiblePaths=-/run/dbus
-# Of /run/systemd, which has the sockets that start programs, only the resolver's
-# directory is left: /etc/resolv.conf points there on many systems.
-TemporaryFileSystem=/run/systemd:ro
-BindReadOnlyPaths=-/run/systemd/resolve
+# Root asks a daemon over its socket to run anything unconfined (systemd, the
+# system bus, Docker, containerd, Podman, snapd and more), and reads other
+# processes through /proc: take those ways away. (ptraceable, not invisible: the
+# latter hides nothing from a process of root.) They make the box harder to
+# leave; they are not a wall (see docs/SECURITY.md). An older systemd warns
+# about a line it does not know and ignores it.
+# Those sockets are under /run (and /var/run, a link to it), which the daemon
+# does not need: it gets an empty one. Only where /etc/resolv.conf may point is
+# left, as whole directories, since a file bound by itself is lost when it is
+# replaced: systemd-resolved, NetworkManager, resolvconf, ConnMan, netconfig.
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=-/run/systemd/resolve -/run/NetworkManager -/run/resolvconf
+BindReadOnlyPaths=-/run/connman -/run/netconfig
 ProtectProc=ptraceable
 SystemCallFilter=~@debug process_vm_readv process_vm_writev
 SystemCallErrorNumber=EPERM
