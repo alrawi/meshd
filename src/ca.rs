@@ -2023,18 +2023,28 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
             outcome,
         });
     }
+    let superseded = list_superseded(dir)?;
     for name in names {
         let due = validate_name(&name)
             .and_then(|()| lookup_issued(dir, &name))
             .map_err(|e| e.to_string())
             .and_then(|c| c.ok_or_else(|| "no certificate is issued for it".to_owned()))
             .and_then(|c| {
-                c.verify(&ca_pub, now, crl.as_ref())
+                // dated in the future, which a run with the clock far ahead
+                // leaves behind: the computer did not take it and goes on with
+                // the one before, so that one must not be left to run out
+                let from_the_future = now < c.not_before
+                    && superseded.iter().any(|s| {
+                        (&s.name, s.pubkey) == (&c.name, c.pubkey)
+                            && s.verify(&ca_pub, now, crl.as_ref()).is_ok()
+                    });
+                let at = if from_the_future { c.not_before } else { now };
+                c.verify(&ca_pub, at, crl.as_ref())
                     .map_err(|e| e.to_string())?;
                 if c.name != name || c.kind != Kind::Node {
                     return Err("the certificate on file is not this computer's".to_owned());
                 }
-                if !c.renewal_due(now) {
+                if !from_the_future && !c.renewal_due(now) {
                     return Err(format!("not due: valid until {}", format_date(c.not_after)));
                 }
                 Ok(c)
@@ -3896,6 +3906,27 @@ mod tests {
         lh.verify(&ca, now, None).unwrap();
         // the right clock again: nothing more to do
         assert!(renew_at(&d, false, now + day).unwrap().is_empty());
+    }
+
+    /// The same for a computer's: it does not take a certificate dated in the
+    /// future, and its old one is signed again before it runs out.
+    #[test]
+    fn a_computers_certificate_from_the_future_is_renewed() {
+        let (d, _) = setup();
+        let ca = load_ca_pub(&d).unwrap();
+        let now = now_unix();
+        let old = aged(&d, "studio", 1, 700, 730);
+        mark_renewal(&d, "studio").unwrap();
+        renew_at(&d, false, now + 20 * SECS_PER_DAY).unwrap();
+        let ahead = lookup_issued(&d, "studio").unwrap().unwrap();
+        assert!(ahead.not_before > now);
+        // the right clock again: the computer still has `old`
+        mark_renewal(&d, "studio").unwrap();
+        renew_at(&d, false, now).unwrap();
+        let new = lookup_issued(&d, "studio").unwrap().unwrap();
+        new.verify(&ca, now, None).unwrap();
+        assert!(new.serial > ahead.serial && new.not_after > old.not_after);
+        assert_eq!((new.pubkey, new.ip), (old.pubkey, old.ip));
     }
 
     /// Certificates that are due and that nothing renews are noticed.
