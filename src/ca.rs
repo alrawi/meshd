@@ -54,7 +54,7 @@ use crate::cert::{
 };
 use crate::error::{Error, Result};
 use crate::fsutil::{
-    atomic_replace, atomic_write, ensure_dir, lock_exclusive_within, remove_durable,
+    atomic_replace, atomic_write, ensure_dir, lock_exclusive_within, read_small, remove_durable,
     rename_durable, sync_dir, write_new, FileLock, MODE_PRIVATE, MODE_PUBLIC,
 };
 use crate::pad::PadData;
@@ -1075,8 +1075,13 @@ struct PendingFile {
 
 fn read_pending(dir: &Path, name: &str) -> Result<Option<PendingRequest>> {
     let path = req_path(dir, name);
-    let s = match fs::read_to_string(&path) {
-        Ok(s) => s,
+    // (the daemon writes here, and root's commands read it)
+    let s = match read_small(&path).map(String::from_utf8) {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => {
+            let e = io::Error::new(io::ErrorKind::InvalidData, "is not text");
+            return Err(io_ctx(&path, e));
+        }
         Err(e) if is_missing(&e) => return Ok(None),
         Err(e) => return Err(io_ctx(&path, e)),
     };
@@ -1408,7 +1413,7 @@ fn take_in_found(dir: &Path) -> Result<()> {
         if path.extension().is_none_or(|e| e != "found") {
             continue;
         }
-        let cert = fs::read(&path).ok().and_then(|b| Cert::decode(&b).ok());
+        let cert = read_small(&path).ok().and_then(|b| Cert::decode(&b).ok());
         let cert = cert.filter(|c| {
             c.kind == Kind::Node
                 && validate_name(&c.name).is_ok()
@@ -2879,6 +2884,73 @@ mod tests {
             assert!(approve(&d, bad, ApproveOpts::default()).is_err(), "{bad}");
             assert!(deny(&d, bad).is_err(), "{bad}");
         }
+    }
+
+    /// Whatever lies where root's commands read what the daemon wrote: none of
+    /// it makes them wait, and a link is not followed.
+    #[test]
+    fn a_pipe_or_a_link_in_pending_holds_up_nothing() {
+        let (d, _) = setup();
+        enroll(&d, "good", 1);
+        let pipe = |p: &Path| {
+            let ok = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        };
+        pipe(&d.join("pending/pipe.req"));
+        std::os::unix::fs::symlink(d.join("pending/good.req"), d.join("pending/link.req")).unwrap();
+        let mut big = fs::read(d.join("pending/good.req")).unwrap();
+        big.extend_from_slice("\n#".as_bytes());
+        big.resize(5000, b'x');
+        fs::write(d.join("pending/big.req"), big).unwrap();
+        fs::write(d.join(RESTORED_FLOOR), "1\n").unwrap();
+        pipe(&d.join("pending/x.1.found"));
+
+        let (send, done) = std::sync::mpsc::channel();
+        let dir = d.to_path_buf();
+        std::thread::spawn(move || {
+            take_in_found(&dir).unwrap();
+            let (good, bad) = list_pending_and_bad(&dir).unwrap();
+            let _ = send.send((good, bad));
+        });
+        let (good, bad) = done
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a pipe made it wait");
+        assert_eq!(good.iter().map(|r| &*r.name).collect::<Vec<_>>(), ["good"]);
+        for (name, why) in [
+            ("pipe", "not a regular file"),
+            ("link", "is a link"),
+            ("big", "too large"),
+        ] {
+            let said = |b: &String| b.contains(&format!("{name}.req")) && b.contains(why);
+            assert!(bad.iter().any(said), "{name}: {bad:?}");
+        }
+        assert!(!d.join("pending/x.1.found").exists());
+    }
+
+    #[test]
+    fn a_pipe_for_the_mesh_secrets_holds_up_nothing() {
+        let (d, _) = setup();
+        let path = secrets::path(&d);
+        fs::remove_file(&path).unwrap();
+        let ok = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let (send, done) = std::sync::mpsc::channel();
+        let dir = d.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = send.send(secrets::load(&dir).map(|_| ()));
+        });
+        let res = done
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a pipe made it wait");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]

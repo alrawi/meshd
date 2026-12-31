@@ -2,7 +2,7 @@
 //! private key is never readable by others, not even briefly.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -253,6 +253,36 @@ pub fn prepare_runtime_dir(dir: &Path, owner: u32, state_file: &str) -> io::Resu
         Err(e) => return Err(e),
     }
     Ok(())
+}
+
+/// The most that [`read_small`] takes: far more than a waiting request or a
+/// certificate needs.
+pub(crate) const SMALL_FILE: u64 = 4096;
+
+/// What a file holds that another program, with fewer rights, has put there:
+/// a regular file of at most [`SMALL_FILE`] bytes. A link is not followed, and
+/// a pipe is not waited on.
+pub(crate) fn read_small(path: &Path) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => io::Error::new(e.kind(), "is a link"),
+            _ => e,
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "is not a regular file",
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(SMALL_FILE + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > SMALL_FILE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "is too large"));
+    }
+    Ok(data)
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -548,12 +549,21 @@ fn io_ctx(path: &Path, e: std::io::Error) -> Error {
     ))
 }
 
+/// Far more than a key or the mesh secrets take.
+const PRIVATE_FILE_MAX: u64 = 64 * 1024;
+
 /// Read a file that holds secrets, refusing it if group or others have any
 /// access. The mode is taken from the opened file, so it cannot change
 /// between the check and the read. The returned text holds a secret: the
 /// caller wipes it.
 pub(crate) fn read_private_text(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path).map_err(|e| io_ctx(path, e))?;
+    // (the daemon can write where the secrets are: a pipe there must not
+    // hold up root's commands. A link is followed: an owner may have made one.)
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| io_ctx(path, e))?;
     let meta = f.metadata().map_err(|e| io_ctx(path, e))?;
     if !meta.is_file() {
         return Err(Error::state(format!(
@@ -570,8 +580,12 @@ pub(crate) fn read_private_text(path: &Path) -> Result<String> {
             path.display()
         )));
     }
-    let mut s = String::new();
-    if let Err(e) = f.read_to_string(&mut s) {
+    if meta.len() > PRIVATE_FILE_MAX {
+        return Err(Error::state(format!("{} is too large", path.display())));
+    }
+    // (in one piece: nothing is left behind unerased)
+    let mut s = String::with_capacity(meta.len() as usize + 1);
+    if let Err(e) = f.take(PRIVATE_FILE_MAX).read_to_string(&mut s) {
         s.zeroize();
         return Err(io_ctx(path, e));
     }
