@@ -366,7 +366,8 @@ valid_cidr() {
   [ "$vc_len" -ge 8 ] && [ "$vc_len" -le 30 ]
 }
 valid_name() {
-  case "$1" in ''|*[!a-z0-9-]*) return 1 ;; esac
+  # (not "-" first: a command would read it as an option)
+  case "$1" in ''|-*|*[!a-z0-9-]*) return 1 ;; esac
   [ "${#1}" -le 32 ]
 }
 valid_yesno() { case "$1" in yes|no) return 0 ;; *) return 1 ;; esac; }
@@ -3312,7 +3313,9 @@ lh_finish() {
 }
 
 # --- lighthouse: status, approve ------------------------------------------------------------
-pending_lines() { priv "$MESHD" pending --dir "$STATE_DIR" 2>/dev/null | grep -E '^[a-z0-9-]+ +code ' || true; }
+pending_lines() { priv "$MESHD" pending --dir "$STATE_DIR" 2>"$tmp/pending.err" | grep -E '^[a-z0-9-]+ +code ' || true; }
+# requests the program could not show, and why
+pending_left_out() { grep '^meshd: left out: ' "$tmp/pending.err" 2>/dev/null | sed 's/^/  /' || true; }
 
 lh_status() {
   ensure_root
@@ -3399,11 +3402,18 @@ lh_status() {
   else say ""; say "${C_R}Verdict: needs attention (see ✘ above).${C_0}"; fi
 }
 
+lh_approve_run() { # [--again]; what the program says is shown and kept
+  lar_rc=0
+  priv "$MESHD" approve --code "$ap_code" --dir "$STATE_DIR" ${1:+"$1"} -- "$ap_name" >"$tmp/approve.out" 2>&1 || lar_rc=$?
+  cat "$tmp/approve.out"
+  return "$lar_rc"
+}
 lh_approve() {
   ensure_root
   head1 "Approve a computer"
   lh_exists || { say "This machine is not a lighthouse."; return 0; }
   ap_list=$(pending_lines)
+  pending_left_out
   if [ -z "$ap_list" ]; then
     say "Nobody is waiting. On the new computer run the line below, choose 'node' and"
     say "paste the join string; it appears here within a few seconds."
@@ -3433,16 +3443,28 @@ EOF
   say "  The same code must stand on the new computer's screen. If it does not,"
   say "  somebody else is asking: answer no."
   if [ "$INTERACTIVE" = 1 ]; then
-    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny $ap_name)"; return 0; }
+    ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny -- $ap_name)"; return 0; }
   fi
-  priv "$MESHD" approve "$ap_name" --code "$ap_code" --dir "$STATE_DIR" || die "approving failed (see the message above)"
+  ap_rc=0
+  lh_approve_run || ap_rc=$?
+  # (1.0 and later: a key that was revoked is let back in only if told so)
+  if [ "$ap_rc" != 0 ] && grep -q -- '--again' "$tmp/approve.out"; then
+    if [ "$INTERACTIVE" != 1 ] || [ "$YES" = 1 ]; then
+      die "not approved: this computer was revoked" \
+        "to let it back in:  sudo $MESHD approve --code $ap_code --again --dir $STATE_DIR -- $ap_name"
+    fi
+    ask_yn "This computer was revoked. Let it back in?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny -- $ap_name)"; return 0; }
+    ap_rc=0
+    lh_approve_run --again || ap_rc=$?
+  fi
+  [ "$ap_rc" = 0 ] || die "approving failed (see the message above)"
   ok "approved $ap_name; it finishes joining by itself within a few seconds"
 }
 
 # --- step: node -------------------------------------------------------------------------------
 default_name() {
-  dn=$( (hostname -s 2>/dev/null || hostname 2>/dev/null) | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | cut -c1-32)
-  dn=${dn#-}; dn=${dn%-}
+  dn=$( (hostname -s 2>/dev/null || hostname 2>/dev/null) | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-' | sed 's/^-*//' | cut -c1-32)
+  dn=${dn%-}
   [ -n "$dn" ] || dn=node
   printf '%s' "$dn"
 }
@@ -3626,12 +3648,12 @@ do_node() {
         while :; do
           ask_line "Name for this computer (a-z, 0-9, -):" "$(default_name)"
           valid_name "$REPLY" && break
-          say "  use 1 to 32 characters: a-z, 0-9 and -"
+          say "  use 1 to 32 characters: a-z, 0-9 and -, not starting with -"
         done
         NAME="$REPLY"
       else NAME=$(default_name); fi
     fi
-    valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -)"
+    valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -; not starting with -)"
     if [ "$INTERACTIVE" = 1 ]; then
       say ""
       say "${C_B}This is what I will do:${C_0}"
@@ -4305,7 +4327,7 @@ main() {
   case "$ROLE" in ''|lighthouse|node|binary) ;; *) die "--role must be lighthouse, node or binary" ;; esac
   [ -z "$SERVICE" ] || valid_yesno "$SERVICE" || die "--service must be yes or no"
   [ -z "$OPEN_FW" ] || valid_yesno "$OPEN_FW" || die "--open-firewall must be yes or no"
-  [ -z "$NAME" ] || valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -)"
+  [ -z "$NAME" ] || valid_name "$NAME" || die "not a valid name: $NAME (1 to 32 of a-z, 0-9, -; not starting with -)"
   [ -z "$PORT" ] || valid_port "$PORT" || die "not a valid port: $PORT"
   case "$TCP_OPT" in
     ''|off) ;;

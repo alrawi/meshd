@@ -2564,6 +2564,78 @@ a_out "somebody else is asking: answer no." "and what else means"
 stop_bg "$LH_PID"
 fi
 
+if want Z14; then
+new_test "Z14: a request named like an option is approved as a name"
+join_waiting --help
+printf '1\ny\n' > "$T/ans"
+run_answers "$T/ans"
+a_rc 0 "exit 0"
+if certified --help; then pass "a certificate was issued"; else fail "said approved, nothing was signed" "$(tail -n 15 "$T/out")"; fi
+stop_bg "$LH_PID"
+
+new_test "Z14: a new name does not begin with a dash"
+FAKE_RUN=; export FAKE_RUN
+run_installer --role node --name -x --join-string-file /dev/null --yes
+a_rc 1 "--name -x: refused"
+a_out "not starting with -" "says why"
+sed -n '/^default_name() {/,/^}/p' "$SCRIPT" > "$T/fn.sh"
+FAKE_HOSTNAME=--odd; export FAKE_HOSTNAME
+dn=$(PATH="$FAKE_BIN:$PATH" sh -c '. "$1"; default_name' sh "$T/fn.sh")
+[ "$dn" = odd ] && pass "the offered name loses the dashes" || fail "offered name: $dn"
+unset FAKE_HOSTNAME
+fi
+
+if want X6; then
+new_test "X6: a revoked computer is let back in only on a yes"
+join_waiting laptop
+FAKE_REVOKED=1; export FAKE_REVOKED
+printf '1\ny\n\n' > "$T/ans"
+run_answers "$T/ans"
+a_out 'was revoked (as "studio"' "the program's sentence is shown"
+a_out "Let it back in? [y/N]" "asked, and Enter means no"
+a_out "Not approved" "not approved"
+certified laptop && fail "approved although Enter was pressed" || pass "no certificate"
+printf '1\ny\ny\n' > "$T/ans"
+: > "$FAKE_LOG"
+run_answers "$T/ans"
+a_rc 0 "yes: exit 0"
+a_log "--again" "run again with --again"
+certified laptop && pass "certificate issued" || fail "not approved" "$(tail -n 15 "$T/out")"
+stop_bg "$LH_PID"
+
+new_test "X6: with --yes or without a terminal it is refused, with the command"
+# (the menu is only shown to someone at a terminal: the function alone)
+sed -n '/^lh_approve_run() {/,/^}/p; /^lh_approve() {/,/^}/p' "$SCRIPT" > "$T/fn.sh"
+cat > "$T/stubs.sh" <<'STUBS'
+ensure_root() { :; }; head1() { :; }; lh_exists() { :; }; say() { printf '%s\n' "$*"; }; ok() { say "$*"; }
+pending_lines() { echo 'laptop code AAAA-BBBB from 192.0.2.7:5'; }; pending_left_out() { :; }
+priv() { echo "run: $*" >> "$T/runs"; echo 'nothing is issued unless you approve it with --again'; return 1; }
+ask_yn() { echo "ASKED $1"; }; die() { printf '%s\n' "$@"; exit 1; }
+STUBS
+# shellcheck disable=SC2097,SC2098
+for how in "INTERACTIVE=0 YES=0" "INTERACTIVE=1 YES=1"; do
+  : > "$T/runs"; RC=0
+  T="$T" MESHD=meshd STATE_DIR=/d tmp="$T" sh -c 'C_B=; C_0=; . "$1"; . "$2"; eval "$3"; lh_approve' sh "$T/stubs.sh" "$T/fn.sh" "$how" >"$T/out" 2>&1 || RC=$?
+  [ "$RC" = 1 ] && pass "$how: refused" || fail "$how: exit $RC" "$(cat "$T/out")"
+  a_out "to let it back in:  sudo meshd approve --code AAAA-BBBB --again --dir /d -- laptop" "$how: the command is given"
+  a_noout "ASKED This computer" "$how: not asked"
+  a_nogrep "--again" "$T/runs" "$how: not run with --again"
+done
+fi
+
+if want X8; then
+new_test "X8: a request the program leaves out is shown, not taken for a name"
+join_waiting laptop
+FAKE_LEFT_OUT="zz code 1111 2222: its name is taken"; export FAKE_LEFT_OUT
+printf '1\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "left out: zz code" "shown"
+a_noout "Approve zz" "not offered"
+a_out "Approve laptop?" "(control) the other one is"
+unset FAKE_LEFT_OUT
+stop_bg "$LH_PID"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]
