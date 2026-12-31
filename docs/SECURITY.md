@@ -46,6 +46,14 @@ names and addresses of the others, and it can load them and the lighthouse with
 traffic. If it is your exit node or a subnet router, it sees what you send
 through it, as any router does. Revoke it.
 
+**Someone who controls the project's GitHub account.** Whoever can push to
+`main`, publish a release or change a workflow runs code as root on every
+computer that installs or upgrades from then on. Computers already set up are
+not touched until somebody upgrades them: meshd does not update itself. The
+checksum comes from the same place as the download, so it finds a damaged one,
+not a forged one. All of this rests on two-factor sign-in on the account and on
+nobody else having write access.
+
 **A stolen laptop.** The keys are files that only root can read, **without a
 password**. Whoever can read the disk is that computer until you revoke it:
 encrypt your disks.

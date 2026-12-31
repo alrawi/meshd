@@ -70,7 +70,7 @@ curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 
 (Without `curl`: `wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`.)
 It detects the OS and CPU, downloads the matching release, verifies its
-SHA-256 checksum, and then walks you through the rest. Questions are read from
+SHA-256 checksum (which finds a damaged download, not a forged one), and then walks you through the rest. Questions are read from
 the terminal even though the script is piped; Enter accepts the answer in
 `[brackets]`.
 
@@ -184,7 +184,7 @@ macOS (Apple Silicon and Intel), each with a `.sha256` file. To install only the
 program with the script, add `--role binary`; a specific release is
 `... | sh -s -- --version vX.Y.Z`. Run the same release on every machine unless
 [docs/INSTALL.md](docs/INSTALL.md#upgrading) says two work together (0.5 to
-0.8 do).
+0.9 do).
 
 The repository is public, so plain `curl` works, with no GitHub
 account or tools needed:
@@ -289,7 +289,8 @@ datagram look like random bytes and makes meshd ignore anyone without it, so a
 port scan of the lighthouse, or a replay of recorded traffic, gets no answer
 (the port looks filtered, not closed; see INSTALL.md "Firewall"); whoever holds the string can
 recognise the traffic and ask to join (approval with `--code` is still the
-gate). The daemon never reads `ca.key`; only `approve` and `revoke` do.
+gate). The daemon never reads `ca.key`; only `approve`, `revoke` and the daily
+certificate renewal do.
 Clocks must agree to within two minutes (the handshake carries a timestamp).
 
 A computer whose line loses packets (a phone, a satellite link) can be told so
