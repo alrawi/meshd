@@ -2542,6 +2542,28 @@ a_out "noexec" "names the likely cause"
 a_out "TMPDIR=/var/tmp" "and what to do"
 fi
 
+# a request is waiting on a lighthouse of the test's own: its code in $CODE
+join_waiting() { # NAME
+  mkdir -p "$T/lhd"; start_lighthouse "$T/lhd" "$P"
+  MESHD_STATE_DIR="$T/lhd"; export MESHD_STATE_DIR
+  JS=$(join_string "$T/lhd")
+  ( printf '%s\n' "$JS" | "$REAL_MESHD" join - "--name=$1" --dir "$T/nx" >"$T/join.log" 2>&1 & echo $! > "$T/jpid" )
+  BGPIDS="$BGPIDS $(cat "$T/jpid")"
+  jw_n=0
+  while [ "$jw_n" -lt 100 ] && ! "$REAL_MESHD" pending --dir "$T/lhd" 2>/dev/null | grep -q ' code '; do sleep 0.1; jw_n=$((jw_n + 1)); done
+}
+certified() { "$REAL_MESHD" list --dir "$T/lhd" > "$T/l.txt"; grep -q -- "^$1 " "$T/l.txt"; }
+
+if want X7; then
+new_test "X7: the code screen says what a different code means"
+join_waiting laptop
+printf '1\nn\n' > "$T/ans"
+run_answers "$T/ans"
+a_out "The same code must stand on the new computer's screen. If it does not," "says it must be the same"
+a_out "somebody else is asking: answer no." "and what else means"
+stop_bg "$LH_PID"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

@@ -3430,7 +3430,8 @@ EOF
   say "  code:    ${C_B}$ap_code${C_0}"
   say "  from:    $(printf '%s\n' "$ap_line" | sed -n 's/.* from \([^ ]*\).*/\1/p')"
   say ""
-  note "  Look at the screen of that computer. Does it show this exact code?"
+  say "  The same code must stand on the new computer's screen. If it does not,"
+  say "  somebody else is asking: answer no."
   if [ "$INTERACTIVE" = 1 ]; then
     ask_yn "Approve $ap_name?" n || { say "Not approved. (Discard the request with: sudo $MESHD deny $ap_name)"; return 0; }
   fi
