@@ -683,6 +683,14 @@ def verify(v):
     same((ts, packet, len(padding)), (now, h(d["packet"]), int(d["padding"])), "datagram")
     same(h(d["datagram"])[:24], h(d["nonce"]), "datagram nonce")
     same(packet, h(v["handshake"]["hs1"]), "the datagram carries HS1")
+    k_for = mac(secret, b"meshd-obfs-v4 k_for")
+    same(k_for, h(d["k_for"]), "k_for")
+    for name, who in (("lighthouse", b"lighthouse"), ("alpha", bytes([10, 77, 0, 2]))):
+        mark = mac(k_for, who)[:8]
+        same(mark, h(d["mark_" + name]), "mark " + name)
+        ts, again, padding = open_datagram(secret, h(d["datagram_for_" + name]))
+        same((ts, again, padding[:8]), (now, packet, mark), "datagram for " + name)
+        check(not any(padding[8:]), "the rest of the padding is zeros")
 
     # The handshake, made again from the private keys: byte for byte.
     messages, (to_responder, to_initiator) = noise_xx(

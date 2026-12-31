@@ -23,7 +23,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -96,6 +98,9 @@ const DOMAIN_TAG: &[u8] = b"meshd-obfs-v4 k_tag";
 /// domain, so it is never the masking or the MAC key. Adding it changes no
 /// UDP datagram, so the wire version stays 4.
 const DOMAIN_STREAM: &[u8] = b"meshd-obfs-v4 k_stream";
+/// The key of the mark that says whom a request is for (see [`Addressee`]).
+/// New in 1.0: 0.8 and 0.9 neither make the mark nor look for it.
+const DOMAIN_FOR: &[u8] = b"meshd-obfs-v4 k_for";
 /// The tag label of the previous wire version, used only to recognise a
 /// peer that speaks it (never to accept its datagrams).
 const DOMAIN_TAG_PREVIOUS: &[u8] = b"meshd-obfs-v3 k_tag";
@@ -259,6 +264,19 @@ pub struct Opened {
     pub epoch: u32,
     /// The tag verified under the previous key, not the current one.
     pub previous: bool,
+    /// The head of the padding, zeros if it is shorter (see [`Addressee`]).
+    pub mark: [u8; TAG_LEN],
+}
+
+/// Whom an HS1 or enrollment request is for. The first [`TAG_LEN`] bytes of
+/// its padding say so, under the tag like everything else, so that one
+/// recorded or held back is not answered by another of the mesh. Zeros (0.8,
+/// 0.9, a sender that does not know) are taken by everybody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addressee {
+    Lighthouse,
+    /// The computer with this mesh address.
+    Node(Ipv4Addr),
 }
 
 /// Why a datagram was refused. Never sent to anyone.
@@ -278,7 +296,7 @@ pub enum Reject {
     /// nonce) was accepted before: a replay.
     Replayed,
     /// Authentic and fresh, but not for this side to answer: a request it
-    /// made itself. Dropped without a word.
+    /// made itself, or one marked for another. Dropped without a word.
     NotForUs,
     /// Authentic and fresh, but the replay cache is full, so it is refused
     /// rather than risk accepting a replay later.
@@ -664,6 +682,7 @@ struct KeySet {
     k_mask: [u8; 32],
     k_tag: [u8; 32],
     k_stream: [u8; 32],
+    k_for: [u8; 32],
     /// The tag key of the previous wire version, to recognise a peer that
     /// speaks it. Only the current secret has one.
     k_old_wire: Option<[u8; 32]>,
@@ -674,6 +693,7 @@ impl Drop for KeySet {
         self.k_mask.zeroize();
         self.k_tag.zeroize();
         self.k_stream.zeroize();
+        self.k_for.zeroize();
         if let Some(k) = &mut self.k_old_wire {
             k.zeroize();
         }
@@ -703,6 +723,7 @@ impl KeySet {
             k_mask: derive(secret, DOMAIN_MASK),
             k_tag: derive(secret, DOMAIN_TAG),
             k_stream: derive(secret, DOMAIN_STREAM),
+            k_for: derive(secret, DOMAIN_FOR),
             k_old_wire: recognise_old_wire.then(|| derive(secret, DOMAIN_TAG_PREVIOUS)),
         }
     }
@@ -712,6 +733,13 @@ impl KeySet {
         // path that could leave `data` unmasked.
         let mut c = XChaCha20::new(&Key::from(self.k_mask), &XNonce::from(*nonce));
         c.apply_keystream(data);
+    }
+
+    fn mark_of(&self, who: Addressee) -> [u8; TAG_LEN] {
+        match who {
+            Addressee::Lighthouse => mac_tag(&self.k_for, b"lighthouse"),
+            Addressee::Node(ip) => mac_tag(&self.k_for, &ip.octets()),
+        }
     }
 
     fn tag_of(&self, body: &[u8]) -> [u8; TAG_LEN] {
@@ -808,6 +836,8 @@ pub struct Obfs {
     /// Nonces of accepted HS1s and enrollment requests. Shared by every
     /// clone, so one cache serves one socket however many threads read it.
     replay: Arc<Mutex<ReplayCache>>,
+    /// Who this side is, on a side that answers requests.
+    me: Arc<OnceLock<Addressee>>,
 }
 
 impl std::fmt::Debug for Obfs {
@@ -843,7 +873,14 @@ impl Obfs {
             ring: Arc::new(RwLock::new(Ring::from_set(set, now))),
             previous_checked: Arc::new(AtomicU64::new(u64::MAX)),
             replay: Arc::new(Mutex::new(ReplayCache::new(capacity, ttl))),
+            me: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Who this side is: from now on a request marked for another is not
+    /// taken. Said once (shared by clones).
+    pub fn set_me(&self, me: Addressee) {
+        let _ = self.me.set(me);
     }
 
     fn ring(&self) -> RwLockReadGuard<'_, Ring> {
@@ -991,6 +1028,18 @@ impl Obfs {
         pad: PadPolicy,
         ts: u32,
     ) -> Option<Vec<u8>> {
+        self.seal_for(epoch, kind, packet, pad, ts, None)
+    }
+
+    fn seal_for(
+        &self,
+        epoch: Option<u32>,
+        kind: PacketKind,
+        packet: &[u8],
+        pad: PadPolicy,
+        ts: u32,
+        to: Option<Addressee>,
+    ) -> Option<Vec<u8>> {
         if packet.is_empty() || packet.len() > MAX_PACKET {
             return None;
         }
@@ -1007,6 +1056,10 @@ impl Obfs {
         out.resize(NONCE_LEN + inner_len, 0);
         let ring = self.ring();
         let key = ring.key_for(epoch, crate::cert::now_unix());
+        if let Some(to) = to.filter(|_| is_ts_checked(packet) && pad_len >= TAG_LEN) {
+            let at = NONCE_LEN + INNER_HEADER_LEN + packet.len();
+            out[at..at + TAG_LEN].copy_from_slice(&key.mark_of(to));
+        }
         key.mask(&nonce, &mut out[NONCE_LEN..]);
         let tag = key.tag_of(&out);
         drop(ring);
@@ -1014,9 +1067,10 @@ impl Obfs {
         Some(out)
     }
 
-    /// [`Obfs::seal_under`] for a datagram that goes out: the nonce of an
-    /// HS1 or enrollment request is remembered, so that this side answers
-    /// none of its own that is sent back to it.
+    /// [`Obfs::seal_under`] for a datagram that goes out. An HS1 or
+    /// enrollment request is marked as being for `to`, and its nonce is
+    /// remembered, so that this side answers none of its own that is sent
+    /// back to it.
     pub fn seal_out(
         &self,
         epoch: Option<u32>,
@@ -1024,8 +1078,9 @@ impl Obfs {
         packet: &[u8],
         pad: PadPolicy,
         ts: u32,
+        to: Option<Addressee>,
     ) -> Option<Vec<u8>> {
-        let datagram = self.seal_under(epoch, kind, packet, pad, ts)?;
+        let datagram = self.seal_for(epoch, kind, packet, pad, ts, to)?;
         if is_ts_checked(packet) {
             let nonce = datagram[..NONCE_LEN].try_into().ok()?;
             self.replay
@@ -1097,6 +1152,10 @@ impl Obfs {
                 packet: packet.to_vec(),
                 epoch,
                 previous,
+                mark: inner
+                    .get(INNER_HEADER_LEN + len..INNER_HEADER_LEN + len + TAG_LEN)
+                    .and_then(|m| m.try_into().ok())
+                    .unwrap_or_default(),
             })
         })();
         (parsed, macs)
@@ -1157,6 +1216,11 @@ impl Obfs {
                 skew_secs: skew_secs(o.ts, now),
             });
         }
+        if let Some(me) = self.me.get().filter(|_| o.mark != [0; TAG_LEN]) {
+            if o.mark != self.ring().key_for(Some(o.epoch), now).mark_of(*me) {
+                return Err(Reject::NotForUs);
+            }
+        }
         // `open` verified the length, so the nonce is there
         let nonce: [u8; NONCE_LEN] = datagram[..NONCE_LEN]
             .try_into()
@@ -1180,7 +1244,7 @@ impl Obfs {
 
 /// The instant the layer's own millisecond clock counts from.
 fn epoch() -> Instant {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
 }
 
@@ -1790,6 +1854,57 @@ mod tests {
 
     // ----- replay cache -----
 
+    /// A request marked for one is taken by that one only, under either
+    /// secret; one without a mark by everybody, and a refused one is not
+    /// remembered.
+    #[test]
+    fn a_request_is_taken_by_the_one_it_is_for() {
+        let now = crate::cert::now_unix();
+        let kind = PacketKind::Handshake;
+        let studio = Addressee::Node(Ipv4Addr::new(10, 77, 0, 2));
+        let nas = Addressee::Node(Ipv4Addr::new(10, 77, 0, 3));
+        let pad = PadPolicy::Auto { pad_data: 0 };
+        for packet in [&[PKT_HS1, 0, 0, 0, 1][..], &[PKT_ENROLL_REQUEST, 1]] {
+            for to in [Addressee::Lighthouse, studio] {
+                let d = obfs()
+                    .seal_out(None, kind, packet, pad, now_ts(), Some(to))
+                    .unwrap();
+                for me in [Addressee::Lighthouse, studio, nas] {
+                    let o = obfs();
+                    o.set_me(me);
+                    let want = if me == to {
+                        Ok(())
+                    } else {
+                        Err(Reject::NotForUs)
+                    };
+                    assert_eq!(o.open_at(&d, now).map(|_| ()), want, "{to:?} at {me:?}");
+                    assert_eq!(o.replay.lock().unwrap().is_empty(), want.is_err());
+                }
+                // one that does not say who it is takes it
+                assert!(obfs().open_at(&d, now).is_ok());
+            }
+            let unmarked = obfs().seal_at(kind, packet, pad, now_ts()).unwrap();
+            let o = obfs();
+            o.set_me(studio);
+            assert!(o.open_at(&unmarked, now).is_ok());
+            // no room for a mark: it goes without
+            let d = obfs()
+                .seal_out(None, kind, packet, PadPolicy::None, now_ts(), Some(nas))
+                .unwrap();
+            assert!(o.open_at(&d, now).is_ok());
+        }
+        // under the secret before the current one
+        let mut set = SecretSet::initial([7; 32]);
+        set = set.rotate([8; 32], 600, now, false).unwrap();
+        let o = Obfs::with_secrets(&set);
+        o.set_me(studio);
+        let hs1 = [PKT_HS1, 0, 0, 0, 1];
+        let d = obfs()
+            .seal_out(None, kind, &hs1, pad, now_ts(), Some(studio))
+            .unwrap();
+        assert!(o.open_at(&d, now).is_ok_and(|o| o.previous));
+    }
+
     /// An HS1 sent back to whoever made it is not answered, by it or by a
     /// clone of its layer; anyone else takes it. Its own nonces take no room
     /// from those of others, and the oldest makes way.
@@ -1800,7 +1915,7 @@ mod tests {
         let hs1 = [PKT_HS1, 0, 0, 0, 1];
         let kind = PacketKind::Handshake;
         let d = a
-            .seal_out(None, kind, &hs1, PadPolicy::None, now_ts())
+            .seal_out(None, kind, &hs1, PadPolicy::None, now_ts(), None)
             .unwrap();
         assert_eq!(a.clone().open_at(&d, now), Err(Reject::NotForUs));
         assert!(b.open_at(&d, now).is_ok());

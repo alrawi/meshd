@@ -24,6 +24,7 @@ use boring::symm::{decrypt_aead, encrypt_aead, Cipher};
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use ed25519_dalek::SigningKey;
 use meshd::cert::{verification_code, Cert, Crl, Kind};
+use meshd::obfs::Addressee;
 use meshd::obfs::{Obfs, PacketKind, PadPolicy};
 use meshd::pad::PadData;
 use meshd::repair::Rx;
@@ -836,6 +837,28 @@ fn build() -> String {
     o.bytes("packet", &hs1);
     o.text("padding", &pad.to_string());
     o.bytes("datagram", &datagram(&SECRET, [0x51; 24], TS, &hs1, pad));
+    // the same HS1, saying whom it is for
+    let k_for = mac(&SECRET, b"meshd-obfs-v4 k_for");
+    o.bytes("k_for", &k_for);
+    for (name, nonce, who) in [
+        ("lighthouse", [0x52; 24], &b"lighthouse"[..]),
+        ("alpha", [0x53; 24], &[10, 77, 0, 2]),
+    ] {
+        let mark = mac(&k_for, who)[..8].to_vec();
+        let mut d = datagram(&SECRET, nonce, TS, &hs1, pad);
+        let at = 24 + 6 + hs1.len();
+        let mut inner = d[24..d.len() - 8].to_vec();
+        let k_mask = mac(&SECRET, b"meshd-obfs-v4 k_mask");
+        xchacha(&k_mask, &nonce, &mut inner);
+        inner[at - 24..at - 16].copy_from_slice(&mark);
+        xchacha(&k_mask, &nonce, &mut inner);
+        d.truncate(24);
+        d.extend(inner);
+        let tag = mac(&mac(&SECRET, b"meshd-obfs-v4 k_tag"), &d);
+        d.extend(&tag[..8]);
+        o.bytes(&format!("mark_{name}"), &mark);
+        o.bytes(&format!("datagram_for_{name}"), &d);
+    }
 
     o.section("handshake");
     o.bytes("hs1", &hs1);
@@ -1042,6 +1065,16 @@ fn the_code_reads_the_vectors() {
     let opened = obfs.open_at(&bytes("datagram", "datagram"), now).unwrap();
     assert_eq!(opened.packet, bytes("datagram", "packet"));
     assert_eq!(opened.ts, TS);
+    let studio = Addressee::Node(Ipv4Addr::new(10, 77, 0, 2));
+    for (name, to) in [("lighthouse", Addressee::Lighthouse), ("alpha", studio)] {
+        let d = bytes("datagram", &format!("datagram_for_{name}"));
+        for me in [Addressee::Lighthouse, studio] {
+            let obfs = Obfs::new(&SECRET);
+            obfs.set_me(me);
+            let opened = obfs.open_at(&d, now);
+            assert_eq!(opened.is_ok(), me == to, "for {name}, at {me:?}");
+        }
+    }
 
     // the handshake: what the responder can read without the ephemeral
     let Packet::Hs1 { msg, .. } = Packet::decode(&bytes("handshake", "hs1")).unwrap() else {

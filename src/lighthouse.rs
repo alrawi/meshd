@@ -37,7 +37,7 @@ use crate::error::{Error, Result};
 use crate::hs::{hs1_key, HalfOpenTable, HALF_OPEN_CAP, HALF_OPEN_EXPIRY, LH_HALF_OPEN_PER_SOURCE};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
 use crate::obfs::{
-    kind_of_message, now_ts, Drops, Obfs, PacketKind, PadPolicy, MAX_DATAGRAM6, OVERHEAD,
+    kind_of_message, now_ts, Addressee, Drops, Obfs, PacketKind, PadPolicy, MAX_DATAGRAM6, OVERHEAD,
 };
 use crate::pad::{relay_pad_within, Link, PadData};
 use crate::platform::sys;
@@ -1404,6 +1404,7 @@ pub fn start(opts: LighthouseOpts) -> Result<LighthouseHandle> {
     let obfs = Arc::new(Obfs::with_secrets(&secrets));
     // before a datagram is remembered against replay, not after
     obfs.limit_sources(opts.timing.handshake_per_ip);
+    obfs.set_me(Addressee::Lighthouse);
     let drops = Arc::new(Drops::default());
     let crl = ca::load_crl(&dir)?;
     let crl_msg = crl.as_ref().map(Crl::encode).transpose()?;

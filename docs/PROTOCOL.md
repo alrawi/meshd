@@ -75,6 +75,7 @@ tag      = BLAKE2s-MAC(k_tag, nonce || masked), first 8 bytes
 k_mask   = BLAKE2s-MAC(secret, "meshd-obfs-v4 k_mask")
 k_tag    = BLAKE2s-MAC(secret, "meshd-obfs-v4 k_tag")
 k_stream = BLAKE2s-MAC(secret, "meshd-obfs-v4 k_stream")     (section 10)
+k_for    = BLAKE2s-MAC(secret, "meshd-obfs-v4 k_for")        (the mark, below)
 ```
 
 `secret` is the 32-byte mesh secret. The XChaCha20 block counter starts at 0.
@@ -93,12 +94,28 @@ The receiver does, in this order:
 1. Drop if the length is below 38 or above 1472.
 2. Check the tag, first with the current secret, then with the previous one while
    its grace time runs. Drop if neither fits.
-3. Unmask. Drop if `len` is 0 or does not fit. Bytes after `packet` are padding:
-   their value is not looked at. meshd sends zeros.
+3. Unmask. Drop if `len` is 0 or does not fit. Bytes after `packet` are padding.
+   Except for the mark below, their value is not looked at: they are free for a
+   later version. meshd sends zeros.
 4. Only for HS1 and ENROLL_REQUEST: drop if `ts` differs from the own clock by
    more than 120 s (wrapping 32-bit difference). Drop if the nonce was accepted
    before. Accepted nonces are remembered for 245 s, at most 65 536 of them;
    when the cache is full, new HS1s and requests are dropped.
+
+**The mark: whom a request is for.** From 1.0, a sender may say in an HS1 or
+ENROLL_REQUEST whom it is for, in the first 8 bytes of the padding:
+
+```
+mark = BLAKE2s-MAC(k_for, receiver), first 8 bytes
+receiver = "lighthouse" (10 bytes), or the computer's mesh IPv4 address (4 bytes)
+```
+
+`k_for` comes from the secret the datagram is sealed under. A receiver takes a
+request whose 8 bytes are zero (0.8 and 0.9, or a sender that does not know) or
+are its own mark, and drops every other one without an answer and without
+remembering its nonce. A datagram with less than 8 bytes of padding has no mark.
+meshd always has the room: see Padding. So a request recorded on its way to one
+is not answered by another of the mesh.
 
 An answer is sealed with the same secret as the datagram it answers. A
 lighthouse seals everything it sends to a node on a session, asked for or not,
@@ -948,8 +965,8 @@ These never get longer and get no new flags or values in 1.x:
 
 0.8 and 0.9 drop anything longer, so a softer reader in 1.0 would help nobody.
 
-Also unchanged in 1.x: the datagram form, the three key labels, the TCP framing
-and its two labels, the existing packet types, the meaning of every message number, and
+Also unchanged in 1.x: the datagram form, the three key labels, the mark and its
+label, the TCP framing and its two labels, the existing packet types, the meaning of every message number, and
 that the responder's first message on a new session is a PING. (A node learns
 from the first message that the session works; if it cannot read that one, it
 does not switch to the session as it should.) The replay window may grow, not
@@ -1028,7 +1045,7 @@ A computer's directory has no such mark.
 
 | what | more bytes at the end | unknown value or flag |
 | --- | --- | --- |
-| datagram padding | any bytes, ignored | — |
+| datagram padding | any bytes, ignored; the first 8 of an HS1 or ENROLL_REQUEST are the mark (section 2) | another mark: dropped |
 | packet type | — | dropped |
 | message type | — | dropped, session unharmed |
 | HS1, HS2, HS3 and their payloads | refused | — |

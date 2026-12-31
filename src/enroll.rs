@@ -15,7 +15,7 @@ use crate::cert::{now_unix, verification_code, Cert, Kind};
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
-use crate::obfs::{Obfs, PacketKind, PadPolicy};
+use crate::obfs::{now_ts, Addressee, Obfs, PacketKind, PadPolicy};
 use crate::secrets::{self, SecretSet};
 use crate::session::generate_static_keypair;
 use crate::tcp_client::WebRoute;
@@ -301,10 +301,13 @@ pub fn join(opts: &JoinOpts, mut progress: impl FnMut(JoinEvent)) -> Result<Cert
     let mut buf = vec![0u8; 2048];
     // sealed afresh every time: new nonce, timestamp and padding
     let seal_request = || {
-        obfs.seal(
+        obfs.seal_out(
+            None,
             PacketKind::Handshake,
             &request,
             PadPolicy::Auto { pad_data: 0 },
+            now_ts(),
+            Some(Addressee::Lighthouse),
         )
         .ok_or_else(|| Error::state("enrollment request too large to send"))
     };

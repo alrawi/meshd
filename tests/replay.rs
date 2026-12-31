@@ -99,6 +99,33 @@ fn a_nodes_own_hs1_sent_back_to_it_is_not_answered() {
     );
 }
 
+/// What is recorded on its way to the lighthouse is not answered by another
+/// computer of the mesh either.
+#[test]
+fn an_hs1_for_the_lighthouse_shown_to_a_computer_is_not_answered() {
+    let mesh = Mesh::new();
+    let tap = Tap::start(mesh.lh_addr);
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(tap.addr.to_string()),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("a to reach the lighthouse through the tap", WAIT, || {
+        a.status().lighthouse == LighthouseState::Up
+    });
+    let hs1 = tap.up()[0].clone();
+    let stranger = [UdpSocket::bind("127.0.0.1:0").unwrap()];
+    stranger[0].set_nonblocking(true).unwrap();
+    assert_eq!(
+        replay_from(&stranger, &hs1, b.addr()),
+        0,
+        "b answered what was sent to the lighthouse"
+    );
+}
+
 #[test]
 fn a_recorded_node_hs1_replayed_from_many_addresses_gets_no_answer_and_changes_no_state() {
     let mesh = Mesh::new();

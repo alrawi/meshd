@@ -43,6 +43,7 @@ use crate::hs::{
 };
 use crate::jitter::{Jitter, DEFAULT_FRACTION};
 use crate::limiter::{IpLimiter, Limit, TokenBucket};
+use crate::obfs::Addressee;
 use crate::obfs::{kind_of_message, now_ts, Drops, Obfs, PacketKind, MAX_DATAGRAM6, OVERHEAD};
 use crate::pad::{Link, PadChoice, PadData, PadSource};
 use crate::peers;
@@ -880,6 +881,9 @@ struct Out {
     /// Wire packets to send, each with the class that tells the obfuscation
     /// layer how to pad it.
     udp: Vec<(SocketAddr, Vec<u8>, PacketKind)>,
+    /// The computer each HS1 in `udp` that goes to one is for, by its
+    /// sender index.
+    hs1_for: HashMap<u32, Ipv4Addr>,
     dev: Vec<Vec<u8>>,
     /// HS1s that passed the cheap checks. The Diffie-Hellman work for the
     /// answer is done by the caller with the engine lock released, then
@@ -1855,6 +1859,9 @@ impl Engine {
                         if !c.contains(&e) {
                             c.push(e);
                         }
+                    }
+                    if let Ok(Packet::Hs1 { init_idx, .. }) = Packet::decode(wire) {
+                        out.hs1_for.insert(init_idx, ip);
                     }
                     for a in c {
                         out.udp.push((a, wire.to_vec(), PacketKind::Handshake));
@@ -5295,7 +5302,16 @@ impl Shared {
             if to.is_ipv6() {
                 policy = policy.within(kind, OVERHEAD + pkt.len(), MAX_DATAGRAM6);
             }
-            let Some(datagram) = self.obfs.seal_out(epoch, kind, &pkt, policy, now_ts()) else {
+            let peer = match Packet::decode(&pkt) {
+                Ok(Packet::Hs1 { init_idx, .. }) => out.hs1_for.get(&init_idx).copied(),
+                _ => None,
+            };
+            let lh = (link == Link::Lighthouse).then_some(Addressee::Lighthouse);
+            let whom = peer.map(Addressee::Node).or(lh);
+            let Some(datagram) = self
+                .obfs
+                .seal_out(epoch, kind, &pkt, policy, now_ts(), whom)
+            else {
                 if let Some(line) = self.drops.oversize(pkt.len()) {
                     crate::errln!("{line}");
                 }
@@ -5336,6 +5352,7 @@ impl Shared {
                 &pkt,
                 pad.policy(kind, Link::Lighthouse),
                 now_ts(),
+                Some(Addressee::Lighthouse),
             ) else {
                 if let Some(line) = self.drops.oversize(pkt.len()) {
                     crate::errln!("{line}");
@@ -6431,6 +6448,7 @@ impl Node {
                     // session, not as a datagram of this layer: it is never
                     // remembered here, and has a limit of its own per peer)
                     obfs.limit_sources(timing.hs1_direct_per_ip);
+                    obfs.set_me(Addressee::Node(cert.ip));
                     obfs
                 },
                 drops,
