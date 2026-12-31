@@ -85,10 +85,10 @@ ok "/etc/hosts names the peer" grep -q "^$PEER.peer\.mesh$" /etc/hosts
 
 # ---- the mesh address from another link -------------------------------------
 # Linux takes a packet for any of its addresses on any interface, and meshd has
-# a rule against that. Does a Mac that is no router? (A router's pf rules
-# answer for IPv4, so for this question the Mac is none.) Asked over a feth
-# pair; what comes out is printed, not judged. (The controls, an address of the
-# receiving end in each family, must be reached: else it was not asked.)
+# a rule against that. A Mac that is no router does not, with no rule of
+# anybody's, and SECURITY.md relies on it: it must stay so. (A router's pf rules
+# answer for IPv4, so here the Mac is none.) Asked over a feth pair; the
+# controls, an address of the receiving end in each family, must be reached.
 info "is the mesh address of a Mac that is no router reached from another link?"
 stop_up
 configure mac 'forward = false'
@@ -101,6 +101,7 @@ eventually "the lighthouse session is up" 30 lighthouse_up
 echo "Y1 macOS: net.inet.ip.forwarding=$(sysctl -n net.inet.ip.forwarding) net.inet6.ip6.forwarding=$(sysctl -n net.inet6.ip6.forwarding) (before: $FWD4 $FWD6)"
 ANCHOR=$( (pfctl -a com.apple/meshd -sr; pfctl -a com.apple/meshd -sn) 2>/dev/null)
 echo "Y1 macOS: rules in meshd's pf anchor: ${ANCHOR:-none}"
+ok "no rule of meshd's is in pf, so none can answer for macOS" test -z "$ANCHOR"
 if ifconfig feth5 create && ifconfig feth6 create && ifconfig feth5 peer feth6 &&
   ifconfig feth5 inet 10.201.0.1/24 up && ifconfig feth5 inet6 2001:db8:c9::1 prefixlen 64 && ifconfig feth6 up; then
   sleep 3 # (the IPv6 address is tentative for a moment)
@@ -109,17 +110,24 @@ if ifconfig feth5 create && ifconfig feth6 create && ifconfig feth5 peer feth6 &
   ok "(control) the probe over the feth pair arrives (IPv4)" test "$(over_link 10.201.0.1 10.201.0.2)" = reached
   ok "(control) the probe over the feth pair arrives (IPv6)" test "$(over_link 2001:db8:c9::1 2001:db8:c9::2)" = reached
   MAC6=$(status | sed -n 's/^ipv6 address: //p')
-  echo "Y1 macOS: $MAC from the link's network: $(over_link "$MAC" 10.201.0.2)"
-  echo "Y1 macOS: $MAC in a peer's name: $(over_link "$MAC" "$PEER")"
+  not_reached() { # description address source
+    local got
+    got=$(over_link "$2" "$3")
+    echo "Y1 macOS: $2 $1: $got"
+    ok "the mesh address $2 is not reached $1" test "$got" = "not reached"
+  }
+  not_reached "from the link's network" "$MAC" 10.201.0.2
+  not_reached "in a peer's name" "$MAC" "$PEER"
+  MAC6=$(status | sed -n 's/^ipv6 address: //p')
   if [ -n "$MAC6" ]; then
     # (a peer's IPv6 address: the mesh's /48 and its IPv4 address)
     PEER6=$(python3 -I -c 'import ipaddress as i, sys
 n = i.ip_network(sys.argv[1] + "/48", strict=False)
 print(n.network_address + int(i.ip_address(sys.argv[2])))' "$MAC6" "$PEER")
-    echo "Y1 macOS: $MAC6 from the link's network: $(over_link "$MAC6" 2001:db8:c9::2)"
-    echo "Y1 macOS: $MAC6 in a peer's name ($PEER6): $(over_link "$MAC6" "$PEER6")"
+    not_reached "from the link's network" "$MAC6" 2001:db8:c9::2
+    not_reached "in a peer's name" "$MAC6" "$PEER6"
   else
-    echo "Y1 macOS: this Mac has no IPv6 mesh address"
+    fail "this Mac has an IPv6 mesh address"
   fi
 else
   fail "(setup) no second feth pair"

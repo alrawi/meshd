@@ -919,6 +919,13 @@ listens on the mesh address answers members, not the local network. This
 computer's own containers and network namespaces may use the address: a bridge
 with only virtual ports, and a `veth` outside a container, are let by.
 
+A Mac that is no router needs no such rule: as tested on macOS 26.7.3 (other
+versions may differ), a packet for its mesh address that arrives on another
+link is not taken, over IPv4 or IPv6, also when it claims to come from a peer.
+On a Mac that is a router, meshd's pf rule drops such packets over IPv4; it has
+none for IPv6, which a Mac does not forward for others, and over IPv6 the
+address was not reached without a rule either, as tested with forwarding off.
+
 Every other machine installs the route automatically (`accept_routes = true`,
 the default) through the router, as soon as it sees the router's certificate.
 `meshd status` lists the routes in use per peer. A route that overlaps one of

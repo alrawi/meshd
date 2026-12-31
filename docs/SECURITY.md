@@ -99,6 +99,11 @@ through the mesh. A Mac does not have this rule yet.
   goes out directly. Traffic does go out directly if the exit never came up,
   after a restart or stop of meshd, or when it is no longer allowed
   (`exit_strict = true`, Linux, blocks that while meshd runs).
+- Reaching a Mac's mesh address from its local network: meshd puts in no rule
+  for it on a Mac that is no router and relies on macOS, which, as tested on
+  macOS 26.7.3, takes no packet for that address from another link (IPv4 and
+  IPv6). On a Mac that is a router, a pf rule of meshd's drops them over IPv4;
+  over IPv6 it is macOS alone (see INSTALL.md). Linux has meshd's own rule.
 - With an exit node, a hostile local network: a route it hands out (DHCP, IPv6
   router advertisement) wins over the exit route, `exit_strict` included, and
   that traffic leaves past the tunnel, where the network sees and can answer it.
