@@ -662,7 +662,8 @@ fn run(cli: Cli) -> Result<()> {
     // before anything is opened: what another process holds open, it keeps
     let may_read_ca_key = match &cli.command {
         Command::Lighthouse { command } => !matches!(command, LighthouseCommand::Run { .. }),
-        Command::Approve { .. } | Command::Revoke { .. } => true,
+        // (`list` records what connected since a restore, and may sign for it)
+        Command::Approve { .. } | Command::Revoke { .. } | Command::List(_) => true,
         _ => false,
     };
     if may_read_ca_key {

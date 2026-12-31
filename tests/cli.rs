@@ -1289,25 +1289,36 @@ fn a_command_that_reads_the_ca_key_keeps_other_processes_out() {
         .open(dir.join("ca.lock"))
         .unwrap();
     lock.lock().unwrap();
-    let mut renew = with("", env!("CARGO_BIN_EXE_meshd"))
-        .args(["lighthouse", "renew", "--dir"])
-        .arg(&dir)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut said = String::new();
-    BufReader::new(renew.stderr.take().unwrap())
-        .read_line(&mut said)
-        .unwrap();
+    // (so that `list` has something to record, and takes the lock for it)
+    std::fs::write(dir.join("restored.floor"), "1\n").unwrap();
+    std::fs::write(dir.join("pending/x.1.found"), "").unwrap();
+    let asking = |args: &[&str]| {
+        let mut c = with("", env!("CARGO_BIN_EXE_meshd"))
+            .args(args)
+            .arg("--dir")
+            .arg(&dir)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        BufReader::new(c.stderr.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        (c, said)
+    };
+    let (mut renew, said) = asking(&["lighthouse", "renew"]);
+    let (mut list, list_said) = asking(&["list"]);
     let mut other = with("", "sleep").arg("30").spawn().unwrap();
     // (until it is `sleep`, and not `setpriv` with more capabilities)
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let seen = (may_look(&other), may_look(&renew));
-    for child in [&mut renew, &mut other] {
+    let seen = (may_look(&other), may_look(&renew), may_look(&list));
+    for child in [&mut renew, &mut list, &mut other] {
         let _ = child.kill();
         let _ = child.wait();
     }
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(said.contains("waiting for"), "{said}");
-    assert_eq!(seen, (true, false), "(control, the renewal)");
+    for said in [said, list_said] {
+        assert!(said.contains("waiting for"), "{said}");
+    }
+    assert_eq!(seen, (true, false, false), "(control, the renewal, list)");
 }
