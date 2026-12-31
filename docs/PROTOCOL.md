@@ -100,7 +100,12 @@ The receiver does, in this order:
 4. Only for HS1 and ENROLL_REQUEST: drop if `ts` differs from the own clock by
    more than 120 s (wrapping 32-bit difference). Drop if the nonce was accepted
    before. Accepted nonces are remembered for 245 s, at most 131 072 of them;
-   when the cache is full, new HS1s and requests are dropped.
+   when the cache is full, new HS1s and requests are dropped. Before a nonce is
+   remembered the source is asked (per /64 for IPv6; over HTTPS the forwarded
+   address): a lighthouse takes 64 at once from one, then 32 a second, HS1s and
+   requests together; a node takes direct HS1s, 16 at once, then 4 a second. One
+   source holds at most 8192 of the entries, the sources of an IPv6 /48 16 384.
+   What is refused here is not remembered.
 
 **The mark: whom a request is for.** From 1.0, a sender may say in an HS1 or
 ENROLL_REQUEST whom it is for, in the first 8 bytes of the padding:
@@ -207,8 +212,10 @@ first on a session, also with a message of a type the receiver does not know,
 takes the session into use.
 
 A message that fails in Noise itself (forged, cut, stale) changes nothing: the
-handshake stays open for the real one. A genuine message with a bad certificate
-ends the handshake.
+handshake stays open for the real one. A responder lets it go after 4 third
+messages that failed. A genuine message with a bad certificate ends the
+handshake. (An initiator whose HS2 came with a certificate it cannot take may
+start again at once; meshd does so 3 times.)
 
 Where an HS2 is accepted from: a direct one only from an address the HS1 was sent
 to; a relayed one only from the peer that was called; a lighthouse's HS2 never
@@ -733,7 +740,11 @@ frame = masked_len[2] || datagram[len]
 - meshd puts a cover frame after the first frame, in the same write. It also
   writes each nonce together with the first frame that follows it. Neither is
   required.
-- A wrong length or a wrong tag ends the connection.
+- A wrong length or a wrong tag ends the connection, and so does a later HS1 or
+  ENROLL_REQUEST whose `ts` is out or whose nonce was accepted before. One that
+  is refused for its source's limit, because the nonce cache is full, or because
+  it is for somebody else is dropped, and the connection goes on. (A first frame
+  refused for any of these ends it.)
 - At most 2^32 frames in one direction.
 - Only the lighthouse session, enrollment, and RELAY use it. There is no TCP
   between nodes.
@@ -813,7 +824,7 @@ small-order forms).
 | 11 | n | name, `[a-z0-9-]{1,32}` |
 | 11+n | 4 | mesh IPv4 address |
 | 15+n | 1 | prefix length of the mesh network, ≤ 32 |
-| 16+n | 32 | X25519 public key, not all zero |
+| 16+n | 32 | X25519 public key, not all zero and none of low order |
 | 48+n | 1 | flags: bit 0 = may be exit node. Other bits must be 0 |
 | 49+n | 8 | not_before, Unix seconds |
 | 57+n | 8 | not_after, Unix seconds |
@@ -845,7 +856,8 @@ list to all others.
 
 **Which certificate counts.** Serials order certificates. Of two valid
 certificates for one mesh address the one with the higher serial counts: an end
-refuses one with a lower serial and another key, also in a handshake, and when
+refuses one with another key and a serial that is not higher, also in a
+handshake, and when
 the key changes it drops the sessions made with the old one. Serials are never
 used twice.
 
@@ -930,10 +942,13 @@ address" means per /64 for IPv6, everywhere.
 | peers a node knows at most | 1024 |
 | HS1 retransmission | every 1 s ±20 %, 5 in all |
 | HS3 retransmission | every 1 s, at most 10 |
-| responder keeps a half-open handshake | 10 s |
-| half-open: lighthouse | 256, 32 per source address |
-| half-open: node | 128 direct and 128 relayed, 4 per source |
+| responder keeps a half-open handshake | 10 s, or until the 4th third message that fails |
+| half-open: lighthouse | 256, 32 per source address, 128 per IPv6 /48 |
+| half-open: node | 128 direct and 128 relayed, 4 per source, 16 per IPv6 /48 |
 | HS1 accepted by the lighthouse, per source address | 64, then 32/s |
+| nonces remembered | for 245 s, 131 072 in all, 8192 per source address, 16 384 per IPv6 /48 |
+| entries to the nonce cache, per source address | lighthouse 64, then 32/s; node (direct HS1) 16, then 4/s |
+| enrollment requests the lighthouse answers | per source address 10, then 1/s; in all 100, then 20/s |
 | HS1 accepted by a node, direct | per address 16 then 4/s; in all 256/s |
 | HS1 accepted by a node, relayed, per peer | 8 then 2/s |
 | relayed handshake packets, per sending node | 32 then 8/s |
@@ -950,6 +965,9 @@ address" means per /64 for IPv6, everywhere.
 | `ts` window | ±120 s: clocks must agree to within 2 minutes |
 | TCP: authenticate within | 10–15 s |
 | TCP: idle connection closed | 90 s |
+| TCP: connections not yet authenticated | 256 in all, 8 per source address, 32 per IPv6 /48 |
+| TCP: authenticated | 1024 in all, 32 per source address; 2 per node |
+| TCP: of those, for enrollment | 64 in all, 8 per source address, 32 per IPv6 /48; each 60 s |
 | node turns to TCP (`auto`) | 10 s without the lighthouse over UDP |
 
 ## 16. Compatibility
