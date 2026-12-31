@@ -1159,7 +1159,7 @@ If you use the exit for privacy, restart or reconnect programs once `meshd
 status` says `exit: ACTIVE`; a program that binds to the interface or its
 address stays outside regardless while forwarding is off.
 
-Other limits: IPv4 only; DNS is not managed, so lookups go wherever the
+Other limits: DNS is not managed, so lookups go wherever the
 machine's resolver is reachable (through the exit node, if the resolver is on
 the internet); the exit node needs its own working internet connection; and
 `net.ipv4.ip_forward` is turned on only while meshd runs, and turned off again
@@ -1829,7 +1829,12 @@ the next start:
   the machine blocked; the connmark rules (`ip meshd-mark-mesh0` or the tagged
   iptables mangle rules) and `net.ipv4.conf.all.src_valid_mark = 1` if meshd
   had turned it on; the `ip meshd-mesh0` nft table or the tagged iptables rules
-  on a router; `net.ipv4.ip_forward = 1` if meshd had turned it on; the IPv6
+  on a router; `net.ipv4.ip_forward = 1` if meshd had turned it on, with
+  `net.ipv4.conf.all.accept_redirects` changed by that; the table
+  `inet meshd-in-mesh0` (or chains of that name) that keeps the link from the
+  mesh address; on an exit node that carried IPv6, the table `ip6 meshd-mesh0`
+  (or its `ip6tables` rules), `net.ipv6.conf.all.forwarding = 1` and the
+  `accept_ra = 2` meshd had set; the IPv6
   rules of an exit client ([IPv6 and exit nodes](#ipv6-and-exit-nodes)); and
   the rules for the mesh networks at priority 5100, which do no harm.
 - macOS: the pf anchor rules and meshd's reference on pf (pf stays enabled),
@@ -1867,7 +1872,8 @@ sudo sysctl -w net.inet.ip.forwarding=0
 sudo pfctl -d
 ```
 
-If you cannot or do not want to start meshd again, undo it by hand:
+If you do not want to start meshd again, `sudo meshd remove-device` undoes what
+the state file records. Without it, undo it by hand:
 
 ```sh
 sudo ip rule show | grep 'not.*fwmark 0xcabc'                        # Linux: meshd's rules
@@ -1886,6 +1892,10 @@ sudo nft delete table ip6 meshd-mark-mesh0                          # exit clien
 sudo sysctl -w net.ipv4.conf.all.src_valid_mark=0                   # if it was 0 before
 sudo nft delete table ip meshd-mesh0                                # router
 sudo sysctl -w net.ipv4.ip_forward=0                                # if it was 0 before
+sudo nft delete table inet meshd-in-mesh0                           # the guard
+sudo nft delete table ip6 meshd-mesh0                               # exit node, IPv6
+sudo sysctl -w net.ipv6.conf.all.forwarding=0                       # if it was 0 before
+sudo sysctl -w net.ipv6.conf.eth0.accept_ra=1                       # each that meshd set to 2
 sudo pfctl -a com.apple/meshd -F all; sudo sysctl -w net.inet.ip.forwarding=0   # macOS router
 sudo route -n delete -ifscope en0 -net default                      # macOS exit client
 sudo route -n delete -inet6 -net 2000::/3 ::1                       # macOS exit client

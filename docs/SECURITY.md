@@ -111,6 +111,11 @@ through the mesh. A Mac does not have this rule yet.
   the new list it still trusts the old certificate.
 - Flooding and other ways of simply stopping it.
 
+Other users of a computer that runs meshd can read its status file
+(`/run/meshd/status`: the peers' names and addresses, inside and outside the
+mesh, and the routes) where the runtime directory is open to them, as the Linux
+service makes it: `meshd status` needs no root there.
+
 ## Which key lies where
 
 | what | where | if somebody else gets it | if you lose it |

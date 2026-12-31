@@ -47,8 +47,8 @@ mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
 The Linux end-to-end test (`tests/e2e/netns.sh`: three nodes behind two NATs,
 a subnet router and an exit node, in network namespaces) and a macOS smoke test
 (`tests/e2e/macos-smoke.sh`) run in CI. The Linux path has been exercised end to
-end; on macOS the single-node smoke test is what has run so far, so expect rough
-edges with peers and exit nodes there. Not supported: Windows, DNS management.
+end. On macOS CI runs one machine against peers on itself
+(`tests/e2e/macos-peers.sh`) as well; it has seen less use than Linux. Not supported: Windows, DNS management.
 
 **IPv6.** Every computer has an IPv6 mesh address beside the IPv4 one, and a
 Linux exit node with IPv6 of its own carries IPv6 for Linux clients. Otherwise

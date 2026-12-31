@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::device::Device;
 
-/// MTU of the mesh interface. The engine forwards IP packets up to 1400
+/// MTU of the mesh interface. The engine forwards IP packets up to 1368
 /// bytes, but UDP over a 1500-byte path leaves room for the 1300 that fits
 /// with the DATA header, the AEAD tag and a possible RELAY wrapper.
 pub const MTU: u32 = 1300;

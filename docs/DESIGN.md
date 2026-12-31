@@ -309,7 +309,7 @@ chosen exit node that it has never heard, as no IPv6 traffic would (it is
 refused until the exit node has said that it carries it). A packet for a peer that has not been heard yet is dropped, so
 a first connection over IPv6 may take one retry.
 
-The interface gets the address with a /128 and the /48 as a route. It stays
+The interface gets the address as a /48, which makes the route to the mesh. It stays
 off where the kernel has no IPv6 or refuses the address (an MTU below 1280,
 `disable_ipv6`), with `ipv6 = false`, and on the veth device, which carries
 IPv4 frames only.
@@ -1194,7 +1194,7 @@ that a restart wakes no resting node.
   mesh IP, or, when I forward, inside my certified routes or anything outside
   the mesh network if my certificate allows exit.
 - Only well-formed IPv4 packets pass in either direction: version 4, header
-  complete, total length within the buffer, at most 1370 bytes
+  complete, total length within the buffer, at most 1368 bytes
   (`MAX_IP_PACKET`; it was 1400 before the obfuscation layer, see
   "Obfuscation"). Multicast,
   broadcast and unspecified destinations are never routed or forwarded.
@@ -1338,9 +1338,9 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   `[A-Za-z0-9_.-]`).
 - macOS: a `utun` control socket (`com.apple.net.utun_control`, `sc_unit = 0`
   so the kernel picks the number, name read with `UTUN_OPT_IFNAME`). Every
-  packet carries a 4-byte address-family header, added (`AF_INET`, network
-  byte order) and stripped with `readv`/`writev`; anything that is not IPv4 is
-  dropped. `interface` is ignored there.
+  packet carries a 4-byte address-family header, added (`AF_INET` or `AF_INET6`, network
+  byte order) and stripped with `readv`/`writev`; anything that is neither IPv4
+  nor IPv6 is dropped. `interface` is ignored there.
 - MTU 1300. Configuration is done by running the OS tools (`ip`, `ifconfig`,
   `route`, `nft`, `iptables`, `sysctl`, `pfctl`): never through a shell,
   explicit arguments, exit status checked, the command line logged on failure.
