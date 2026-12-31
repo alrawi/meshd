@@ -83,6 +83,12 @@ pub struct Seen {
     /// Networks of interfaces that the mesh network lies inside (no rule, but
     /// said).
     pub around: Vec<(String, Ipv4Addr, u8)>,
+    /// Interfaces that give this computer itself the address of one of them
+    /// (said only).
+    pub own: Vec<(String, Ipv4Addr, String)>,
+    /// The interfaces of other meshds of this computer whose mesh network
+    /// overlaps this one's (said only).
+    pub rivals: Vec<(String, Ipv4Addr, u8)>,
 }
 
 /// The nft script (replacing a table that is already there, atomically).
@@ -487,6 +493,15 @@ fn is_other_mesh(sys_net: &Path, name: &str, alias: &str) -> bool {
     false
 }
 
+/// The mesh network of another meshd's interface, from its alias, if `name` is
+/// one by the measure of [`is_other_mesh`].
+fn mesh_of(sys_net: &Path, name: &str) -> Option<(Ipv4Addr, u8)> {
+    let alias = std::fs::read_to_string(sys_net.join(name).join("ifalias")).ok()?;
+    let range = alias.strip_prefix("meshd ")?.split_whitespace().next()?;
+    let (net, len) = crate::cert::parse_cidr(range).ok()?;
+    is_other_mesh(sys_net, name, &format!("meshd {range}")).then_some((net, len))
+}
+
 /// Is this a tunnel (TUN or TAP, WireGuard, an overlay, IP in IP)? A PPP
 /// link is none: it is the line to the provider as often as not.
 pub(crate) fn is_tunnel(sys_net: &Path, name: &str) -> bool {
@@ -641,10 +656,15 @@ impl Guard {
                 && crate::config::validate_interface(dev).is_ok()
         };
         let (mut inside, mut around) = (Vec::new(), Vec::new());
+        // a member's address that is this computer's own on another interface
+        let mut own = Vec::new();
         for entry in (self.addrs)() {
             let dev = entry.name.clone();
             if !elsewhere(&dev) {
                 continue;
+            }
+            if let Some(name) = members.get(&entry.ip) {
+                own.push((dev.clone(), entry.ip, name.clone()));
             }
             for (net, len) in local_nets(&[entry], &self.mesh_if).subnets {
                 if within(net, len) {
@@ -676,6 +696,8 @@ impl Guard {
         }
         routers.sort();
         routers.dedup();
+        own.sort();
+        own.dedup();
         let held = members
             .into_iter()
             .filter(|(ip, _)| {
@@ -684,6 +706,21 @@ impl Guard {
                     .any(|(_, net, len)| network_of(*ip, *len) == *net)
             })
             .collect();
+        // another meshd of this computer, with a mesh network that overlaps
+        let mut rivals = Vec::new();
+        for dev in dir_names(&self.sys_net) {
+            if dev == self.mesh_if {
+                continue;
+            }
+            let Some((theirs, their_len)) = mesh_of(&self.sys_net, &dev) else {
+                continue;
+            };
+            let short = their_len.min(mesh_len);
+            if network_of(theirs, short) == network_of(mesh, short) {
+                rivals.push((dev, theirs, their_len));
+            }
+        }
+        rivals.sort();
         Seen {
             meshes,
             guests,
@@ -691,6 +728,8 @@ impl Guard {
             held,
             routers,
             around,
+            own,
+            rivals,
         }
     }
 
@@ -760,6 +799,8 @@ impl Guard {
                 .held
                 .iter()
                 .filter(|(ip, _)| network_of(*ip, *l) == *n)
+                // (one that is this computer's own here is said below)
+                .filter(|(ip, _)| !seen.own.iter().any(|(_, mine, _)| mine == ip))
                 .map(|(ip, name)| format!("{ip} ({name})"))
                 .collect();
             let held = match held.len() {
@@ -786,7 +827,25 @@ impl Guard {
                  ({n}/{l}): the addresses they share lead into the mesh, not to that network"
             )
         });
-        inside.chain(routers).chain(around).collect()
+        let own = seen.own.iter().map(|(dev, ip, name)| {
+            format!(
+                "warning: {dev} gives this computer itself the address {ip} of {name}: what is \
+                 sent to {ip} stays here and does not reach {name}"
+            )
+        });
+        let rivals = seen.rivals.iter().map(|(dev, n, l)| {
+            format!(
+                "warning: {dev} belongs to another meshd of this computer, and its mesh network \
+                 ({n}/{l}) overlaps this one ({net}/{len}): one of the two gets what is meant for \
+                 computers of the other. Give them different mesh networks"
+            )
+        });
+        inside
+            .chain(routers)
+            .chain(around)
+            .chain(own)
+            .chain(rivals)
+            .collect()
     }
 
     fn install(&self, g: &mut Inner, seen: Seen) {
@@ -1189,6 +1248,7 @@ mod tests {
             "never an exception for a member's address"
         );
         let lines = g.board.lines().join("\n");
+        assert!(!lines.contains("itself"), "{lines}");
         assert!(lines.contains("10.77.0.1 (nas), 10.77.0.4 (b)."), "{lines}");
         assert!(lines.contains("the router on eth0 has the address 10.77.0.1 of nas"));
         let rules: Vec<String> = families("mesh0", &g.protect, &g.seen())[0]
@@ -1202,6 +1262,51 @@ mod tests {
         assert!(
             at("-s 10.77.0.4 -j DROP") < at("-i eth0 -s 10.77.0.0/26 ! -d 10.77.0.2 -j RETURN")
         );
+    }
+
+    #[test]
+    fn a_members_address_given_to_this_computer_and_another_mesh_are_said() {
+        let r = Arc::new(FakeRunner::new());
+        let mut g = guard(&r);
+        g.addrs = Box::new(|| {
+            vec![IfEntry {
+                name: "eth0".into(),
+                ip: [10, 77, 0, 4].into(),
+                mask: [255, 255, 255, 192].into(),
+                up: true,
+                loopback: false,
+            }]
+        });
+        for (dev, alias) in [
+            // the same range, a wider one, another, and a card with a
+            // left-over alias
+            ("mesh1", "meshd 10.77.0.0/24\n"),
+            ("mesh2", "meshd 10.64.0.0/10\n"),
+            ("mesh3", "meshd 10.88.0.0/24\n"),
+            ("eth1", "meshd 10.77.0.0/24\n"),
+        ] {
+            put(&g.sys_net, &format!("{dev}/ifalias"));
+            std::fs::write(g.sys_net.join(dev).join("ifalias"), alias).unwrap();
+        }
+        for dev in ["mesh1", "mesh2", "mesh3"] {
+            put(&g.sys_net, &format!("{dev}/tun_flags"));
+        }
+        g.set_members(&[(Ipv4Addr::new(10, 77, 0, 4), "b".to_owned())]);
+        let lines = g.board.lines().join("\n");
+        assert!(
+            lines.contains("eth0 gives this computer itself the address 10.77.0.4 of b"),
+            "{lines}"
+        );
+        assert!(lines.contains("whatever is there: none."), "{lines}");
+        for (dev, said) in [
+            ("mesh1", true),
+            ("mesh2", true),
+            ("mesh3", false),
+            ("eth1", false),
+        ] {
+            let line = format!("{dev} belongs to another meshd");
+            assert_eq!(lines.contains(&line), said, "{lines}");
+        }
     }
 
     #[cfg(target_os = "linux")]

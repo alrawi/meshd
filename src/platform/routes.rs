@@ -386,6 +386,21 @@ pub fn linux_member_rule_cmd(
     )
 }
 
+/// The network of the known computers' rule, if the line of `ip rule show` is
+/// one with this table and mark.
+fn member_rule_net(text: &str, fwmark: u32, table: u32) -> Option<(Ipv4Addr, u8)> {
+    let tok: Vec<&str> = text.split_whitespace().collect();
+    let &["not", "from", "all", "to", net, "fwmark", mark, "lookup", t, "suppress_prefixlength", "0"] =
+        tok.as_slice()
+    else {
+        return None;
+    };
+    let mark = u32::from_str_radix(mark.strip_prefix("0x")?, 16).ok()?;
+    (mark == fwmark && t.parse() == Ok(table))
+        .then(|| crate::cert::parse_cidr(net).ok())
+        .flatten()
+}
+
 fn member_rule_prio(rule_priority: u32) -> u32 {
     mesh_rule_priority(rule_priority).saturating_sub(1).max(1)
 }
@@ -1705,6 +1720,13 @@ impl RouteNet for LinuxNet {
             for &(t, m) in &pairs {
                 let (n, _) = self.delete_own_rules(&rules, m, t);
                 found |= n > 0;
+                // one that an older release left when it cleared up after a
+                // killed run: there is no record of it then
+                for (prio, text) in &rules {
+                    if let Some(net) = member_rule_net(text, m, t) {
+                        found |= self.del_rule(&linux_member_rule_cmd("del", net, *prio, m, t));
+                    }
+                }
             }
         }
         if self.ipv6_stack() {
@@ -3044,7 +3066,15 @@ impl RouteNet for MacNet {
                          to the router and not to {name}"
                     ),
                 ));
-            } else if !local.contains(&ip) && wanted.insert((ip, 32)) {
+            } else if local.contains(&ip) {
+                skipped.push((
+                    cidr_text(ip, 32),
+                    format!(
+                        "this Mac itself was given the address of {name}: what is sent to {ip} \
+                         stays here and does not reach {name}"
+                    ),
+                ));
+            } else if wanted.insert((ip, 32)) {
                 members.insert((ip, 32));
             }
         }
@@ -5657,6 +5687,28 @@ mod tests {
     }
 
     #[test]
+    fn linux_removes_a_members_rule_that_an_older_release_left() {
+        let (net, k, _, _) = linux6();
+        let rule = |mark: &str, table: u32| {
+            format!(
+                "not from all to 10.77.0.0/24 fwmark {mark} lookup {table} suppress_prefixlength 0"
+            )
+        };
+        let left = (5099, rule("0xca6c", 51900));
+        let theirs = [(5099, rule("0x1", 51900)), (5098, rule("0xca6c", 77))];
+        k.rules.lock().unwrap().extend(theirs.iter().cloned());
+        k.rules.lock().unwrap().push(left.clone());
+        // no record of it: the older release has removed the state file
+        assert!(net.remove_stale(None));
+        assert!(!k.rules().contains(&left), "{:?}", k.rules());
+        assert!(
+            theirs.iter().all(|r| k.rules().contains(r)),
+            "{:?}",
+            k.rules()
+        );
+    }
+
+    #[test]
     fn linux_rules_are_the_kernels_own_and_come_back_with_a_word() {
         let (net, k, runner, _) = linux6();
         net.set_base_route((Ipv4Addr::new(10, 77, 0, 0), 24));
@@ -7334,8 +7386,10 @@ mod tests {
         assert_eq!(holder(4).as_deref(), Some("utun4"), "a neighbour entry");
         assert_eq!(holder(5).as_deref(), Some("utun7"), "another VPN's");
         assert_eq!(holder(50), None, "this Mac's own address");
-        assert_eq!(have.skipped.len(), 1, "{:?}", have.skipped);
-        assert!(have.skipped[0].1.contains("through utun7"));
+        assert_eq!(have.skipped.len(), 2, "{:?}", have.skipped);
+        assert_eq!(have.skipped[0].0, "10.77.0.50/32");
+        assert!(have.skipped[0].1.contains("this Mac itself"));
+        assert!(have.skipped[1].1.contains("through utun7"));
         let line = have.mesh_route.unwrap();
         assert!(line.contains("a network of en0 (10.77.0.0/26)"), "{line}");
         assert!(line.contains("10.77.0.3 (b), 10.77.0.4 (c)."), "{line}");
