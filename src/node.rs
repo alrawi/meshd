@@ -9681,6 +9681,217 @@ mod tests {
         assert!(f.e.peers[&x.ip()].candidates().contains(&elsewhere.into()));
     }
 
+    // ----- two engines and a bad network -----
+
+    struct Late {
+        due: u64,
+        from: usize,
+        to: Option<SocketAddr>,
+        w: Vec<u8>,
+    }
+
+    /// What the network does to packets.
+    #[derive(Clone, Copy)]
+    struct Net2 {
+        loss: f64,
+        dup: f64,
+        /// up to this much later (ms), each packet for itself
+        delay: u64,
+        direct: bool,
+        relay: bool,
+        /// handshakes do not get through
+        no_hs: bool,
+    }
+
+    struct Sim {
+        p: TwoNodes,
+        rng: rand::rngs::StdRng,
+        late: Vec<Late>,
+        next_id: u32,
+        got: [Vec<(u64, u32)>; 2],
+    }
+
+    impl Sim {
+        fn new(seed: u64, rekey: Duration) -> Sim {
+            use rand::SeedableRng;
+            let mut p = TwoNodes::new(seed);
+            for i in 0..2 {
+                p.nodes[i].0.e.timing.rekey_after = rekey;
+            }
+            Sim {
+                p,
+                rng: rand::rngs::StdRng::seed_from_u64(seed),
+                late: Vec::new(),
+                next_id: 1,
+                got: Default::default(),
+            }
+        }
+
+        fn take(&mut self, i: usize, out: Out) {
+            for d in &out.dev {
+                let id = u32::from_be_bytes(d[20..24].try_into().unwrap());
+                assert_eq!(d[12..16], self.p.nodes[1 - i].2.cert.ip.octets());
+                self.got[i].push((self.p.t, id));
+            }
+            self.p.take(i, out);
+        }
+
+        fn send(&mut self, i: usize) {
+            let (a, b) = (self.p.nodes[i].2.cert.ip, self.p.nodes[1 - i].2.cert.ip);
+            let mut pkt = ip_packet(a, b);
+            pkt[20..24].copy_from_slice(&self.next_id.to_be_bytes());
+            self.next_id += 1;
+            let now = self.p.w.at(self.p.t);
+            let mut out = Out::default();
+            self.p.nodes[i].0.e.on_device_packet(now, &pkt, &mut out);
+            self.take(i, out);
+        }
+
+        fn run(&mut self, ms: u64, n: Net2, every: [u64; 2]) {
+            use rand::Rng;
+            for _ in 0..ms {
+                let t = self.p.t;
+                let now = self.p.w.at(t);
+                if t.is_multiple_of(10) {
+                    for (i, m) in std::mem::take(&mut self.p.answers) {
+                        if n.relay && !self.rng.gen_bool(n.loss) {
+                            let w = self.p.nodes[i].1.seal(&m);
+                            let out =
+                                feed(&mut self.p.nodes[i].0.e, now, NetPath::Direct(LH_ADDR), &w);
+                            self.take(i, out);
+                        }
+                    }
+                    for (from, to, w) in std::mem::take(&mut self.p.wire) {
+                        if n.no_hs && w[0] != 4 {
+                            continue;
+                        }
+                        let copies = 1 + usize::from(self.rng.gen_bool(n.dup));
+                        for _ in 0..copies {
+                            if self.rng.gen_bool(n.loss) {
+                                continue;
+                            }
+                            let due = t + 10 + self.rng.gen_range(0..=n.delay);
+                            let w = w.clone();
+                            self.late.push(Late { due, from, to, w });
+                        }
+                    }
+                    let (now_due, rest): (Vec<Late>, Vec<Late>) = std::mem::take(&mut self.late)
+                        .into_iter()
+                        .partition(|l| l.due <= t);
+                    self.late = rest;
+                    for l in now_due {
+                        let i = 1 - l.from;
+                        let out = match l.to {
+                            Some(a) if a == self.p.nodes[i].3 && n.direct => {
+                                let src = NetPath::Direct(self.p.nodes[l.from].3);
+                                feed(&mut self.p.nodes[i].0.e, now, src, &l.w)
+                            }
+                            None if n.relay => {
+                                let ip = self.p.nodes[l.from].2.cert.ip;
+                                let w = self.p.nodes[i].1.relay_to_engine(ip, l.w);
+                                feed(&mut self.p.nodes[i].0.e, now, NetPath::Direct(LH_ADDR), &w)
+                            }
+                            _ => continue,
+                        };
+                        self.take(i, out);
+                    }
+                }
+                if t.is_multiple_of(100) {
+                    for i in 0..2 {
+                        let out = tick(&mut self.p.nodes[i].0.e, now);
+                        self.take(i, out);
+                    }
+                }
+                for (i, every) in every.into_iter().enumerate() {
+                    if every > 0 && t.is_multiple_of(every) {
+                        self.send(i);
+                    }
+                }
+                self.p.t += 1;
+            }
+        }
+
+        fn silence(&self, i: usize, since: u64) -> u64 {
+            let (mut last, mut longest) = (since, 0);
+            for (t, _) in self.got[i].iter().filter(|(t, _)| *t >= since) {
+                longest = longest.max(t - last);
+                last = *t;
+            }
+            longest.max(self.p.t - last)
+        }
+    }
+
+    const GOOD: Net2 = Net2 {
+        loss: 0.0,
+        dup: 0.0,
+        delay: 0,
+        direct: true,
+        relay: true,
+        no_hs: false,
+    };
+
+    /// Two engines under loss, delay, reordering, copies, outages of either
+    /// path, handshakes that do not get through and restarts, with keys that
+    /// change every 12 s: nothing is delivered twice or under the wrong
+    /// address, and once the network is well again they are soon back.
+    /// `MESHD_CHAOS_RUNS` and `MESHD_CHAOS_SEED` for a longer run.
+    #[test]
+    fn key_changes_under_loss_reordering_copies_and_outages() {
+        use rand::Rng;
+        let runs: u64 = std::env::var("MESHD_CHAOS_RUNS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let first: u64 = std::env::var("MESHD_CHAOS_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        for seed in first..first + runs {
+            let mut s = Sim::new(seed, Duration::from_secs(12));
+            s.run(5_000, GOOD, [200, 200]);
+            for _ in 0..8 {
+                let n = Net2 {
+                    loss: [0.0, 0.1, 0.3, 0.6][s.rng.gen_range(0..4)],
+                    dup: [0.0, 0.3][s.rng.gen_range(0..2)],
+                    delay: [0, 50, 400, 3000][s.rng.gen_range(0..4)],
+                    direct: s.rng.gen_bool(0.7),
+                    relay: s.rng.gen_bool(0.7),
+                    no_hs: s.rng.gen_bool(0.1),
+                };
+                let every =
+                    [[20, 20], [1000, 20], [0, 50], [700, 700], [0, 0]][s.rng.gen_range(0..5)];
+                let ms = s.rng.gen_range(500..25_000);
+                s.run(ms, n, every);
+                if s.rng.gen_bool(0.15) {
+                    let i = s.rng.gen_range(0..2);
+                    let port = s.rng.gen_range(4001..9000);
+                    let e = s.p.nodes[i].0.e.timing.rekey_after;
+                    s.p.restart(i, port);
+                    s.p.nodes[i].0.e.timing.rekey_after = e;
+                    s.late.retain(|l| l.from != i);
+                }
+            }
+            // the network is well again
+            let back = s.p.t;
+            s.run(60_000, GOOD, [100, 100]);
+            let after = s.silence(0, back).max(s.silence(1, back));
+            assert!(after <= 12_000, "seed {seed}: silent for {after} ms");
+            // and stays well, over some key changes
+            let calm = s.p.t - 30_000;
+            let steady = s.silence(0, calm).max(s.silence(1, calm));
+            assert!(steady <= 1_000, "seed {seed}: a gap of {steady} ms");
+            for g in &s.got {
+                let mut ids: Vec<u32> = g.iter().map(|(_, id)| *id).collect();
+                ids.sort_unstable();
+                let n = ids.len();
+                ids.dedup();
+                assert_eq!(n, ids.len(), "seed {seed}: delivered twice");
+                assert!(n > 100, "seed {seed}: only {n} delivered");
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Rec {
         routes: Mutex<Vec<Vec<RouteEntry>>>,
