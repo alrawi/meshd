@@ -2841,6 +2841,26 @@ z20_stop
 REAL_MESHD="$REAL_BEFORE_Z20"; export REAL_MESHD
 fi
 
+if want Z22; then
+new_test "Z22: the capability for a low port stays when a drop-in has the start line"
+old_lh
+sed -i.tmp 's/^CapabilityBoundingSet=$/CapabilityBoundingSet=CAP_NET_BIND_SERVICE/' "$u"; rm -f "$u.tmp"
+mkdir -p "$u.d"
+printf '[Service]\nExecStart=\nExecStart=%s lighthouse run --dir %s --listen 0.0.0.0:443\n' "$T/bin/meshd" "$T/lh" > "$u.d/override.conf"
+printf 'y\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_rc 0 "exit 0"
+a_grep '^ProtectProc=ptraceable$' "$u" "the new file is installed"
+a_grep '^CapabilityBoundingSet=CAP_NET_BIND_SERVICE$' "$u" "with the capability"
+new_test "(control) no drop-in and no low port: it goes"
+old_lh
+sed -i.tmp 's/^CapabilityBoundingSet=$/CapabilityBoundingSet=CAP_NET_BIND_SERVICE/' "$u"; rm -f "$u.tmp"
+printf 'y\nn\n' > "$T/ans"
+run_answers "$T/ans" --role lighthouse
+a_grep '^ProtectProc=ptraceable$' "$u" "the new file is installed"
+a_grep '^CapabilityBoundingSet=$' "$u" "without it"
+fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 if [ -n "${KEEP_TRANSCRIPTS:-}" ]; then cp "$WORK"/transcript-*.txt "$KEEP_TRANSCRIPTS"/ 2>/dev/null; fi
 [ "$FAIL" = 0 ]

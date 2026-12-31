@@ -2585,6 +2585,12 @@ make_lh_unit() { # OUT
   tcp_ports
   # shellcheck disable=SC2086
   set_bind_cap "$1" "${mk_udp:-$PORT}" $TCP_LISTEN
+  # a drop-in may listen on a low port, which is not looked at here: where it
+  # has a start line of its own, the capability that is there stays
+  if grep -qs '^ExecStart=.' "$UNIT_DIR/$LH_UNIT.service.d/"*.conf &&
+    grep -qs '^CapabilityBoundingSet=CAP_NET_BIND_SERVICE$' "$UNIT_DIR/$LH_UNIT.service"; then
+    set_bind_cap "$1" 1
+  fi
 }
 
 make_node_unit() { # OUT
