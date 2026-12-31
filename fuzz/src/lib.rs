@@ -57,15 +57,16 @@ pub fn bounded<T>(limit: usize, f: impl FnOnce() -> T) -> T {
 mod tests {
     use super::*;
 
-    // without these a bound that never fires would look like a bound that holds
+    // Without the first half a bound that never fires would look like a bound
+    // that holds. (One test: the allocator counts for the whole process, and a
+    // second test beside this one would be counted too.)
     #[test]
-    #[should_panic(expected = "bytes allocated, limit")]
-    fn the_bound_fails_on_more() {
-        bounded(1024, || std::hint::black_box(vec![0u8; 1 << 20]));
-    }
-
-    #[test]
-    fn the_bound_holds_on_less() {
+    fn the_bound_fails_on_more_and_holds_on_less() {
+        let more = std::panic::catch_unwind(|| {
+            bounded(1024, || std::hint::black_box(vec![0u8; 1 << 20]));
+        });
+        let said = more.unwrap_err().downcast::<String>().unwrap();
+        assert!(said.contains("bytes allocated, limit"), "{said}");
         bounded(1 << 20, || std::hint::black_box(vec![0u8; 1024]));
     }
 }
