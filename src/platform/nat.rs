@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Error, Result};
-use crate::platform::cmd::{is_gone, run_checked, Cmd, Runner};
+use crate::platform::cmd::{answer, is_gone, run_checked, Cmd, Runner};
 use crate::platform::guard::Host;
 use crate::platform::net::network_of;
 use crate::platform::routes::RouteNet;
@@ -1086,12 +1086,15 @@ impl State {
 
     /// Is every iptables rule of ours there (`-C`)?
     fn iptables_intact(&self) -> bool {
-        self.rules4().iter().all(|r| {
-            self.runner
-                .run(&iptables_cmd("-C", r))
-                .ok()
-                .is_some_and(|o| o.ok)
-        })
+        self.rules4()
+            .iter()
+            .all(|r| self.still_so(&iptables_cmd("-C", r), |_| true))
+    }
+
+    /// Whether `cmd` still shows what `holds` looks for. A tool that did not
+    /// answer in time has not shown that it is gone.
+    fn still_so(&self, cmd: &Cmd, holds: impl Fn(&crate::platform::cmd::Output) -> bool) -> bool {
+        answer(&*self.runner, cmd).is_none_or(|o| o.is_some_and(|o| holds(&o)))
     }
 
     /// Make sure our own firewall is still there; install it again if
@@ -1099,9 +1102,9 @@ impl State {
     fn reassert_firewall(&mut self, net: &dyn RouteNet) -> bool {
         let reinstalled = match self.nat {
             Nat::Nft => {
-                let intact = self
-                    .run_quiet(&nft_list_cmd(&self.mesh_if))
-                    .is_some_and(|o| nft_table_intact(&o.stdout, &self.mesh_if));
+                let intact = self.still_so(&nft_list_cmd(&self.mesh_if), |o| {
+                    nft_table_intact(&o.stdout, &self.mesh_if)
+                });
                 if intact {
                     return false;
                 }
@@ -1129,11 +1132,9 @@ impl State {
                 }
             }
             Nat::Pf => {
-                let sr = self
-                    .run_quiet(&Cmd::new("pfctl", &["-a", PF_ANCHOR, "-s", "rules"]))
-                    .map(|o| o.combined())
-                    .unwrap_or_default();
-                if sr.contains(&format!("! {}", self.mesh_if)) {
+                let ours = format!("! {}", self.mesh_if);
+                let rules = Cmd::new("pfctl", &["-a", PF_ANCHOR, "-s", "rules"]);
+                if self.still_so(&rules, |o| o.combined().contains(&ours)) {
                     return false;
                 }
                 let egress = match self.egress.clone() {
@@ -1514,15 +1515,13 @@ impl State {
 
     fn reassert6(&mut self, six: &Six) -> Result<()> {
         let intact = match six.nat {
-            Nat::Nft => self
-                .run_quiet(&nft6_list_cmd(&self.mesh_if))
-                .is_some_and(|o| nft_table_intact(&o.stdout, &self.mesh_if)),
-            _ => self.ip6_rules(six).iter().all(|r| {
-                self.runner
-                    .run(&ip6tables_cmd("-C", r))
-                    .ok()
-                    .is_some_and(|o| o.ok)
+            Nat::Nft => self.still_so(&nft6_list_cmd(&self.mesh_if), |o| {
+                nft_table_intact(&o.stdout, &self.mesh_if)
             }),
+            _ => self
+                .ip6_rules(six)
+                .iter()
+                .all(|r| self.still_so(&ip6tables_cmd("-C", r), |_| true)),
         };
         if intact {
             return Ok(());
@@ -2842,6 +2841,26 @@ table ip filter {\n\
             }
         });
         table
+    }
+
+    #[test]
+    fn a_firewall_that_cannot_be_listed_in_time_is_not_installed_again() {
+        let runner = Arc::new(FakeRunner::new());
+        nft_sim(&runner);
+        let fw = start_with(
+            runner.clone(),
+            Os::Linux,
+            "mesh0",
+            NET,
+            &FixedNet(None),
+            tmpfile("1"),
+        )
+        .unwrap();
+        runner.on(|c| (c.args[0] == "list").then(|| Err(std::io::ErrorKind::TimedOut.into())));
+        runner.clear();
+        fw.refresh(&FixedNet(None));
+        assert_eq!(fw.repairs(), 0);
+        assert!(!runner.lines().iter().any(|l| l.starts_with("nft -f")));
     }
 
     #[test]

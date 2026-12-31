@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::platform::cmd::{Cmd, Runner};
+use crate::platform::cmd::{answer, Cmd, Runner};
 use crate::platform::state::{StateFile, StatusBoard};
 
 /// What the rules are about.
@@ -299,7 +299,7 @@ struct Installed {
     backend: Backend,
     own: Vec<String>,
     /// How it was listed right after it went in.
-    listing: String,
+    listing: Option<String>,
 }
 
 #[derive(Default)]
@@ -377,18 +377,26 @@ impl Guard {
         format!("meshd {net}/{prefix}")
     }
 
-    fn listing(&self, backend: Backend) -> Option<String> {
+    /// The rules as they are listed now: `None`, a tool did not answer in
+    /// time, so nothing is known; `Some(None)`, they are not all there.
+    fn listing(&self, backend: Backend) -> Option<Option<String>> {
+        let said = |cmd: Cmd| Some(answer(&*self.runner, &cmd)?.map(|o| o.stdout));
         match backend {
-            Backend::Nft => ran(&*self.runner, &nft_list(&self.mesh_if)).ok(),
+            Backend::Nft => said(nft_list(&self.mesh_if)),
             Backend::Iptables => {
                 let chain = guard_name(&self.mesh_if);
                 let mut all = String::new();
                 for (prog, _) in families(&self.mesh_if, &self.protect, &[]) {
                     let jump = ipt(prog, &["-C", "PREROUTING", "-j", &chain]);
-                    ran(&*self.runner, &jump).ok()?;
-                    all += &ran(&*self.runner, &ipt(prog, &["-S", &chain])).ok()?;
+                    if said(jump)?.is_none() {
+                        return Some(None);
+                    }
+                    let Some(rules) = said(ipt(prog, &["-S", &chain]))? else {
+                        return Some(None);
+                    };
+                    all += &rules;
                 }
-                Some(all)
+                Some(Some(all))
             }
         }
     }
@@ -422,7 +430,7 @@ impl Guard {
         match self.put_in(&own) {
             Ok(backend) => {
                 g.installed = Some(Installed {
-                    listing: self.listing(backend).unwrap_or_default(),
+                    listing: self.listing(backend).flatten(),
                     backend,
                     own,
                 });
@@ -461,8 +469,16 @@ impl Guard {
     pub fn refresh(&self) {
         let own = self.guests();
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = &g.installed {
-            let intact = self.listing(i.backend).as_ref() == Some(&i.listing);
+        if let Some(i) = &mut g.installed {
+            let intact = match self.listing(i.backend) {
+                None => true,
+                // not heard when they were put in: this is what they are
+                Some(Some(now)) if i.listing.is_none() => {
+                    i.listing = Some(now);
+                    true
+                }
+                Some(now) => now.is_some() && now == i.listing,
+            };
             if intact && i.own == own {
                 return;
             }
@@ -720,6 +736,30 @@ mod tests {
         *listed.lock().unwrap() = None;
         g.refresh();
         assert_eq!((loads(), g.repairs()), (2, 1));
+        // a list that does not answer in time says nothing about the rules,
+        // also when it is the one that should have been kept
+        let slow = Arc::new(Mutex::new(true));
+        let (s, l) = (slow.clone(), listed.clone());
+        r.on(move |c| {
+            (c.to_string() == "nft list table inet meshd-in-mesh0").then(|| {
+                if *s.lock().unwrap() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Ok(match &*l.lock().unwrap() {
+                    Some(t) => Output::success(t),
+                    None => Output::failure("No such file or directory"),
+                })
+            })
+        });
+        *listed.lock().unwrap() = Some("table inet meshd-in-mesh0 {}".to_owned());
+        g.refresh();
+        assert_eq!((loads(), g.repairs()), (2, 1));
+        g.inner.lock().unwrap().installed.as_mut().unwrap().listing = None;
+        *slow.lock().unwrap() = false;
+        g.refresh();
+        g.refresh();
+        assert_eq!((loads(), g.repairs()), (2, 1));
+        *listed.lock().unwrap() = None;
         put(&g.sys_net, "br0/bridge/id");
         g.sync();
         assert_eq!((loads(), g.repairs()), (3, 1));

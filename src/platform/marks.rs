@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::platform::cmd::{is_gone, run_checked, Cmd, Runner};
+use crate::platform::cmd::{answer, is_gone, run_checked, Cmd, Runner};
 use crate::platform::nat::{
     ipt_tag, iptables_cmd, remove_tagged_iptables, stale_iptables_deletes, IptRule,
 };
@@ -314,18 +314,20 @@ impl Marks {
         self.proc_root.join(SRC_VALID_MARK)
     }
 
-    fn quiet(&self, cmd: &Cmd) -> Option<crate::platform::cmd::Output> {
-        self.runner.run(cmd).ok().filter(|o| o.ok)
+    /// Whether `cmd` still shows what `holds` looks for. A tool that did not
+    /// answer in time has not shown that it is gone.
+    fn still_so(&self, cmd: &Cmd, holds: impl Fn(&crate::platform::cmd::Output) -> bool) -> bool {
+        answer(&*self.runner, cmd).is_none_or(|o| o.is_some_and(|o| holds(&o)))
     }
 
     fn intact(&self, backend: Backend, port: u16) -> bool {
         match backend {
-            Backend::Nft => self
-                .quiet(&nft_mark_list_cmd(&self.mesh_if))
-                .is_some_and(|o| nft_mark_intact(&o.stdout, port)),
+            Backend::Nft => self.still_so(&nft_mark_list_cmd(&self.mesh_if), |o| {
+                nft_mark_intact(&o.stdout, port)
+            }),
             Backend::Iptables => iptables_mark_rules(&self.mesh_if, port, self.fwmark)
                 .iter()
-                .all(|r| self.quiet(&iptables_cmd("-C", r)).is_some()),
+                .all(|r| self.still_so(&iptables_cmd("-C", r), |_| true)),
         }
     }
 
@@ -425,16 +427,14 @@ impl Marks {
 
     fn intact6(&self, backend: Backend) -> bool {
         match backend {
-            Backend::Nft => self
-                .quiet(&nft_mark6_list_cmd(&self.mesh_if))
-                .is_some_and(|o| {
-                    o.stdout
-                        .lines()
-                        .any(|l| l.contains("socket mark") && l.contains("meta mark set"))
-                }),
+            Backend::Nft => self.still_so(&nft_mark6_list_cmd(&self.mesh_if), |o| {
+                o.stdout
+                    .lines()
+                    .any(|l| l.contains("socket mark") && l.contains("meta mark set"))
+            }),
             Backend::Iptables => ip6tables_mark_rules(&self.mesh_if)
                 .iter()
-                .all(|r| self.quiet(&ip6tables_cmd("-C", r)).is_some()),
+                .all(|r| self.still_so(&ip6tables_cmd("-C", r), |_| true)),
         }
     }
 
@@ -721,6 +721,23 @@ mod tests {
         runner.on(|c| (c.prog == "nft").then(|| Err(std::io::ErrorKind::TimedOut.into())));
         assert!(!m.remove());
         assert!(state.snapshot().nft_marks);
+    }
+
+    #[test]
+    fn a_list_that_does_not_answer_in_time_is_not_a_table_that_is_gone() {
+        let runner = Arc::new(FakeRunner::new());
+        let state = Arc::new(StateFile::memory());
+        let mut m = Marks::new(runner.clone(), "mesh0", 0xca6c, state);
+        m.proc_root = proc_with("1\n");
+        m.set_port(41000);
+        m.ensure().unwrap();
+        m.ensure6().unwrap();
+        runner.on(|c| (c.args[0] == "list").then(|| Err(std::io::ErrorKind::TimedOut.into())));
+        runner.clear();
+        m.ensure().unwrap();
+        m.ensure6().unwrap();
+        assert_eq!(m.repairs(), 0);
+        assert!(runner.lines().iter().all(|l| l.starts_with("nft list ")));
     }
 
     #[test]

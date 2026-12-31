@@ -1,7 +1,7 @@
 //! Running the OS's own tools: never through a shell, always with explicit
 //! arguments, with the exit status checked and the command logged on failure.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -116,7 +116,7 @@ impl Runner for SystemRunner {
         let line = cmd.to_string();
         let limit = limit_for(
             PHASE.load(Ordering::Relaxed),
-            hung().contains(&line),
+            hung().get(&line).copied(),
             HUNG_IN_STOP.load(Ordering::Relaxed),
         );
         let mut child = c.spawn()?;
@@ -139,7 +139,9 @@ impl Runner for SystemRunner {
             }
             None => {
                 HUNG_IN_STOP.store(true, Ordering::Relaxed);
-                hung().insert(line);
+                let mut hung = hung();
+                let next = after_hang(hung.get(&line).copied());
+                hung.insert(line, next);
                 crate::errln!(
                     "meshd: `{cmd}` did not end within {} s and was killed",
                     limit.as_secs()
@@ -171,25 +173,36 @@ pub enum Phase {
 
 static PHASE: AtomicU8 = AtomicU8::new(Phase::Run as u8);
 static HUNG_IN_STOP: AtomicBool = AtomicBool::new(false);
-/// The commands that hung and have not ended since.
-static HUNG: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// The commands that hung and have not ended since, with what each may take
+/// next: a second at first, so that a tool that is stuck holds little up, and
+/// twice as long after every further hang, so that one that is only slow is
+/// heard again.
+static HUNG: Mutex<BTreeMap<String, Duration>> = Mutex::new(BTreeMap::new());
 
 pub fn set_phase(phase: Phase) {
     HUNG_IN_STOP.store(false, Ordering::Relaxed);
     PHASE.store(phase as u8, Ordering::Relaxed);
 }
 
-fn limit_for(phase: u8, this_one_hung: bool, one_hung_in_this_stop: bool) -> Duration {
-    if this_one_hung || (phase == Phase::Stop as u8 && one_hung_in_this_stop) {
-        AFTER_A_HANG
-    } else if phase == Phase::Start as u8 {
+fn limit_for(phase: u8, after_hang: Option<Duration>, one_hung_in_this_stop: bool) -> Duration {
+    let usual = if phase == Phase::Start as u8 {
         START_LIMIT
     } else {
         LIMIT
+    };
+    match after_hang {
+        _ if phase == Phase::Stop as u8 && one_hung_in_this_stop => AFTER_A_HANG,
+        Some(next) => next.min(usual),
+        None => usual,
     }
 }
 
-fn hung() -> MutexGuard<'static, BTreeSet<String>> {
+/// What a command that just hung may take the next time.
+fn after_hang(before: Option<Duration>) -> Duration {
+    before.map_or(AFTER_A_HANG, |d| (d * 2).min(LIMIT))
+}
+
+fn hung() -> MutexGuard<'static, BTreeMap<String, Duration>> {
     HUNG.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -242,6 +255,16 @@ fn finish(
 /// answered something else, has not said so.
 pub fn is_gone(runner: &dyn Runner, list: &Cmd) -> bool {
     matches!(runner.run(list), Ok(o) if !o.ok && o.stderr.contains("No such file or directory"))
+}
+
+/// What `cmd` said: `None`, it did not answer in time, so nothing is known
+/// (a firewall that could not be listed is not a firewall that is gone);
+/// `Some(None)`, it failed; `Some(Some(_))`, it worked.
+pub fn answer(runner: &dyn Runner, cmd: &Cmd) -> Option<Option<Output>> {
+    match runner.run(cmd) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => None,
+        r => Some(r.ok().filter(|o| o.ok)),
+    }
 }
 
 /// Run `cmd` and require success. On failure the command line and what the
@@ -378,16 +401,24 @@ mod tests {
     #[test]
     fn only_the_command_that_hung_and_a_stop_after_a_hang_are_hurried() {
         let [run, start, stop] = [Phase::Run, Phase::Start, Phase::Stop].map(|p| p as u8);
-        assert_eq!(limit_for(run, false, false), LIMIT);
-        assert_eq!(limit_for(start, false, false), START_LIMIT);
-        assert_eq!(limit_for(stop, false, false), LIMIT);
+        let second = Some(AFTER_A_HANG);
+        assert_eq!(limit_for(run, None, false), LIMIT);
+        assert_eq!(limit_for(start, None, false), START_LIMIT);
+        assert_eq!(limit_for(stop, None, false), LIMIT);
         for phase in [run, start, stop] {
-            assert_eq!(limit_for(phase, true, false), AFTER_A_HANG);
+            assert_eq!(limit_for(phase, second, false), AFTER_A_HANG);
         }
         // another command: in a stop only
-        assert_eq!(limit_for(stop, false, true), AFTER_A_HANG);
-        assert_eq!(limit_for(run, false, true), LIMIT);
-        assert_eq!(limit_for(start, false, true), START_LIMIT);
+        assert_eq!(limit_for(stop, None, true), AFTER_A_HANG);
+        assert_eq!(limit_for(run, None, true), LIMIT);
+        assert_eq!(limit_for(start, None, true), START_LIMIT);
+        // one that hangs again gets longer each time, up to the usual
+        let mut given = None;
+        let longer = [1, 2, 4, 8, 10, 10].map(|_| {
+            given = Some(after_hang(given));
+            limit_for(run, given, false).as_secs()
+        });
+        assert_eq!(longer, [1, 2, 4, 8, 10, 10]);
     }
 
     #[test]
