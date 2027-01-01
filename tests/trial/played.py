@@ -139,7 +139,8 @@ def on_frame(f):
 
 
 done = 0
-port = 50000
+# (not the ports of an earlier run: the machine still knows those)
+port = 20000 + int(time.time()) % 30000
 log("ready")
 while True:
     if select.select([bpf], [], [], 0.2)[0]:

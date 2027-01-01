@@ -6,7 +6,11 @@ permissions:
   contents: read
 jobs:
   trial:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - name: Checkout (SHA-256 repository)

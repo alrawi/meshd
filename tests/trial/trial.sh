@@ -82,6 +82,12 @@ block return-rst out quick on $c proto tcp from any to any
 block return out quick on $c proto udp from any to any port = 443
 RULES
   done
+  # what began on a card and was moved into the tunnel by the routes (forwarding
+  # on): it still has the card's address
+  [ -z "$UT" ] || cat <<RULES
+block return-rst out quick on $UT proto tcp from { 10.205.0.1, 2001:db8:c5::1, 10.203.0.1, 2001:db8:c3::1 } to any
+block return out quick on $UT proto udp from { 10.205.0.1, 2001:db8:c5::1, 10.203.0.1, 2001:db8:c3::1 } to any port = 443
+RULES
 }
 rules_in() { # card...
   rules "$@" | pfctl -a "$ANCHOR" -f - 2>&1 | grep -v -e ALTQ -e '-f option' -e 'flushing of rules' -e 'present in the main' -e 'See /etc/pf.conf' -e '^$'
@@ -155,12 +161,12 @@ pfctl -sr 2>/dev/null
 pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"' || pfctl -f /etc/pf.conf 2>/dev/null
 swiftc -O -o "$OUT/real" "$HERE/real.swift" 2>&1 | head -20
 [ -x "$OUT/real" ] || echo "NO swift program"
-say "the rules, as pf reads them back"
-rules feth5 | pfctl -n -v -f - 2>&1 | grep -v ALTQ
 python3 -I "$HERE/../e2e/macos_utun.py" >"$OUT/utun" 2>&1 &
 UTUN_PID=$!
 for _ in $(seq 1 50); do UT=$(head -1 "$OUT/utun"); case "$UT" in utun*) break ;; esac; sleep 0.1; done
 echo "tunnel: $UT"
+say "the rules, as pf reads them back"
+rules feth5 | pfctl -n -v -f - 2>&1 | grep -v ALTQ
 tcpdump -l -n -i "$UT" 'tcp[tcpflags] & tcp-syn != 0' >"$OUT/tunnel.dump" 2>/dev/null &
 DUMP_PID=$!
 
@@ -277,6 +283,10 @@ sleep 4
 mark link-up
 ifconfig feth3 up
 sleep 3
+# (the system puts the routes of a network back; here the script does)
+routes_plain 3 >/dev/null 2>&1
+scoped_in feth3 3 >/dev/null 2>&1
+sleep 2
 pf_shows "after the link came back"
 netstat -rn -f inet | grep -E '203\.0\.113|10\.20'
 programs c.log "after-link,tcp,203.0.113.9,8000,if=feth3"
@@ -292,9 +302,10 @@ for s in fwd0-pf-off fwd1-pf-off fwd0-pf-other changes; do
   python3 -I "$HERE/report.py" "$OUT/$s" "$s"
 done
 for s in fwd0-pf-off fwd1-pf-off fwd0-pf-other changes; do
-  for f in "$OUT/$s"/{marks,old.log,new.log,c.log,server.log,real.log}; do
+  for f in "$OUT/$s"/{marks,old.log,new.log,c.log,real.log}; do
     [ -f "$f" ] && { say "$s/$(basename "$f")"; head -150 "$f"; }
   done
+  [ ! -f "$OUT/$s/server.log" ] || { say "$s: what the server of this machine was told"; grep -v ' got ' "$OUT/$s/server.log"; }
   say "$s: resets and first packets at the card"
   grep -hE 'flags=(4|20|2|18) ' "$OUT/$s"/player*.log | head -80
 done
