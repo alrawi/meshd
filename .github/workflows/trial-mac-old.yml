@@ -1,0 +1,24 @@
+name: trial-mac-old
+on:
+  push:
+    branches: [v1.0.1-mac-old]
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+      - name: Trial
+        timeout-minutes: 10
+        run: sudo tests/trial/trial.sh
