@@ -629,6 +629,9 @@ struct Inner {
     web_listening: AtomicBool,
 }
 
+/// How long [`TcpServer::shutdown`] waits for its accept threads.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
 /// The listeners and the table of connections.
 pub struct TcpServer {
     inner: Arc<Inner>,
@@ -798,7 +801,7 @@ impl TcpServer {
         // has gone from the machine, and accept(2) then never returns: such a
         // thread is left behind, and ends with the process.
         let threads: Vec<_> = lock(&self.accept_threads).drain(..).collect();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + STOP_WAIT;
         while !threads.iter().all(thread::JoinHandle::is_finished) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -1646,10 +1649,14 @@ mod tests {
         server
             .listen6(format!("[::]:{port}").parse().unwrap())
             .unwrap();
-        // a listener left unwoken is waited for a second
+        // (both threads in accept(2) first: one still starting would see the
+        // stop flag and leave without being woken)
+        thread::sleep(Duration::from_millis(200));
+        // a listener left unwoken is waited for until that deadline; anything
+        // sooner is a woken one, however busy the machine
         let started = Instant::now();
         server.shutdown();
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < STOP_WAIT);
         for a in ["127.0.0.1", "::1"] {
             let a = SocketAddr::new(a.parse().unwrap(), port);
             assert!(TcpStream::connect(a).is_err(), "{a}");
