@@ -374,6 +374,10 @@ if eventually "the exit becomes active" 45 exit_on; then
   ok "TCP through the exit node and the answer back" echo_from 203.0.113.9 80 gw "$MAC"
   ok "DNS through the exit node and the answer back" dns_to 203.0.113.53
   ok "a real internet address goes through it too" echo_from 1.0.0.1 80 gw "$MAC"
+  # Other programs of this machine (a CI runner's agent among them) go into the
+  # tunnel too while the exit is on: to a played node, their HTTPS gets no
+  # answer, so that they wait and try again, instead of reading our echo.
+  ok "... and what is sent to port 443 there is left unanswered" unanswered 1.0.0.1 443
   ok "the exit node saw this machine's mesh address" heard gw "served ping from $MAC to 203.0.113.9"
   eventually "peers are still reached with the exit on" 20 ping1 "$PEER"
   ok "... and the relayed one" ping1 "$FAR"
