@@ -10,8 +10,8 @@
 # reads): the computer's own card and its connections are left alone.
 #
 # A played network is reached by a route of its own while a connection is
-# opened; taken out once the exit is on, it leaves that address to the exit,
-# as a default route would have.
+# opened; taken out before meshd starts, it leaves that address to the default
+# route and then to the exit.
 #
 # Prints PASS/FAIL per assertion, exits non-zero if any failed.
 
@@ -140,10 +140,12 @@ open_old() {
 # the exit comes on, and the old connections are used again
 exit_in() {
   arm_watchdog 250
+  # (the held connections send nothing meanwhile; the exit route comes in over
+  # the default, as for any address out there)
+  beyond_by_exit
   start_up --exit-node gw
   setup "the exit is active" 45 exit_on
   ACTIVE_AT=$SECONDS
-  beyond_by_exit
   sleep 2
   GO=$(now)
   touch "$WORK/go"
@@ -212,6 +214,10 @@ ok "status says they were ended" tells_ended
 ok "... and the log" grep -q "EXIT NODE ACTIVE: new IPv4 connections.* were ended" "$WORK/up.log"
 ok "meshd's forwarding rules are in beside these" bash -c "pfctl -a com.apple/meshd -s nat 2>/dev/null | grep -q '^nat '"
 echo "---- counters"; pfctl -a "$OURS" -vs rules 2>/dev/null
+# (forwarding on, macOS leads an old connection into the tunnel with the card's
+# address: the rule there is what ends it)
+in_tunnel() { pfctl -a "$OURS" -vs rules 2>/dev/null | grep -A1 'on utun.* proto tcp from 10.205.0.1 ' | grep -q 'Packets: [1-9]'; }
+ok "the rule on the tunnel met an old connection" in_tunnel
 IF=$(route_iface 203.0.113.9)
 ok "an address of the played network now leads into the tunnel" test "$IF" != feth5
 ok "... and a new connection there goes through the exit node" echo_from 203.0.113.9 80 gw "$MAC"
