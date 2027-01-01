@@ -1702,6 +1702,11 @@ eventually "at least 200 meshd datagrams were captured at the lighthouse (enroll
 # is the padded run). More TCP in phases 1 to 5b raises that peak: the headroom
 # under 5% is about 1.5 points. This capture ends before phase 5c, so the
 # crash, revocation and CRL phases after it are not judged for length.
+# The number first: a run has 3,000 to 5,000 datagrams. Many times that is
+# something sending without end.
+LH_COUNT=$(tcpdump -nn -r "$LH_PCAP" 2>/dev/null | wc -l)
+echo "  the capture holds $LH_COUNT datagrams"
+ok "the capture holds at most 20000 datagrams (nothing sends without end)" test "$LH_COUNT" -le 20000
 # Show why, if it fails (no pipefail: the status of the check itself is below).
 python3 "$PCHECK" "$LH_PCAP" 51820 random 0.05 2>&1 | sed 's/^/  pcap_check: /'
 ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length is more than 5%" python3 "$PCHECK" "$LH_PCAP" 51820 random 0.05
