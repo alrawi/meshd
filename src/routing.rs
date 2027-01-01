@@ -5,7 +5,7 @@
 //! outputs say where an outbound packet goes and whether an inbound one may
 //! pass. DESIGN.md, "Routing", is the specification.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use blake2::digest::consts::U32;
 use blake2::{Blake2s, Digest as _};
@@ -124,6 +124,71 @@ pub fn parse_ipv6(pkt: &[u8]) -> Option<Ipv6Info> {
         src: addr(8).ok()?,
         dst: addr(24).ok()?,
         len,
+    })
+}
+
+/// What tells the sender of a packet read from the device, as far as the
+/// packet says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    /// 6 is TCP, 17 UDP.
+    pub proto: u8,
+    /// Source and destination port; `None` in all but the first fragment.
+    pub ports: Option<(u16, u16)>,
+    /// The identification of a fragment; `None` in a packet that is whole.
+    pub fragment: Option<u32>,
+}
+
+/// The [`Sent`] of a TCP or UDP packet, whole or a fragment. IPv6 extension
+/// headers other than the fragment header are not looked past: the system
+/// puts none on an ordinary socket's packets.
+pub fn sent(pkt: &[u8]) -> Option<Sent> {
+    let (src, dst, proto, rest, offset, more, id): (IpAddr, IpAddr, u8, &[u8], u16, bool, u32) =
+        match pkt.first()? >> 4 {
+            4 => {
+                let h = parse_ipv4(pkt)?;
+                let ihl = usize::from(pkt[0] & 0x0f) * 4;
+                let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+                (
+                    h.src.into(),
+                    h.dst.into(),
+                    pkt[9],
+                    &pkt[ihl..h.len],
+                    frag & 0x1fff,
+                    frag & 0x2000 != 0,
+                    u32::from(u16::from_be_bytes([pkt[4], pkt[5]])),
+                )
+            }
+            6 => {
+                let h = parse_ipv6(pkt)?;
+                let (src, dst) = (h.src.into(), h.dst.into());
+                match (pkt[6], pkt.get(40..h.len)?) {
+                    (44, f) if f.len() >= 8 => {
+                        let frag = u16::from_be_bytes([f[2], f[3]]);
+                        let id = u32::from_be_bytes([f[4], f[5], f[6], f[7]]);
+                        (src, dst, f[0], &f[8..], frag >> 3, frag & 1 != 0, id)
+                    }
+                    (next, rest) => (src, dst, next, rest, 0, false, 0),
+                }
+            }
+            _ => return None,
+        };
+    if !matches!(proto, 6 | 17) {
+        return None;
+    }
+    let ports = match (offset, rest) {
+        (0, [a, b, c, d, ..]) => Some((u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d]))),
+        (0, _) => return None,
+        _ => None,
+    };
+    Some(Sent {
+        src,
+        dst,
+        proto,
+        ports,
+        fragment: (more || offset != 0).then_some(id),
     })
 }
 

@@ -641,7 +641,11 @@ first). Everything below runs as root on the VPS.
 
    If you installed the binary somewhere else than `/usr/local/bin/meshd` or
    want another port, edit `ExecStart=` in the unit (the `--listen` port must
-   match the one in `--endpoint`).
+   match the one in `--endpoint`). On a server with more than one address in
+   the same family, give `--listen` the one that the endpoint leads to: a
+   lighthouse on `0.0.0.0` answers from the address the system picks, and a
+   computer that asked at another one does not take the answer. (It then
+   listens on IPv4 only.)
 
 3. Open the UDP port in every firewall in front of the VPS: the provider's
    security group or cloud firewall (a rule for TCP 443 does not cover UDP
@@ -801,8 +805,9 @@ SIGINT makes it give up the cleanup after a short best effort and exit at once
 per runtime directory (`/run/meshd`): a second `meshd up` is refused, because
 two daemons would delete each other's rules. To run two meshes on one host, give
 each its own `runtime_dir`, `interface`, `route_table`, `fwmark` and
-`rule_priority` (see [An exit node](#an-exit-node)); only one of them can use an
-exit node.
+`rule_priority` (see [An exit node](#an-exit-node)), and different mesh
+networks: where two overlap, one gets what is meant for computers of the other
+(on Linux `meshd status` says so). Only one of them can use an exit node.
 
 The interface is called `mesh0` (where there is no TUN, with a peer `mesh0p`).
 To use another name, set `interface = "..."` in
@@ -917,10 +922,13 @@ name of a member.
 
 **A mesh network that holds your local network** (a mesh made with
 `--network 192.168.0.0/16` while the computer is on 192.168.1.0/24, say) is best
-avoided: computers of the mesh that have an address in the local network cannot
-be reached from there, and the local network can send in their names. meshd
-still lets the local network reach the computer (not on its mesh address), and
-`meshd status` says that the two overlap.
+avoided: an address that both have belongs to the computer of the mesh, if this
+one knows it (the two have been in touch), and to whoever has it on the local
+network otherwise. The local machine with a known computer's address cannot be
+reached from here; where that is the router, what goes through it still goes on
+(a Mac then leaves that one address to the router).
+meshd lets the rest of the local network reach the computer (not on its mesh
+address), and `meshd status` names the addresses it holds for the mesh.
 
 A Mac that is no router needs no such rule: as tested on macOS 26.7.3 (other
 versions may differ), a packet for its mesh address that arrives on another
@@ -1032,7 +1040,7 @@ a day per idle peer in each direction. Handshake and enrollment packets are
 always padded into one common length range, and when `pad_data` is off
 keepalives and other control messages get 0 to 63 random bytes. Padding never
 takes a datagram past 1472 bytes. See DESIGN.md, "Padding and overhead". Two meshes on one host need distinct `runtime_dir`, `interface`,
-`route_table`, `fwmark` and `rule_priority`. A second mesh can have subnet
+`route_table`, `fwmark` and `rule_priority`, and different mesh networks. A second mesh can have subnet
 routes or be a router, but not use an exit node as well: each one's table rule
 would catch the other's tunnel packets.
 
@@ -1305,7 +1313,8 @@ a block in `/etc/hosts` between `# meshd mesh0 begin` and `# meshd mesh0 end`
 the rest of the file is left as it is. The names come from the computers'
 certificates, so they cannot be made up by anyone without the CA key. A computer
 that has not been online since this one joined is not known yet; after that its
-name stays (from `peers.cache`) until it is revoked or its certificate runs out.
+name stays (from `peers.cache`) until it is revoked, or a newer certificate has
+its name or address.
 The lighthouse has no name.
 
 A name that a line of your own in `/etc/hosts` already defines is left to that
@@ -1532,6 +1541,10 @@ nothing else.
 **Before going back to 0.9 from a newer release**, stop meshd normally, or run
 `sudo meshd remove-device` if it was killed: 0.9 does not know the refusal of
 IPv6 that a killed newer meshd leaves behind, and IPv6 would stay dead.
+Nor do 0.9 and 0.8 know the policy rule for the known computers of the mesh
+(priority 5099, `... lookup 51900 suppress_prefixlength 0`) that 1.0 or newer
+leaves when killed on Linux. That one does no harm there; `remove-device` of the
+newer release, or a start and stop of it, removes it.
 
 Also take out of a computer's `config.toml` what 0.9 and 0.8 cannot read, or
 they do not start: an `ipv6 = false` line, and an IPv6 address of the lighthouse
@@ -1848,7 +1861,8 @@ sysctl net.inet.ip.forwarding                 # 1
 The anchor also holds the filter rules: a stateful `pass in quick on <utun>
 inet from <mesh network>` for traffic that comes from the mesh, and a
 `block drop in quick on ! <utun> inet from any to <mesh network>` for new
-connections into the mesh from elsewhere. Both are `quick`, and they are read
+connections into the mesh from elsewhere (this Mac's own address on a local
+network inside the mesh range is left out of it). Both are `quick`, and they are read
 where the `anchor "com.apple/*"` line stands: a rule of your own that keeps the
 mesh from a service of this Mac works only if it is `block ... quick` and
 stands before that line. If another tool (a VPN client, an "Internet Sharing" setup, a hand-written
@@ -1927,6 +1941,7 @@ sudo ip rule del priority 31901 not fwmark 0xcabc lookup 51900
 sudo ip rule del priority 31902 not fwmark 0xcabc blackhole         # exit_strict
 sudo ip -6 rule del priority 31902                                  # IPv6 refusal
 sudo ip -6 rule del priority 31900
+sudo ip rule del priority 5099                                      # known computers' rule
 sudo ip rule del priority 5100                                      # mesh network's rule
 sudo ip -6 rule del priority 5100                                   # the same, IPv6
 sudo ip route flush table 51900

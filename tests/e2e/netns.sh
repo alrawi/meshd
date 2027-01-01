@@ -34,7 +34,8 @@
 # host, a foreign rule at one of meshd's priorities; 3 exit node unavailable
 # (fail open, exit_strict); 3b the lighthouse given by name with DNS off the
 # LAN (exit_strict, remembered address, both sessions lost); 4 iptables
-# fallback (and its re-assertion); 5 relay only and a hard NAT; 5d the TCP
+# fallback (and its re-assertion); 5 relay only (also: a route that leads
+# meshd's own packets into the tunnel) and a hard NAT; 5d the TCP
 # fallback (E behind a router that drops all UDP: join, up, pings through the
 # relay, the subnet route, the exit node, rekey, and the move back to UDP when
 # the block is lifted; a capture of TCP 443 that must show no structure; probes
@@ -163,7 +164,7 @@ cleanup() {
   if [ -f "$WORK/hang.pids" ]; then
     while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$WORK/hang.pids"
   fi
-  for ns in inet nat1 nat2 a b c lan e nat3 g gl; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
+  for ns in inet nat1 nat2 a b c lan e nat3 g gl f wl; do ip netns del "$P-$ns" 2>/dev/null; rm -rf "/etc/netns/$P-$ns"; done
   [ "$NETNS_ETC_NEW" = 1 ] && rmdir /etc/netns 2>/dev/null
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
@@ -186,6 +187,7 @@ for d in /tmp/meshd-e2e.*; do
   [ -d "$d" ] && [ "$d" != "$WORK" ] && ! kill -0 "$(cat "$d/owner" 2>/dev/null)" 2>/dev/null && rm -rf "$d"
 done
 ip netns del "$P-gl" 2>/dev/null
+ip netns del "$P-f" 2>/dev/null; ip netns del "$P-wl" 2>/dev/null
 for ns in inet nat1 nat2 a b c lan; do
   ip netns del "$P-$ns" 2>/dev/null
   ip netns add "$P-$ns" || { echo "cannot create namespaces (need root and iproute2)" >&2; exit 2; }
@@ -637,6 +639,9 @@ ip -n "$P-a" route add 192.168.0.0/16 via 10.1.0.1 dev a-n1
 ok "N4: 192.168.50.7 (inside the accepted /24, inside main's /16) goes into the mesh" test "$(route_dev a "$LAN_HOST")" = mesh0
 ok "N4: 192.168.9.9 (only inside main's /16) follows the main table" test "$(route_dev a 192.168.9.9)" = a-n1
 ip -n "$P-a" route del 192.168.0.0/16 via 10.1.0.1 dev a-n1
+ip -n "$P-a" route add "$LAN_HOST/32" via 10.1.0.1 dev a-n1
+ok "N4: ... and a narrower route of main does not take it from the mesh" test "$(route_dev a "$LAN_HOST")" = mesh0
+ip -n "$P-a" route del "$LAN_HOST/32"
 ok "B also got the subnet route" in_table b '192.168.50.0/24 dev mesh0'
 ok "A's main table has no per-host route for the lighthouse" bash -c "! ip -n $P-a route show | grep -q '^$LH_IP'"
 
@@ -685,8 +690,11 @@ ok "F1: A has its rule for the mesh network ahead of the other VPN's" mesh_rule
 ok "F1: traffic for B stays in the mesh" test "$(route_dev a "$B_IP")" = mesh0
 ok "F1: and A pings B" has_ping a "$B_IP"
 ip -n "$P-a" rule del priority 5100
-ok "F1: control: without the rule the other tunnel takes it" test "$(route_dev a "$B_IP")" = ts0
+# (an address of no computer of the mesh: a member's has a rule of its own)
+ok "F1: control: without the rule the other tunnel takes it" test "$(route_dev a 10.77.0.77)" = ts0
+ok "F1: ... and B's address stays in the mesh even so" test "$(route_dev a "$B_IP")" = mesh0
 eventually "F1: meshd puts the rule back" 40 mesh_rule
+ok "F1: ... and the other addresses are the mesh's again" test "$(route_dev a 10.77.0.77)" = mesh0
 ok "F1: A pings B again" has_ping a "$B_IP"
 # (stop_node compares A's rules with those of before meshd: the other VPN's
 # rule is taken out around it; its route goes back before meshd starts)
@@ -793,6 +801,137 @@ eventually "A's status says that the two overlap" 15 status_has a 'lies inside t
 ok "B still reaches A" on_mesh_ip b
 ip netns del "$P-wl"
 ip -n "$P-a" link del v-w 2>/dev/null
+# A network that somebody else runs, with addresses of computers of the mesh on
+# it (a café that hands out part of the mesh range): what is meant for a member
+# goes to the member, and nothing from that network speaks for one. Every other
+# address of that network is as it was.
+info "Y23: a local network that holds a member's address"
+ip netns add "$P-wl" && ip -n "$P-wl" link set lo up
+ip -n "$P-a" link add v-w type veth peer name eth0 netns "$P-wl"
+ip -n "$P-a" addr add 10.77.0.50/26 dev v-w
+ip -n "$P-a" link set v-w up
+ip -n "$P-wl" addr add 10.77.0.1/26 dev eth0
+ip -n "$P-wl" link set eth0 up
+ip -n "$P-wl" addr add "$B_IP/32" dev lo          # the impostor
+ip -n "$P-wl" addr add 172.31.9.1/32 dev lo       # behind the router
+ip -n "$P-wl" route add "$A_IP/32" via 10.77.0.50
+nsx wl sh -c 'echo 1 >/proc/sys/net/ipv4/conf/all/arp_announce'
+mkdir -p "$WORK/real" "$WORK/impostor"
+echo real >"$WORK/real/who"; echo impostor >"$WORK/impostor/who"
+ip netns exec "$P-wl" python3 -m http.server 8091 --bind 0.0.0.0 --directory "$WORK/impostor" >"$LOG/wl-who.log" 2>&1 &
+WL_WEB=$!
+EXTRA_PIDS+=($!)
+ip netns exec "$P-b" python3 -m http.server 8091 --bind "$B_IP" --directory "$WORK/real" >"$LOG/b-who.log" 2>&1 &
+EXTRA_PIDS+=($!)
+who() { [ "$(nsx a curl -s --max-time 3 "http://$1:8091/who")" = "$2" ]; }  # address answer
+PORTS_PY='
+import select, socket, sys
+socks = []
+for port in (68, 5142):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", port)); socks.append(s)
+while True:
+    for s in select.select(socks, [], [])[0]:
+        d, a = s.recvfrom(100)
+        print(s.getsockname()[1], a[0], d.decode(), flush=True)
+'
+FROM_PY='import socket,sys
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((sys.argv[1],int(sys.argv[2]))); s.sendto(sys.argv[5].encode(),(sys.argv[3],int(sys.argv[4])))'
+ip netns exec "$P-a" python3 -c "$PORTS_PY" >"$LOG/a-ports.log" 2>&1 &
+EXTRA_PIDS+=($!)
+says() { nsx wl python3 -c "$FROM_PY" "$@"; }     # from sport to dport text
+heard() { grep -q -- " $1\$" "$LOG/a-ports.log"; }
+ip -n "$P-a" route add default via 10.77.0.1 dev v-w metric 999
+ip -n "$P-a" route add 172.31.9.1/32 via "$B_IP" dev v-w
+eventually "Y23: what A sends to B goes into the mesh" 20 test "$(route_dev a "$B_IP")" = mesh0
+eventually "Y23: TCP to B's address is answered by B" 20 who "$B_IP" real
+ok "Y23: control: another address of that network is answered there" who 10.77.0.1 impostor
+nsx wl timeout 8 tcpdump -lnni eth0 "udp and dst port 9999" >"$LOG/wl-seen.log" 2>/dev/null &
+SEEN=$!
+sleep 1
+for to in "$B_IP" 10.77.0.1; do
+  nsx a python3 -c 'import socket,sys; socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(b"mine",(sys.argv[1],9999))' "$to"
+done
+sleep 2; kill "$SEEN" 2>/dev/null; wait "$SEEN" 2>/dev/null
+ok "Y23: a datagram for B is not seen on that network" bash -c "! grep -q '> $B_IP.9999' '$LOG/wl-seen.log'"
+ok "Y23: control: one for its own address is" grep -q '> 10.77.0.1.9999' "$LOG/wl-seen.log"
+says 10.77.0.1 4000 10.77.0.50 5142 neighbour
+says "$B_IP" 4000 10.77.0.50 5142 in-b-s-name
+says "$B_IP" 67 10.77.0.50 68 dhcp-answer
+says "$B_IP" 67 10.77.0.50 5142 from-67-only
+says "$B_IP" 4000 10.77.0.50 68 to-68-only
+says "$B_IP" 67 "$A_IP" 68 to-the-mesh-address
+eventually "Y23: control: the network reaches A's address on it" 10 heard neighbour
+ok "Y23: ... a DHCP server's answer does, from B's address too" heard dhcp-answer
+ok "Y23: ... nothing else does in B's name" bash -c "! grep -Eq 'in-b-s-name|from-67-only|to-68-only|to-the-mesh-address' '$LOG/a-ports.log'"
+ok "Y23: the router has B's address: what goes through it goes on" nsx a ping -c1 -W3 172.31.9.1
+# (a DHCP client sends on its own card: that asks no rule of meshd's table)
+ok "Y23: ... and what is bound to that card still reaches the router" test "$(route_dev a "$B_IP" oif v-w)" = v-w
+eventually "Y23: ... and status says so" 20 status_has a "the router on v-w has the address $B_IP of b"
+ok "Y23: status names the addresses held for the mesh" status_has a "whatever is there: .*$B_IP (b)"
+ip -n "$P-a" route del 172.31.9.1/32
+ip -n "$P-a" rule del priority 5099
+ok "Y23: control: without meshd's rule it goes to that network" test "$(route_dev a "$B_IP")" = v-w
+eventually "Y23: ... and meshd puts the rule back" 40 who "$B_IP" real
+
+# a router's route for the one address (by DHCP), from another network
+ip -n "$P-a" route add "$B_IP/32" via 10.77.0.1 dev v-w proto dhcp
+ok "Y23: with a DHCP route to B's address, B is still reached" who "$B_IP" real
+ip -n "$P-a" route del "$B_IP/32" dev v-w
+
+# Y24: a network of the mesh range behind that router
+ip -n "$P-wl" addr add 10.77.0.129/32 dev lo
+says 10.77.0.129 4000 10.77.0.50 5142 before-the-route
+ip -n "$P-a" route add 10.77.0.128/26 via 10.77.0.1 dev v-w
+eventually "Y24: a network behind the router, inside the mesh range, is reached" 40 who 10.77.0.129 impostor
+says 10.77.0.129 4000 10.77.0.50 5142 after-the-route
+says "$B_IP" 4000 10.77.0.50 5142 b-again
+eventually "Y24: ... and is heard" 10 heard after-the-route
+ok "Y24: control: not before there was a route to it" bash -c "! grep -q before-the-route '$LOG/a-ports.log'"
+ok "Y24: ... and B's name is still not" bash -c "! grep -q b-again '$LOG/a-ports.log'"
+ip -n "$P-a" route del 10.77.0.128/26
+
+# a computer that becomes known while A runs, and is revoked again
+ip netns add "$P-f" && ip -n "$P-f" link set lo up
+link inet i-f 198.51.100.13/30 f f-i 198.51.100.14/30
+ip -n "$P-f" route add default via 198.51.100.13
+mkdir -p "/etc/netns/$P-f" && cp /etc/hosts "/etc/netns/$P-f/hosts"
+F_IP=10.77.0.5
+ip -n "$P-wl" addr add "$F_IP/32" dev lo
+ok "Y23: an address of no computer known here is answered on that network" who "$F_IP" impostor
+ip netns exec "$P-f" "$MESHD" join "$JOIN" --name f --dir "$WORK/nodes/f" --poll-ms 500 >"$LOG/join-f.log" 2>&1 &
+JOINPID[f]=$!
+eventually "Y23: request from f is pending" 20 has_pending f
+"$MESHD" approve f --code "$(pending_code f)" --dir "$WORK/lh" >"$LOG/approve-f.log" 2>&1
+ok "Y23: f joins" wait "${JOINPID[f]}"
+ok "Y23: ... with the address the test expects" test "$(mesh_ip f)" = "$F_IP"
+mkdir -p "$WORK/run/f"
+sed -i "s|^runtime_dir = .*|runtime_dir = \"$WORK/run/f\"|" "$WORK/nodes/f/config.toml"
+start_node f
+# (f is known to A once the two have been in touch: f calls A)
+eventually "Y23: f reaches A" 60 nsx f ping -c1 -W2 "$A_IP"
+ip netns exec "$P-f" python3 -m http.server 8091 --bind "$F_IP" --directory "$WORK/real" >"$LOG/f-who.log" 2>&1 &
+F_WEB=$!
+EXTRA_PIDS+=($!)
+eventually "Y23: once f is known, its address is f's" 20 who "$F_IP" real
+
+# killed and started again: from the remembered list, over what was left
+kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+start_node a
+eventually "Y23: killed and started again: B's address is B's" 60 who "$B_IP" real
+ok "Y23: ... and f's is f's" who "$F_IP" real
+ok "Y23: ... with one rule for it" test "$(nsx a ip rule show | grep -c '^5099:')" = 1
+
+kill -TERM "${PID[f]}"; wait "${PID[f]}" 2>/dev/null; unset 'PID[f]'
+"$MESHD" revoke f --dir "$WORK/lh" >"$LOG/revoke-f.log" 2>&1
+eventually "Y23: once f is revoked, its address is that network's again" 60 who "$F_IP" impostor
+ok "Y23: ... while B's stays B's" who "$B_IP" real
+# (a server left running would keep its namespace, and the link to the WAN)
+kill "$F_WEB" "$WL_WEB"; wait "$F_WEB" "$WL_WEB" 2>/dev/null
+ip -n "$P-inet" link del i-f
+ip netns del "$P-f"
+ip netns del "$P-wl"
+ip -n "$P-a" link del v-w 2>/dev/null
+eventually "Y23: with the network gone, B is reached as before" 30 who "$B_IP" real
 # the table is put back when something removes it, and goes at stop
 guard_in() { nsx a nft list table inet meshd-in-mesh0 >/dev/null 2>&1; }
 ok "A has its table for what comes in" guard_in
@@ -836,9 +975,26 @@ kill_guard_leftover
 ok "a killed meshd leaves the table" guard_in
 nsx a "$MESHD" remove-device --dir "$WORK/nodes/a" >"$LOG/remove-device.log" 2>&1
 ok "... which remove-device takes out" bash -c "! ip netns exec $P-a nft list tables | grep -q meshd-in-"
+# C's address on its LAN lies in the range it advertises, so A's probe of it
+# takes the subnet route and is dropped. Nothing is wrong: nothing is said.
+nsx a nft -f - <<'EOT'
+table ip probes {
+  chain out {
+    type filter hook output priority 0;
+    oifname "mesh0" ip daddr 192.168.50.1 meta l4proto udp counter
+  }
+}
+EOT
+probed() { nsx a nft list table ip probes | grep -q 'counter packets [1-9]'; }
 start_node a
 eventually "A and B are direct again" 60 direct_to a b
 ip -n "$P-nat1" route del "$A_IP/32"
+eventually "A's probe of C's address on its LAN comes out of mesh0" 60 probed
+sleep 3
+no_astray_warning() { ! status_has "$1" "leads meshd's own packets"; }
+ok "meshd status on A does not warn of it" no_astray_warning a
+ok "and A still reaches C by its mesh address" has_ping a "$C_IP"
+nsx a nft delete table ip probes
 
 if [ "${HOLD_AFTER_PHASE1:-0}" = 1 ]; then echo "holding after phase 1 (kill the script to continue)"; sleep 3600 & wait $!; fi
 
@@ -1157,7 +1313,7 @@ eventually "both instances have their rules: a's table rule at 31901 and a2's at
 ok "N5: a2 (a router) has its own forwarding table, named after its interface" nsx a nft list table ip meshd-mesh1
 sleep 12
 RULES_A=$(rule_text a | grep -c fwmark)
-ok "N5: after two refreshes both instances still have exactly their rules ($RULES_A fwmark rules)" test "$RULES_A" = 2
+ok "N5: after two refreshes both instances still have exactly their rules ($RULES_A fwmark rules)" test "$RULES_A" = 4
 ok "N5: a's routes are in table 51900 and a2's in 51901" bash -c "ip netns exec $P-a ip -4 route show table 51900 | grep -q 'dev mesh0' && ip netns exec $P-a ip -4 route show table 51901 | grep -q 'dev mesh1'"
 ok "N5: a still pings C" has_ping a "$C_IP"
 ip netns exec "$P-a" "$MESHD" up --dir "$WORK/nodes/a2" >"$LOG/a2-second.log" 2>&1
@@ -1223,6 +1379,13 @@ ok "S8: strict: ... and the table holds no default or blackhole route (a blackho
 ok "S8: strict: the web target is unreachable (blocked, not leaked)" bash -c "! ip netns exec $P-a curl -s --max-time 4 http://$WEB_IP:$WEB_PORT/"
 ok "S8: strict: the lighthouse session still works (meshd's own packets are marked)" lh_up a
 ok "S8: strict: the uplink's own subnet is still reachable (main's connected route wins)" has_ping a 10.1.0.1
+# (the rule for the known computers looks into the same table, but the refusal
+# is a rule of its own behind the others: it must stay so)
+ip -n "$P-a" addr add 10.77.0.249/29 dev a-n1
+ip -n "$P-nat1" addr add 10.77.0.250/29 dev n1-a
+eventually "S8: strict: ... and so is an address of the uplink's subnet inside the mesh range that is no member's" 20 has_ping a 10.77.0.250
+ip -n "$P-a" addr del 10.77.0.249/29 dev a-n1
+ip -n "$P-nat1" addr del 10.77.0.250/29 dev n1-a
 kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
 sleep 1
 ok "S8: strict: after kill -9 the blackhole rule is still there (fails closed, not open)" blackhole_rule a
@@ -1334,6 +1497,23 @@ eventually "N2: the network is back: the lighthouse session is re-established wi
 eventually "N2: ... and so is the exit" 90 status_has a '^exit: ACTIVE'
 eventually "N2: ... and the web target sees C" 40 sees a 198.51.100.10
 stop_node a
+
+# not strict, after a kill, with a resolver that does not answer: the lookup
+# takes 5 s, and the killed run's table stays in until it is over
+sed -i 's|^exit_strict = .*|exit_strict = false|' "$WORK/nodes/a/config.toml"
+start_node a
+eventually "N2: not strict, resolver dead: a connects" 40 lh_up a
+kill -KILL "${PID[a]}"; wait "${PID[a]}" 2>/dev/null; unset 'PID[a]'
+nsx inet nft add table ip mute
+nsx inet nft add chain ip mute i '{ type filter hook input priority 0; policy accept; }'
+nsx inet nft add rule ip mute i udp dport 53 drop
+start_node a
+sleep 2
+ok "N2: ... after kill -9 the table is still in while the name is looked up" guard_in
+eventually "N2: ... and a connects" 40 lh_up a
+nsx inet nft delete table ip mute
+stop_node a
+sed -i 's|^exit_strict = .*|exit_strict = true|' "$WORK/nodes/a/config.toml"
 
 # A17: the exit node is dead and the lighthouse has a new address. The system's
 # lookup goes into the dead tunnel; meshd asks the name server by itself. (The
@@ -1493,6 +1673,38 @@ sleep 12
 ok "relay_only: B is still relayed (never direct) after the direct window" is_path a b relayed
 ok "relay_only: A still pings B" has_ping a "$B_IP"
 
+# b advertises a range that holds the lighthouse. A relayed peer's route that
+# covers it would send the datagrams to the lighthouse into the tunnel, where
+# each is wrapped into a longer one for the same place, without end.
+SLOWIP=$WORK/slow-ip-bin
+mkdir -p "$SLOWIP"
+printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$REAL_IP" >"$SLOWIP/ip"
+chmod +x "$SLOWIP/ip"
+stop_node a
+ip netns exec "$P-a" ip monitor route >"$WORK/routes.monitor" 2>&1 &
+MONITOR=$!
+sleep 1
+start_node_path "$SLOWIP:$PATH" a --relay-only
+eventually "a with a slow \`ip\` is connected (relay only)" 60 lh_up a
+eventually "and pings B" 60 has_ping a "$B_IP"
+eventually "and has refused b's route" 10 log_new a "not installing the route 203.0.113.0/28"
+sleep 3
+ok "the route that holds the lighthouse was not in for a moment" \
+  bash -c "! grep -q '203\.0\.113\.0/28 dev mesh0' $WORK/routes.monitor"
+kill "$MONITOR" 2>/dev/null
+wait "$MONITOR" 2>/dev/null
+
+# ... and when something else puts such a route in
+sent_into_tunnel() { nsx a cat /sys/class/net/mesh0/statistics/tx_packets; }
+before=$(sent_into_tunnel)
+ok "a route to the lighthouse through mesh0 is put in by hand" ip -n "$P-a" route add 203.0.113.0/28 dev mesh0
+sleep 6
+count=$(($(sent_into_tunnel) - before))
+ok "meshd's own packets do not go round: $count packets into mesh0 in 6 s (at most 500)" test "$count" -le 500
+eventually "meshd status says where the route leads them" 10 status_has a "leads meshd's own packets to 203.0.113.1 into the tunnel"
+ip -n "$P-a" route del 203.0.113.0/28 dev mesh0 2>/dev/null
+eventually "with the route gone A pings B again" 90 has_ping a "$B_IP"
+
 info "phase 5b: B behind a NAT that picks random ports (hole punching cannot work)"
 stop_node a
 stop_node b
@@ -1540,6 +1752,11 @@ eventually "at least 200 meshd datagrams were captured at the lighthouse (enroll
 # is the padded run). More TCP in phases 1 to 5b raises that peak: the headroom
 # under 5% is about 1.5 points. This capture ends before phase 5c, so the
 # crash, revocation and CRL phases after it are not judged for length.
+# The number first: a run has 3,000 to 5,000 datagrams. Many times that is
+# something sending without end.
+LH_COUNT=$(tcpdump -nn -r "$LH_PCAP" 2>/dev/null | wc -l)
+echo "  the capture holds $LH_COUNT datagrams"
+ok "the capture holds at most 20000 datagrams (nothing sends without end)" test "$LH_COUNT" -le 20000
 # Show why, if it fails (no pipefail: the status of the check itself is below).
 python3 "$PCHECK" "$LH_PCAP" 51820 random 0.05 2>&1 | sed 's/^/  pcap_check: /'
 ok "the captured datagrams look random: nonce, masked header and tag bytes all vary, and no length is more than 5%" python3 "$PCHECK" "$LH_PCAP" 51820 random 0.05

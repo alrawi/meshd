@@ -26,6 +26,23 @@ and they can slow, drop or block it. Packet sizes are hidden only with
 the HTTPS fallback looks much like a browser, but is no promise against a
 determined censor, and your domain name is visible in it.
 
+A network you are on can also hand out addresses of the mesh's own range
+(`10.77.0.0/24` unless you chose another; it is no secret). The address of a
+computer of the mesh that this one knows stays that computer's: what is sent to
+it goes into the mesh, whatever that network says. A computer is known once the
+two have been in touch, and until it is revoked, also after its certificate has
+ended: a clock that somebody else sets changes nothing about it. Every other
+address of that network is as it was. All of this holds while meshd runs.
+
+- **Linux** also takes nothing from that network in such a computer's name, but
+  for a DHCP server's answer (UDP from port 67 to port 68) where one there has
+  the address. What only goes *through* a router with that address goes on.
+- **macOS** has no such rule: a datagram from that network can reach the Mac's
+  local address in a computer's name (an answer to it goes to that computer).
+  And where the Mac's router itself has a computer's address, meshd puts in no
+  route, which would take the Mac off the internet: what is sent there goes to
+  the router and not to that computer, and `meshd status` says so.
+
 **A stranger who scans your server.** Gets no answer on the UDP port. With the
 TCP fallback the port is seen to be open, but nothing is sent before a valid
 first message. With the HTTPS fallback they see your web server and its
@@ -86,13 +103,25 @@ through the mesh. A Mac does not have this rule yet.
 ## What meshd does not protect against
 
 - Someone with root on one of your computers.
+- A local network inside the mesh range, for the computers this one has not been
+  in touch with yet (one that has just joined knows none): whoever holds such an
+  address there answers for it. Any other `.mesh` name, and every one while
+  meshd does not run, is asked of the network's name server, which can answer
+  what it likes. Nor is IPv6 guarded that way, but to use that takes the mesh's
+  `fd..` prefix, which nobody gets without the join string.
+- A route of a local network that is narrower than a subnet route you use
+  through the mesh takes that traffic on macOS (`meshd status` says so), as the
+  same network at a café does on either system.
 - Anything an exit node's destination or provider sees: from there on, traffic
   is as unprotected as it would be from that machine.
 - Hiding that you use a server, or traffic analysis by someone who watches it.
 - A revoked certificate on a computer whose clock is set back: a certificate
   leaves the revocation list a day after it has ended, and a computer that then
   believes an earlier date takes it again. That needs the revoked computer's
-  key and control of the other's clock.
+  key and control of the other's clock. A computer that was off from before a
+  revocation until the certificate had left the list also keeps that computer's
+  name and address (it makes no connection with it); deleting `peers.cache`
+  while meshd is stopped ends that.
 - With an exit node: IPv6 goes through it only from a Linux client through a
   Linux exit node that has IPv6 of its own; otherwise it is refused while the
   exit is in use. DNS is not managed: a name server on your own network is asked
@@ -108,7 +137,8 @@ through the mesh. A Mac does not have this rule yet.
   IPv6). On a Mac that is a router, a pf rule of meshd's drops them over IPv4;
   over IPv6 it is macOS alone (see INSTALL.md). Linux has meshd's own rule;
   where the mesh network holds a computer's local network, that network is let
-  in, and whoever is on it can send as a member with an address in it.
+  in, and whoever is on it can send with any address in it that is not a known
+  computer's.
 - With an exit node, a hostile local network: a route it hands out (DHCP, IPv6
   router advertisement) wins over the exit route, `exit_strict` included, and
   that traffic leaves past the tunnel, where the network sees and can answer it.

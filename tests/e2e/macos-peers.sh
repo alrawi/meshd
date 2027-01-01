@@ -14,6 +14,7 @@
 # No pipefail: see macos-smoke.sh.
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+DEADLINE=${DEADLINE:-960} # (the CI step has 18 min)
 # shellcheck source=tests/e2e/macos-lib.sh
 . "$HERE/macos-lib.sh"
 
@@ -143,6 +144,111 @@ eventually "the lighthouse session is up" 30 lighthouse_up
 IF=$(route_iface "$PEER")
 eventually "ping of a peer is answered again" 30 ping1 "$PEER"
 
+# ---- a local network with a computer's address ------------------------------
+# A café hands this Mac an address inside the mesh range, and somebody there
+# has a peer's address too. Played on a feth pair: before meshd, that one
+# answers; with meshd the peer does, and every other address of that network is
+# as it was.
+CAFE=10.77.0.1
+cafe_pings() { grep -c "^echo $1\$" "$WORK/cafe.log"; }
+on_cafe() { [ "$(route_iface "$1")" = feth5 ]; }
+in_mesh() { case "$(route_iface "$PEER")" in utun*) return 0 ;; *) return 1 ;; esac; }
+cafe_play() { # what kind of Mac
+  info "a local network that holds a peer's address: $1"
+  CAFE_PID=""
+  if ifconfig feth5 create && ifconfig feth6 create && ifconfig feth5 peer feth6 &&
+    ifconfig feth5 inet 10.77.0.50/26 up && ifconfig feth6 up; then
+    python3 -I "$HERE/macos_cafe.py" feth6 "$(ifconfig feth6 | awk '$1 == "ether" { print $2 }')" \
+      "$CAFE" "$PEER" >"$WORK/cafe.log" 2>&1 &
+    CAFE_PID=$!
+    CAPTURES=$CAFE_PID
+    eventually "(setup) the played network is there" 10 grep -q ready "$WORK/cafe.log"
+    eventually "(before) without meshd the one there answers for the peer" 20 ping1 "$PEER"
+    ok "(before) ... it was that one" test "$(cafe_pings "$PEER")" -gt 0
+    start_up
+    eventually "meshd up is up beside that network" 20 is_up
+    eventually "the lighthouse session is up" 30 lighthouse_up
+    eventually "the peer's address is routed into the tunnel" 30 in_mesh
+    eventually "... and answers" 30 ping1 "$PEER"
+    echo "pf: $(pfctl -a com.apple/meshd -sr 2>/dev/null | grep block)"
+    echo "pf table: $(pfctl -a com.apple/meshd -t meshd_mesh -T show 2>/dev/null | tr -d ' ' | tr '\n' ' ')"
+    BEFORE=$(cafe_pings "$PEER")
+    ok "... the peer itself" ping1 "$PEER"
+    ok "... and nothing of it reaches that network" test "$(cafe_pings "$PEER")" = "$BEFORE"
+    ok "(control) another address of that network is answered there" ping1 "$CAFE"
+    ok "(control) ... by the one there" test "$(cafe_pings "$CAFE")" -gt 0
+    eventually "status says which addresses are held" 40 status_has "network of feth5 .*$PEER (peer)"
+    # what a router's route, back after a change of Wi-Fi, does
+    # (meshd may put its own back between the two commands: then again)
+    TAKEN=$(grep -c "removing the route for $PEER through" "$WORK/up.log")
+    taken() { test "$(grep -c "removing the route for $PEER through" "$WORK/up.log")" -gt "$TAKEN"; }
+    route -n monitor >"$WORK/monitor" 2>&1 &
+    MONITOR=$!
+    CAPTURES="$CAFE_PID $MONITOR"
+    sleep 1
+    for _ in 1 2 3 4 5; do
+      route -n delete -host "$PEER" >/dev/null 2>&1
+      route -n add -host "$PEER" "$CAFE" >/dev/null 2>&1 && break
+    done
+    # (10 s: a route for one address wakes meshd, it does not wait for the
+    # next look)
+    eventually "a router's route for the peer's address is seen at once" 10 taken
+    eventually "... and meshd takes the address back" 10 in_mesh
+    ok "... and the peer answers" ping1 "$PEER"
+    # meshd's own routes for single addresses wake its own watch: one more
+    # look, no chain of them
+    changes() { grep -c '^RTM_\(ADD\|DELETE\|CHANGE\).*errno 0.*HOST.*STATIC' "$WORK/monitor"; }
+    sleep 6
+    CHANGES=$(changes)
+    echo "static host route changes around the router's route: $CHANGES"
+    ok "(control) the routing socket showed them" test "$CHANGES" -gt 0
+    sleep 10
+    ok "... and then the routes rest" test "$(changes)" = "$CHANGES"
+    kill "$MONITOR" 2>/dev/null
+    wait "$MONITOR" 2>/dev/null
+    CAPTURES=$CAFE_PID
+    # the router itself has the peer's address: no route, and it is said
+    route -n add -ifscope feth5 default "$PEER" >/dev/null 2>&1
+    eventually "a router with the peer's address is left reachable" 45 on_cafe "$PEER"
+    # (the status file is written every few seconds)
+    eventually "... and status says it" 15 status_has "goes to the router and not to peer"
+    route -n delete -ifscope feth5 default >/dev/null 2>&1
+    eventually "... and without it the address is the peer's again" 45 in_mesh
+    kill "$CAFE_PID" 2>/dev/null
+    wait "$CAFE_PID" 2>/dev/null
+    CAPTURES=""
+    stop_up
+    ok "after the stop no route for the peer's address is left" test -z "$(netstat -rn -f inet | awk -v p="$PEER" '($1 == p || $1 == p "/32") && $4 ~ /^utun/')"
+  else
+    fail "(setup) no third feth pair"
+  fi
+  ifconfig feth5 destroy 2>/dev/null
+  ifconfig feth6 destroy 2>/dev/null
+}
+stop_up
+cafe_play "a router"
+# ... and one that only uses the mesh, as most do
+configure mac 'forward = false'
+CAFE_FWD=$(sysctl -n net.inet.ip.forwarding)
+sysctl -w net.inet.ip.forwarding=0 >/dev/null
+cafe_play "no router"
+sysctl -w net.inet.ip.forwarding="$CAFE_FWD" >/dev/null
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+start_up
+eventually "meshd up is up again" 20 is_up
+eventually "the lighthouse session is up" 30 lighthouse_up
+IF=$(route_iface "$PEER")
+eventually "ping of a peer is answered without that network" 30 ping1 "$PEER"
+# a route tied to the main interface, as a router could give one
+GATEWAY=$(route -n get default | awk '$1 == "gateway:" { print $2 }')
+ok "(setup) a route for the peer's address, tied to $DEFAULT_IF" \
+  route -n add -host "$PEER" "$GATEWAY" -ifscope "$DEFAULT_IF"
+echo "routes for it: $(netstat -rn -f inet | awk -v p="$PEER" '$1 == p || $1 == p "/32"' | tr '\n' ';')"
+echo "route get: $(route -n get "$PEER" 2>&1 | tr -s ' \n' ' ')"
+ok "... does not take the address from the mesh" in_mesh
+ok "... and the peer answers" ping1 "$PEER"
+route -n delete -host "$PEER" -ifscope "$DEFAULT_IF" >/dev/null 2>&1
+
 # ---- a subnet route, there and back -----------------------------------------
 info "a subnet route through a played router"
 eventually "a host behind the router answers ping" 30 ping1 10.99.0.7
@@ -268,6 +374,10 @@ if eventually "the exit becomes active" 45 exit_on; then
   ok "TCP through the exit node and the answer back" echo_from 203.0.113.9 80 gw "$MAC"
   ok "DNS through the exit node and the answer back" dns_to 203.0.113.53
   ok "a real internet address goes through it too" echo_from 1.0.0.1 80 gw "$MAC"
+  # Other programs of this machine (a CI runner's agent among them) go into the
+  # tunnel too while the exit is on: to a played node, their HTTPS gets no
+  # answer, so that they wait and try again, instead of reading our echo.
+  ok "... and what is sent to port 443 there is left unanswered" unanswered 1.0.0.1 443
   ok "the exit node saw this machine's mesh address" heard gw "served ping from $MAC to 203.0.113.9"
   eventually "peers are still reached with the exit on" 20 ping1 "$PEER"
   ok "... and the relayed one" ping1 "$FAR"
@@ -683,7 +793,8 @@ status | grep 'mesh route:'
 for n in 10.77.0.0/24 10.77.0.0/25 10.77.0.128/25; do route -n delete -net "$n" >/dev/null 2>&1; done
 # (3 s measured; a ping that fails takes 2.5 s, so 4 s allowed two tries)
 eventually "all three routes deleted: the peer is reached again within 8 s" 8 ping1 "$PEER"
-ok "... the halves are back" halves_on_us
+# (the peer may answer by its own new route before meshd has put them back)
+eventually "... the halves are back" 8 halves_on_us
 eventually "... and status no longer names the other one" 10 not_held
 arm_watchdog 60
 vpn_takes_default

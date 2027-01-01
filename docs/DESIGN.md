@@ -1169,7 +1169,10 @@ endpoints and the last proven direct address. It is written when its content
 changed, first 10 s after the start, then at most every 5 minutes, and at a
 clean stop. A file that does not parse is ignored whole. A certificate in it
 counts only if it verifies against the CA and the saved revocation list, and a
-newer list removes entries.
+newer list removes entries. The clock is left out of that: an ended certificate
+keeps its computer's name and address (no connection is made with it), so that
+whoever sets the clock cannot take them; such entries give way first when the
+list is full.
 
 With no lighthouse session for 5 s, the remembered peers are put in the peer
 table with those addresses; handshakes and PINGs then go to them as to any
@@ -1294,6 +1297,16 @@ that a restart wakes no resting node.
     of such a client's rules, which come before `main` (Tailscale: table 52 at
     5270). Where the machine has IPv6 inside the mesh, the same rule for the
     mesh's /48: the names lead to both addresses.
+    A local network may hold addresses of the mesh range (a café's router
+    hands them out), and its routes in `main` are narrower than the mesh's.
+    Each known computer (the list the names come from) therefore has a /32
+    route through the mesh interface in meshd's table, and one rule ahead of
+    the one above (`to <mesh network> lookup <table>
+    suppress_prefixlength 0`, 5099) looks there first. A lookup for one card
+    (a DHCP client's) passes over those routes.
+    On macOS each known computer has a host route through the interface; a
+    router's route or a neighbour entry for that address is removed for it,
+    but not where the default router has the address.
   - macOS: beside the mesh network's route meshd always has its two halves
     (`/25`, `/25` for a `/24`) through its interface. They are more specific,
     so they win when the whole route is taken over or removed. None are added
@@ -1304,8 +1317,8 @@ that a restart wakes no resting node.
   that takes the halves or goes ahead of the rule is not fought; status then
   says the mesh is not reachable. On macOS meshd also watches the routing
   table (`PF_ROUTE`) and looks again within 2 to 3 seconds of a change to a
-  network or default route, so the socket follows the default route without
-  waiting for the refresh.
+  network or default route, or to a static route for one address, so the socket
+  follows the default route without waiting for the refresh.
 
 **Names (0.9).** While `meshd up` runs, `/etc/hosts` holds a block between
 `# meshd <interface> begin` and `# meshd <interface> end` (on macOS, where the
@@ -1356,12 +1369,30 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
 - Where Linux has no `/dev/net/tun` the same trait is implemented on a veth
   pair (next section).
 - The engine reports changes through `Hooks`, called on their own thread in
-  order: the set of accepted subnet routes, the exit node, and the set of
-  underlay addresses for which exit routing needs host routes: the resolved
-  lighthouse address plus the endpoints of peers that are proven direct (a
+  order: the set of underlay addresses that meshd reaches outside the tunnel,
+  then the set of accepted subnet routes, then the exit node. The addresses are
+  the lighthouse's IPv4 address in use for UDP and the last known ones for TCP
+  and HTTPS (a lost connection does not take them out; an address it has left
+  is not kept) plus the endpoints of peers that are proven direct (a
   PONG sealed under the peer's session key arrived from that address within the
   direct window). Unproven candidates are never reported, so what a hostile
-  node registers cannot reach the host-route set.
+  node registers cannot keep a route out. The order matters: a subnet route
+  that covers one of these addresses must not be installed even briefly.
+- **meshd's own packets never go into the tunnel.** A route may still lead
+  there (put in by hand or by another program, or a macOS socket that is not
+  bound for a moment). Such a datagram would be wrapped for a peer into a
+  longer one to the same address, which the same route leads back, without
+  end. So the engine drops a packet from the device whose source is one of
+  this machine's addresses and that is UDP from the port of its own socket, or
+  TCP of its own connection to the lighthouse (with the later fragments of such
+  a datagram). It counts them all. It logs and shows in `meshd status` where
+  the first was going that was for the lighthouse or a proven peer: a probe of
+  some other address that a subnet route covers is dropped as well, and nothing
+  is wrong then. Nobody else can send from those ports at those addresses;
+  forwarded packets have other sources, and a second meshd has other ports.
+  A consequence on Linux: a member whose address on a local network lies in a
+  range that a subnet router advertises is not proven direct at that address
+  from elsewhere; it is relayed, or direct at another address.
 - `OsRoutes` implements `Hooks`. It keeps a *desired* state (last events, the
   machine's local subnets, its default gateway) and an *installed* state, and
   turns the difference into operations on a `RouteNet` (Linux or macOS). Every
@@ -1418,7 +1449,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     `rule_priority`; a start otherwise removes the stale rules and table of a
     dead run. Two meshes on one host need distinct `runtime_dir`, `interface`,
     `route_table`, `fwmark` and `rule_priority` (the nft table and the iptables
-    comment tag carry the interface name); only one of them can have an exit,
+    comment tag carry the interface name), and different mesh networks (the
+    member rules of one would take the other's); only one of them can have an exit,
     since each one's table rule would take the other's tunnel packets.
 
     **Reverse-path filtering and the connmark rules.** With the exit route in,
@@ -1568,7 +1600,10 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     com.apple/meshd -f -`: first the translation rule `nat on <egress if> from
     <mesh net> to any -> (<egress if>)`, then `pass in quick on <utun> inet from
     <mesh net> to any keep state` (stateful, so replies are allowed back) and
-    `block drop in quick on ! <utun> inet from any to <mesh net>`; then `pfctl
+    `block drop in quick on ! <utun> inet from any to <mesh net>` (where this
+    Mac has an address inside the mesh range on another interface, the block is
+    to a table of the range without it, loaded again when it changes: the Mac
+    is not cut off from that network); then `pfctl
     -E`, whose token is kept and released with `pfctl -X <token>` on shutdown,
     after the anchor is flushed. The egress interface is the default route's. A
     subnet router has a `nat` rule more for every other interface that one of
@@ -1588,9 +1623,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   `src/platform/guard.rs`. It is in before the address is put on the interface
   and goes after the address is gone, and it follows interfaces, addresses and
   routes as they change (a new address within a quarter of a second). The other
-  rules need no exception of that kind: the policy rule for the mesh network
-  looks in `main`, where the narrower route of a local network wins, and only
-  public routes can go round an exit node.
+  rules need no exception of that kind: only public routes can go round an exit
+  node.
 - **Crash recovery and the state file.** `<runtime_dir>/state` (TOML) records
   what a run has changed: the original forwarding and `src_valid_mark` values
   (only if meshd changed them), the nft tables, iptables rules and pf anchor
