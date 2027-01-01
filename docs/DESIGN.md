@@ -2177,7 +2177,13 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   mesh addresses, so no answer is expected (not tried). Sockets bound to the
   interface itself (`IP_BOUND_IF`, as meshd's are) always use the scoped
   default. Connected UDP sockets were not checked separately with forwarding
-  on.
+  on. Seen on a Mac with macOS 15.6, forwarding off, exit node on: no new TCP
+  connection went past the tunnel over IPv4 or IPv6, while connections opened
+  before went on directly over both; UDP to port 443 over IPv6 was seen too,
+  opened at an unknown time. A later mend could use `pf` to let connections
+  pass that were begun after the exit came up, and to answer the packets of
+  older ones with a reset, so that programs connect again through the tunnel.
+  It is not built.
 - **What has not run on macOS.** A second machine: the other computers are
   played on the runner, so there is no NAT between them, no hole punching and
   no real uplink that loses or changes anything. A change of the uplink's own
