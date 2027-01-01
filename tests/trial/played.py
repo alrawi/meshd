@@ -4,6 +4,9 @@ connections to any address, echoes TCP and UDP, opens connections to the
 machine when told to, and writes down every packet that comes out of the card.
 
   played.py IF OWN_MAC CARD_MAC COMMANDS ADDRESS...
+
+RELAY=ADDR,ADDR in the environment: UDP to these goes on to 127.0.0.1:4433 and
+the answers come back (a real server behind the played network).
 """
 
 import fcntl
@@ -63,6 +66,9 @@ def tcp(src, sport, dst, dport, seq, ack, flags, data=b""):
     send(src, dst, 6, head + data)
 
 
+relayed = {socket.inet_pton(V6 if ":" in a else V4, a) for a in os.environ.get("RELAY", "").split(",") if a}
+relays = {}  # socket -> (far, far port, near, near port)
+by_flow = {}
 conns = {}  # (far, far port, near, near port) -> state; far is the machine
 
 
@@ -116,7 +122,15 @@ def on_ip(src, dst, proto, seg):
         sport, dport = struct.unpack("!HH", seg[:4])
         data = seg[8:]
         log("rx udp", text(src), sport, text(dst), dport, "len=%d" % len(data), repr(data[:40].rstrip()))
-        send(dst, src, 17, struct.pack("!4H", dport, sport, 8 + len(data), 0) + data)
+        if dst in relayed:
+            flow = (src, sport, dst, dport)
+            if flow not in by_flow:
+                by_flow[flow] = socket.socket(V4, socket.SOCK_DGRAM)
+                by_flow[flow].connect(("127.0.0.1", 4433))
+                relays[by_flow[flow]] = flow
+            by_flow[flow].send(data)
+        else:
+            send(dst, src, 17, struct.pack("!4H", dport, sport, 8 + len(data), 0) + data)
     elif proto == 58 and len(seg) >= 24 and seg[0] == 135 and seg[8:24] in mine:
         target = seg[8:24]
         na = struct.pack("!BBHI", 136, 0, 0, 0x60000000) + target + b"\x02\x01" + own
@@ -143,7 +157,13 @@ done = 0
 port = 20000 + int(time.time()) % 30000
 log("ready")
 while True:
-    if select.select([bpf], [], [], 0.2)[0]:
+    ready = select.select([bpf, *relays], [], [], 0.2)[0]
+    for r in ready:
+        if r != bpf:
+            src, sport, dst, dport = relays[r]
+            data = r.recv(65536)
+            send(dst, src, 17, struct.pack("!4H", dport, sport, 8 + len(data), 0) + data)
+    if bpf in ready:
         data = os.read(bpf, size)
         at = 0
         while at + 18 <= len(data):

@@ -25,4 +25,4 @@ jobs:
           git checkout --detach FETCH_HEAD
       - name: Trial
         timeout-minutes: 10
-        run: sudo tests/trial/trial.sh
+        run: sudo tests/trial/trial.sh quic

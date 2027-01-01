@@ -75,10 +75,12 @@ rules() { # card...
 pass out quick on $c proto tcp from any to <meshd_local> no state
 pass out quick on $c proto tcp from any to $LH port = $LHPORT no state
 pass out quick on $c proto udp from any port = $MUDP to any no state
-pass out quick on $c proto udp from any to <meshd_local> port = 443 no state
 pass in quick on $c proto tcp from any to any flags S/SA keep state
 pass out quick on $c proto tcp from any to any flags S/SA keep state
 block return-rst out quick on $c proto tcp from any to any
+RULES
+    [ -n "${NO443:-}" ] || cat <<RULES
+pass out quick on $c proto udp from any to <meshd_local> port = 443 no state
 block return out quick on $c proto udp from any to any port = 443
 RULES
   done
@@ -86,6 +88,8 @@ RULES
   # on): it still has the card's address
   [ -z "$UT" ] || cat <<RULES
 block return-rst out quick on $UT proto tcp from { 10.205.0.1, 2001:db8:c5::1, 10.203.0.1, 2001:db8:c3::1 } to any
+RULES
+  [ -z "$UT" ] || [ -n "${NO443:-}" ] || cat <<RULES
 block return out quick on $UT proto udp from { 10.205.0.1, 2001:db8:c5::1, 10.203.0.1, 2001:db8:c3::1 } to any port = 443
 RULES
 }
@@ -167,8 +171,59 @@ for _ in $(seq 1 50); do UT=$(head -1 "$OUT/utun"); case "$UT" in utun*) break ;
 echo "tunnel: $UT"
 say "the rules, as pf reads them back"
 rules feth5 | pfctl -n -v -f - 2>&1 | grep -v ALTQ
-tcpdump -l -n -i "$UT" 'tcp[tcpflags] & tcp-syn != 0' >"$OUT/tunnel.dump" 2>/dev/null &
+tcpdump -l -n -i "$UT" 'tcp[tcpflags] & tcp-syn != 0 or udp port 443' >"$OUT/tunnel.dump" 2>/dev/null &
 DUMP_PID=$!
+
+# ---- real QUIC against a block that ends after 90 s --------------------------
+quic() { # name host idle [card]
+  "$OUT/venv/bin/python3" "$HERE/quicpeer.py" client "$@" >>"$D/quic.log" 2>&1 &
+  PIDS+=($!)
+}
+quic_scenario() {
+  python3 -m venv "$OUT/venv" && "$OUT/venv/bin/pip" -q install aioquic==1.2.0 || exit 1
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$OUT/key.pem" -out "$OUT/cert.pem" -days 1 -subj /CN=trial 2>/dev/null
+  swiftc -O -o "$OUT/quic" "$HERE/quic.swift" 2>&1 | head -20
+  export RELAY=203.0.113.44,2001:db8:beef::44
+  begin quic
+  sysctl -w net.inet.ip.forwarding=0 net.inet6.ip6.forwarding=0 >/dev/null
+  "$OUT/venv/bin/python3" "$HERE/quicpeer.py" serve "$OUT/cert.pem" "$OUT/key.pem" 4433 >"$D/server.log" 2>&1 &
+  PIDS+=($!)
+  sleep 2
+  mark old-opened
+  quic q4-idle30 203.0.113.44 30 feth5
+  quic q4-idle60 203.0.113.44 60 feth5
+  quic q6-idle30 2001:db8:beef::44 30 feth5
+  "$OUT/quic" nw-default 203.0.113.44 0 >>"$D/quic.log" 2>&1 &
+  PIDS+=($!)
+  "$OUT/quic" nw-idle30 203.0.113.44 30000 >>"$D/quic.log" 2>&1 &
+  PIDS+=($!)
+  programs old.log wg-like,udp,203.0.113.9,443,if=feth5 wg-like6,udp,2001:db8:beef::9,443,if=feth5
+  sleep 8
+  mark exit-and-rules-in
+  exit_in feth5 5 >/dev/null
+  rules_in feth5
+  sleep 10
+  quic new-during-block 203.0.113.44 30
+  sleep 80
+  mark block-lifted
+  NO443=1 rules_in feth5
+  pfctl -a "$ANCHOR" -s rules 2>/dev/null
+  sleep 5
+  quic q4-new 203.0.113.44 30
+  "$OUT/quic" nw-new 203.0.113.44 30000 >>"$D/quic.log" 2>&1 &
+  PIDS+=($!)
+  sleep 50
+  mark end
+  end
+  say "QUIC clients"
+  sed 's/^\([0-9.]*\)/\1/' "$D/quic.log" | head -80
+  say "server side"; grep -v listening "$D/server.log" | head -30
+  say "marks"; cat "$D/marks"
+  say "into the tunnel, to port 443"
+  grep -E '\.443:|\.443 ' "$OUT/tunnel.dump" | awk '{ print $3, $4, $5 }' | sort | uniq -c | head
+  python3 -I "$HERE/report.py" "$D" quic
+}
+if [ "${1:-}" = quic ]; then quic_scenario; exit 0; fi
 
 # ---- control, rules, new connections, removal --------------------------------
 scenario() { # name forwarding pf(off|other)
