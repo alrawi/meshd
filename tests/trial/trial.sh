@@ -182,7 +182,7 @@ quic() { # name host idle [card]
 quic_scenario() {
   python3 -m venv "$OUT/venv" && "$OUT/venv/bin/pip" -q install aioquic==1.2.0 || exit 1
   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$OUT/key.pem" -out "$OUT/cert.pem" -days 1 -subj /CN=trial 2>/dev/null
-  swiftc -O -o "$OUT/quic" "$HERE/quic.swift" 2>&1 | head -20
+  swiftc -O -o "$OUT/nwquic" "$HERE/quic.swift" 2>&1 | head -20
   export RELAY=203.0.113.44,2001:db8:beef::44
   begin quic
   sysctl -w net.inet.ip.forwarding=0 net.inet6.ip6.forwarding=0 >/dev/null
@@ -193,9 +193,9 @@ quic_scenario() {
   quic q4-idle30 203.0.113.44 30 feth5
   quic q4-idle60 203.0.113.44 60 feth5
   quic q6-idle30 2001:db8:beef::44 30 feth5
-  "$OUT/quic" nw-default 203.0.113.44 0 >>"$D/quic.log" 2>&1 &
+  "$OUT/nwquic" nw-default 203.0.113.44 0 >>"$D/quic.log" 2>&1 &
   PIDS+=($!)
-  "$OUT/quic" nw-idle30 203.0.113.44 30000 >>"$D/quic.log" 2>&1 &
+  "$OUT/nwquic" nw-idle30 203.0.113.44 30000 >>"$D/quic.log" 2>&1 &
   PIDS+=($!)
   programs old.log wg-like,udp,203.0.113.9,443,if=feth5 wg-like6,udp,2001:db8:beef::9,443,if=feth5
   sleep 8
@@ -210,7 +210,7 @@ quic_scenario() {
   pfctl -a "$ANCHOR" -s rules 2>/dev/null
   sleep 5
   quic q4-new 203.0.113.44 30
-  "$OUT/quic" nw-new 203.0.113.44 30000 >>"$D/quic.log" 2>&1 &
+  "$OUT/nwquic" nw-new 203.0.113.44 30000 >>"$D/quic.log" 2>&1 &
   PIDS+=($!)
   sleep 50
   mark end
