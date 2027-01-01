@@ -41,7 +41,7 @@
 //!   route.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -51,7 +51,8 @@ use crate::cert::{format_cidr, net_contains};
 use crate::error::{Error, Result};
 use crate::node::{ExitInfo, Hooks, RouteEntry};
 use crate::platform::cmd::{failure_text, Cmd, Output, Runner};
-use crate::platform::ifaddrs::list_interfaces;
+use crate::platform::exitpf::{Cards, Ended, ExitPf};
+use crate::platform::ifaddrs::{list_addrs, list_interfaces};
 use crate::platform::marks::Marks;
 use crate::platform::net::{
     macos_ipv6_interface, macos_primary, parse_linux_default, parse_macos_defaults,
@@ -135,6 +136,9 @@ pub struct Installed {
     /// The route fought over is a half of the exit route: it is in for a
     /// moment now and then only.
     pub exit_contested: bool,
+    /// The exit route is in: whether the connections opened before it could
+    /// be ended (macOS).
+    pub ended: Ended,
 }
 
 /// So many repairs of one route within [`FIGHT_WINDOW`] are a fight.
@@ -465,6 +469,11 @@ pub trait RouteNet: Send + Sync {
     fn set_base_route6(&self, _net: Ipv6Addr) {}
     /// The port of meshd's bound UDP socket (Linux: for the connmark rules).
     fn set_socket_port(&self, _port: u16) {}
+    /// Where meshd's TCP connection to the lighthouse may go (macOS: the
+    /// rules that end old connections leave it alone).
+    fn set_lighthouse(&self, _at: &[SocketAddr]) {}
+    /// Called several times a second, for what is due by the clock.
+    fn tick(&self) {}
     /// TCP connections that were open before the exit route went in go on
     /// by the way they had (macOS), so status and log speak of new ones.
     fn keeps_open_connections(&self) -> bool {
@@ -2135,6 +2144,25 @@ pub struct MacNet {
     probe_hold: Duration,
     /// The addresses of this machine's interfaces, replaceable in tests.
     local: Box<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
+    /// The rules that end what was open before the exit route.
+    pf: ExitPf,
+}
+
+/// The addresses of the cards, for [`ExitPf`]. A debug build, as the tests
+/// use it, takes the cards to put rules on from `MESHD_TEST_PF_CARDS` (names
+/// with commas between, or `none`): a test must not end the connections of
+/// the machine it runs on.
+fn pf_cards() -> Cards {
+    let all = || list_addrs().unwrap_or_default();
+    #[cfg(debug_assertions)]
+    if let Ok(only) = std::env::var("MESHD_TEST_PF_CARDS") {
+        return Box::new(move || {
+            let mut all = all();
+            all.retain(|a| only.split(',').any(|n| n == a.name));
+            all
+        });
+    }
+    Box::new(all)
 }
 
 /// Another VPN's interface: a route it has for one address stays.
@@ -2231,6 +2259,8 @@ impl MacNet {
     /// one stays, and stays recorded, while a half may still be in: the
     /// halves are never in without it.
     fn delete_all(&self, mine: &mut Mine) -> bool {
+        // (the rules are never in without the exit route)
+        self.pf.down();
         self.remove_mesh6(mine);
         let mut all: Vec<(Ipv4Addr, u8)> = mine.routes.iter().copied().collect();
         all.sort_by_key(|r| u8::from(!EXIT_HALVES.contains(r)));
@@ -2680,6 +2710,7 @@ impl MacNet {
             ipv6_blocked: false,
             ipv6_carried: false,
             ipv6_open: false,
+            ended: Ended::Not,
             bypass4: None,
             bypass6: None,
             around: None,
@@ -2694,6 +2725,7 @@ impl MacNet {
 
     pub fn new(runner: Arc<dyn Runner>, mesh_if: &str, state: Arc<StateFile>) -> MacNet {
         MacNet {
+            pf: ExitPf::new(runner.clone(), state.clone(), mesh_if, pf_cards()),
             runner,
             mesh_if: mesh_if.to_owned(),
             state,
@@ -2982,6 +3014,18 @@ impl RouteNet for MacNet {
         lock_set(&self.mine).probe_failed = None;
     }
 
+    fn set_socket_port(&self, port: u16) {
+        self.pf.add_udp_port(port);
+    }
+
+    fn set_lighthouse(&self, at: &[SocketAddr]) {
+        self.pf.set_lighthouse(at);
+    }
+
+    fn tick(&self) {
+        self.pf.tick();
+    }
+
     fn sync(&self, want: &Want) -> Installed {
         let mut all = lock_set(&self.mine);
         self.retry.store(false, Ordering::Relaxed);
@@ -3015,6 +3059,10 @@ impl RouteNet for MacNet {
             }
         }
         all.unreadable = false;
+        // the rules go out before the exit route does
+        if uplink.is_none() {
+            self.pf.down();
+        }
         let mut skipped = Vec::new();
         let mut wanted: BTreeSet<(Ipv4Addr, u8)> = BTreeSet::new();
         for &(n, p) in &want.subnets {
@@ -3218,6 +3266,7 @@ impl RouteNet for MacNet {
         }
         let mine = &mut all.routes;
         if uplink.is_none() {
+            self.pf.down();
             for h in EXIT_HALVES {
                 if mine.contains(&h) && self.delete_route(h, &self.mesh_if) {
                     mine.remove(&h);
@@ -3320,6 +3369,10 @@ impl RouteNet for MacNet {
             && (!want.exit || macos_primary(&table.defaults, &self.mesh_if).is_none());
         self.sync_block6(&mut all, waiting, &mut have);
         self.check_bypass(&mut have);
+        // after the routes: what is reset connects again through them
+        if have.exit {
+            have.ended = self.pf.up();
+        }
         have
     }
 
@@ -3332,8 +3385,10 @@ impl RouteNet for MacNet {
     }
 
     fn remove_stale(&self, prev: Option<&Changes>) -> bool {
+        let token = prev.and_then(|p| p.mac_exit_pf_token.as_deref());
+        let pf = self.pf.remove_stale(token);
         let Some(prev) = prev else {
-            return self.remove_stale_block6();
+            return self.remove_stale_block6() || pf;
         };
         let routes = self.remove_stale_routes(prev);
         // the scoped default is on the uplink: it outlives the interface
@@ -3357,7 +3412,7 @@ impl RouteNet for MacNet {
             }
         });
         let block6 = self.remove_stale_block6();
-        routes || scoped || block6
+        routes || scoped || block6 || pf
     }
 
     fn remove_all(&self) -> bool {
@@ -3372,6 +3427,7 @@ impl RouteNet for MacNet {
             Err(std::sync::TryLockError::WouldBlock) => {
                 // another thread is in the middle of changing routes: go by
                 // what the state file says we added
+                self.pf.down_forced();
                 let changes = self.state.snapshot();
                 let routes = changes.mac_routes;
                 let mut all: Vec<(Ipv4Addr, u8)> = routes
@@ -3462,6 +3518,9 @@ const IPV6_WAITING: &str = "IPv6 stays refused while IPv4 has no network to reac
 
 const OPENED_BEFORE: &str = "connections opened before it came up may still go out directly: \
                              restart those programs";
+
+const OPENED_ENDED: &str = "TCP and QUIC connections opened before it came up were ended; \
+                            other UDP opened before may go on directly";
 
 const EXIT_CONTESTED: &str = "warning: exit: NOT ACTIVE all the time: something keeps removing \
      meshd's exit routes (another VPN?), and in between IPv4 goes out DIRECTLY";
@@ -3830,9 +3889,13 @@ impl Inner {
                 let whole = self.have.around.is_none() && self.have.dns.is_none();
                 if self.net.keeps_open_connections() {
                     let but = if whole { "" } else { " (not all: see above)" };
+                    let old = match self.have.ended {
+                        Ended::Yes => OPENED_ENDED,
+                        Ended::Not | Ended::Failed(_) => OPENED_BEFORE,
+                    };
                     crate::errln!(
                         "meshd: EXIT NODE ACTIVE: new IPv4 connections{but} now go through \
-                         {name}; {OPENED_BEFORE}"
+                         {name}; {old}"
                     );
                 } else {
                     let what = if whole {
@@ -3928,7 +3991,13 @@ impl Inner {
         }
         if self.net.keeps_open_connections() && lines.iter().any(|l| l.starts_with("exit: ACTIVE"))
         {
-            lines.push(format!("exit: {OPENED_BEFORE}"));
+            lines.push(match &self.have.ended {
+                Ended::Yes => format!("exit: {OPENED_ENDED}"),
+                Ended::Not => format!("exit: {OPENED_BEFORE}"),
+                Ended::Failed(why) => {
+                    format!("exit: {OPENED_BEFORE} (they could not be ended: {why})")
+                }
+            });
         }
         lines.extend(self.have.around.as_deref().map(exit_around));
         lines.extend(self.have.dns.as_deref().map(dns_beside));
@@ -4038,6 +4107,11 @@ impl Hooks for OsRoutes {
         }
     }
 
+    fn on_lighthouse_changed(&self, at: &[SocketAddr]) {
+        // (without the lock: a reconcile must not hold this back)
+        self.net.set_lighthouse(at);
+    }
+
     fn status_lines(&self) -> Vec<String> {
         self.board.lines()
     }
@@ -4047,6 +4121,7 @@ impl Hooks for OsRoutes {
 mod tests {
     use super::*;
     use crate::platform::cmd::FakeRunner;
+    use crate::platform::exitpf::CardAddr;
     use std::time::Duration;
 
     fn ip(s: &str) -> Ipv4Addr {
@@ -6015,6 +6090,7 @@ mod tests {
         forced: Mutex<u32>,
         /// As on macOS.
         keeps_open: Mutex<bool>,
+        ended: Mutex<Ended>,
     }
 
     impl RouteNet for FakeNet {
@@ -6049,6 +6125,7 @@ mod tests {
                 refused: refuse.filter(|_| refused),
                 stuck: false,
                 mesh_route: None,
+                ended: self.ended.lock().unwrap().clone(),
             }
         }
         fn remove_stale(&self, _: Option<&Changes>) -> bool {
@@ -6205,6 +6282,29 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains("opened before")),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_status_says_when_the_open_connections_were_ended() {
+        let (os, net, board) = os_routes(Some("c"), false);
+        *net.keeps_open.lock().unwrap() = true;
+        *net.ended.lock().unwrap() = Ended::Yes;
+        os.on_exit_changed(Some(&exit_info()));
+        assert_eq!(
+            board.lines()[..2],
+            [
+                "exit: ACTIVE (new IPv4 connections go through c)",
+                "exit: TCP and QUIC connections opened before it came up were ended; other UDP \
+                 opened before may go on directly",
+            ]
+        );
+        *net.ended.lock().unwrap() = Ended::Failed("`pfctl -E` failed: no".into());
+        os.refresh();
+        assert_eq!(
+            board.lines()[1],
+            "exit: connections opened before it came up may still go out directly: restart \
+             those programs (they could not be ended: `pfctl -E` failed: no)"
         );
     }
 
@@ -6507,6 +6607,14 @@ mod tests {
         }
         fn run(&self, c: &Cmd) -> Option<std::io::Result<Output>> {
             let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            // (pf itself is acted out in `exitpf`'s tests)
+            if c.prog == "pfctl" {
+                return Some(Ok(Output::success(match a[..] {
+                    ["-s", "rules"] => "anchor \"com.apple/*\" all\n",
+                    ["-E"] => "Token : 42000000000000\n",
+                    _ => "",
+                })));
+            }
             if c.prog == "netstat" && a.last() == Some(&"inet6") {
                 let mut out = String::from(
                     "Routing tables\n\nInternet6:\nDestination Gateway Flags Netif\n\
@@ -6708,6 +6816,8 @@ mod tests {
         // most tests look again at once; one checks the wait
         net.probe_hold = Duration::ZERO;
         net.local = Box::new(|| vec![ip("10.77.0.50")]);
+        // (no card to put rules on, but where a test names one)
+        net.pf.cards = Box::new(Vec::new);
         let kk = k.clone();
         net.probe = Box::new(move |iface| {
             if let Some(e) = kk.probe_errors.lock().unwrap().pop() {
@@ -6760,6 +6870,49 @@ mod tests {
 
     fn en0(gw: &str) -> (String, String) {
         ("en0".into(), gw.into())
+    }
+
+    #[test]
+    fn macos_pf_rules_go_in_after_the_exit_route_and_out_before_it() {
+        const LOAD: &str = "pfctl -a com.apple/meshd-exit -f -";
+        const FLUSH: &str = "pfctl -a com.apple/meshd-exit -F all";
+        let k = mac_kernel();
+        let (mut net, runner) = mac_on(&k, Arc::new(StateFile::memory()));
+        net.pf.cards = Box::new(|| {
+            vec![CardAddr {
+                name: "en0".into(),
+                ip: "192.168.1.9".parse().unwrap(),
+                prefix: 24,
+            }]
+        });
+        // no exit, nothing of pf
+        net.sync(&want(&["192.168.50.0/24"], false, false));
+        assert!(!runner.lines().iter().any(|l| l.starts_with("pfctl")));
+        assert_eq!(net.sync(&exit_want()).ended, Ended::Yes);
+        let lines = runner.lines();
+        assert!(at(&lines, "route -n add -net 128.0.0.0/1") < at(&lines, LOAD));
+        assert!(at(&lines, LOAD) < at(&lines, "pfctl -E"));
+        for out in ["exit off", "shutdown"] {
+            runner.log.lock().unwrap().clear();
+            if out == "shutdown" {
+                assert!(net.remove_all());
+            } else {
+                assert_eq!(net.sync(&want(&[], false, false)).ended, Ended::Not);
+            }
+            let lines = runner.lines();
+            let route = at(&lines, "route -n delete -net 0.0.0.0/1");
+            assert!(at(&lines, FLUSH) < route, "{out}: {lines:#?}");
+            assert!(at(&lines, "pfctl -X 42000000000000") < route, "{out}");
+            net.sync(&exit_want());
+        }
+        // an exit route that does not pass its check takes the rules with it
+        runner.log.lock().unwrap().clear();
+        *k.bound_broken.lock().unwrap() = true;
+        k.set_defaults(&[("192.168.2.1", false, "en0")]);
+        assert!(!net.sync(&exit_want()).exit);
+        let lines = runner.lines();
+        assert!(at(&lines, FLUSH) < at(&lines, "route -n delete -net 0.0.0.0/1"));
+        assert!(!lines.iter().any(|l| l.starts_with(LOAD)), "{lines:#?}");
     }
 
     #[test]

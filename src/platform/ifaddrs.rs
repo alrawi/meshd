@@ -6,8 +6,9 @@
 
 use std::ffi::CStr;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::platform::exitpf::CardAddr;
 use crate::platform::net::IfEntry;
 
 /// Frees the list `getifaddrs` allocated.
@@ -132,6 +133,76 @@ pub fn list_ipv6(exclude: &str) -> io::Result<Vec<Ipv6Addr>> {
     Ok(out)
 }
 
+/// The netmask of an IPv6 address as its prefix length. Shortened on
+/// BSD/macOS like the IPv4 one.
+///
+/// # Safety
+/// As for [`read_v4`].
+unsafe fn read_prefix6(sa: *const libc::sockaddr) -> u8 {
+    if sa.is_null() {
+        return 0;
+    }
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `sa` is valid (caller) and `sa_len` says how much of it is.
+    let len = usize::from(unsafe { (*sa).sa_len });
+    #[cfg(not(target_vendor = "apple"))]
+    let len = std::mem::size_of::<libc::sockaddr_in6>();
+    let len = len.min(std::mem::size_of::<libc::sockaddr_in6>());
+    // SAFETY: at most `len` bytes of `sa`, and no more than a
+    // `sockaddr_in6` holds, are copied into a zeroed one.
+    let sin = unsafe {
+        let mut sin: libc::sockaddr_in6 = std::mem::zeroed();
+        std::ptr::copy_nonoverlapping(
+            sa.cast::<u8>(),
+            std::ptr::addr_of_mut!(sin).cast::<u8>(),
+            len,
+        );
+        sin
+    };
+    u128::from_be_bytes(sin.sin6_addr.s6_addr).leading_ones() as u8
+}
+
+/// Every address, IPv4 and IPv6, of the up, non-loopback interfaces, with
+/// its prefix length.
+pub fn list_addrs() -> io::Result<Vec<CardAddr>> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `head` is a valid out-pointer for the list head.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let list = IfAddrs(head);
+    let mut out = Vec::new();
+    let mut cur = list.0;
+    while !cur.is_null() {
+        // SAFETY: as in `list_interfaces`.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        let up = ifa.ifa_flags & (libc::IFF_UP as u32) != 0;
+        let loopback = ifa.ifa_flags & (libc::IFF_LOOPBACK as u32) != 0;
+        if !up || loopback || ifa.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_addr` and `ifa_netmask` are null or valid sockaddrs
+        // owned by the list (see `read_v4`).
+        let (ip, prefix) = unsafe {
+            if let Some(v4) = read_v4(ifa.ifa_addr) {
+                let mask = read_netmask(ifa.ifa_netmask).unwrap_or(Ipv4Addr::UNSPECIFIED);
+                (IpAddr::V4(v4), u32::from(mask).leading_ones() as u8)
+            } else if let Some(v6) = read_v6(ifa.ifa_addr) {
+                (IpAddr::V6(v6), read_prefix6(ifa.ifa_netmask))
+            } else {
+                continue;
+            }
+        };
+        // SAFETY: `ifa_name` is a NUL-terminated string owned by the list.
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        out.push(CardAddr { name, ip, prefix });
+    }
+    Ok(out)
+}
+
 /// Every IPv4 address of every interface, up or not.
 pub fn list_interfaces() -> io::Result<Vec<IfEntry>> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -189,5 +260,15 @@ mod tests {
         assert!(lo.up);
         let n = crate::platform::net::local_nets(&all, "no-such-if");
         assert!(!n.ips.contains(&Ipv4Addr::LOCALHOST));
+        // and the list with prefixes leaves it out
+        let addrs = list_addrs().unwrap();
+        assert!(addrs.iter().all(|a| !a.ip.is_loopback()));
+        for e in all.iter().filter(|e| e.up && !e.loopback) {
+            let found = addrs
+                .iter()
+                .find(|a| a.name == e.name && a.ip == IpAddr::V4(e.ip))
+                .expect("listed with its prefix");
+            assert_eq!(u32::from(found.prefix), u32::from(e.mask).leading_ones());
+        }
     }
 }

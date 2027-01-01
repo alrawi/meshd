@@ -99,6 +99,13 @@ pub struct Changes {
     /// IPv6 while an exit node is in use. It is on `lo0`, so it outlives the
     /// interface.
     pub mac_block6: bool,
+    /// macOS: meshd (was about to) load the pf rules that end the
+    /// connections opened before the exit node, and the reference to pf it
+    /// holds for them.
+    pub mac_exit_pf: bool,
+    pub mac_exit_pf_token: Option<String>,
+    /// macOS: pf was on already when meshd first asked for it.
+    pub pf_was_on: bool,
     /// Linux: the policy rule that keeps the mesh network in `main`, by its
     /// network and priority.
     pub mesh_rule: Option<String>,
@@ -185,9 +192,14 @@ impl Changes {
         if self.policy_fwmark == Some(0) {
             return Err("policy_fwmark is 0".to_owned());
         }
-        if let Some(tok) = &self.pf_token {
-            if tok.is_empty() || tok.len() > 40 || !tok.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("pf_token {tok:?} is not a number"));
+        for (name, tok) in [
+            ("pf_token", &self.pf_token),
+            ("mac_exit_pf_token", &self.mac_exit_pf_token),
+        ] {
+            let number =
+                |t: &str| !t.is_empty() && t.len() <= 40 && t.bytes().all(|b| b.is_ascii_digit());
+            if tok.as_deref().is_some_and(|t| !number(t)) {
+                return Err(format!("{name} {tok:?} is not a number"));
             }
         }
         if let Some(name) = &self.mac_scoped_if {
@@ -485,6 +497,7 @@ mod tests {
         assert!(bad(&|c| c.forwarding_orig = Some("".into())));
         assert!(bad(&|c| c.src_valid_mark_orig = Some("yes".into())));
         assert!(bad(&|c| c.pf_token = Some("12 -X".into())));
+        assert!(bad(&|c| c.mac_exit_pf_token = Some("-d".into())));
         assert!(bad(&|c| c.mac_routes = vec!["default".into()]));
         assert!(bad(&|c| c.mesh_rule = Some("main".into())));
         assert!(bad(&|c| c.mac_scoped_if = Some("en0;x".into())));

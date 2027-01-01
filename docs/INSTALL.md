@@ -1162,28 +1162,47 @@ On Linux `exit_strict` does not stop these routes either.
 **What goes around the exit on macOS.** New connections go into the tunnel, and
 so do the questions of macOS's own resolver to a public name server of the
 network service, encrypted or not (seen on macOS 26.7.3; one on your own network
-is asked directly).
-Programs that bind their socket to the network interface itself, as some VPN
-clients do, always go out directly with your own address. For TCP connections
-that were open before the exit came up, and programs that bind to the
-interface's address (`nc -s 192.168.1.20 ...`), it depends on whether the Mac
-forwards IP (`sysctl net.inet.ip.forwarding`), as seen on macOS 26.7.3 (other
-versions may differ):
+is asked directly). Programs that bind their socket to the network interface
+itself, as some VPN clients do, go out directly with your own address.
 
-- `0`, the usual state of a Mac that only uses an exit: they **keep going out
-  directly**, with your own address;
-- `1` (the Mac is a mesh router or exit node, or shares its connection): they
-  are sent into the tunnel with your own address as source and get no answer
-  from there, so they stop working until reopened.
+A connection that is already open when the exit comes on would keep its address
+and go on outside the tunnel. meshd ends those, with `pf` rules of its own
+(anchor `com.apple/meshd-exit`) on each network card, while the exit route is
+in:
 
-TCP over IPv6 that was open before goes on as over IPv4 (seen on macOS 15.6,
-forwarding `0`), with your own IPv6 address; new connections over IPv6 are
-refused. QUIC (UDP to port 443) over IPv6 was seen to go out too; when those
-connections were opened is not known.
+- **TCP** connections opened before are ended, over IPv4 and IPv6: the program
+  gets a reset at its next packet and connects again, through the tunnel.
+- **QUIC** (UDP to port 443) beyond the local networks is blocked for the first
+  90 seconds. A QUIC connection that gets no answer for that long is given up
+  (30 s is usual) and the program starts a new one, in the tunnel. Another VPN
+  that runs on UDP port 443 pauses for the 90 seconds and then goes on. A QUIC
+  connection whose two ends agreed on an idle time longer than 90 s would go on
+  directly.
+- **Other UDP** that was open before (a call, a game, a VPN on another port)
+  **may go on directly**.
+- **Connections from outside** to this Mac that were open before, SSH and screen
+  sharing by the Mac's own address among them, **are cut** too, unless they come
+  from a local network. There is no exception for a port: reach the Mac by its
+  mesh address, which is not touched.
+- Connections with the local networks (the private ranges, link-local addresses
+  and the networks of the Mac's cards) and meshd's own are left alone.
 
-If you use the exit for privacy, restart or reconnect programs once `meshd
-status` says `exit: ACTIVE`; a program that binds to the interface or its
-address stays outside regardless while forwarding is off.
+A Mac that already had `pf` switched on when meshd asked for it (another
+firewall or VPN program did) may hold states of that program's that would carry
+old connections past the rules: when the exit comes on, meshd removes the states
+that start at the cards' addresses (`pfctl -k`), whoever made them. On such a
+Mac a restart of meshd with the exit on ends connections once more, those bound
+to a card among them; otherwise a restart leaves alone what began through the
+tunnel or while the exit was on, and ends what was opened while meshd was not
+running.
+
+`meshd status` says, under `exit: ACTIVE`, that TCP and QUIC connections opened
+before were ended. If the rules cannot be put in (a main `pf` ruleset without
+`anchor "com.apple/*"`, say; see "macOS and pf" below), the exit is on all the
+same, status and log say why, and meshd tries again at each refresh: until then
+restart or reconnect your programs. The rules have no `quick`, so a rule of your
+own or of another firewall that stands after `anchor "com.apple/*"` still
+decides; a `pass ... quick` before it lets old connections through.
 
 **Name lookups and the exit (Linux).** meshd changes no resolver settings, so
 a name server is asked wherever the machine's routes lead: one on your own
@@ -1267,11 +1286,10 @@ up go on directly.
 - Linux behind a 464XLAT translator (`clatd`, an IPv6-only network): IPv6 is
   **not** refused, because meshd's own packets need it to get out. `meshd
   status` has a `warning:` line that says so.
-- macOS: TCP connections over IPv6 opened before the exit came up go on
-  directly, as over IPv4 (see "What goes around the exit on macOS"; seen on
-  macOS 15.6, forwarding `0`). New ones are refused. QUIC over IPv6 was seen
-  too; when it was opened is not known. Programs bound to the interface have
-  not been tried with IPv6.
+- macOS: TCP and QUIC connections over IPv6 opened before the exit came up are
+  ended like those over IPv4 (see "What goes around the exit on macOS"); other
+  UDP opened before may go on directly. New ones are refused. Programs bound to
+  the interface have not been tried with IPv6.
 - macOS: two reject routes to `::1`, `2000::/3` and `64:ff9b::/32` (the
   addresses by which an IPv6-only network with NAT64 reaches IPv4 sites).
   Unique local (`fd..`) addresses go on working. On such a network it is not
@@ -1878,7 +1896,10 @@ stands before that line. If another tool (a VPN client, an "Internet Sharing" se
 `pf.conf`) replaced the main ruleset so that it no longer has the
 `com.apple/*` anchors, the rule is loaded but never used: add
 `nat-anchor "com.apple/*"` and `anchor "com.apple/*"` to the ruleset you load,
-or restart meshd after the other tool has loaded its rules. If the Mac's
+or restart meshd after the other tool has loaded its rules. While an exit node
+is in use there is a second anchor, `com.apple/meshd-exit` (see "What goes
+around the exit on macOS"; `sudo pfctl -a com.apple/meshd-exit -s rules`), and
+`pf` is on for it. If the Mac's
 default route moves to another interface (Wi-Fi to Ethernet) meshd reloads the
 rule within 30 seconds.
 
@@ -1965,6 +1986,7 @@ sudo nft delete table ip6 meshd-mesh0                               # exit node,
 sudo sysctl -w net.ipv6.conf.all.forwarding=0                       # if it was 0 before
 sudo sysctl -w net.ipv6.conf.eth0.accept_ra=1                       # each that meshd set to 2
 sudo pfctl -a com.apple/meshd -F all; sudo sysctl -w net.inet.ip.forwarding=0   # macOS router
+sudo pfctl -a com.apple/meshd-exit -F all                                      # macOS exit client
 sudo route -n delete -ifscope en0 -net default                      # macOS exit client
 sudo route -n delete -inet6 -net 2000::/3 ::1                       # macOS exit client
 sudo route -n delete -inet6 -net 64:ff9b::/32 ::1

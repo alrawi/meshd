@@ -130,8 +130,12 @@ through the mesh. A Mac does not have this rule yet.
   set). An exit that was in use and falls silent stays chosen, and nothing
   goes out directly. Traffic does go out directly if the exit never came up,
   after a restart or stop of meshd, or when it is no longer allowed
-  (`exit_strict = true`, Linux, blocks that while meshd runs). On a Mac, TCP connections
-  opened before the exit came up go on directly, over IPv4 and IPv6.
+  (`exit_strict = true`, Linux, blocks that while meshd runs). On a Mac, meshd ends the TCP
+  connections opened before the exit came up (`pf` rules; QUIC is blocked for
+  90 s so that its connections are given up), but **other UDP opened before may
+  go on directly**, and so do programs that bind to the network interface and,
+  where `pf` cannot be used (status says so), everything opened before. The
+  rules are no firewall: they stop nothing that is opened later.
 - Reaching a Mac's mesh address from its local network: meshd puts in no rule
   for it on a Mac that is no router and relies on macOS, which, as tested on
   macOS 26.7.3, takes no packet for that address from another link (IPv4 and

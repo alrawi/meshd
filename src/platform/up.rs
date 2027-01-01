@@ -743,6 +743,10 @@ fn run_node(
     board.set("device", opened.status_lines());
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
+    if let (Os::MacOs, Some(port)) = (os, handle.local_port6()) {
+        // (its UDP is not what the exit node's rules are for)
+        net.set_socket_port(port);
+    }
     // the computers that are remembered, before the engine has said anything
     routes.on_members_changed(&handle.members());
     // an exit node with IPv6 of its own carries that too (Linux)
@@ -785,6 +789,7 @@ fn run_node(
     let mut fatal: Option<String> = None;
     cmd::set_phase(Phase::Run);
     while !shutdown.sleep(Duration::from_millis(250)) {
+        net.tick();
         if let Some(e) = handle.fatal_error() {
             crate::errln!(
                 "meshd: fatal: {e}; shutting down (a service manager will restart meshd)"
