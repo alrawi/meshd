@@ -210,7 +210,8 @@ cafe_play() { # what kind of Mac
     # the router itself has the peer's address: no route, and it is said
     route -n add -ifscope feth5 default "$PEER" >/dev/null 2>&1
     eventually "a router with the peer's address is left reachable" 45 on_cafe "$PEER"
-    ok "... and status says it" status_has "goes to the router and not to peer"
+    # (the status file is written every few seconds)
+    eventually "... and status says it" 15 status_has "goes to the router and not to peer"
     route -n delete -ifscope feth5 default >/dev/null 2>&1
     eventually "... and without it the address is the peer's again" 45 in_mesh
     kill "$CAFE_PID" 2>/dev/null
