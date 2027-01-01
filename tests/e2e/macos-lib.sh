@@ -507,6 +507,16 @@ print(got.decode().strip())
 echo_from() { # addr port name source
   [ "$(tcp_echo "$1" "$2")" = "$3 saw $4: hello" ]
 }
+unanswered() { # addr port: a connect gets neither an answer nor a refusal
+  python3 -I -c '
+import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), 3)
+except socket.timeout:
+    sys.exit(0)
+sys.exit(1)
+' "$@"
+}
 dns_to() { # server: one query for example.com, any answer
   python3 -I -c '
 import socket, sys

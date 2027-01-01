@@ -171,7 +171,10 @@ fn answer(name: &str, os: &MemOs, p: &[u8]) {
             let reply = |seq: u32, ack: u32, flags: u8, data: &[u8]| {
                 os.inject(&tcp(dst, dport, src, sport, seq, ack, flags, data));
             };
-            if flags & RST != 0 {
+            // (what the machine under test sends to port 443 is other programs'
+            // HTTPS, which the exit route brings here too: no answer lets them
+            // wait and try again; any bytes of ours would break them at once)
+            if flags & RST != 0 || dport == 443 {
             } else if flags & (SYN | ACK) == SYN | ACK {
                 if dport > PROBE_PORT {
                     say(format!("reply syn {src} {sport} {dport}"));
