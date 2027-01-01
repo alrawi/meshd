@@ -34,7 +34,8 @@
 # host, a foreign rule at one of meshd's priorities; 3 exit node unavailable
 # (fail open, exit_strict); 3b the lighthouse given by name with DNS off the
 # LAN (exit_strict, remembered address, both sessions lost); 4 iptables
-# fallback (and its re-assertion); 5 relay only and a hard NAT; 5d the TCP
+# fallback (and its re-assertion); 5 relay only (also: a route that leads
+# meshd's own packets into the tunnel) and a hard NAT; 5d the TCP
 # fallback (E behind a router that drops all UDP: join, up, pings through the
 # relay, the subnet route, the exit node, rekey, and the move back to UDP when
 # the block is lifted; a capture of TCP 443 that must show no structure; probes
@@ -1654,6 +1655,38 @@ eventually "relay_only: meshd status on A shows B relayed" 40 is_path a b relaye
 sleep 12
 ok "relay_only: B is still relayed (never direct) after the direct window" is_path a b relayed
 ok "relay_only: A still pings B" has_ping a "$B_IP"
+
+# b advertises a range that holds the lighthouse. A relayed peer's route that
+# covers it would send the datagrams to the lighthouse into the tunnel, where
+# each is wrapped into a longer one for the same place, without end.
+SLOWIP=$WORK/slow-ip-bin
+mkdir -p "$SLOWIP"
+printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$REAL_IP" >"$SLOWIP/ip"
+chmod +x "$SLOWIP/ip"
+stop_node a
+ip netns exec "$P-a" ip monitor route >"$WORK/routes.monitor" 2>&1 &
+MONITOR=$!
+sleep 1
+start_node_path "$SLOWIP:$PATH" a --relay-only
+eventually "a with a slow \`ip\` is connected (relay only)" 60 lh_up a
+eventually "and pings B" 60 has_ping a "$B_IP"
+eventually "and has refused b's route" 10 log_new a "not installing the route 203.0.113.0/28"
+sleep 3
+ok "the route that holds the lighthouse was not in for a moment" \
+  bash -c "! grep -q '203\.0\.113\.0/28 dev mesh0' $WORK/routes.monitor"
+kill "$MONITOR" 2>/dev/null
+wait "$MONITOR" 2>/dev/null
+
+# ... and when something else puts such a route in
+sent_into_tunnel() { nsx a cat /sys/class/net/mesh0/statistics/tx_packets; }
+before=$(sent_into_tunnel)
+ok "a route to the lighthouse through mesh0 is put in by hand" ip -n "$P-a" route add 203.0.113.0/28 dev mesh0
+sleep 6
+count=$(($(sent_into_tunnel) - before))
+ok "meshd's own packets do not go round: $count packets into mesh0 in 6 s (at most 500)" test "$count" -le 500
+eventually "meshd status says where the route leads them" 10 status_has a "leads meshd's own packets to 203.0.113.1 into the tunnel"
+ip -n "$P-a" route del 203.0.113.0/28 dev mesh0 2>/dev/null
+eventually "with the route gone A pings B again" 90 has_ping a "$B_IP"
 
 info "phase 5b: B behind a NAT that picks random ports (hole punching cannot work)"
 stop_node a

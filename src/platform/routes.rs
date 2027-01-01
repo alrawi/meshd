@@ -3654,9 +3654,12 @@ impl Inner {
     }
 
     /// Accepted routes that would cover the lighthouse, a proven peer
-    /// endpoint or the default gateway are refused: the socket is kept off
-    /// the tunnel anyway, but nothing good comes of routing the machine's
-    /// own uplink into it.
+    /// endpoint or the default gateway are refused. Without this, meshd's own
+    /// datagrams could take them: on Linux subnet routes go where its marked
+    /// packets look too (only the exit's are kept from them), and a macOS
+    /// socket is not always bound. The engine drops such a packet when it
+    /// comes out of the device, and reports these addresses before the routes
+    /// so that none is in even for a moment.
     fn effective_subnets(&mut self) -> BTreeSet<(Ipv4Addr, u8)> {
         let mut ok = BTreeSet::new();
         let mut refused = Vec::new();

@@ -1369,12 +1369,27 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
 - Where Linux has no `/dev/net/tun` the same trait is implemented on a veth
   pair (next section).
 - The engine reports changes through `Hooks`, called on their own thread in
-  order: the set of accepted subnet routes, the exit node, and the set of
-  underlay addresses for which exit routing needs host routes: the resolved
-  lighthouse address plus the endpoints of peers that are proven direct (a
+  order: the set of underlay addresses that meshd reaches outside the tunnel,
+  then the set of accepted subnet routes, then the exit node. The addresses are
+  every IPv4 address the lighthouse has had in this run (also while it is lost,
+  and after it has moved) plus the endpoints of peers that are proven direct (a
   PONG sealed under the peer's session key arrived from that address within the
   direct window). Unproven candidates are never reported, so what a hostile
-  node registers cannot reach the host-route set.
+  node registers cannot keep a route out. The order matters: a subnet route
+  that covers one of these addresses must not be installed even briefly.
+- **meshd's own packets never go into the tunnel.** A route may still lead
+  there (put in by hand or by another program, or a macOS socket that is not
+  bound for a moment). Such a datagram would be wrapped for a peer into a
+  longer one to the same address, which the same route leads back, without
+  end. So the engine drops a packet from the device whose source is one of
+  this machine's addresses and that is UDP from the port of its own socket, or
+  TCP of its own connection to the lighthouse (with the later fragments of such
+  a datagram). It counts them, and logs and shows in `meshd status` where the
+  first was going. Nobody else can send from those ports at those addresses;
+  forwarded packets have other sources, and a second meshd has other ports.
+  A consequence on Linux: a member whose address on a local network lies in a
+  range that a subnet router advertises is not proven direct at that address
+  from elsewhere; it is relayed, or direct at another address.
 - `OsRoutes` implements `Hooks`. It keeps a *desired* state (last events, the
   machine's local subnets, its default gateway) and an *installed* state, and
   turns the difference into operations on a `RouteNet` (Linux or macOS). Every

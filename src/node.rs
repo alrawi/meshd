@@ -66,6 +66,9 @@ use coding::Coding;
 
 pub use crate::routing::{ExitInfo, RouteEntry};
 
+/// How many of the lighthouse's addresses are remembered (`Engine::lh_seen`).
+const MAX_LIGHTHOUSE_ADDRS: usize = 8;
+
 /// Packets queued per peer while its handshake runs.
 pub const QUEUE_LIMIT: usize = 16;
 /// Peers remembered (all of them hold CA-signed certificates).
@@ -608,6 +611,9 @@ pub struct Counters {
     pub drop_no_path: u64,
     pub drop_inbound_src: u64,
     pub drop_inbound_dst: u64,
+    /// Packets of meshd's own socket or lighthouse connection that a route
+    /// led back into the tunnel.
+    pub drop_own: u64,
     /// Handshakes refused or failed (bad or revoked certificate, ...).
     pub handshakes_rejected: u64,
     pub handshakes_completed: u64,
@@ -680,6 +686,9 @@ pub struct Status {
     /// because the ordinary lookup goes into the exit node's dead tunnel.
     pub own_lookup: Option<IpAddr>,
     pub counters: Counters,
+    /// Where the first of meshd's own packets that came out of the tunnel
+    /// device was going: a route leads there.
+    pub own_astray: Option<IpAddr>,
     /// The `pad_data` in effect and where it comes from.
     pub pad_data: PadData,
     pub pad_source: PadSource,
@@ -847,7 +856,15 @@ impl Status {
                 + c.drop_no_path
                 + c.drop_inbound_src
                 + c.drop_inbound_dst
+                + c.drop_own
         );
+        if let Some(to) = self.own_astray {
+            let _ = writeln!(
+                s,
+                "warning: a route leads meshd's own packets to {to} into the tunnel ({} dropped)",
+                c.drop_own
+            );
+        }
         let _ = writeln!(
             s,
             "obfuscation: {} datagrams without a valid tag dropped, {} stale, {} replayed, \
@@ -1316,6 +1333,18 @@ struct Engine {
     local_endpoints6: Vec<SocketAddrV6>,
     /// The IPv6 addresses of our interfaces, all of them.
     own6: Vec<Ipv6Addr>,
+    /// The IPv4 addresses of our interfaces, all of them.
+    own4: Vec<Ipv4Addr>,
+    /// The local port of the TCP connection to the lighthouse (the last one:
+    /// the system still sends for one that has just ended) and where it goes.
+    tcp_ends: Option<(u16, SocketAddr)>,
+    /// Source, destination and identification of the fragmented datagram of
+    /// ours that was dropped last: its other fragments carry no port.
+    own_fragment: Option<(IpAddr, IpAddr, u32)>,
+    own_astray: Option<IpAddr>,
+    /// Every IPv4 address the lighthouse has had in this run: the platform
+    /// keeps routes off all of them.
+    lh_seen: Vec<Ipv4Addr>,
     /// We are an exit node and the system carries IPv6 for it (NAT, a
     /// default route).
     carries6: bool,
@@ -1534,6 +1563,11 @@ impl Engine {
             port6: None,
             local_endpoints6: Vec::new(),
             own6: Vec::new(),
+            own4: local_ips.to_vec(),
+            tcp_ends: None,
+            own_fragment: None,
+            own_astray: None,
+            lh_seen: Vec::new(),
             carries6: false,
             crl,
             lh: LhState {
@@ -3047,6 +3081,7 @@ impl Engine {
         subnets: Vec<(Ipv4Addr, u8)>,
         out: &mut Out,
     ) {
+        self.own4 = ips.to_vec();
         let mut eps: Vec<SocketAddrV4> = Vec::new();
         for ip in ips {
             let e = SocketAddrV4::new(*ip, self.port);
@@ -3519,7 +3554,59 @@ impl Engine {
         }
     }
 
+    /// Whether a packet from the device is one meshd sent itself, on its UDP
+    /// socket or its connection to the lighthouse. Such a one must never go
+    /// into the tunnel: wrapped, it is a datagram to the same place, which
+    /// the same route leads back here, and so on without end. Nobody else can
+    /// send from these ports at our own addresses; what is forwarded for
+    /// guests and the local network has another source.
+    fn own_packet(&mut self, pkt: &[u8]) -> bool {
+        let Some(p) = routing::sent(pkt) else {
+            return false;
+        };
+        let (ours, port) = match p.src {
+            IpAddr::V4(a) => (a == self.cert.ip || self.own4.contains(&a), Some(self.port)),
+            IpAddr::V6(a) => (
+                self.policy.ip6() == Some(a) || self.own6.contains(&a),
+                self.port6,
+            ),
+        };
+        if !ours {
+            return false;
+        }
+        let key = p.fragment.map(|id| (p.src, p.dst, id));
+        let Some((from, to)) = p.ports else {
+            return p.proto == 17 && key.is_some() && key == self.own_fragment;
+        };
+        let own = match p.proto {
+            17 => Some(from) == port,
+            _ => self
+                .tcp_ends
+                .is_some_and(|(l, peer)| l == from && peer == SocketAddr::new(p.dst, to)),
+        };
+        if p.proto == 17 && key.is_some() {
+            if own {
+                self.own_fragment = key;
+            } else if self.own_fragment == key {
+                self.own_fragment = None;
+            }
+        }
+        own
+    }
+
     fn on_device_packet(&mut self, now: Instant, pkt: &[u8], out: &mut Out) {
+        if self.own_packet(pkt) {
+            self.ctr.drop_own += 1;
+            if let (None, Some(p)) = (self.own_astray, routing::sent(pkt)) {
+                self.own_astray = Some(p.dst);
+                crate::errln!(
+                    "meshd: warning: a route leads meshd's own packets to {} into the tunnel; \
+                     they are dropped",
+                    p.dst
+                );
+            }
+            return;
+        }
         if self.policy.prefix6.is_some() && pkt.first().is_some_and(|b| b >> 4 == 6) {
             return self.on_device_packet6(now, pkt, out);
         }
@@ -5004,6 +5091,18 @@ impl Engine {
             self.members_due = Some(now + Duration::from_secs(1));
             self.tell_members();
         }
+        // (here and not where they are set: this follows every change)
+        for a in [self.lh.addr, self.lh.tcp_addr].into_iter().flatten() {
+            if let IpAddr::V4(ip) = a.ip() {
+                if !self.lh_seen.contains(&ip) {
+                    if self.lh_seen.len() >= MAX_LIGHTHOUSE_ADDRS {
+                        self.lh_seen.remove(0);
+                    }
+                    self.lh_seen.push(ip);
+                    self.dirty = true;
+                }
+            }
+        }
         if !self.dirty {
             return;
         }
@@ -5037,19 +5136,12 @@ impl Engine {
                 );
             }
         }
-        if table.routes != self.table.routes {
-            self.send_event(HookEvent::Routes(table.routes.clone()));
-        }
-        if table.exit != self.table.exit {
-            self.send_event(HookEvent::Exit(table.exit.clone()));
-        }
-        self.table = table;
+        // Before the routes and the exit: the platform must know where meshd
+        // reaches outside the tunnel when the first route goes in.
         let mut ips: BTreeSet<Ipv4Addr> = BTreeSet::new();
         // (routes past the tunnel are IPv4: what meshd sends over IPv6 is
         // marked or bound to the interface)
-        if let Some(IpAddr::V4(ip)) = self.lh.addr.map(|a| a.ip()) {
-            ips.insert(ip);
-        }
+        ips.extend(self.lh_seen.iter().copied());
         // Only endpoints proven by a directly arrived, authenticated PONG:
         // what peers merely claim must not steer the platform's routes.
         for p in self.peers.values() {
@@ -5066,6 +5158,13 @@ impl Engine {
             self.notified_endpoints = ips.clone();
             self.send_event(HookEvent::Endpoints(ips));
         }
+        if table.routes != self.table.routes {
+            self.send_event(HookEvent::Routes(table.routes.clone()));
+        }
+        if table.exit != self.table.exit {
+            self.send_event(HookEvent::Exit(table.exit.clone()));
+        }
+        self.table = table;
     }
 
     fn status(&self, now: Instant) -> Status {
@@ -5163,6 +5262,7 @@ impl Engine {
             exit: self.table.exit.clone(),
             exit_silent: self.exit_silent && self.table.exit.is_some(),
             own_lookup: self.own_lookup.filter(|_| self.lh.sess.is_none()),
+            own_astray: self.own_astray,
             counters: {
                 let mut c = self.ctr.clone();
                 c.drop_obfs = self.drops.invalid();
@@ -5774,7 +5874,13 @@ fn start_tcp_client(
             return;
         }
         match ev {
-            ClientEvent::Up(web) => sh.with(|e, now, out| e.on_tcp_up(web, now, out)),
+            ClientEvent::Up(web) => {
+                let ends = sh.tcp.as_ref().and_then(TcpClient::ends);
+                sh.with(|e, now, out| {
+                    e.tcp_ends = ends.or(e.tcp_ends);
+                    e.on_tcp_up(web, now, out)
+                })
+            }
             ClientEvent::Down => sh.with(|e, now, out| e.on_tcp_down(now, out)),
             ClientEvent::Datagram(d) => match sh.obfs.open_at(&d, now_unix()) {
                 Ok(o) => {
@@ -6337,6 +6443,12 @@ fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>, debounce: Duration)
                 HookEvent::Endpoints(v) => e = Some(v),
             }
         }
+        // the endpoints first: a route that covers one must not go in for a
+        // moment
+        if let Some(v) = e.filter(|v| *v != endpoints) {
+            hooks.on_endpoints_changed(&v);
+            endpoints = v;
+        }
         if let Some(v) = r.filter(|v| *v != routes) {
             hooks.on_routes_changed(&v);
             routes = v;
@@ -6344,10 +6456,6 @@ fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>, debounce: Duration)
         if let Some(v) = x.filter(|v| *v != exit) {
             hooks.on_exit_changed(v.as_ref());
             exit = v;
-        }
-        if let Some(v) = e.filter(|v| *v != endpoints) {
-            hooks.on_endpoints_changed(&v);
-            endpoints = v;
         }
     }
 }
@@ -6876,6 +6984,7 @@ mod tests {
             exit_silent: false,
             own_lookup: None,
             counters: Default::default(),
+            own_astray: None,
             pad_data: PadData::Off,
             pad_source: PadSource::Off,
             secret_epoch: 1,
@@ -10317,6 +10426,169 @@ mod tests {
             None
         );
         assert!(f.e.no_reply_hint(t0 + after + every).is_some());
+    }
+
+    // ----- meshd's own packets never go into the tunnel -----
+
+    /// A UDP or TCP packet; `frag` is the flags and offset of the IPv4 header.
+    fn l4(proto: u8, src: (Ipv4Addr, u16), dst: (Ipv4Addr, u16), frag: u16, id: u16) -> Vec<u8> {
+        let mut p = ip_packet(src.0, dst.0);
+        p[4..6].copy_from_slice(&id.to_be_bytes());
+        p[6..8].copy_from_slice(&frag.to_be_bytes());
+        p[9] = proto;
+        if frag & 0x1fff == 0 {
+            p[20..22].copy_from_slice(&src.1.to_be_bytes());
+            p[22..24].copy_from_slice(&dst.1.to_be_bytes());
+        }
+        p
+    }
+
+    fn dropped_as_own(e: &mut Engine, now: Instant, pkt: &[u8]) -> bool {
+        let before = e.ctr.drop_own;
+        let mut out = Out::default();
+        e.on_device_packet(now, pkt, &mut out);
+        if e.ctr.drop_own != before {
+            assert!(out.udp.is_empty() && out.tcp.is_empty());
+        }
+        e.ctr.drop_own != before
+    }
+
+    #[test]
+    fn a_packet_from_meshds_own_ports_is_not_sent_into_the_tunnel() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let (now, mesh) = (w.at(0), me.ip());
+        let (lan, guest) = (Ipv4Addr::new(192, 0, 2, 5), Ipv4Addr::new(192, 0, 2, 9));
+        f.e.set_local(now, &[lan], vec![], &mut Out::default());
+        let to = (ip(1), 51820);
+        let e = &mut f.e;
+        // from the mesh address or any other of ours, and our port
+        assert!(dropped_as_own(e, now, &l4(17, (mesh, 4000), to, 0, 1)));
+        assert!(dropped_as_own(e, now, &l4(17, (lan, 4000), to, 0, 1)));
+        // forwarded for somebody else, another program, another meshd
+        assert!(!dropped_as_own(e, now, &l4(17, (guest, 4000), to, 0, 1)));
+        assert!(!dropped_as_own(e, now, &l4(17, (mesh, 4001), to, 0, 1)));
+        // TCP: only the connection to the lighthouse
+        assert!(!dropped_as_own(e, now, &l4(6, (mesh, 5000), to, 0, 1)));
+        e.tcp_ends = Some((5000, SocketAddr::from((to.0, to.1))));
+        assert!(dropped_as_own(e, now, &l4(6, (mesh, 5000), to, 0, 1)));
+        assert!(!dropped_as_own(
+            e,
+            now,
+            &l4(6, (mesh, 5000), (to.0, 22), 0, 1)
+        ));
+        assert!(!dropped_as_own(e, now, &l4(6, (mesh, 4000), to, 0, 1)));
+        // a datagram in fragments: all of them, and no others
+        assert!(dropped_as_own(e, now, &l4(17, (mesh, 4000), to, 0x2000, 7)));
+        assert!(dropped_as_own(e, now, &l4(17, (mesh, 4000), to, 100, 7)));
+        assert!(!dropped_as_own(e, now, &l4(17, (mesh, 4000), to, 100, 8)));
+        assert!(!dropped_as_own(
+            e,
+            now,
+            &l4(17, (mesh, 4001), to, 0x2000, 7)
+        ));
+        assert!(!dropped_as_own(e, now, &l4(17, (mesh, 4001), to, 100, 7)));
+        // IPv6, from our mesh address and the port of the IPv6 socket
+        e.policy.prefix6 = Some([0xfd, 1, 2, 3, 4, 5]);
+        let mine = e.policy.ip6().unwrap();
+        e.port6 = Some(4002);
+        let v6 = |sport: u16| {
+            let mut p = vec![0u8; 48];
+            p[0] = 0x60;
+            p[4..6].copy_from_slice(&8u16.to_be_bytes());
+            p[6] = 17;
+            p[8..24].copy_from_slice(&mine.octets());
+            p[24..40].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+            p[40..42].copy_from_slice(&sport.to_be_bytes());
+            p
+        };
+        assert!(dropped_as_own(e, now, &v6(4002)));
+        assert!(!dropped_as_own(e, now, &v6(4000)));
+        // and it is said, with the first destination
+        let status = e.status(now);
+        assert_eq!(status.own_astray, Some(IpAddr::V4(to.0)));
+        let text = status.render();
+        assert!(
+            text.contains("a route leads meshd's own packets to 203.0.113.1 into the tunnel"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_platform_has_every_lighthouse_address_before_a_route() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let now = w.at(0);
+        f.e.finish(now);
+        let _ = f.events.try_iter().count();
+        // found: told at once, though nothing else changed
+        f.e.lh.addr = Some(LH_ADDR);
+        f.e.finish(now);
+        let IpAddr::V4(first) = LH_ADDR.ip() else {
+            unreachable!()
+        };
+        assert_eq!(last_endpoints(&f.events), Some(vec![first]));
+        // moved, and a route comes with the same look: the old address stays,
+        // and the endpoints go out before the route
+        f.e.lh_resolved(now, Some((ip(77), 51820).into()), &mut Out::default());
+        f.e.table.routes = vec![RouteEntry {
+            net: ip(0),
+            prefix: 24,
+            via: ip(9),
+            peer: "r".into(),
+        }];
+        f.e.finish(now);
+        let events: Vec<HookEvent> = f
+            .events
+            .try_iter()
+            .filter(|e| !matches!(e, HookEvent::Members(_)))
+            .collect();
+        let [HookEvent::Endpoints(ips), HookEvent::Routes(_)] = &events[..] else {
+            panic!(
+                "the endpoints first, then the routes: {} events",
+                events.len()
+            );
+        };
+        let mut both = vec![first, ip(77)];
+        both.sort();
+        assert_eq!(*ips, both);
+    }
+
+    #[test]
+    fn hooks_get_the_endpoints_before_the_routes_and_the_exit() {
+        struct Order(Mutex<Vec<&'static str>>);
+        impl Hooks for Order {
+            fn on_routes_changed(&self, _: &[RouteEntry]) {
+                self.0.lock().unwrap().push("routes");
+            }
+            fn on_exit_changed(&self, _: Option<&ExitInfo>) {
+                self.0.lock().unwrap().push("exit");
+            }
+            fn on_endpoints_changed(&self, _: &[Ipv4Addr]) {
+                self.0.lock().unwrap().push("endpoints");
+            }
+        }
+        let (tx, rx) = channel();
+        let order = Arc::new(Order(Mutex::default()));
+        tx.send(HookEvent::Routes(vec![RouteEntry {
+            net: ip(0),
+            prefix: 24,
+            via: ip(9),
+            peer: "r".into(),
+        }]))
+        .unwrap();
+        tx.send(HookEvent::Exit(Some(ExitInfo {
+            ip: ip(9),
+            name: "r".into(),
+            ipv6: false,
+        })))
+        .unwrap();
+        tx.send(HookEvent::Endpoints(vec![ip(1)])).unwrap();
+        drop(tx);
+        hook_loop(rx, order.clone(), Duration::from_millis(10));
+        assert_eq!(*order.0.lock().unwrap(), ["endpoints", "routes", "exit"]);
     }
 }
 

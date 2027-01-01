@@ -641,7 +641,11 @@ first). Everything below runs as root on the VPS.
 
    If you installed the binary somewhere else than `/usr/local/bin/meshd` or
    want another port, edit `ExecStart=` in the unit (the `--listen` port must
-   match the one in `--endpoint`).
+   match the one in `--endpoint`). On a server with more than one address in
+   the same family, give `--listen` the one that the endpoint leads to: a
+   lighthouse on `0.0.0.0` answers from the address the system picks, and a
+   computer that asked at another one does not take the answer. (It then
+   listens on IPv4 only.)
 
 3. Open the UDP port in every firewall in front of the VPS: the provider's
    security group or cloud firewall (a rule for TCP 443 does not cover UDP

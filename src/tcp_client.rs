@@ -457,6 +457,13 @@ impl TcpClient {
         st.sock.as_ref().and_then(|s| s.peer_addr().ok())
     }
 
+    /// The local port of the current connection and where it goes.
+    pub fn ends(&self) -> Option<(u16, SocketAddr)> {
+        let st = self.inner.lock();
+        let s = st.sock.as_ref()?;
+        Some((s.local_addr().ok()?.port(), s.peer_addr().ok()?))
+    }
+
     /// The TCP segments received on the current connection, where the system
     /// counts them (Linux).
     pub fn segments_in(&self) -> Option<u32> {
