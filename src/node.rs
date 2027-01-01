@@ -66,9 +66,6 @@ use coding::Coding;
 
 pub use crate::routing::{ExitInfo, RouteEntry};
 
-/// How many of the lighthouse's addresses are remembered (`Engine::lh_seen`).
-const MAX_LIGHTHOUSE_ADDRS: usize = 8;
-
 /// Packets queued per peer while its handshake runs.
 pub const QUEUE_LIMIT: usize = 16;
 /// Peers remembered (all of them hold CA-signed certificates).
@@ -687,7 +684,8 @@ pub struct Status {
     pub own_lookup: Option<IpAddr>,
     pub counters: Counters,
     /// Where the first of meshd's own packets that came out of the tunnel
-    /// device was going: a route leads there.
+    /// device was going, among those for an address that has to be reached
+    /// outside the tunnel: a route leads there.
     pub own_astray: Option<IpAddr>,
     /// The `pad_data` in effect and where it comes from.
     pub pad_data: PadData,
@@ -1342,9 +1340,9 @@ struct Engine {
     /// ours that was dropped last: its other fragments carry no port.
     own_fragment: Option<(IpAddr, IpAddr, u32)>,
     own_astray: Option<IpAddr>,
-    /// Every IPv4 address the lighthouse has had in this run: the platform
-    /// keeps routes off all of them.
-    lh_seen: Vec<Ipv4Addr>,
+    /// The lighthouse's IPv4 addresses as the platform has them: the one in
+    /// use for UDP and the last known ones for TCP and HTTPS.
+    lh_ips: BTreeSet<Ipv4Addr>,
     /// We are an exit node and the system carries IPv6 for it (NAT, a
     /// default route).
     carries6: bool,
@@ -1567,7 +1565,7 @@ impl Engine {
             tcp_ends: None,
             own_fragment: None,
             own_astray: None,
-            lh_seen: Vec::new(),
+            lh_ips: BTreeSet::new(),
             carries6: false,
             crl,
             lh: LhState {
@@ -3594,10 +3592,30 @@ impl Engine {
         own
     }
 
+    /// Whether `ip` is an address meshd has to reach outside the tunnel: the
+    /// lighthouse's, or a proven peer's. A route that leads there is wrong. A
+    /// probe of an address inside a subnet route, of a member behind a subnet
+    /// router for one, is dropped like the rest, but nothing is wrong.
+    fn must_stay_outside(&self, now: Instant, ip: IpAddr) -> bool {
+        let lighthouse = [
+            self.lh.addr,
+            self.lh.addr6.map(SocketAddr::V6),
+            self.lh.tcp_addr,
+            self.lh.tcp_plain,
+            self.tcp_ends.map(|(_, peer)| peer),
+        ];
+        lighthouse.into_iter().flatten().any(|a| a.ip() == ip)
+            || self.peers.values().any(|p| {
+                p.direct
+                    .is_some_and(|(a, until)| until > now && a.ip() == ip)
+            })
+    }
+
     fn on_device_packet(&mut self, now: Instant, pkt: &[u8], out: &mut Out) {
         if self.own_packet(pkt) {
             self.ctr.drop_own += 1;
-            if let (None, Some(p)) = (self.own_astray, routing::sent(pkt)) {
+            let to = routing::sent(pkt).filter(|p| self.must_stay_outside(now, p.dst));
+            if let (None, Some(p)) = (self.own_astray, to) {
                 self.own_astray = Some(p.dst);
                 crate::errln!(
                     "meshd: warning: a route leads meshd's own packets to {} into the tunnel; \
@@ -5092,16 +5110,17 @@ impl Engine {
             self.tell_members();
         }
         // (here and not where they are set: this follows every change)
-        for a in [self.lh.addr, self.lh.tcp_addr].into_iter().flatten() {
-            if let IpAddr::V4(ip) = a.ip() {
-                if !self.lh_seen.contains(&ip) {
-                    if self.lh_seen.len() >= MAX_LIGHTHOUSE_ADDRS {
-                        self.lh_seen.remove(0);
-                    }
-                    self.lh_seen.push(ip);
-                    self.dirty = true;
-                }
-            }
+        let lh_ips: BTreeSet<Ipv4Addr> = [self.lh.addr, self.lh.tcp_addr, self.lh.tcp_plain]
+            .into_iter()
+            .flatten()
+            .filter_map(|a| match a.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        if lh_ips != self.lh_ips {
+            self.lh_ips = lh_ips;
+            self.dirty = true;
         }
         if !self.dirty {
             return;
@@ -5141,7 +5160,7 @@ impl Engine {
         let mut ips: BTreeSet<Ipv4Addr> = BTreeSet::new();
         // (routes past the tunnel are IPv4: what meshd sends over IPv6 is
         // marked or bound to the interface)
-        ips.extend(self.lh_seen.iter().copied());
+        ips.extend(self.lh_ips.iter().copied());
         // Only endpoints proven by a directly arrived, authenticated PONG:
         // what peers merely claim must not steer the platform's routes.
         for p in self.peers.values() {
@@ -10469,6 +10488,10 @@ mod tests {
         // forwarded for somebody else, another program, another meshd
         assert!(!dropped_as_own(e, now, &l4(17, (guest, 4000), to, 0, 1)));
         assert!(!dropped_as_own(e, now, &l4(17, (mesh, 4001), to, 0, 1)));
+        // counted, but not said: nothing has to be reached there
+        assert_eq!(e.status(now).counters.drop_own, 2);
+        assert_eq!(e.status(now).own_astray, None);
+        assert!(!e.status(now).render().contains("meshd's own packets"));
         // TCP: only the connection to the lighthouse
         assert!(!dropped_as_own(e, now, &l4(6, (mesh, 5000), to, 0, 1)));
         e.tcp_ends = Some((5000, SocketAddr::from((to.0, to.1))));
@@ -10505,7 +10528,9 @@ mod tests {
         };
         assert!(dropped_as_own(e, now, &v6(4002)));
         assert!(!dropped_as_own(e, now, &v6(4000)));
-        // and it is said, with the first destination
+        // it is said once that is the lighthouse's address
+        e.lh.addr = Some(SocketAddr::from((to.0, to.1)));
+        assert!(dropped_as_own(e, now, &l4(17, (mesh, 4000), to, 0, 1)));
         let status = e.status(now);
         assert_eq!(status.own_astray, Some(IpAddr::V4(to.0)));
         let text = status.render();
@@ -10516,7 +10541,32 @@ mod tests {
     }
 
     #[test]
-    fn the_platform_has_every_lighthouse_address_before_a_route() {
+    fn an_ipv6_address_of_the_lighthouse_is_warned_of_too() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let now = w.at(0);
+        let e = &mut f.e;
+        e.policy.prefix6 = Some([0xfd, 1, 2, 3, 4, 5]);
+        e.port6 = Some(4002);
+        let mine = e.policy.ip6().unwrap();
+        let to: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let mut p = vec![0u8; 48];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&8u16.to_be_bytes());
+        p[6] = 17;
+        p[8..24].copy_from_slice(&mine.octets());
+        p[24..40].copy_from_slice(&to.octets());
+        p[40..42].copy_from_slice(&4002u16.to_be_bytes());
+        assert!(dropped_as_own(e, now, &p));
+        assert_eq!(e.own_astray, None);
+        e.lh.addr6 = Some(SocketAddrV6::new(to, 51820, 0, 0));
+        assert!(dropped_as_own(e, now, &p));
+        assert_eq!(e.own_astray, Some(IpAddr::V6(to)));
+    }
+
+    #[test]
+    fn the_platform_has_the_lighthouse_address_before_a_route() {
         let w = World::new();
         let me = w.party("e", 2);
         let mut f = engine(&w, &me);
@@ -10530,7 +10580,8 @@ mod tests {
             unreachable!()
         };
         assert_eq!(last_endpoints(&f.events), Some(vec![first]));
-        // moved, and a route comes with the same look: the old address stays,
+        // moved, and a route comes with the same look: only the new address
+        // (a sign-in page may have answered with one of the local network),
         // and the endpoints go out before the route
         f.e.lh_resolved(now, Some((ip(77), 51820).into()), &mut Out::default());
         f.e.table.routes = vec![RouteEntry {
@@ -10551,9 +10602,7 @@ mod tests {
                 events.len()
             );
         };
-        let mut both = vec![first, ip(77)];
-        both.sort();
-        assert_eq!(*ips, both);
+        assert_eq!(*ips, [ip(77)]);
     }
 
     #[test]

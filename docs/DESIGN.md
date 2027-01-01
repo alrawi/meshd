@@ -1371,8 +1371,9 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
 - The engine reports changes through `Hooks`, called on their own thread in
   order: the set of underlay addresses that meshd reaches outside the tunnel,
   then the set of accepted subnet routes, then the exit node. The addresses are
-  every IPv4 address the lighthouse has had in this run (also while it is lost,
-  and after it has moved) plus the endpoints of peers that are proven direct (a
+  the lighthouse's IPv4 address in use for UDP and the last known ones for TCP
+  and HTTPS (a lost connection does not take them out; an address it has left
+  is not kept) plus the endpoints of peers that are proven direct (a
   PONG sealed under the peer's session key arrived from that address within the
   direct window). Unproven candidates are never reported, so what a hostile
   node registers cannot keep a route out. The order matters: a subnet route
@@ -1384,8 +1385,10 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   end. So the engine drops a packet from the device whose source is one of
   this machine's addresses and that is UDP from the port of its own socket, or
   TCP of its own connection to the lighthouse (with the later fragments of such
-  a datagram). It counts them, and logs and shows in `meshd status` where the
-  first was going. Nobody else can send from those ports at those addresses;
+  a datagram). It counts them all. It logs and shows in `meshd status` where
+  the first was going that was for the lighthouse or a proven peer: a probe of
+  some other address that a subnet route covers is dropped as well, and nothing
+  is wrong then. Nobody else can send from those ports at those addresses;
   forwarded packets have other sources, and a second meshd has other ports.
   A consequence on Linux: a member whose address on a local network lies in a
   range that a subnet router advertises is not proven direct at that address

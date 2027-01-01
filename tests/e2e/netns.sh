@@ -975,9 +975,26 @@ kill_guard_leftover
 ok "a killed meshd leaves the table" guard_in
 nsx a "$MESHD" remove-device --dir "$WORK/nodes/a" >"$LOG/remove-device.log" 2>&1
 ok "... which remove-device takes out" bash -c "! ip netns exec $P-a nft list tables | grep -q meshd-in-"
+# C's address on its LAN lies in the range it advertises, so A's probe of it
+# takes the subnet route and is dropped. Nothing is wrong: nothing is said.
+nsx a nft -f - <<'EOT'
+table ip probes {
+  chain out {
+    type filter hook output priority 0;
+    oifname "mesh0" ip daddr 192.168.50.1 meta l4proto udp counter
+  }
+}
+EOT
+probed() { nsx a nft list table ip probes | grep -q 'counter packets [1-9]'; }
 start_node a
 eventually "A and B are direct again" 60 direct_to a b
 ip -n "$P-nat1" route del "$A_IP/32"
+eventually "A's probe of C's address on its LAN comes out of mesh0" 60 probed
+sleep 3
+no_astray_warning() { ! status_has "$1" "leads meshd's own packets"; }
+ok "meshd status on A does not warn of it" no_astray_warning a
+ok "and A still reaches C by its mesh address" has_ping a "$C_IP"
+nsx a nft delete table ip probes
 
 if [ "${HOLD_AFTER_PHASE1:-0}" = 1 ]; then echo "holding after phase 1 (kill the script to continue)"; sleep 3600 & wait $!; fi
 
