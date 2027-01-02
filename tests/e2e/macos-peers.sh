@@ -21,7 +21,8 @@ DEADLINE=${DEADLINE:-960} # (the CI step has 18 min)
 init_mesh
 start_lighthouse
 info "enrolling"
-enroll mac --exit --routes 1.1.1.0/24
+# (both public servers the router part may ask: which one is chosen there)
+enroll mac --exit --routes 1.1.1.0/24,9.9.9.0/24
 enroll peer
 enroll far
 enroll gw --exit
@@ -258,8 +259,9 @@ ok "DNS to it and the answer back" dns_to 10.99.0.53
 ok "the router saw this machine's mesh address" heard router "served ping from $MAC to 10.99.0.7"
 
 # ---- this machine as a subnet router ----------------------------------------
-info "this machine as a subnet router: a played computer reaches 1.1.1.1 through it"
-eventually "(control) this machine reaches 1.1.1.1 itself" 5 dns_to 1.1.1.1
+SRV=$(answering 1.1.1.1 9.9.9.9)
+info "this machine as a subnet router: a played computer reaches $SRV through it"
+eventually "(control) this machine reaches $SRV itself" 20 dns_to "$SRV"
 # what was on the wire and in the tunnel, shown if the DNS answer does not come
 watch_dns() { # server
   tcpdump -l -v -nn -i "$DEFAULT_IF" "udp and host $1" >"$WORK/dns-up" 2>/dev/null &
@@ -274,48 +276,95 @@ unwatch_dns() { # player
     echo "-- on $IF"; head -20 "$WORK/dns-tun"
   fi
 }
-# Several in a row must all be answered: one answer can be luck (pf NAT takes
-# an interface's addresses in turn). One may be lost on the internet.
-all_answered() { # player kind address port
-  local sent got
-  forget "$1"
-  probes "$1" "$2 $3 $4"
+# Several in a row must all get through: one can be luck (pf NAT takes an
+# interface's addresses in turn). The far side is a public server, which may
+# leave the runner's queries unanswered, so a query counts against meshd only
+# if it did not leave by the card with the card's address, or if its answer came
+# in there and did not reach the played computer. Each query has a port of its
+# own on either side of the NAT, and those are counted.
+card_ports() { # src|dst filter: how many such ports the capture shows
+  tcpdump -nn -r "$WORK/series.pcap" "$2" 2>/dev/null | awk -v end="$1" '
+    { for (i = 2; i < NF; i++) if ($i == ">") { a = end == "src" ? $(i - 1) : $(i + 1); sub(/:$/, "", a); n = split(a, p, "."); print p[n] } }' |
+    sort -u | grep -c .
+}
+player_ports() { # player sent|reply kind server
+  # ("sent dns|syn SERVER PORT", "reply dns SERVER PORT", "reply syn SERVER 443 PORT")
+  awk -v w="$2" -v k="$3" -v s="$4" '$1 == w && $2 == k && $3 == s { print $NF }' "$WORK/player-$1.log" | sort -u | grep -c .
+}
+# 0: all got through; 1: one was lost here; 2: too few answers to say
+series() { # player dns|syn server [port]
+  local who=$1 kind=$2 srv=$3 port=${4:-} sent got out back pid to from
+  probes "$who"
+  sleep 3 # (no stragglers of what went before)
+  forget "$who"
+  : >"$WORK/series.err"
+  tcpdump -U -nn -i "$DEFAULT_IF" -w "$WORK/series.pcap" "host $srv" 2>"$WORK/series.err" &
+  pid=$!
+  for _ in $(seq 1 50); do grep -q listening "$WORK/series.err" && break; sleep 0.1; done
+  probes "$who" "$kind $srv $port"
   # (one is sent every 0.6 s on the runner: 8 take 5 s, more when it is slow)
   for _ in $(seq 1 40); do
-    [ "$(grep -c "^sent $2 $3 " "$WORK/player-$1.log")" -ge 8 ] && break
+    [ "$(player_ports "$who" sent "$kind" "$srv")" -ge 8 ] && break
     sleep 0.5
   done
-  probes "$1"
+  probes "$who"
   sleep 3
-  sent=$(grep -c "^sent $2 $3 " "$WORK/player-$1.log")
-  got=$(grep -c "^reply $2 $3 " "$WORK/player-$1.log")
-  echo "$2 to $3: $got of $sent answered"
-  [ "$sent" -ge 8 ] && [ "$got" -ge $((sent - 1)) ]
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  sleep 1
+  sent=$(player_ports "$who" sent "$kind" "$srv")
+  got=$(player_ports "$who" reply "$kind" "$srv")
+  if [ "$kind" = dns ]; then
+    to="udp and src host $IP and dst host $srv and dst port 53"
+    from="udp and src host $srv and src port 53 and dst host $IP"
+  else
+    to="tcp and src host $IP and dst host $srv and dst port $port and tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn"
+    from="tcp and src host $srv and src port $port and dst host $IP and tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack)"
+  fi
+  out=$(card_ports src "$to")
+  back=$(card_ports dst "$from")
+  echo "$kind to $srv: $sent sent, $out left by the card, $back answered there, $got answers reached the played computer"
+  [ "$sent" -ge 8 ] && [ "$out" -ge "$sent" ] && [ "$got" -ge "$back" ] || return 1
+  [ "$got" -ge 3 ] || return 2
 }
-check_all() { # description player kind address port
-  local d=$1; shift
-  if all_answered "$@"; then pass "$d"; else fail "$d"; fi
+# The second server is asked only if the first answers too little to judge by.
+check_all() { # description player dns|syn port server server
+  local d=$1 who=$2 kind=$3 port=$4 srv rc=2
+  shift 4
+  for srv in "$@"; do
+    series "$who" "$kind" "$srv" "$port"
+    rc=$?
+    [ "$rc" = 2 ] || break
+    echo "(too few answers from $srv to judge by)"
+  done
+  if [ "$rc" = 0 ]; then pass "$d"; else fail "$d"; fi
 }
 [ "$OS" != Darwin ] || pfctl -a com.apple/meshd -s nat 2>&1
-watch_dns 1.1.1.1
-probes peer "dns 1.1.1.1" "syn 1.1.1.1 443"
-eventually "DNS through this router: the answer comes back (pf NAT)" 30 heard peer "reply dns 1.1.1.1"
-eventually "TCP through this router: the SYN is answered" 30 heard peer "reply syn 1.1.1.1 443"
+watch_dns "$SRV"
+probes peer "dns $SRV" "syn $SRV 443"
+eventually "DNS through this router: the answer comes back (pf NAT)" 30 heard peer "reply dns $SRV"
+eventually "TCP through this router: the SYN is answered" 30 heard peer "reply syn $SRV 443"
 probes peer
-check_all "... and every one of a series of DNS queries" peer dns 1.1.1.1 ""
-check_all "... and every one of a series of TCP connections" peer syn 1.1.1.1 443
+if [ "$SRV" = 9.9.9.9 ]; then ALT=1.1.1.1; else ALT=9.9.9.9; fi
+# TRIAL: the NAT rule gone, both series must be red
+if [ "${TRIAL:-}" = nonat ]; then pfctl -a com.apple/meshd -F nat 2>&1; fi
+check_all "... and every one of a series of DNS queries" peer dns "" "$SRV" "$ALT"
+check_all "... and every one of a series of TCP connections" peer syn 443 "$SRV" "$ALT"
 unwatch_dns peer
 
 # ---- this machine as an exit node -------------------------------------------
-info "this machine as an exit node: a played client reaches 8.8.8.8 through it"
-eventually "(control) this machine reaches 8.8.8.8 itself" 5 dns_to 8.8.8.8
-watch_dns 8.8.8.8
-probes client "dns 8.8.8.8" "syn 8.8.8.8 443"
-eventually "DNS through this exit node: the answer comes back (pf NAT)" 30 heard client "reply dns 8.8.8.8"
-eventually "TCP through this exit node: the SYN is answered" 30 heard client "reply syn 8.8.8.8 443"
+SRV=$(answering 8.8.8.8 9.9.9.9)
+info "this machine as an exit node: a played client reaches $SRV through it"
+eventually "(control) this machine reaches $SRV itself" 20 dns_to "$SRV"
+watch_dns "$SRV"
+probes client "dns $SRV" "syn $SRV 443"
+eventually "DNS through this exit node: the answer comes back (pf NAT)" 30 heard client "reply dns $SRV"
+eventually "TCP through this exit node: the SYN is answered" 30 heard client "reply syn $SRV 443"
 probes client
-check_all "... and every one of a series of DNS queries" client dns 8.8.8.8 ""
-check_all "... and every one of a series of TCP connections" client syn 8.8.8.8 443
+if [ "$SRV" = 9.9.9.9 ]; then ALT=8.8.8.8; else ALT=9.9.9.9; fi
+if [ "${TRIAL:-}" = nonat ]; then pfctl -a com.apple/meshd -F nat 2>&1; fi
+check_all "... and every one of a series of DNS queries" client dns "" "$SRV" "$ALT"
+check_all "... and every one of a series of TCP connections" client syn 443 "$SRV" "$ALT"
 unwatch_dns client
 
 info "meshd's rules and routes are removed behind its back"
@@ -338,11 +387,11 @@ for _ in 1 2; do remove_them >/dev/null 2>&1 && { gone=1; break; }; sleep 1; don
 if [ -n "$gone" ]; then
   pass "(setup) they are gone"
   forget client
-  probes client "dns 8.8.8.8"
+  probes client "dns $SRV"
   # (looked for every refresh_secs: 30 unless set)
   eventually "the NAT rule is put back" 45 nat_there
   forget client
-  eventually "... and the client's query is answered again" 15 heard client "reply dns 8.8.8.8"
+  eventually "... and the client's query is answered again" 15 heard client "reply dns $SRV"
   eventually "the subnet route is put back" 45 ping1 10.99.0.7
   probes client
 else
@@ -438,7 +487,8 @@ stop_up
 disarm_watchdog
 ok "after the stop an address out there is not in the tunnel" test "$(route_iface 203.0.113.9)" = "$DEFAULT_IF"
 # (one query to the real internet can be lost: tried again)
-eventually "... and this machine reaches the internet again" 5 dns_to 8.8.8.8
+internet() { dns_to 8.8.8.8 || dns_to 9.9.9.9; }
+eventually "... and this machine reaches the internet again" 20 internet
 stop_after exit
 
 # ---- an exit node that itself uses one --------------------------------------
@@ -457,7 +507,7 @@ if [ "$OS" = Darwin ]; then
       start_up --exit-node gw
       eventually "the exit becomes active (rules on: $CARDS)" 45 status_has '^exit: ACTIVE'
       forget client
-      probes client "dns 8.8.8.8" "syn 203.0.113.9 80"
+      probes client "dns $SRV" "syn 203.0.113.9 80"
       sleep 10
       probes client
       GOT+=("dns=$(heard client "reply dns" && echo yes || echo no) tcp=$(heard client "reply syn" && echo yes || echo no)")
