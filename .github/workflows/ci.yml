@@ -198,14 +198,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build meshd and the played computers
         run: cargo build --locked && cargo build --locked --example player
+      - name: End-to-end, macOS connections open before an exit node
+        # (first: once meshd has run, macOS 26 no longer gave a new connection of
+        # Network.framework its user-space path, which one part here needs)
+        timeout-minutes: 22
+        run: sudo tests/e2e/macos-oldconn.sh
       - name: End-to-end, macOS round trips
+        if: success() || failure()
         # the exit node parts take the runner's own route away for a while
         timeout-minutes: 18
         run: sudo tests/e2e/macos-peers.sh
-      - name: End-to-end, macOS connections open before an exit node
-        if: success() || failure()
-        timeout-minutes: 22
-        run: sudo tests/e2e/macos-oldconn.sh
       - name: End-to-end, macOS certificate renewal
         if: success() || failure()
         timeout-minutes: 5
