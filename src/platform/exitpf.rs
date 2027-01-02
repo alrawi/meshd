@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::platform::cmd::{failure_text, Cmd, Output, Runner};
-use crate::platform::nat::{parse_pf_token, PF_ANCHOR};
+use crate::platform::nat::{flush_if_there, parse_pf_token, PF_ANCHOR};
 use crate::platform::state::StateFile;
 
 /// The anchor of these rules (the one for forwarding is another).
@@ -681,11 +681,11 @@ impl ExitPf {
         }
     }
 
-    /// At every start: empty the anchor by its name, whatever the record
+    /// At every start: empty the anchor, if there is one by its name, whatever the record
     /// says, and give back the reference of a run that did not.
     pub fn remove_stale(&self, token: Option<&str>) -> bool {
         let mut g = lock(&self.inner);
-        let _ = self.pfctl(&["-a", ANCHOR, "-F", "all"]);
+        flush_if_there(&*self.runner, ANCHOR);
         let Some(token) = token else {
             return false;
         };
@@ -862,6 +862,8 @@ mod tests {
                     ["-a", "com.apple", "-s", "Anchors"] => pf
                         .anchors
                         .keys()
+                        .map(String::as_str)
+                        .chain((!pf.anchor.is_empty()).then_some(ANCHOR))
                         .filter(|k| k.starts_with("com.apple/"))
                         .map(|k| format!("  {k}\n"))
                         .collect(),
@@ -1384,8 +1386,18 @@ mod tests {
     #[test]
     fn a_start_empties_the_anchor_and_gives_back_the_old_reference() {
         let f = Fake::new();
+        // no anchor, and none made: that alone would end connections
+        assert!(!f.exit.remove_stale(None));
+        assert_eq!(f.changes(), Vec::<String>::new());
+        // nor by the exit going off where nothing was loaded
+        assert!(f.exit.down());
+        assert_eq!(f.changes(), Vec::<String>::new());
+        f.pf.lock().unwrap().anchor = "block".to_owned();
         assert!(!f.exit.remove_stale(None));
         assert_eq!(f.changes(), [FLUSH]);
+        // an empty one is there too
+        let empty = (ANCHOR.to_owned(), String::new());
+        f.pf.lock().unwrap().anchors.extend([empty]);
         assert!(f.exit.remove_stale(Some("123")));
         assert_eq!(f.changes(), [FLUSH, "pfctl -X 123"]);
     }

@@ -1680,7 +1680,7 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   time the exit comes on, as states bypass rules. Going out: anchor, then the
   `pfctl -E` token (its own), then the routes; also before an unreadable routing
   table takes the exit route out. Both are recorded in the state file; every
-  start and `remove-device` flush the anchor by its name. The rules follow
+  start and `remove-device` flush the anchor by its name, if it is there. The rules follow
   cards, addresses and the lighthouse within about a second. A load or a `-k`
   that fails does not hold the exit back: status and log say it, and it is tried
   again at the next refresh.
