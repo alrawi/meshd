@@ -945,8 +945,10 @@ another `192.168.50.0/24` keeps using its real LAN. A route that contains the
 lighthouse's address or the machine's default gateway is refused too (it would
 cut the machine off from the mesh); it is listed in `meshd status` as
 `skipped route ...: ...`. Set `accept_routes = false`
-in `config.toml` to opt out, `forward = false` on the router to keep meshd
-from touching forwarding and NAT (then you set them up yourself).
+in `config.toml` to opt out. `forward = false` on the router switches its routes
+off there: meshd sets up neither forwarding nor NAT and takes in nothing from
+the mesh for the certificate's networks, not even for the router's own address
+in one of them (use its mesh address).
 
 A certificate cannot be changed after it is issued. To change a node's routes,
 revoke it and enroll it again (see [Revoking](#revoking-a-machine); the second

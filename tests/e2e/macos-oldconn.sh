@@ -116,6 +116,7 @@ not_from_card() { ! from_card "$@"; }
 # whether something with this in it left feth5 after a time
 left_card() { awk -v w="$1" -v t="$2" '$1 > t && $2 == "rx" && index($0, w)' "$WORK/played5.log" | grep -q .; }
 not_left_card() { ! left_card "$@"; }
+left_between() { awk -v w="$1" -v a="$2" -v b="$3" '$1 > a && $1 < b && $2 == "rx" && index($0, w)' "$WORK/played5.log" | grep -q .; }
 later() { awk -v t="$1" -v d="$2" 'BEGIN { printf "%.3f", t + d }'; }
 # a main ruleset of the owner's, with these rules before Apple's anchors
 owners_main() {
@@ -190,51 +191,101 @@ pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"' || pfctl -f /etc/pf.conf
 PF_BEFORE=$(pf_status)
 echo "before: pf=$PF_BEFORE forwarding=$FWD4 $FWD6"
 export MESHD_TEST_PF_CARDS=none
-configure mac 'forward = false'
-sysctl -w net.inet.ip.forwarding=0 net.inet6.ip6.forwarding=0 >/dev/null
+echo "#### without the rules"
+# ---- a card with the path of macOS's own network code ------------------------
+# (first: once any rules but Apple's are in pf, macOS gives that path to no new
+# connection)
+info "Network.framework on a card that takes its user-space path"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+swiftc -O -o "$WORK/nw" "$HERE/macos-nw.swift" || { fail "(setup) the Swift program"; finish; }
+sysctl -w net.link.fake.nxattach=1 net.link.fake.user_access=1 >/dev/null
 card_up 5 || { fail "(setup) a played card"; finish; }
 sleep 3
-rm -f "$WORK/server.log"
-programs server.log serve 2222
-MESH_MAC=$(mesh_ip mac)
-look() { # name, then meshd is up
-  local u i; u=$(route_iface "$(mesh_ip gw)")
-  echo "#### $1: tunnel $u"
-  tcpdump -l -nn -i "$u" 'icmp or tcp port 2222' >"$WORK/cap" 2>"$WORK/cap.err" &
-  local pid=$!
-  sleep 2
-  forget peer
-  probes peer "syn 10.205.0.1 2222" "ping $MESH_MAC"
-  for i in $(seq 1 25); do
-    sleep 1
-    echo "t=$i pings answered so far: $(grep -c "^reply ping $MESH_MAC" "$WORK/player-peer.log")"
-  done
-  probes peer
-  sleep 1
-  kill $pid; wait $pid 2>/dev/null
-  echo "## tcpdump said:"; tail -3 "$WORK/cap.err"
-  echo "## on $u: echo requests $(grep -c 'echo request' "$WORK/cap"), echo replies $(grep -c 'echo reply' "$WORK/cap"), SYNs to 2222 $(grep -c '\.2222: Flags \[S\]' "$WORK/cap")"
-  head -6 "$WORK/cap"
-  echo "## SYNs answered, as the peer heard: $(grep -c '^reply syn' "$WORK/player-peer.log")"
-}
-info "exit on, no rules of meshd's"
+rm -f "$WORK/go"
+beyond_by_card
+"$WORK/nw" nw4 203.0.113.9 8000 >"$WORK/nw.log" 2>&1 &
+NW=$!
+PROGRAMS+=("$NW")
+sleep 4
+ok "(setup) it is on that path" bash -c "lsof -nP -p $NW 2>/dev/null | grep -qE 'CHAN +flowsw'"
+echo "---- anchors"; pfctl -a com.apple -s Anchors 2>/dev/null
+ok "(control) its data left the card" left_card nw4 0
+# The card's route to the far end stays, so that nothing but meshd's rules can
+# end the connection; no forwarding, whose rules would go in before them
+configure mac 'forward = false'
+rm -f "$WORK/full"
 arm_watchdog 250
+(
+  for _ in $(seq 1 600); do
+    if anchor_has "block return-rst"; then now >"$WORK/full"; break; fi
+    sleep 0.1
+  done
+) &
+POLL=$!
+START=$(now)
 start_up --exit-node gw
 setup "the exit is active" 45 exit_on
-look "exit on, first"
-stop_up
-info "no exit"
-start_up
-setup "meshd is up" 30 lighthouse_up
-look "no exit, second"
-stop_up
-info "exit on again"
-start_up --exit-node gw
-setup "the exit is active" 45 exit_on
-look "exit on, third"
+sleep 6
+kill "$POLL" 2>/dev/null
+wait "$POLL" 2>/dev/null
+ok "the rules went in" test -s "$WORK/full"
+FULL=$(cat "$WORK/full" 2>/dev/null || now)
+ok "its data still left the card while meshd started, before the rules" left_between nw4 "$START" "$FULL"
+ok "... and none from a second after they were in" not_left_card nw4 "$(later "$FULL" 1)"
+ok "status says they were ended" tells_ended
+show nw.log
 stop_up
 disarm_watchdog
 cards_down
-sysctl -w net.inet.ip.forwarding="$FWD4" net.inet6.ip6.forwarding="$FWD6" >/dev/null
+sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
+
+MESHD_TEST_PF_CARDS=feth5,feth3
+echo "#### with the rules"
+# ---- a card with the path of macOS's own network code ------------------------
+# (first: once any rules but Apple's are in pf, macOS gives that path to no new
+# connection)
+info "Network.framework on a card that takes its user-space path"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+swiftc -O -o "$WORK/nw" "$HERE/macos-nw.swift" || { fail "(setup) the Swift program"; finish; }
+sysctl -w net.link.fake.nxattach=1 net.link.fake.user_access=1 >/dev/null
+card_up 5 || { fail "(setup) a played card"; finish; }
+sleep 3
+rm -f "$WORK/go"
+beyond_by_card
+"$WORK/nw" nw4 203.0.113.9 8000 >"$WORK/nw.log" 2>&1 &
+NW=$!
+PROGRAMS+=("$NW")
+sleep 4
+ok "(setup) it is on that path" bash -c "lsof -nP -p $NW 2>/dev/null | grep -qE 'CHAN +flowsw'"
+echo "---- anchors"; pfctl -a com.apple -s Anchors 2>/dev/null
+ok "(control) its data left the card" left_card nw4 0
+# The card's route to the far end stays, so that nothing but meshd's rules can
+# end the connection; no forwarding, whose rules would go in before them
+configure mac 'forward = false'
+rm -f "$WORK/full"
+arm_watchdog 250
+(
+  for _ in $(seq 1 600); do
+    if anchor_has "block return-rst"; then now >"$WORK/full"; break; fi
+    sleep 0.1
+  done
+) &
+POLL=$!
+START=$(now)
+start_up --exit-node gw
+setup "the exit is active" 45 exit_on
+sleep 6
+kill "$POLL" 2>/dev/null
+wait "$POLL" 2>/dev/null
+ok "the rules went in" test -s "$WORK/full"
+FULL=$(cat "$WORK/full" 2>/dev/null || now)
+ok "its data still left the card while meshd started, before the rules" left_between nw4 "$START" "$FULL"
+ok "... and none from a second after they were in" not_left_card nw4 "$(later "$FULL" 1)"
+ok "status says they were ended" tells_ended
+show nw.log
+stop_up
+disarm_watchdog
+cards_down
+sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
 
 finish
