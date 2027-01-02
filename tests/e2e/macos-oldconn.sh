@@ -129,18 +129,6 @@ main_back() { pfctl -f /etc/pf.conf >/dev/null 2>&1 && rm -f "$WORK/main-replace
 mismatches() { pfctl -vs info 2>/dev/null | awk '$1 == "state-mismatch" { print $2 }'; }
 show() { for f in "$@"; do echo "---- $f"; head -60 "$WORK/$f"; done; }
 
-# TRIAL
-incoming() { # name address
-  rm -f "$WORK/new-$1.log"
-  programs "new-$1.log" serve "$3"
-  sleep 0.5
-  echo "$1 $2 10.205.0.1 $3" >>"$WORK/commands5"
-  sleep 5
-  echo "#### incoming from $2 under the exit:"; head -4 "$WORK/new-$1.log"
-  echo "#### what left the card for it:"; grep " $2 " "$WORK/played5.log" | head -5
-  echo "#### routes:"; netstat -rn -f inet | grep -e 203.0.113 -e default -e '/1 ' ; route -n get -ifscope feth5 "$2" | grep -e gateway -e interface
-  pfctl -a "$OURS" -vs rules 2>/dev/null | grep -A1 'SA/SA\|utun' 
-}
 # the connections that are open before the exit
 open_old() {
   rm -f "$WORK/go" "$WORK/old.log" "$WORK/server.log"
@@ -239,7 +227,6 @@ for n in tcp4b tcp6b card2 lan4; do
 done
 ok "(control) the connection from beyond goes on" got_since in-beyond "$GO"
 ok "(control) nothing of meshd's is in the anchor" anchor_empty
-incoming in-norules 203.0.113.78 2230
 ok "(control) status says they may go on" status_has '^exit: connections opened before it came up may still go out directly'
 show old.log
 stop_up
@@ -287,17 +274,22 @@ ok "(control) and port 8000 still answers" from_card feth5 203.0.113.9 8000
 pfctl -a "$LATER" -F all >/dev/null 2>&1
 
 info "a large window from outside, whose state is made by our answer"
-incoming in-rules 203.0.113.79 2231
+disarm_watchdog
+arm_watchdog 450
 python3 -I "$HERE/macos_bulk.py" serve 2223 20000000 >"$WORK/give.log" 2>&1 &
 PROGRAMS+=($!)
 sleep 1
 MISMATCH=$(mismatches)
+# (under the exit an address out there is answered into the tunnel unless a
+# route of the card's says otherwise)
+route -n add -host 203.0.113.77 10.205.0.2 >/dev/null
 python3 -I "$HERE/macos_bulk.py" feth6 "$(ether feth6)" "$(ether feth5)" \
   203.0.113.77 10.205.0.1 2223 20000000 >"$WORK/bulk.log" 2>&1
 BULK=$?
 cat "$WORK/bulk.log"
 ok "20 MB arrive, window scale 7" test "$BULK" = 0
 ok "... and pf took none of it for bad ($MISMATCH, $(mismatches))" test "$(mismatches)" = "$MISMATCH"
+route -n delete -host 203.0.113.77 >/dev/null 2>&1
 disarm_watchdog
 arm_watchdog 250
 
@@ -457,6 +449,7 @@ ok "(control) the owner's block holds without the exit" not_got_since in-closed 
 rm -f "$WORK/go"
 exit_in
 eventually "the rules are in" 15 anchor_has "flags SA/SA"
+for i in 81 82; do route -n add -host "203.0.113.$i" 10.205.0.2 >/dev/null; done
 echo "in-closed2 203.0.113.81 10.205.0.1 2222" >>"$WORK/commands5"
 echo "in-open 203.0.113.82 10.205.0.1 2224" >>"$WORK/commands5"
 eventually "(control) what the owner lets in from outside is answered" 10 \
@@ -464,6 +457,7 @@ eventually "(control) what the owner lets in from outside is answered" 10 \
 ok "the owner's block holds with the exit on" not_got_since in-closed2 0
 ok "the local network answers what begins now" from_card feth5 10.205.0.3 8000
 ok "... and the exit node is usable" echo_from 203.0.113.9 80 gw "$MAC"
+for i in 81 82; do route -n delete -host "203.0.113.$i" >/dev/null 2>&1; done
 stop_up
 disarm_watchdog
 
@@ -472,7 +466,7 @@ owners_main 'block return out on feth5 proto tcp from any to any port = 8001'
 beyond_by_card
 ok "(control) port 8001 is blocked" not_from_card feth5 203.0.113.9 8001
 exit_in
-eventually "status says why nothing was ended" 15 status_has 'they could not be ended: a rule of another firewall, .*port = 8001'
+eventually "status says why nothing was ended" 15 status_has 'they could not be ended: a rule of another firewall, .block return out on feth5 '
 ok "... no rules of meshd's are in" anchor_empty
 ok "... and port 8001 is still blocked" not_from_card feth5 203.0.113.9 8001
 ok "(control) and port 8000 answers" from_card feth5 203.0.113.9 8000

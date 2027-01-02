@@ -79,8 +79,9 @@ def on_tcp(src, dst, seg):
     sport, dport, seq, ack = struct.unpack("!HHII", seg[:12])
     off, flags = (seg[12] >> 4) * 4, seg[13]
     data = seg[off:]
-    log("rx tcp", text(src), sport, text(dst), dport, "flags=%d" % flags, "len=%d" % len(data),
-        repr(data[:40].split(b"\r")[0].split(b"\n")[0]))
+    if sport != 2223:  # (not the thousands of the large transfer)
+        log("rx tcp", text(src), sport, text(dst), dport, "flags=%d" % flags, "len=%d" % len(data),
+            repr(data[:40].split(b"\r")[0].split(b"\n")[0]))
     key = (src, sport, dst, dport)
     c = conns.get(key)
     if flags & RST:
