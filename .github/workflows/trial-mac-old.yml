@@ -6,12 +6,8 @@ permissions:
   contents: read
 jobs:
   trial:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    runs-on: macos-latest
+    timeout-minutes: 40
     steps:
       - name: Checkout (SHA-256 repository)
         env:
@@ -23,6 +19,9 @@ jobs:
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
             fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
-      - name: Trial
-        timeout-minutes: 15
-        run: sudo tests/trial/review.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build meshd and the played computers
+        run: cargo build --locked && cargo build --locked --example player
+      - name: End-to-end, macOS connections open before an exit node
+        timeout-minutes: 22
+        run: sudo tests/e2e/macos-oldconn.sh

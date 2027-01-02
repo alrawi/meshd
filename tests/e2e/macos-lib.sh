@@ -13,6 +13,9 @@
 MESHD=${MESHD:-$HERE/../../target/debug/meshd}
 PLAYER=${PLAYER:-$(dirname "$MESHD")/examples/player}
 PORT=${PORT:-41830}
+# No pf rules of the exit node on this computer's own cards: they would end its
+# connections (macos-oldconn.sh names played cards; only a debug build asks).
+export MESHD_TEST_PF_CARDS=${MESHD_TEST_PF_CARDS:-none}
 TCPPORT=$((PORT + 1))
 ECHOPORT=$((PORT + 2))
 OS=$(uname -s)
@@ -230,6 +233,7 @@ dump() {
   if [ "$OS" = Darwin ]; then
     echo "----- routes"; netstat -rn -f inet 2>&1 | head -40
     echo "----- pf"; pfctl -a com.apple/meshd -s nat 2>&1; pfctl -a com.apple/meshd -s rules 2>&1
+    echo "----- pf exit"; pfctl -a com.apple/meshd-exit -s rules 2>&1
   else
     echo "----- routes"; ip route show table all 2>&1 | head -40
   fi

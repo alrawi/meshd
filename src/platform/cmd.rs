@@ -141,9 +141,14 @@ impl Runner for SystemRunner {
         let mut child = c.spawn()?;
         if let Some(text) = &cmd.stdin {
             if let Some(mut si) = child.stdin.take() {
-                // a tool that exits early closes the pipe; its exit status
-                // tells the story, not the broken pipe
-                let _ = si.write_all(text.as_bytes());
+                // beside the wait: a tool that hangs without reading must
+                // not hold us past its limit
+                let text = text.clone();
+                thread::spawn(move || {
+                    // a tool that exits early closes the pipe; its exit
+                    // status tells the story, not the broken pipe
+                    let _ = si.write_all(text.as_bytes());
+                });
             }
         }
         match finish(&mut child, limit)? {
@@ -492,6 +497,16 @@ mod tests {
         let o = r.run(&Cmd::new("cat", &[]).stdin("piped text")).unwrap();
         assert_eq!(o.stdout, "piped text");
         assert!(r.run(&Cmd::new("meshd-no-such-program", &[])).is_err());
+    }
+
+    /// A tool that never reads what it is given, more than a pipe holds.
+    #[test]
+    fn a_tool_that_does_not_read_its_text_is_killed_in_time() {
+        let started = Instant::now();
+        let text = "x".repeat(1 << 20);
+        let r = SystemRunner.run(&Cmd::new("sleep", &["45"]).stdin(text));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(40));
     }
 
     #[test]
