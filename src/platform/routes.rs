@@ -2648,6 +2648,8 @@ impl MacNet {
         self.retry.store(first, Ordering::Relaxed);
         let mut refused = None;
         if !want.exit || !first {
+            // the rules go out before the exit route does
+            self.pf.down();
             for h in EXIT_HALVES {
                 if mine.routes.contains(&h) && self.delete_route(h, &self.mesh_if) {
                     mine.routes.remove(&h);
@@ -3371,7 +3373,7 @@ impl RouteNet for MacNet {
         self.check_bypass(&mut have);
         // after the routes: what is reset connects again through them
         if have.exit {
-            have.ended = self.pf.up();
+            have.ended = self.pf.up(uplink.as_deref().unwrap_or_default());
         }
         have
     }
@@ -6913,6 +6915,30 @@ mod tests {
         let lines = runner.lines();
         assert!(at(&lines, FLUSH) < at(&lines, "route -n delete -net 0.0.0.0/1"));
         assert!(!lines.iter().any(|l| l.starts_with(LOAD)), "{lines:#?}");
+    }
+
+    #[test]
+    fn macos_takes_the_pf_rules_out_before_an_unreadable_table_takes_the_exit() {
+        let k = mac_kernel();
+        let (mut net, runner) = mac_on(&k, Arc::new(StateFile::memory()));
+        net.pf.cards = Box::new(|| {
+            vec![CardAddr {
+                name: "en0".into(),
+                ip: "192.168.1.9".parse().unwrap(),
+                prefix: 24,
+            }]
+        });
+        net.sync(&exit_want());
+        runner.log.lock().unwrap().clear();
+        *k.netstat_fails.lock().unwrap() = 1000;
+        net.sync(&exit_want());
+        net.sync(&exit_want());
+        let lines = runner.lines();
+        let flush = at(&lines, "pfctl -a com.apple/meshd-exit -F all");
+        assert!(
+            flush < at(&lines, "route -n delete -net 0.0.0.0/1"),
+            "{lines:#?}"
+        );
     }
 
     #[test]

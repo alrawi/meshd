@@ -250,9 +250,9 @@ pub trait Hooks: Send + Sync {
     /// tunnel by `SO_MARK` / `IP_BOUND_IF`); it uses the list to refuse
     /// subnet routes that would cover them.
     fn on_endpoints_changed(&self, _ips: &[Ipv4Addr]) {}
-    /// Where meshd's TCP connection to the lighthouse may go changed: every
-    /// address known for the lighthouse, with the ports of the plain stream
-    /// and of the HTTPS fallback. Delivered at once.
+    /// Where meshd's TCP connection to the lighthouse may go changed: the
+    /// addresses in use or to be tried next, with the ports of the plain
+    /// stream and of the HTTPS fallback. Delivered at once.
     fn on_lighthouse_changed(&self, _at: &[SocketAddr]) {}
     /// Extra lines for the status file (platform state: exit route, skipped
     /// routes, warnings). Called from the status writer every few seconds;
@@ -1289,8 +1289,6 @@ struct LhState {
     /// The plain stream's address while the HTTPS fallback is known and the
     /// plain one is somewhere else.
     tcp_plain: Option<SocketAddr>,
-    /// Every address the lighthouse's names were last found to have.
-    named: BTreeSet<IpAddr>,
     /// The `not_after` of the certificate the lighthouse showed last.
     ends: Option<u64>,
     /// The first frame of the current TCP connection (an HS1) has been
@@ -1591,7 +1589,6 @@ impl Engine {
                 tcp_addr: None,
                 tcp_named: None,
                 tcp_plain: None,
-                named: BTreeSet::new(),
                 ends: None,
                 tcp_hello: false,
                 tcp_sess: None,
@@ -5125,10 +5122,7 @@ impl Engine {
                 lh.tcp_plain,
             ];
             let ips = heard.into_iter().flatten().map(|a| a.ip());
-            at.extend(
-                ips.chain(lh.named.iter().copied())
-                    .map(|ip| SocketAddr::new(ip, port)),
-            );
+            at.extend(ips.map(|ip| SocketAddr::new(ip, port)));
         }
         at.sort();
         at.dedup();
@@ -6446,19 +6440,7 @@ fn resolver_loop(
         let Some(sh) = sh.upgrade() else {
             return;
         };
-        // (all of them, for the platform's rules; asked only where those
-        // exist)
-        let named: BTreeSet<IpAddr> = [Some(host.as_str()), tcp_host.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter(|_| cfg!(target_os = "macos"))
-            .flat_map(|h| h.to_socket_addrs().into_iter().flatten())
-            .map(|a| a.ip())
-            .collect();
         if !sh.stopping() {
-            if !named.is_empty() {
-                sh.with(|e, _, _| e.lh.named = named);
-            }
             if tcp_addr.is_some() {
                 sh.with(|e, _, _| e.lh_tcp_resolved(tcp_addr));
             }
@@ -10643,11 +10625,11 @@ mod tests {
         // nothing new, nothing said
         f.e.finish(now);
         assert_eq!(told(&f.events), None);
-        // every address of the name, on the same port
-        let other: IpAddr = "2001:db8::7".parse().unwrap();
-        f.e.lh.named = BTreeSet::from([tcp.ip(), other]);
+        // another address the lighthouse was found at, on the same port
+        let other = SocketAddrV6::new("2001:db8::7".parse().unwrap(), 51820, 0, 0);
+        f.e.lh.addr6 = Some(other);
         f.e.finish(now);
-        let mut all = vec![tcp, SocketAddr::new(other, tcp.port())];
+        let mut all = vec![tcp, SocketAddr::new((*other.ip()).into(), tcp.port())];
         all.sort();
         assert_eq!(told(&f.events), Some(all));
     }

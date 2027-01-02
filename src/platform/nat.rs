@@ -1361,14 +1361,6 @@ impl State {
         self.own = self.own_in_mesh();
         self.load_pf(&egress)?;
         self.egress = Some(egress);
-        // (the exit node's rules want to know: see exitpf)
-        let on = self
-            .runner
-            .run(&Cmd::new("pfctl", &["-s", "info"]))
-            .is_ok_and(|o| o.combined().contains("Status: Enabled"));
-        if on && self.saved.snapshot().mac_exit_pf_token.is_none() {
-            self.saved.update(|c| c.pf_was_on = true)?;
-        }
         let out = self.run(&Cmd::new("pfctl", &["-E"]))?;
         // the token is on stderr; keep it to release exactly our reference
         self.pf_token = parse_pf_token(&out.combined());

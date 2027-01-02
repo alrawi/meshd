@@ -9,8 +9,12 @@
 //! that way: UDP to port 443 beyond the local networks is blocked for
 //! [`UDP_BLOCK`], longer than a QUIC session lives without an answer.
 //!
-//! The rules are in while the exit route is. They end nothing else: they have
-//! no `quick`, so rules of anyone else that come after them still decide.
+//! A connection from outside gets its state when this computer answers it,
+//! so the rules let nothing in that would not get in without them.
+//!
+//! The rules are in while the exit route is. They have no `quick`, so rules
+//! of anyone else that come after them still decide; where a `block` without
+//! `quick` comes before them, which they would overrule, they stay out.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -18,8 +22,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::platform::cmd::{failure_text, Cmd, Runner};
-use crate::platform::nat::parse_pf_token;
+use crate::platform::cmd::{failure_text, Cmd, Output, Runner};
+use crate::platform::nat::{parse_pf_token, PF_ANCHOR};
 use crate::platform::state::StateFile;
 
 /// The anchor of these rules (the one for forwarding is another).
@@ -28,11 +32,19 @@ pub const ANCHOR: &str = "com.apple/meshd-exit";
 /// How long UDP to port 443 is blocked after the exit route went in.
 pub const UDP_BLOCK: Duration = Duration::from_secs(90);
 
-/// After a reload that failed, the next try of [`ExitPf::tick`].
-const RETRY: Duration = Duration::from_secs(5);
-
 /// How often [`ExitPf::tick`] looks at the cards' addresses.
 const LOOK: Duration = Duration::from_secs(1);
+
+/// So many addresses of the lighthouse are let through at most.
+const LIGHTHOUSES: usize = 16;
+
+/// A card's netmask makes a network local down to this length only: a wider
+/// one (a DHCP server's to say) would leave half the internet alone.
+const SHORTEST4: u8 = 8;
+const SHORTEST6: u8 = 32;
+
+/// How deep anchors are followed into anchors.
+const DEPTH: u8 = 4;
 
 /// The local networks, whatever the cards say.
 const LOCAL: [&str; 6] = [
@@ -76,9 +88,10 @@ fn link_local(ip: IpAddr) -> bool {
 }
 
 /// The network cards among `all`: not a loopback or tunnel interface, and
-/// with an address that leads further than its link. The mesh's own address
-/// is no card's (a network may hand it out too).
-pub fn cards_of(all: &[CardAddr], mesh_if: &str) -> BTreeMap<String, Vec<(IpAddr, u8)>> {
+/// with an address that leads further than its link. `way`, the interface of
+/// the default route, is one whatever its name (a PPP modem's). The mesh's
+/// own address is no card's (a network may hand it out too).
+pub fn cards_of(all: &[CardAddr], mesh_if: &str, way: &str) -> BTreeMap<String, Vec<(IpAddr, u8)>> {
     const NO_CARD: [&str; 8] = ["lo", "utun", "tun", "tap", "ppp", "ipsec", "gif", "stf"];
     let mesh: BTreeSet<IpAddr> = all
         .iter()
@@ -87,7 +100,8 @@ pub fn cards_of(all: &[CardAddr], mesh_if: &str) -> BTreeMap<String, Vec<(IpAddr
         .collect();
     let mut cards: BTreeMap<String, Vec<(IpAddr, u8)>> = BTreeMap::new();
     for a in all {
-        let tunnel = a.name == mesh_if || NO_CARD.iter().any(|p| a.name.starts_with(p));
+        let tunnel =
+            a.name == mesh_if || a.name != way && NO_CARD.iter().any(|p| a.name.starts_with(p));
         let usable = !a.ip.is_loopback() && !a.ip.is_unspecified() && !link_local(a.ip);
         if !tunnel && usable && !mesh.contains(&a.ip) {
             cards
@@ -119,6 +133,44 @@ fn network(ip: IpAddr, prefix: u8) -> String {
     }
 }
 
+/// What follows `to any` to mean every port but these.
+fn but(ports: &BTreeSet<u16>) -> Vec<String> {
+    let ports: Vec<u16> = ports.iter().copied().collect();
+    match (ports.first(), ports.last()) {
+        (Some(low), Some(high)) if low == high => vec![format!(" port != {low}")],
+        (Some(low), Some(high)) => {
+            let mut out = vec![format!(" port < {low}"), format!(" port > {high}")];
+            out.extend(
+                ports
+                    .windows(2)
+                    .map(|w| format!(" port {} >< {}", w[0], w[1])),
+            );
+            out
+        }
+        _ => vec![String::new()],
+    }
+}
+
+/// Would a pass rule of meshd's, coming after it, overrule this line of
+/// `pfctl -s rules`: a `block` without `quick` that can match TCP or UDP
+/// going out by a card?
+fn overruled(line: &str, cards: &BTreeMap<String, Vec<(IpAddr, u8)>>) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.first() != Some(&"block") || words.contains(&"quick") || words.contains(&"in") {
+        return false;
+    }
+    let after = |word: &str| {
+        let at = words.iter().position(|w| *w == word)?;
+        words.get(at + 1).copied()
+    };
+    // one interface that is not a card (a group's name has no number)
+    let elsewhere = after("on").is_some_and(|on| {
+        on != "!" && on.ends_with(|c: char| c.is_ascii_digit()) && !cards.contains_key(on)
+    });
+    let other = after("proto").is_some_and(|p| !["tcp", "udp", "{"].contains(&p));
+    !elsewhere && !other
+}
+
 /// The anchor's text. With `block_udp`, UDP to port 443 is blocked too.
 ///
 /// The last rule that matches decides, so each block comes first and what is
@@ -126,8 +178,8 @@ fn network(ip: IpAddr, prefix: u8) -> String {
 pub fn rules(plan: &Plan, block_udp: bool) -> String {
     let mut local: Vec<String> = LOCAL.iter().map(|n| (*n).to_owned()).collect();
     for &(ip, prefix) in plan.cards.values().flatten() {
-        // (a single address is no network; 0 would be everything)
-        if prefix > 0 {
+        let shortest = if ip.is_ipv4() { SHORTEST4 } else { SHORTEST6 };
+        if prefix >= shortest {
             let net = network(ip, prefix);
             if !local.contains(&net) {
                 local.push(net);
@@ -140,25 +192,24 @@ pub fn rules(plan: &Plan, block_udp: bool) -> String {
             out,
             "block return-rst out on {card} proto tcp from any to any"
         );
-        let _ = writeln!(
-            out,
-            "pass in on {card} proto tcp from any to any flags S/SA keep state"
-        );
-        let _ = writeln!(
-            out,
-            "pass out on {card} proto tcp from any to any flags S/SA keep state"
-        );
-        let _ = writeln!(
-            out,
-            "pass out on {card} proto tcp from any to <meshd_local> no state"
-        );
-        for a in &plan.lighthouse {
+        // what begins here, and the answer to what begins outside: the other
+        // firewall's rules alone say what comes in
+        for flags in ["S/SA", "SA/SA"] {
             let _ = writeln!(
                 out,
-                "pass out on {card} proto tcp from any to {} port = {} no state",
-                a.ip(),
-                a.port()
+                "pass out on {card} proto tcp from any to any flags {flags} keep state"
             );
+        }
+        // without a state for what is on its way, and with one for what
+        // begins: its answer gets back in under a firewall that wants one
+        let mut ends = vec!["<meshd_local>".to_owned()];
+        for a in &plan.lighthouse {
+            ends.push(format!("{} port = {}", a.ip(), a.port()));
+        }
+        for to in ends {
+            for last in ["no state", "flags S/SA keep state"] {
+                let _ = writeln!(out, "pass out on {card} proto tcp from any to {to} {last}");
+            }
         }
         if block_udp {
             let _ = writeln!(
@@ -167,12 +218,20 @@ pub fn rules(plan: &Plan, block_udp: bool) -> String {
             );
             let _ = writeln!(
                 out,
-                "pass out on {card} proto udp from any to <meshd_local> port = 443 no state"
+                "pass out on {card} proto udp from any to <meshd_local> port = 443 keep state"
             );
             for port in &plan.udp_ports {
                 let _ = writeln!(
                     out,
-                    "pass out on {card} proto udp from any port = {port} to any no state"
+                    "pass out on {card} proto udp from any port = {port} to any keep state"
+                );
+            }
+            // a server that goes on sending would make a state of somebody
+            // else's `pass in`, and the QUIC session would live on
+            for to in but(&plan.udp_ports) {
+                let _ = writeln!(
+                    out,
+                    "block drop in on {card} proto udp from ! <meshd_local> port = 443 to any{to}"
                 );
             }
         }
@@ -211,16 +270,17 @@ pub enum Ended {
 struct Inner {
     /// Since when the exit route has been in.
     since: Option<Instant>,
+    /// The interface of the default route.
+    way: String,
     /// The rules that are loaded, and whether they block UDP.
     loaded: Option<(String, bool)>,
-    /// `pf` was on before meshd asked for it: others may have states that
-    /// would carry old connections past the rules.
-    others: bool,
-    /// Their states have been ended, once for this time the exit is in.
+    /// The states of the cards' addresses have been ended since the rules
+    /// came in.
     killed: bool,
+    /// The reference to `pf`.
     token: Option<String>,
+    /// Why the last look failed: nothing more is tried by the clock then.
     why: Option<String>,
-    retry_at: Option<Instant>,
     /// The cards as last seen, and when.
     seen: BTreeMap<String, Vec<(IpAddr, u8)>>,
     looked: Option<Instant>,
@@ -264,7 +324,7 @@ impl ExitPf {
     /// Where meshd's TCP connection to the lighthouse may go.
     pub fn set_lighthouse(&self, at: &[SocketAddr]) {
         let mut g = lock(&self.inner);
-        let at: BTreeSet<SocketAddr> = at.iter().copied().collect();
+        let at: BTreeSet<SocketAddr> = at.iter().copied().take(LIGHTHOUSES).collect();
         g.stale |= g.lighthouse != at;
         g.lighthouse = at;
     }
@@ -275,46 +335,121 @@ impl ExitPf {
         g.stale |= g.udp_ports.insert(port);
     }
 
-    fn pfctl(&self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<Output, String> {
         let mut cmd = Cmd::new("pfctl", args);
         if let Some(text) = stdin {
             cmd = cmd.stdin(text);
         }
         match self.runner.run(&cmd) {
-            Ok(o) if o.ok => Ok(o.combined()),
+            Ok(o) if o.ok => Ok(o),
             Ok(o) => Err(format!("`{cmd}` failed: {}", failure_text(&o))),
             Err(e) => Err(format!("cannot run pfctl: {e}")),
         }
     }
 
+    fn pfctl(&self, args: &[&str]) -> Result<(), String> {
+        self.run(args, None).map(|_| ())
+    }
+
+    /// What `pfctl` lists (its remarks go to stderr).
+    fn list(&self, args: &[&str]) -> Result<String, String> {
+        self.run(args, None).map(|o| o.stdout)
+    }
+
     fn enabled(&self) -> Result<bool, String> {
         Ok(self
-            .pfctl(&["-s", "info"], None)?
+            .run(&["-s", "info"], None)?
+            .combined()
             .contains("Status: Enabled"))
     }
 
-    /// Was `pf` on before meshd asked for it? Its forwarding rules may have
-    /// asked first: they noted what they found, and a reference that is not
-    /// theirs is someone else's.
-    fn on_before(&self) -> Result<bool, String> {
-        if !self.enabled()? {
-            return Ok(false);
-        }
-        let changes = self.state.snapshot();
-        let Some(ours) = changes.pf_token else {
-            return Ok(true);
-        };
-        let references = self.pfctl(&["-s", "References"], None).unwrap_or_default();
-        let foreign = references
-            .split_whitespace()
-            .any(|w| w.len() >= 8 && w != ours && w.bytes().all(|b| b.is_ascii_digit()));
-        Ok(changes.pf_was_on || foreign)
+    fn anchor_full(&self) -> bool {
+        self.list(&["-a", ANCHOR, "-s", "rules"])
+            .is_ok_and(|r| r.contains("block "))
     }
 
-    /// The exit route is in: see that the rules are, as they should be now.
-    pub fn up(&self) -> Ended {
+    /// The anchors that the line `anchor "name"` reads within `within`.
+    fn read_by(&self, within: &str, name: &str) -> Result<Vec<String>, String> {
+        let path = match name.strip_prefix('/') {
+            Some(whole) => whole.to_owned(),
+            None if within.is_empty() => name.to_owned(),
+            None => format!("{within}/{name}"),
+        };
+        let Some(above) = path.strip_suffix("/*") else {
+            return Ok(vec![path]);
+        };
+        let mut all: Vec<String> = self
+            .list(&["-a", above, "-s", "Anchors"])?
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect();
+        all.sort();
+        Ok(all)
+    }
+
+    /// The rules of the anchor `at` (empty: the main ruleset), and of those
+    /// it reads: is one of them overruled by meshd's?
+    fn look(
+        &self,
+        at: &str,
+        rules: &str,
+        cards: &BTreeMap<String, Vec<(IpAddr, u8)>>,
+        depth: u8,
+    ) -> Result<(), String> {
+        for line in rules.lines().map(str::trim) {
+            if overruled(line, cards) {
+                let place = if at.is_empty() {
+                    "the main ruleset".to_owned()
+                } else {
+                    format!("the anchor {at}")
+                };
+                return Err(format!(
+                    "a rule of another firewall, `{line}` in {place}, would be overruled by \
+                     meshd's"
+                ));
+            }
+            let Some(name) = line.strip_prefix("anchor \"") else {
+                continue;
+            };
+            let Some((name, rest)) = name.split_once('"') else {
+                continue;
+            };
+            if depth == 0 || rest.split_whitespace().any(|w| w == "in") {
+                continue;
+            }
+            for path in self.read_by(at, name)? {
+                let rules = self.list(&["-a", &path, "-s", "rules"])?;
+                self.look(&path, &rules, cards, depth - 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// May the rules be in? The main ruleset must read their anchor, and
+    /// nothing read before them may be undone by them.
+    fn may_load(&self, cards: &BTreeMap<String, Vec<(IpAddr, u8)>>) -> Result<(), String> {
+        let main = self.list(&["-s", "rules"])?;
+        let Some((before, _)) = main.split_once("anchor \"com.apple/*\"") else {
+            return Err("the main pf ruleset has no anchor \"com.apple/*\"".to_owned());
+        };
+        self.look("", before, cards, DEPTH)?;
+        // (`com.apple/*` reads them in the order of their names)
+        for path in self.read_by("", "com.apple/*")? {
+            if path.as_str() < ANCHOR && path != PF_ANCHOR {
+                let rules = self.list(&["-a", &path, "-s", "rules"])?;
+                self.look(&path, &rules, cards, DEPTH)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The exit route is in and the default route is on `way`: see that the
+    /// rules are, as they should be now.
+    pub fn up(&self, way: &str) -> Ended {
         let mut g = lock(&self.inner);
         g.since.get_or_insert_with(Instant::now);
+        way.clone_into(&mut g.way);
         self.apply(&mut g)
     }
 
@@ -322,13 +457,17 @@ impl ExitPf {
         let Some(since) = g.since else {
             return Ended::Not;
         };
-        let cards = cards_of(&(self.cards)(), &self.mesh_if);
+        let cards = cards_of(&(self.cards)(), &self.mesh_if, &g.way);
         g.seen.clone_from(&cards);
         g.looked = Some(Instant::now());
         g.stale = false;
         if cards.is_empty() {
             self.unload(g);
             return Ended::Not;
+        }
+        if let Err(why) = self.may_load(&cards) {
+            self.unload(g);
+            return self.failed(g, why);
         }
         let plan = Plan {
             cards,
@@ -341,134 +480,143 @@ impl ExitPf {
         // (rules may be flushed, and pf switched off, behind our back)
         let stands = g.loaded.as_ref().is_some_and(|(t, _)| *t == text)
             && self.enabled() == Ok(true)
-            && self
-                .pfctl(&["-a", ANCHOR, "-s", "rules"], None)
-                .is_ok_and(|r| r.contains("block "));
-        if stands {
-            return Ended::Yes;
-        }
-        let first = g.loaded.is_none();
-        match self.load(g, &plan, &text, first) {
-            Ok(()) => {
-                if g.why.take().is_some() {
-                    crate::errln!(
-                        "meshd: exit: TCP and QUIC connections opened before it came up were ended"
-                    );
+            && self.anchor_full();
+        if !stands {
+            match self.load(g, &text) {
+                Ok(()) => g.loaded = Some((text, block_udp)),
+                // (a load replaces all or nothing: what is in may still work)
+                Err(why)
+                    if g.loaded.is_some() && self.enabled() == Ok(true) && self.anchor_full() =>
+                {
+                    self.failed(g, why);
+                    return Ended::Yes;
                 }
-                g.loaded = Some((text, block_udp));
-                g.retry_at = None;
-                Ended::Yes
-            }
-            Err(why) => {
-                if g.why.as_ref() != Some(&why) {
-                    crate::errln!(
-                        "meshd: exit: cannot end the connections opened before it came up \
-                         ({why}); trying again"
-                    );
-                    g.why = Some(why.clone());
-                }
-                g.retry_at = Some(Instant::now() + RETRY);
-                // (what is in stays in: a load replaces all or nothing)
-                if first {
+                Err(why) => {
                     self.remove(g);
-                    Ended::Failed(why)
-                } else {
-                    Ended::Yes
+                    return self.failed(g, why);
                 }
             }
         }
+        // after the rules: a state of any program's would carry an old
+        // connection past them, also one made while meshd was not running
+        if !g.killed {
+            for &(ip, _) in plan.cards.values().flatten() {
+                if let Err(why) = self.pfctl(&["-k", &ip.to_string()]) {
+                    return self.failed(g, why);
+                }
+            }
+            g.killed = true;
+        }
+        if g.why.take().is_some() {
+            crate::errln!(
+                "meshd: exit: TCP and QUIC connections opened before it came up were ended"
+            );
+        }
+        Ended::Yes
     }
 
-    fn load(&self, g: &mut Inner, plan: &Plan, text: &str, first: bool) -> Result<(), String> {
-        if first {
-            let main = self.pfctl(&["-s", "rules"], None)?;
-            if !main.contains("anchor \"com.apple/*\"") {
-                return Err("the main pf ruleset has no anchor \"com.apple/*\"".to_owned());
-            }
-            if g.token.is_none() {
-                g.others = self.on_before()?;
-            }
+    /// Note why, and say it once.
+    fn failed(&self, g: &mut Inner, why: String) -> Ended {
+        if g.why.as_ref() != Some(&why) {
+            crate::errln!(
+                "meshd: exit: cannot end the connections opened before it came up ({why}); \
+                 trying again at the next refresh"
+            );
+            g.why = Some(why.clone());
         }
+        Ended::Failed(why)
+    }
+
+    fn load(&self, g: &mut Inner, text: &str) -> Result<(), String> {
         // recorded first: a crash from here on must leave a note
         self.state
             .update(|c| c.mac_exit_pf = true)
             .map_err(|e| format!("cannot record it: {e}"))?;
-        self.pfctl(&["-a", ANCHOR, "-f", "-"], Some(text))?;
+        self.run(&["-a", ANCHOR, "-f", "-"], Some(text))?;
         // (`pfctl -d` switches pf off whoever holds a reference to it)
         if g.token.is_some() && !self.enabled()? {
             self.release(g);
         }
         if g.token.is_none() {
-            let said = self.pfctl(&["-E"], None)?;
+            let said = self.run(&["-E"], None)?.combined();
             let token = parse_pf_token(&said).ok_or("pfctl -E gave no token")?;
             g.token = Some(token.clone());
             self.state
                 .update(|c| c.mac_exit_pf_token = Some(token))
                 .map_err(|e| format!("cannot record it: {e}"))?;
         }
-        // once, when the exit comes in: another's states would carry old
-        // connections past the rules
-        if !g.killed && g.others {
-            for &(ip, _) in plan.cards.values().flatten() {
-                if let Err(why) = self.pfctl(&["-k", &ip.to_string()], None) {
-                    crate::errln!("meshd: exit: {why}");
-                }
-            }
-        }
-        g.killed = true;
         Ok(())
     }
 
     /// Every little while: take the block on UDP out when its time is up,
-    /// and follow the cards, the lighthouse and meshd's ports.
+    /// and follow the cards, the lighthouse and meshd's ports. After a
+    /// failure the next try is the next refresh's.
     pub fn tick(&self) {
         let mut g = lock(&self.inner);
         let Some(since) = g.since else {
             return;
         };
-        let now = Instant::now();
-        if g.retry_at.is_some_and(|at| now < at) {
+        if g.why.is_some() || g.loaded.is_none() {
             return;
         }
+        let now = Instant::now();
         let expired =
             since.elapsed() >= self.udp_block && g.loaded.as_ref().is_some_and(|(_, udp)| *udp);
-        let mut moved = g.stale && g.loaded.is_some();
+        let mut moved = g.stale;
         if g.looked.is_none_or(|t| now - t >= LOOK) {
             g.looked = Some(now);
-            moved |= cards_of(&(self.cards)(), &self.mesh_if) != g.seen;
+            moved |= cards_of(&(self.cards)(), &self.mesh_if, &g.way) != g.seen;
         }
-        if expired || moved || g.retry_at.is_some() {
+        if expired || moved {
             self.apply(&mut g);
         }
     }
 
+    /// Give the reference back. One that `pf` does not take stays, to be
+    /// tried again, unless `pf` is off and so holds none.
     fn release(&self, g: &mut Inner) {
-        if let Some(token) = g.token.take() {
-            if let Err(why) = self.pfctl(&["-X", &token], None) {
-                crate::errln!("meshd: {why}");
+        let Some(token) = g.token.clone() else {
+            return;
+        };
+        match self.pfctl(&["-X", &token]) {
+            Ok(()) => g.token = None,
+            Err(why) => {
+                if self.enabled() == Ok(false) {
+                    g.token = None;
+                } else {
+                    crate::errln!("meshd: {why}");
+                }
             }
         }
     }
 
-    /// The anchor empty and the reference given back.
+    /// The anchor empty and the reference given back. Whether both are; what
+    /// is not stays on record for the next start.
     fn remove(&self, g: &mut Inner) -> bool {
-        let flushed = self.pfctl(&["-a", ANCHOR, "-F", "all"], None);
+        g.loaded = None;
+        g.killed = false;
+        let flushed = self.pfctl(&["-a", ANCHOR, "-F", "all"]);
         if let Err(why) = &flushed {
             crate::errln!("meshd: {why}");
         }
         self.release(g);
+        let token = g.token.clone();
+        let clean = flushed.is_ok() && token.is_none();
         let _ = self.state.update(|c| {
             c.mac_exit_pf = flushed.is_err();
-            c.mac_exit_pf_token = None;
+            c.mac_exit_pf_token = token;
         });
-        flushed.is_ok()
+        if !clean {
+            self.state.mark_dirty();
+        }
+        clean
     }
 
     fn unload(&self, g: &mut Inner) -> bool {
-        if g.loaded.is_none() && g.token.is_none() {
+        let noted = self.state.snapshot().mac_exit_pf;
+        if g.loaded.is_none() && g.token.is_none() && !noted {
             return true;
         }
-        g.loaded = None;
         self.remove(g)
     }
 
@@ -476,9 +624,7 @@ impl ExitPf {
     pub fn down(&self) -> bool {
         let mut g = lock(&self.inner);
         g.since = None;
-        g.killed = false;
         g.why = None;
-        g.retry_at = None;
         self.unload(&mut g)
     }
 
@@ -493,10 +639,10 @@ impl ExitPf {
             Err(_) => {
                 let changes = self.state.snapshot();
                 if changes.mac_exit_pf {
-                    let _ = self.pfctl(&["-a", ANCHOR, "-F", "all"], None);
+                    let _ = self.pfctl(&["-a", ANCHOR, "-F", "all"]);
                 }
                 if let Some(token) = changes.mac_exit_pf_token {
-                    let _ = self.pfctl(&["-X", &token], None);
+                    let _ = self.pfctl(&["-X", &token]);
                 }
             }
         }
@@ -505,11 +651,17 @@ impl ExitPf {
     /// At every start: empty the anchor by its name, whatever the record
     /// says, and give back the reference of a run that did not.
     pub fn remove_stale(&self, token: Option<&str>) -> bool {
-        let _ = self.pfctl(&["-a", ANCHOR, "-F", "all"], None);
+        let mut g = lock(&self.inner);
+        let _ = self.pfctl(&["-a", ANCHOR, "-F", "all"]);
         let Some(token) = token else {
             return false;
         };
-        let released = self.pfctl(&["-X", token], None).is_ok();
+        g.token = Some(token.to_owned());
+        self.release(&mut g);
+        // (one that stays is this run's to give back, and in its record)
+        let kept = g.token.clone();
+        let released = kept.is_none();
+        let _ = self.state.update(|c| c.mac_exit_pf_token = kept);
         if released {
             crate::errln!("meshd: removed the pf rules for the exit node of an earlier run");
         }
@@ -520,7 +672,7 @@ impl ExitPf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::cmd::{FakeRunner, Output};
+    use crate::platform::cmd::FakeRunner;
 
     fn card(name: &str, ip: &str, prefix: u8) -> CardAddr {
         CardAddr {
@@ -547,14 +699,14 @@ mod tests {
 
     #[test]
     fn the_cards_are_the_interfaces_that_lead_somewhere() {
-        let cards = cards_of(&some_cards(), "utun4");
+        let cards = cards_of(&some_cards(), "utun4", "en0");
         assert_eq!(cards.keys().collect::<Vec<_>>(), ["en0", "en5"]);
         assert_eq!(cards["en0"].len(), 2);
     }
 
     fn plan() -> Plan {
         Plan {
-            cards: cards_of(&some_cards(), "utun4"),
+            cards: cards_of(&some_cards(), "utun4", "en0"),
             tunnel: "utun4".to_owned(),
             lighthouse: ["198.51.100.4:443".parse().unwrap()].into(),
             udp_ports: [51820].into(),
@@ -590,17 +742,14 @@ mod tests {
             ] {
                 assert!(at(&pass) > tcp, "{pass}");
             }
-            at(&format!(
-                "pass in on {card} proto tcp from any to any flags S/SA keep state"
-            ));
             let udp = at(&format!(
                 "block return out on {card} proto udp from any to any port = 443"
             ));
             for pass in [
                 format!(
-                    "pass out on {card} proto udp from any to <meshd_local> port = 443 no state"
+                    "pass out on {card} proto udp from any to <meshd_local> port = 443 keep state"
                 ),
-                format!("pass out on {card} proto udp from any port = 51820 to any no state"),
+                format!("pass out on {card} proto udp from any port = 51820 to any keep state"),
             ] {
                 assert!(at(&pass) > udp, "{pass}");
             }
@@ -631,7 +780,16 @@ mod tests {
         anchor: String,
         held: bool,
         load_fails: bool,
+        enable_fails: bool,
+        kill_fails: bool,
+        release_fails: bool,
+        flush_fails: bool,
         no_anchor: bool,
+        /// Filter rules of the main ruleset before `com.apple/*`, and after.
+        before: String,
+        after: String,
+        /// Anchors under `com.apple`, and any other, with their rules.
+        anchors: BTreeMap<String, String>,
     }
 
     const TOKEN: &str = "13024231289734657601";
@@ -657,18 +815,23 @@ mod tests {
                         let now = if pf.on { "Enabled" } else { "Disabled" };
                         format!("Status: {now} for 0 days\n")
                     }
-                    ["-s", "References"] => {
-                        let mut out = "PID  Process Name  TOKEN  TIMESTAMP\n".to_owned();
-                        if pf.theirs {
-                            out.push_str("77  other  99887766554433  0 days 00:00:01\n");
-                        }
-                        if pf.held {
-                            let _ = writeln!(out, "88  pfctl  {TOKEN}  0 days 00:00:01");
-                        }
-                        out
+                    ["-s", "rules"] => {
+                        let ours = if pf.no_anchor {
+                            ""
+                        } else {
+                            "anchor \"com.apple/*\" all\n"
+                        };
+                        format!("{}{ours}{}", pf.before, pf.after)
                     }
-                    ["-s", "rules"] if pf.no_anchor => "pass all\n".to_owned(),
-                    ["-s", "rules"] => "anchor \"com.apple/*\" all\n".to_owned(),
+                    ["-a", "com.apple", "-s", "Anchors"] => pf
+                        .anchors
+                        .keys()
+                        .filter(|k| k.starts_with("com.apple/"))
+                        .map(|k| format!("  {k}\n"))
+                        .collect(),
+                    ["-a", name, "-s", "rules"] if name != ANCHOR => {
+                        pf.anchors.get(name).cloned().unwrap_or_default()
+                    }
                     ["-a", ANCHOR, "-s", "rules"] => pf.anchor.clone(),
                     ["-a", ANCHOR, "-f", "-"] if pf.load_fails => {
                         return Some(Ok(Output::failure("syntax error")));
@@ -677,18 +840,30 @@ mod tests {
                         pf.anchor = c.stdin.clone().unwrap_or_default();
                         String::new()
                     }
+                    ["-a", ANCHOR, "-F", "all"] if pf.flush_fails => {
+                        return Some(Ok(Output::failure("busy")));
+                    }
                     ["-a", ANCHOR, "-F", "all"] => {
                         pf.anchor.clear();
                         String::new()
+                    }
+                    ["-E"] if pf.enable_fails => {
+                        return Some(Ok(Output::failure("no -E")));
                     }
                     ["-E"] => {
                         (pf.on, pf.held) = (true, true);
                         format!("pf enabled\nToken : {TOKEN}\n")
                     }
+                    ["-X", _] if pf.release_fails => {
+                        return Some(Ok(Output::failure("no -X")));
+                    }
                     ["-X", _] => {
                         pf.held = false;
                         pf.on = pf.theirs;
                         String::new()
+                    }
+                    ["-k", _] if pf.kill_fails => {
+                        return Some(Ok(Output::failure("no -k")));
                     }
                     ["-k", _] => String::new(),
                     _ => panic!("pfctl {args:?}"),
@@ -720,9 +895,7 @@ mod tests {
         fn changes(&self) -> Vec<String> {
             let mut log = self.runner.log.lock().unwrap();
             let all: Vec<String> = log.drain(..).map(|c| c.to_string()).collect();
-            all.into_iter()
-                .filter(|l| !l.starts_with("pfctl -s ") && !l.contains(" -s rules"))
-                .collect()
+            all.into_iter().filter(|l| !l.contains(" -s ")).collect()
         }
 
         fn anchor(&self) -> String {
@@ -736,14 +909,13 @@ mod tests {
     #[test]
     fn rules_then_reference_and_out_again() {
         let f = Fake::new();
-        assert_eq!(f.exit.up(), Ended::Yes);
-        // pf was off: no state to kill
-        assert_eq!(f.changes(), [LOAD, "pfctl -E"]);
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        assert_eq!(f.changes(), [LOAD, "pfctl -E", KILL[0], KILL[1]]);
         let s = f.state.snapshot();
         assert!(s.mac_exit_pf);
         assert_eq!(s.mac_exit_pf_token.as_deref(), Some(TOKEN));
         // it stands: nothing to do
-        assert_eq!(f.exit.up(), Ended::Yes);
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
         f.exit.tick();
         assert_eq!(f.changes(), Vec::<String>::new());
         assert!(f.exit.down());
@@ -753,48 +925,265 @@ mod tests {
         assert_eq!(f.changes(), Vec::<String>::new());
     }
 
+    const KILL: [&str; 2] = ["pfctl -k 203.0.113.7", "pfctl -k 2001:db8:5::7"];
+
     #[test]
-    fn states_are_killed_only_where_pf_was_on_and_only_when_the_exit_comes_in() {
+    fn states_are_killed_each_time_the_exit_comes_in_whoever_had_pf_on() {
         let f = Fake::new();
-        (f.pf.lock().unwrap().on, f.pf.lock().unwrap().theirs) = (true, true);
-        assert_eq!(f.exit.up(), Ended::Yes);
-        assert_eq!(
-            f.changes(),
-            [
-                LOAD,
-                "pfctl -E",
-                "pfctl -k 203.0.113.7",
-                "pfctl -k 2001:db8:5::7"
-            ]
-        );
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        // pf was off: the states are killed all the same
+        assert_eq!(f.changes(), [LOAD, "pfctl -E", KILL[0], KILL[1]]);
         // a new address: new rules, nobody's connections killed
         f.cards.lock().unwrap().push(card("en5", "192.168.7.2", 24));
-        assert_eq!(f.exit.up(), Ended::Yes);
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
         assert_eq!(f.changes(), [LOAD]);
         assert!(f.anchor().contains("block return-rst out on en5 "));
         // out and in again: killed again
         f.exit.down();
         f.changes();
-        assert_eq!(f.exit.up(), Ended::Yes);
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
         assert!(f.changes().contains(&"pfctl -k 192.168.7.2".to_owned()));
     }
 
+    /// A start after a kill: what was opened in the gap has a state, which
+    /// outlives pf being off.
     #[test]
-    fn meshds_own_forwarding_having_pf_on_is_not_somebody_else() {
+    fn the_start_after_a_kill_kills_the_states() {
         let f = Fake::new();
-        f.pf.lock().unwrap().on = true;
-        f.state
-            .update(|c| c.pf_token = Some("11111111111111".into()))
-            .unwrap();
-        f.exit.up();
-        assert!(!f.changes().iter().any(|l| l.starts_with("pfctl -k")));
-        f.exit.down();
-        // but it is if pf was on before the forwarding asked
-        f.pf.lock().unwrap().on = true;
-        f.state.update(|c| c.pf_was_on = true).unwrap();
+        f.exit.remove_stale(Some("123"));
+        f.exit.up("en0");
+        let did = f.changes();
+        assert!(did.contains(&KILL[0].to_owned()), "{did:?}");
+    }
+
+    #[test]
+    fn a_state_kill_that_fails_is_said_and_tried_again() {
+        let f = Fake::new();
+        f.pf.lock().unwrap().kill_fails = true;
+        assert!(matches!(f.exit.up("en0"), Ended::Failed(why) if why.contains("no -k")));
+        // the rules stay
+        assert!(!f.anchor().is_empty());
         f.changes();
-        f.exit.up();
-        assert!(f.changes().iter().any(|l| l.starts_with("pfctl -k")));
+        f.exit.tick();
+        assert_eq!(f.changes(), Vec::<String>::new());
+        f.pf.lock().unwrap().kill_fails = false;
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        assert_eq!(f.changes(), [KILL[0], KILL[1]]);
+    }
+
+    /// A firewall that takes in only what it has a state for: what begins here
+    /// for the local network or for meshd's own ends gets one.
+    #[test]
+    fn what_ours_let_out_without_state_gets_one_where_it_begins() {
+        let text = rules(&plan(), true);
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.contains(" proto udp ") {
+                assert!(!line.ends_with(" no state"), "{line}");
+            } else if let Some(rule) = line.strip_suffix(" no state") {
+                assert_eq!(lines[i + 1], format!("{rule} flags S/SA keep state"));
+            }
+        }
+    }
+
+    #[test]
+    fn no_rule_lets_anything_in() {
+        let text = rules(&plan(), true);
+        assert!(!text.contains("pass in"), "{text}");
+        for card in ["en0", "en5"] {
+            let block = text
+                .find(&format!("block return-rst out on {card} proto tcp"))
+                .unwrap();
+            let answer = text
+                .find(&format!(
+                    "pass out on {card} proto tcp from any to any flags SA/SA keep state"
+                ))
+                .expect("the state of a connection from outside is made by the answer");
+            assert!(answer > block);
+        }
+    }
+
+    #[test]
+    fn a_block_of_somebody_elses_that_ours_would_overrule_keeps_ours_out() {
+        let refused = |set: &dyn Fn(&mut Pf)| {
+            let f = Fake::new();
+            set(&mut f.pf.lock().unwrap());
+            let ended = f.exit.up("en0");
+            assert_eq!(
+                matches!(ended, Ended::Failed(_)),
+                f.anchor().is_empty(),
+                "{ended:?}"
+            );
+            matches!(ended, Ended::Failed(_))
+        };
+        let anchor = |name: &str, rule: &str| {
+            let (name, rule) = (name.to_owned(), format!("{rule}\n"));
+            move |pf: &mut Pf| {
+                pf.anchors.insert(name.clone(), rule.clone());
+            }
+        };
+        for rule in [
+            "block drop all",
+            "block drop out all",
+            "block return out on en0 proto tcp from any to any",
+            "block drop out on ! lo0 proto udp from any to any",
+        ] {
+            assert!(refused(&|pf| pf.before = format!("{rule}\n")), "{rule}");
+        }
+        for rule in [
+            "block drop quick all",
+            "block drop in all",
+            "block drop in on en0 proto tcp from any to any",
+            "block drop out proto icmp all",
+            "block drop out on utun7 all",
+            "pass all flags S/SA keep state",
+        ] {
+            assert!(!refused(&|pf| pf.before = format!("{rule}\n")), "{rule}");
+        }
+        // after the anchor it decides over ours
+        assert!(!refused(&|pf| pf.after = "block drop all\n".into()));
+        // in an anchor: one that is read before ours, or not
+        assert!(refused(&anchor("com.apple/100.x", "block drop all")));
+        assert!(refused(&anchor("com.apple/999.x", "block drop all")));
+        assert!(refused(&anchor("com.apple/Zed", "block drop all")));
+        assert!(!refused(&anchor("com.apple/zzz", "block drop all")));
+        assert!(refused(&|pf| {
+            pf.before = "anchor \"mine\" all\n".into();
+            pf.anchors.insert("mine".into(), "block drop all\n".into());
+        }));
+        // one in an anchor that an anchor reads
+        assert!(refused(&|pf| {
+            pf.anchors
+                .insert("com.apple/200.x".into(), "anchor \"in\" all\n".into());
+            pf.anchors
+                .insert("com.apple/200.x/in".into(), "block drop all\n".into());
+        }));
+    }
+
+    #[test]
+    fn a_block_that_appears_later_takes_the_rules_out() {
+        let f = Fake::new();
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        f.changes();
+        f.pf.lock().unwrap().before = "block drop all\n".into();
+        assert!(matches!(f.exit.up("en0"), Ended::Failed(why) if why.contains("block drop all")));
+        assert_eq!(f.changes(), [FLUSH.to_owned(), format!("pfctl -X {TOKEN}")]);
+        // and they come back, with the states killed again
+        f.pf.lock().unwrap().before.clear();
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        assert_eq!(f.changes(), [LOAD, "pfctl -E", KILL[0], KILL[1]]);
+    }
+
+    #[test]
+    fn a_main_ruleset_replaced_later_is_noticed() {
+        let f = Fake::new();
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        f.pf.lock().unwrap().no_anchor = true;
+        assert!(matches!(f.exit.up("en0"), Ended::Failed(why) if why.contains("com.apple/*")));
+        assert!(f.anchor().is_empty());
+    }
+
+    #[test]
+    fn pf_switched_off_for_good_is_not_ended() {
+        let f = Fake::new();
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        {
+            let mut pf = f.pf.lock().unwrap();
+            (pf.on, pf.held, pf.enable_fails) = (false, false, true);
+        }
+        assert!(matches!(f.exit.up("en0"), Ended::Failed(why) if why.contains("no -E")));
+    }
+
+    #[test]
+    fn the_way_out_is_a_card_whatever_its_name() {
+        let f = Fake::new();
+        f.cards
+            .lock()
+            .unwrap()
+            .push(card("ppp0", "198.51.100.77", 32));
+        assert_eq!(f.exit.up("ppp0"), Ended::Yes);
+        assert!(f.anchor().contains("block return-rst out on ppp0 "));
+    }
+
+    #[test]
+    fn udp_from_port_443_is_kept_out_while_the_block_lasts() {
+        let mut p = plan();
+        let text = rules(&p, true);
+        assert!(
+            text.contains(
+                "block drop in on en0 proto udp from ! <meshd_local> port = 443 to any port != 51820\n"
+            ),
+            "{text}"
+        );
+        p.udp_ports.insert(60000);
+        let text = rules(&p, true);
+        for to in ["port < 51820", "port 51820 >< 60000", "port > 60000"] {
+            assert!(
+                text.contains(&format!(
+                    "block drop in on en0 proto udp from ! <meshd_local> port = 443 to any {to}\n"
+                )),
+                "{text}"
+            );
+        }
+        assert!(!rules(&p, false).contains("udp"));
+    }
+
+    #[test]
+    fn the_rules_stay_small_whatever_the_lighthouse_name_and_the_masks_say() {
+        let f = Fake::new();
+        f.cards.lock().unwrap()[0].prefix = 1;
+        f.cards.lock().unwrap()[1].prefix = 3;
+        let many: Vec<SocketAddr> = (0..4000u32)
+            .map(|i| SocketAddr::new(Ipv4Addr::from(0x0b00_0000 + i).into(), 443))
+            .collect();
+        f.exit.set_lighthouse(&many);
+        f.exit.up("en0");
+        let text = f.anchor();
+        assert!(text.lines().count() < 100, "{} lines", text.lines().count());
+        let table = text.lines().next().unwrap();
+        assert!(table.ends_with("fc00::/7 }"), "{table}");
+    }
+
+    #[test]
+    fn a_reference_that_cannot_be_given_back_is_kept_for_the_next_try() {
+        let f = Fake::new();
+        f.exit.up("en0");
+        // (somebody else holds pf on)
+        (
+            f.pf.lock().unwrap().theirs,
+            f.pf.lock().unwrap().release_fails,
+        ) = (true, true);
+        f.exit.down();
+        assert_eq!(f.state.snapshot().mac_exit_pf_token.as_deref(), Some(TOKEN));
+        f.pf.lock().unwrap().release_fails = false;
+        f.changes();
+        f.exit.down();
+        assert!(f.changes().contains(&format!("pfctl -X {TOKEN}")));
+        assert!(f.state.snapshot().is_empty());
+    }
+
+    #[test]
+    fn a_flush_that_fails_stays_on_record() {
+        let f = Fake::new();
+        f.exit.up("en0");
+        f.pf.lock().unwrap().flush_fails = true;
+        assert!(!f.exit.down());
+        assert!(f.state.snapshot().mac_exit_pf);
+        assert!(f.state.is_dirty());
+    }
+
+    #[test]
+    fn a_reload_that_fails_is_not_tried_by_the_clock() {
+        let mut f = Fake::new();
+        f.exit.udp_block = Duration::from_millis(100);
+        f.exit.up("en0");
+        f.pf.lock().unwrap().load_fails = true;
+        std::thread::sleep(Duration::from_millis(150));
+        f.exit.tick();
+        f.changes();
+        std::thread::sleep(Duration::from_millis(5100));
+        f.exit.tick();
+        assert_eq!(f.changes(), Vec::<String>::new());
     }
 
     #[test]
@@ -802,7 +1191,7 @@ mod tests {
         let mut f = Fake::new();
         f.exit.udp_block = Duration::from_millis(200);
         f.exit.add_udp_port(51820);
-        f.exit.up();
+        f.exit.up("en0");
         assert!(f.anchor().contains("port = 443"));
         f.changes();
         f.exit.tick();
@@ -813,17 +1202,17 @@ mod tests {
         assert!(!f.anchor().contains("proto udp"), "{}", f.anchor());
         assert!(f.anchor().contains("block return-rst out on en0 "));
         // it stays out, until the exit comes in anew
-        f.exit.up();
+        f.exit.up("en0");
         assert!(!f.anchor().contains("proto udp"));
         f.exit.down();
-        f.exit.up();
+        f.exit.up("en0");
         assert!(f.anchor().contains("port = 443"));
     }
 
     #[test]
     fn the_rules_follow_the_lighthouse_and_the_cards() {
         let f = Fake::new();
-        f.exit.up();
+        f.exit.up("en0");
         f.exit
             .set_lighthouse(&["198.51.100.4:443".parse().unwrap()]);
         f.changes();
@@ -845,13 +1234,13 @@ mod tests {
     #[test]
     fn rules_flushed_or_pf_switched_off_behind_our_back_are_put_back() {
         let f = Fake::new();
-        f.exit.up();
+        f.exit.up("en0");
         f.changes();
         f.pf.lock().unwrap().anchor.clear();
-        assert_eq!(f.exit.up(), Ended::Yes);
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
         assert_eq!(f.changes(), [LOAD]);
         (f.pf.lock().unwrap().on, f.pf.lock().unwrap().held) = (false, false);
-        assert_eq!(f.exit.up(), Ended::Yes);
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
         assert_eq!(
             f.changes(),
             [
@@ -867,20 +1256,20 @@ mod tests {
     fn a_load_that_fails_is_said_and_tried_again() {
         let f = Fake::new();
         f.pf.lock().unwrap().load_fails = true;
-        let Ended::Failed(why) = f.exit.up() else {
+        let Ended::Failed(why) = f.exit.up("en0") else {
             panic!("it cannot have worked");
         };
         assert!(why.contains("syntax error"), "{why}");
         assert_eq!(f.changes(), [LOAD, FLUSH]);
         assert!(f.state.snapshot().is_empty());
         f.pf.lock().unwrap().load_fails = false;
-        assert_eq!(f.exit.up(), Ended::Yes);
-        assert_eq!(f.changes(), [LOAD, "pfctl -E"]);
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        assert_eq!(f.changes(), [LOAD, "pfctl -E", KILL[0], KILL[1]]);
         // a main ruleset that would never look into the anchor
         f.exit.down();
         f.changes();
         f.pf.lock().unwrap().no_anchor = true;
-        assert!(matches!(f.exit.up(), Ended::Failed(why) if why.contains("com.apple/*")));
+        assert!(matches!(f.exit.up("en0"), Ended::Failed(why) if why.contains("com.apple/*")));
         assert!(!f.changes().contains(&LOAD.to_owned()));
     }
 

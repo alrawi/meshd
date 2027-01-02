@@ -104,8 +104,6 @@ pub struct Changes {
     /// holds for them.
     pub mac_exit_pf: bool,
     pub mac_exit_pf_token: Option<String>,
-    /// macOS: pf was on already when meshd first asked for it.
-    pub pf_was_on: bool,
     /// Linux: the policy rule that keeps the mesh network in `main`, by its
     /// network and priority.
     pub mesh_rule: Option<String>,
@@ -316,6 +314,12 @@ impl StateFile {
     }
 
     /// A cleanup step failed: keep the file.
+    /// Is the file to stay for the next start?
+    #[cfg(test)]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::SeqCst)
+    }
+
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }
