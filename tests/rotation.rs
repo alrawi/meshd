@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use meshd::cert::{now_unix, Kind};
 use meshd::node::{LighthouseState, PathState};
+use meshd::obfs::Obfs;
 use meshd::secrets::SecretSet;
 use meshd::wire::{Message, SecretBytes};
 use meshd::{ca, config, enroll, lighthouse, secrets};
@@ -619,9 +620,8 @@ fn a_node_whose_certificate_has_expired_is_not_sent_the_secret() {
     skew.store(2 * 86_400, Ordering::SeqCst);
     rotate(&mesh, 600);
     wait_until("b on epoch 2", WAIT, || epoch_of(&b) == 2);
-    // a is still online and goes on saying it is on epoch 1
+    // the lighthouse closes a's sessions; a calls again and again
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(mesh.lh().stats().nodes_online, 2);
     assert_eq!(
         epoch_of(&a),
         1,
@@ -958,4 +958,41 @@ fn the_cli_can_tell_whether_the_lighthouse_daemon_runs() {
     assert_eq!(ca::lighthouse_running(&mesh.ca_dir), ca::Running::No);
     mesh.start_lighthouse_again();
     assert_eq!(ca::lighthouse_running(&mesh.ca_dir), ca::Running::Yes);
+}
+
+/// Two changes of the secret before a node is heard again, the second with no
+/// grace: what the lighthouse last heard from it was under the first secret,
+/// which it no longer holds, but the node has the middle one, and must be able
+/// to read a copy of the last.
+#[test]
+fn two_rotations_close_together_still_reach_a_node_that_has_the_middle_secret() {
+    let mesh = Mesh::with_lighthouse_timing(fast_lh_timing());
+    let (xcert, xkey) = issue(&mesh.ca_dir, "x", &[], false);
+    let mut x = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &xcert,
+        &xkey,
+        &mesh.ca_pub,
+        Kind::Lighthouse,
+    )
+    .unwrap();
+    x.send(&Message::Register {
+        epoch: 1,
+        endpoints: vec![],
+    });
+    let _ = x.recv_all(Duration::from_millis(300));
+    let pushed = |x: &mut Raw, epoch: u32| loop {
+        match x.recv(WAIT) {
+            Some(Message::Secret { epoch: e, .. }) if e == epoch => break true,
+            Some(_) => {}
+            None => break false,
+        }
+    };
+    rotate(&mesh, 600);
+    assert!(pushed(&mut x, 2), "no SECRET of epoch 2");
+    // x takes the new secret and says nothing before the next change
+    x.obfs = Obfs::with_secrets(&secrets_of(&mesh.ca_dir));
+    ca::rotate_secret(&mesh.ca_dir, 0, true).unwrap();
+    assert!(pushed(&mut x, 3), "no SECRET of epoch 3 that x can read");
 }

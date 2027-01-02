@@ -18,7 +18,7 @@ use crate::ca;
 use crate::cert::now_unix;
 use crate::codec::Reader;
 use crate::error::{Error, Result};
-use crate::fsutil::sync_dir;
+use crate::fsutil::{discard_stage, sync_dir};
 
 /// The shortest password a backup is made with.
 pub const MIN_PASSWORD_CHARS: usize = 12;
@@ -227,6 +227,35 @@ fn name_ok(name: &str) -> bool {
     name.split('/').count() <= 2 && name.split('/').all(part)
 }
 
+/// Whether this program writes a file or directory of this name.
+fn known(name: &str) -> bool {
+    const TOP: [&str; 17] = [
+        "ca.key",
+        "ca.pub",
+        "crl",
+        "crl.version",
+        "mesh.toml",
+        "lighthouse.key",
+        "lighthouse.cert",
+        ca::RESTORED_FLOOR,
+        ca::FORMAT_FILE,
+        // (where older releases kept the secrets)
+        "mesh.secret",
+        "mesh.secrets",
+        "secrets/",
+        "pending/",
+        "issued/",
+        "revoked/",
+        "superseded/",
+        "expired/",
+    ];
+    TOP.contains(&name)
+        || name == "secrets/mesh.secrets"
+        || name.split_once('/').is_some_and(|(dir, file)| {
+            ["issued", "revoked", "superseded", "expired"].contains(&dir) && file.ends_with(".cert")
+        })
+}
+
 fn decode(plain: &[u8]) -> Result<(u64, Vec<Entry>)> {
     let mut r = Reader::new(plain);
     let created = r.u64()?;
@@ -244,6 +273,17 @@ fn decode(plain: &[u8]) -> Result<(u64, Vec<Entry>)> {
         entries.push(Entry { name, mode, data });
     }
     Ok((created, entries))
+}
+
+// (for fuzz/ only: a way in to what has none; not in any build of meshd)
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_decode(plain: &[u8]) -> Option<(u64, Vec<(String, u32, Vec<u8>)>)> {
+    let (created, entries) = decode(plain).ok()?;
+    let entries = entries
+        .into_iter()
+        .map(|e| (e.name, e.mode, e.data.to_vec()));
+    Some((created, entries.collect()))
 }
 
 /// Write the state directory `dir` to the new file `file` (mode 0600) and
@@ -318,6 +358,8 @@ pub fn backup(dir: &Path, file: &Path, password: &str) -> Result<Vec<String>> {
 pub struct Restored {
     /// When the backup was made (Unix time).
     pub created: u64,
+    /// Names that this program does not write, put back like the rest.
+    pub unknown: Vec<String>,
 }
 
 fn read_backup(file: &Path) -> Result<Vec<u8>> {
@@ -338,14 +380,26 @@ pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
         Err(e) => return Err(io_ctx(dir, e)),
     };
     if !empty {
+        // (under root's home, which the lighthouse service cannot see: what is
+        // put aside holds a CA key)
+        let aside = if cfg!(target_os = "macos") {
+            "/var/root/meshd.old"
+        } else {
+            "/root/meshd.old"
+        };
         return Err(state(format!(
             "{0} is not empty; a backup is only restored into an empty directory (to put it \
-             aside: sudo mv {0} {0}.old)",
+             aside: sudo mv {0} {aside}; that copy holds the CA key: delete it when the mesh \
+             works)",
             dir.display()
         )));
     }
     let plain = open(password, &read_backup(file)?)?;
     let (created, mut entries) = decode(&plain)?;
+    // (before what it lacks is named: a newer layout may lack it rightly)
+    if let Some(format) = entries.iter().find(|e| e.name == ca::FORMAT_FILE) {
+        ca::check_format_text(&format.data, "the backup")?;
+    }
     if let Some(missing) = NEEDED
         .iter()
         .find(|n| !entries.iter().any(|e| e.name == **n))
@@ -396,16 +450,25 @@ pub fn restore(dir: &Path, file: &Path, password: &str) -> Result<Restored> {
             .map_err(|e| io_ctx(&dir, e))
     });
     if let Err(e) = written {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(e);
+        return Err(discard_stage(&stage, e));
     }
     sync_dir(parent).map_err(|e| io_ctx(parent, e))?;
-    Ok(Restored { created })
+    let unknown = entries
+        .iter()
+        .filter(|e| !known(&e.name))
+        .map(|e| e.name.clone())
+        .collect();
+    Ok(Restored { created, unknown })
 }
 
 fn put_back(dir: &Path, entries: &[Entry]) -> Result<()> {
-    // (never writable by others, whatever the file says)
-    let permissions = |mode: u32| fs::Permissions::from_mode(mode & 0o755);
+    // whatever the file says: never writable by others, and always readable and
+    // writable by the owner, or what was put back could not be synced, nor
+    // removed again when something fails
+    let permissions = |name: &str, mode: u32| {
+        let owner = if name.ends_with('/') { 0o700 } else { 0o600 };
+        fs::Permissions::from_mode(mode & 0o755 | owner)
+    };
     for e in entries {
         let path = dir.join(&e.name);
         if e.name.ends_with('/') {
@@ -421,7 +484,7 @@ fn put_back(dir: &Path, entries: &[Entry]) -> Result<()> {
                 .and_then(|()| f.sync_all())
                 .map_err(|e| io_ctx(&path, e))?;
         }
-        fs::set_permissions(&path, permissions(e.mode)).map_err(|e| io_ctx(&path, e))?;
+        fs::set_permissions(&path, permissions(&e.name, e.mode)).map_err(|e| io_ctx(&path, e))?;
     }
     for e in entries.iter().filter(|e| e.name.ends_with('/')) {
         let path = dir.join(&e.name);
@@ -470,6 +533,25 @@ mod tests {
     }
 
     #[test]
+    fn what_meshd_does_not_know_is_put_back_and_named() {
+        let (d, file) = lighthouse();
+        fs::write(d.join("notes.txt"), "x").unwrap();
+        fs::write(d.join("issued/studio.bak"), "y").unwrap();
+        fs::create_dir(d.join("later")).unwrap();
+        fs::write(d.join("later/z.cert"), "z").unwrap();
+        backup(&d, &file, PASSWORD).unwrap();
+        let new = tmp().join("new");
+        let got = restore(&new, &file, PASSWORD).unwrap();
+        assert_eq!(
+            got.unknown,
+            ["issued/studio.bak", "later/", "later/z.cert", "notes.txt"]
+        );
+        for f in got.unknown.iter().filter(|f| !f.ends_with('/')) {
+            assert_eq!(fs::read(new.join(f)).unwrap(), fs::read(d.join(f)).unwrap());
+        }
+    }
+
+    #[test]
     fn what_was_backed_up_comes_back() {
         let (d, file) = lighthouse();
         backup(&d, &file, PASSWORD).unwrap();
@@ -481,6 +563,8 @@ mod tests {
         let new = tmp().join("new");
         let got = restore(&new, &file, PASSWORD).unwrap();
         assert!(crate::cert::now_unix() - got.created < 600);
+        // (all of it is meshd's own)
+        assert_eq!(got.unknown, Vec::<String>::new());
         for f in [
             "ca.key",
             "ca.pub",
@@ -533,6 +617,63 @@ mod tests {
         let third = tmp().join("third");
         restore(&third, &file, PASSWORD).unwrap();
         assert!(enroll(&third, "more", 7).serial > next.serial);
+    }
+
+    #[test]
+    fn what_is_to_be_put_aside_goes_under_roots_home() {
+        let e = restore(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            Path::new("unread"),
+            PASSWORD,
+        )
+        .unwrap_err()
+        .to_string();
+        let home = if cfg!(target_os = "macos") {
+            "/var/root"
+        } else {
+            "/root"
+        };
+        assert!(e.contains(&format!(" {home}/meshd.old")), "{e}");
+        assert!(e.contains("holds the CA key"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_pending_directory_counts_as_empty() {
+        let (dir, file) = lighthouse();
+        backup(&dir, &file, PASSWORD).unwrap();
+        // (a restored one: it looks in pending/ for what connected since)
+        let back = tmp().join("lh");
+        restore(&back, &file, PASSWORD).unwrap();
+        fs::remove_dir_all(back.join("pending")).unwrap();
+        ca::revoke(&back, "studio").unwrap();
+        ca::renew(&back, false).unwrap();
+        assert!(ca::list_pending(&back).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_format_mark_goes_along_and_a_newer_one_is_refused() {
+        let (dir, file) = lighthouse();
+        fs::write(dir.join("format"), "1\n").unwrap();
+        backup(&dir, &file, PASSWORD).unwrap();
+        let back = tmp().join("lh");
+        restore(&back, &file, PASSWORD).unwrap();
+        assert_eq!(fs::read(back.join("format")).unwrap(), b"1\n");
+
+        // the same backup as a newer program would have made it, without a
+        // file that this one needs
+        let plain = open(PASSWORD, &fs::read(&file).unwrap()).unwrap();
+        let (created, mut entries) = decode(&plain).unwrap();
+        entries.retain(|e| e.name != "lighthouse.cert");
+        for e in entries.iter_mut().filter(|e| e.name == "format") {
+            e.data = Zeroizing::new(b"2\n".to_vec());
+        }
+        let newer = tmp().join("newer");
+        let sealed = seal(PASSWORD, &encode(created, &entries).unwrap()).unwrap();
+        fs::write(&newer, sealed).unwrap();
+        let into = tmp().join("lh");
+        let e = restore(&into, &newer, PASSWORD).unwrap_err().to_string();
+        assert!(e.contains("written by a newer meshd (format 2)"), "{e}");
+        assert!(!into.exists(), "something was written");
     }
 
     #[test]
@@ -660,5 +801,40 @@ mod tests {
         assert_eq!(mode(&empty), 0o755);
         assert!(empty.join("mesh.toml").is_file());
         assert_eq!(fs::read_dir(&t).unwrap().count(), 2);
+    }
+
+    /// A backup that gives its owner too few rights: they are given all the
+    /// same. (Checked by the modes, so that it says the same for root, whom no
+    /// mode stops.)
+    #[test]
+    fn the_owner_keeps_the_rights_whatever_the_backup_says() {
+        let (d, file) = lighthouse();
+        fs::create_dir_all(d.join("expired")).unwrap();
+        fs::write(d.join("expired/gone.cert"), "x").unwrap();
+        let (mut entries, mut skipped) = (Vec::new(), Vec::new());
+        collect(&d, "", &mut entries, &mut skipped).unwrap();
+        for e in &mut entries {
+            match e.name.as_str() {
+                "expired/" => e.mode = 0o355,
+                "issued/" => e.mode = 0o022,
+                "expired/gone.cert" => e.mode = 0o133,
+                "ca.key" => e.mode = 0,
+                "ca.pub" => e.mode = 0o777,
+                _ => {}
+            }
+        }
+        let plain = encode(now_unix(), &entries).unwrap();
+        fs::write(&file, &*seal(PASSWORD, &plain).unwrap()).unwrap();
+        let new = tmp().join("new");
+        restore(&new, &file, PASSWORD).unwrap();
+        for (name, want) in [
+            ("expired", 0o755),
+            ("issued", 0o700),
+            ("expired/gone.cert", 0o711),
+            ("ca.key", 0o600),
+            ("ca.pub", 0o755),
+        ] {
+            assert_eq!(mode(&new.join(name)), want, "{name}");
+        }
     }
 }

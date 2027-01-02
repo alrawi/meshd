@@ -1,6 +1,6 @@
 //! Giving the mesh interface its address, MTU and "up" state.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::config::RepairMode;
 use crate::error::Result;
@@ -19,6 +19,49 @@ pub fn mesh_mtu(repair: RepairMode) -> u32 {
         RepairMode::On => MTU - REPAIR_OVERHEAD as u32,
         RepairMode::Auto | RepairMode::Off => MTU,
     }
+}
+
+/// The IPv6 mesh address on the interface, with the mesh's /48 behind it.
+pub fn ipv6_iface_cmds(os: Os, name: &str, ip: Ipv6Addr) -> Vec<Cmd> {
+    let with_len = format!("{ip}/48");
+    match os {
+        // (`nodad`: nobody shares the link to ask, and the address is to be
+        // usable at once)
+        Os::Linux => vec![Cmd::new(
+            "ip",
+            &["-6", "addr", "add", &with_len, "dev", name, "nodad"],
+        )],
+        Os::MacOs => {
+            let ip = ip.to_string();
+            vec![Cmd::new(
+                "ifconfig",
+                &[name, "inet6", &ip, "prefixlen", "48"],
+            )]
+        }
+    }
+}
+
+/// macOS: the route for the mesh's /48, in case the system did not add one
+/// with the address.
+pub fn macos_route6_cmd(name: &str, ip: Ipv6Addr) -> Cmd {
+    let mut o = ip.octets();
+    o[6..].fill(0);
+    let net = format!("{}/48", Ipv6Addr::from(o));
+    Cmd::new(
+        "route",
+        &["-n", "add", "-inet6", "-net", &net, "-interface", name],
+    )
+}
+
+pub fn configure_ipv6(runner: &dyn Runner, os: Os, name: &str, ip: Ipv6Addr) -> Result<()> {
+    for c in ipv6_iface_cmds(os, name, ip) {
+        run_checked(runner, &c)?;
+    }
+    if os == Os::MacOs {
+        // (there already, as a rule: that it says so is no fault)
+        let _ = runner.run(&macos_route6_cmd(name, ip));
+    }
+    Ok(())
 }
 
 /// Linux: `ip addr add`, then `ip link set ... mtu .. up`. The kernel adds
@@ -104,6 +147,24 @@ mod tests {
                 "ip addr add 10.77.0.2/24 dev mesh0",
                 "ip link set dev mesh0 mtu 1300 up"
             ]
+        );
+    }
+
+    #[test]
+    fn the_ipv6_address_and_its_route() {
+        let ip: Ipv6Addr = "fd12:3456:789a::a4d:2".parse().unwrap();
+        let line = |os| ipv6_iface_cmds(os, "mesh0", ip)[0].to_string();
+        assert_eq!(
+            line(Os::Linux),
+            "ip -6 addr add fd12:3456:789a::a4d:2/48 dev mesh0 nodad"
+        );
+        assert_eq!(
+            line(Os::MacOs),
+            "ifconfig mesh0 inet6 fd12:3456:789a::a4d:2 prefixlen 48"
+        );
+        assert_eq!(
+            macos_route6_cmd("utun4", ip).to_string(),
+            "route -n add -inet6 -net fd12:3456:789a::/48 -interface utun4"
         );
     }
 

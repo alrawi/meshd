@@ -1,30 +1,50 @@
-//! Clean shutdown on SIGINT and SIGTERM, with `signal-hook`'s safe iterator
+//! Clean shutdown on SIGINT, SIGTERM and SIGHUP (a closed terminal or a lost
+//! SSH session; left alone if it was ignored at the start, as under `nohup`), with `signal-hook`'s safe iterator
 //! API: a thread waits for signals and the main thread polls a flag. The
 //! first signal asks for a clean shutdown; a second one means "now": the
 //! emergency cleanup registered with [`Shutdown::on_force`] gets a few
 //! seconds and the process exits, whatever the main thread is stuck in.
+//! A signal counts as a second one only a second or more after the first:
+//! a closing session can send TERM and HUP together. A second SIGHUP never
+//! counts.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 /// How long the emergency cleanup may take after a second signal.
 const FORCE_BUDGET: Duration = Duration::from_secs(3);
 
+/// Signals closer to the first than this belong to the same stop.
+const SAME_STOP: Duration = Duration::from_secs(1);
+
 type ForceHook = Box<dyn Fn() + Send + Sync>;
 
-/// Run `f`, which makes something that must be removed again, with SIGINT and
-/// SIGTERM held back until it is done; then they take their usual effect. A
+/// The signals that stop meshd. Decided once, before any handler of ours is
+/// installed.
+fn stop_signals() -> &'static [i32] {
+    static SIGNALS: OnceLock<Vec<i32>> = OnceLock::new();
+    SIGNALS.get_or_init(|| {
+        let mut all = vec![SIGINT, SIGTERM];
+        if !crate::platform::sys::signal_ignored(SIGHUP) {
+            all.push(SIGHUP);
+        }
+        all
+    })
+}
+
+/// Run `f`, which makes something that must be removed again, with the stop
+/// signals held back until it is done; then they take their usual effect. A
 /// second one of the same kind does not wait.
 pub fn defer<T>(f: impl FnOnce() -> T) -> io::Result<T> {
     let mut pending = Vec::new();
-    for sig in [SIGINT, SIGTERM] {
+    for &sig in stop_signals() {
         let seen = Arc::new(AtomicBool::new(false));
         // the order matters: the first signal finds `seen` still false
         signal_hook::flag::register_conditional_default(sig, seen.clone())?;
@@ -52,7 +72,7 @@ impl Shutdown {
     /// needs cleanup, so that a signal during startup is not lost (and does
     /// not kill the process half-configured).
     pub fn install() -> io::Result<Shutdown> {
-        Shutdown::install_for(&[SIGINT, SIGTERM], |code| std::process::exit(code))
+        Shutdown::install_for(stop_signals(), |code| std::process::exit(code))
     }
 
     /// [`Shutdown::install`] for other signals, with the exit replaceable
@@ -68,8 +88,11 @@ impl Shutdown {
         thread::Builder::new()
             .name("meshd-signals".into())
             .spawn(move || {
+                let mut first = None;
                 for sig in sigs.forever() {
-                    if !f.swap(true, Ordering::SeqCst) {
+                    f.store(true, Ordering::SeqCst);
+                    let since = first.get_or_insert_with(Instant::now).elapsed();
+                    if since < SAME_STOP || sig == SIGHUP {
                         continue;
                     }
                     crate::errln!(
@@ -176,7 +199,12 @@ mod tests {
             "first signal: just the flag"
         );
         assert!(!ran.load(Ordering::SeqCst));
-        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        // another at once is the same stop
+        signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();
+        assert!(rx
+            .recv_timeout(SAME_STOP + Duration::from_millis(100))
+            .is_err());
+        assert!(!ran.load(Ordering::SeqCst));
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("exits on the second signal");
@@ -198,7 +226,7 @@ mod tests {
         s.on_force(|| thread::sleep(Duration::from_secs(60)));
         let t0 = Instant::now();
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR2).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(SAME_STOP + Duration::from_millis(100));
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR2).unwrap();
         let t1 = rx.recv_timeout(Duration::from_secs(10)).expect("exits");
         assert!(t1.duration_since(t0) < Duration::from_secs(8));

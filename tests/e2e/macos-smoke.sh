@@ -51,6 +51,8 @@ OFF_HOST=${OFF_HOST:-1.1.1.1}
 if [ "$(uname -s)" != Darwin ]; then echo "this script is for macOS (Linux: netns.sh)" >&2; exit 2; fi
 if [ "$(id -u)" != 0 ]; then echo "run as root (sudo)" >&2; exit 2; fi
 if [ ! -x "$MESHD" ]; then echo "no meshd binary at $MESHD (cargo build first, or set MESHD)" >&2; exit 2; fi
+# shellcheck source=tests/e2e/macos-refuse.sh
+. "$HERE/macos-refuse.sh"
 
 WORK=$(mktemp -d /tmp/meshd-smoke.XXXXXX)
 PASSES=0
@@ -62,7 +64,21 @@ GW_IF=""
 WATCHDOG=""
 CAPTURES=""
 OLD_PID=""
-REAL_GW=$(route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }')
+default_gw() { route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }'; }
+REAL_GW=$(default_gw)
+# the gateway that the network changes make up
+FAKE_GW=${REAL_GW%.*}.250
+# Put the default route back, if what is there is none or one this script made.
+# (`add` alone fails while another one is there.)
+restore_gw() {
+  [ -n "$REAL_GW" ] || return 0
+  case "$(default_gw)" in
+    "" | 10.200.0.2 | "$FAKE_GW") ;;
+    *) return 0 ;;
+  esac
+  route -n delete default >/dev/null 2>&1
+  route -n add default "$REAL_GW" >/dev/null 2>&1
+}
 
 pass() { echo "PASS: $*"; PASSES=$((PASSES + 1)); }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
@@ -93,7 +109,8 @@ dump() {
 
 cleanup() {
   local rc=$?
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' HUP INT TERM
   [ -n "$UP_PID" ] && kill -TERM "$UP_PID" 2>/dev/null
   [ -n "$GW_PID" ] && kill -TERM "$GW_PID" 2>/dev/null
   [ -n "$LH_PID" ] && kill -TERM "$LH_PID" 2>/dev/null
@@ -108,13 +125,18 @@ cleanup() {
   if grep -q '# meshd-smoke$' /etc/hosts; then
     route -n delete -ifscope "$DEFAULT_IF" -net default >/dev/null 2>&1
     ifconfig feth7 destroy >/dev/null 2>&1; ifconfig feth8 destroy >/dev/null 2>&1
-    [ -n "$REAL_GW" ] && route -n add default "$REAL_GW" >/dev/null 2>&1
+    restore_gw
     sed -i.smoke '/# meshd-smoke$/d' /etc/hosts
   fi
+  # what a meshd that was killed left: its names and routes, IPv6 refused too
+  [ ! -d "$WORK/node" ] || "$MESHD" remove-device --dir "$WORK/node" >/dev/null 2>&1
   if [ "${KEEP:-0}" = 1 ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
   exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # the utun interface that carries $1 (an IPv4 address), if any
 iface_with_ip() {
@@ -375,7 +397,7 @@ arm_watchdog() { # seconds
     route -n delete -net 0.0.0.0/1 >/dev/null 2>&1
     route -n delete -net 128.0.0.0/1 >/dev/null 2>&1
     route -n delete -ifscope "$DEFAULT_IF" -net default >/dev/null 2>&1
-    route -n add default "$REAL_GW" >/dev/null 2>&1 ) >>"$WORK/watchdog.log" 2>&1 &
+    restore_gw ) >>"$WORK/watchdog.log" 2>&1 &
   WATCHDOG=$!
 }
 disarm_watchdog() {
@@ -420,6 +442,9 @@ same_routes() { # desc snapshot client-interface
 }
 # every check of an exit case is about the moment it is made at
 exit_is_on() { status_has '^exit: ACTIVE' && [ "$(halves)" = 2 ]; }
+# global IPv6 is refused by a reject route while an exit is in use
+rejected6() { netstat -rn -f inet6 | awk -v n="$1" '$1 == n && $2 == "::1" && $3 ~ /R/' | grep -q .; }
+v6_refused() { rejected6 2000::/3 && rejected6 64:ff9b::/32; }
 # start meshd with the exit node; if the exit does not come up, say so once and
 # let the case be skipped
 exit_up() { # what watchdog-seconds args...
@@ -619,6 +644,27 @@ FAKE_GW=${REAL_GW%.*}.250
 moved() { [ "$(scoped_lines | grep "^$1 ")" = "$1 $2" ] && exit_is_on; }
 if exit_up "network changes" 120; then
   IF=$(iface_with_ip "$MESH_IP")
+  netstat -rn -f inet6 | grep -E '^(Destination|2000::/3|64:ff9b|default)'
+  ok "global IPv6 is refused while the exit is on" v6_refused
+  # an IPv6 network appears, on another interface than IPv4's: meshd binds its
+  # IPv6 sockets there, and a socket so bound sends past the reject route
+  ifconfig feth7 inet6 2001:db8:feed::1 prefixlen 64
+  route -n add -inet6 -ifscope feth7 default 2001:db8:feed::2 >/dev/null
+  V6IF=$(python3 -I -c 'import socket; print(socket.if_nametoindex("feth7"))')
+  bound6() { grep -Eq "now sending through interface index .*IPv6: Some\($V6IF\)" "$WORK/up.log"; }
+  # send6 <interface index, or 0 for an unbound socket>; 125 is IPV6_BOUND_IF
+  send6() {
+    python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+i = int(sys.argv[1])
+if i:
+    s.setsockopt(socket.IPPROTO_IPV6, 125, i)
+s.sendto(b"x", ("2001:db8:77::1", 9))' "$1" 2>/dev/null
+  }
+  eventually "meshd binds its IPv6 sockets to the interface of IPv6's default route" 45 bound6
+  ok "... a socket bound there sends with the reject route in" send6 "$V6IF"
+  ok "... and an unbound one does not" bash -c "$(declare -f send6); ! send6 0"
+  route -n delete -inet6 -ifscope feth7 default >/dev/null
   # the same interface, another gateway
   route -n delete default >/dev/null; route -n add default "$FAKE_GW"
   eventually "the scoped default follows a new gateway on $DEFAULT_IF" 20 moved "$DEFAULT_IF" "$FAKE_GW"
@@ -628,12 +674,20 @@ if exit_up "network changes" 120; then
   eventually "... and leaves the old one" 10 no_scoped
   route -n delete default >/dev/null; route -n add default "$REAL_GW"
   eventually "... and back again" 20 moved "$DEFAULT_IF" "$REAL_GW"
+  # no IPv4 network at all for a moment, as between two Wi-Fi networks
+  route -n delete default >/dev/null
+  eventually "without an IPv4 default route the exit route is out" 20 no_halves
+  sleep 3
+  ok "... and IPv6 is still refused" v6_refused
+  route -n add default "$REAL_GW"
+  eventually "... and the exit is back with the route" 20 moved "$DEFAULT_IF" "$REAL_GW"
   ok "nothing is left on feth7" bash -c "! netstat -rn -f inet | awk '\$1 == \"default\" && \$4 == \"feth7\"' | grep -q ."
   netstat -rn -f inet | grep -E '^(default|0/1|128)'
   stop_up
   disarm_watchdog
   ok "after the network changes a clean stop leaves no exit route" no_halves
   ok "... and no scoped default" no_scoped
+  ok "... and IPv6 is no longer refused" bash -c "! netstat -rn -f inet6 | grep -Eq '^(2000::/3|64:ff9b::/32)'"
   same_routes "the routing table is as it was after the network changes" "$BEFORE_EXIT" "$IF"
 fi
 route -n add default "$REAL_GW" >/dev/null 2>&1
@@ -648,12 +702,36 @@ if exit_up "before kill -9" 90; then
   disarm_watchdog
   ok "kill -9: 0/1 and 128.0/1 went with the interface" no_halves
   ok "kill -9: the scoped default is left in the table" has_scoped
+  ok "kill -9: IPv6 stays refused until the next start" v6_refused
   start_up
   eventually "the next start removes it" 20 log_has "removed the scoped default route of an earlier run"
   eventually "meshd up reports it is up (after the kill)" 20 grep -q " is up as " "$WORK/up.log"
   ok "no scoped default is left" no_scoped
+  ok "... and IPv6 is no longer refused" bash -c "! netstat -rn -f inet6 | grep -Eq '^(2000::/3|64:ff9b::/32)'"
   stop_up
   same_routes "the routing table is as it was after the kill -9 run" "$BEFORE_EXIT" "$IF"
+fi
+echo "---- kill -9, and the state file is lost"
+if exit_up "before losing the state file" 90; then
+  kill -KILL "$UP_PID"; wait "$UP_PID" 2>/dev/null; UP_PID=""
+  sleep 1
+  disarm_watchdog
+  rm -f "$WORK/run/state"
+  ok "lost state: IPv6 is refused after the kill" v6_refused
+  start_up
+  eventually "meshd up reports it is up (lost state)" 20 grep -q " is up as " "$WORK/up.log"
+  ok "lost state: the next start takes the reject routes away all the same" bash -c "! netstat -rn -f inet6 | grep -Eq '^(2000::/3|64:ff9b::/32)'"
+  stop_up
+  # (the scoped default has only the record to go by)
+  route -n delete -ifscope "$DEFAULT_IF" -net default "$REAL_GW" >/dev/null 2>&1
+  # documented leftover: forwarding stays on and pf enabled, for the record of
+  # what they were went with the state file. Put back by hand: the cases below
+  # would take them for their own.
+  echo "lost state leaves: net.inet.ip.forwarding=$(sysctl -n net.inet.ip.forwarding) pf=$(pf_status)"
+  sysctl -w net.inet.ip.forwarding="$PREV_FWD" >/dev/null
+  [ "$PREV_PF" = Disabled ] && pfctl -d >/dev/null 2>&1
+  ok "lost state: forwarding is put back by hand" test "$(sysctl -n net.inet.ip.forwarding)" = "$PREV_FWD"
+  ok "lost state: ... and pf" test "$(pf_status)" = "$PREV_PF"
 fi
 stop_gw
 fi
@@ -731,6 +809,6 @@ wait "$UP_PID" 2>/dev/null; UP_PID=""
 chmod 700 "$WORK/run"
 
 echo
-echo "$PASSES passed, $FAILS failed"
+echo "$PASSES passed, $FAILS failed in $SECONDS s"
 if ((FAILS > 0)); then dump; exit 1; fi
 exit 0

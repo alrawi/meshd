@@ -24,6 +24,13 @@ on:
       - src/**
       - Cargo.toml
 
+# A new push to a pull request replaces the runs of its older commits, which
+# would only queue behind each other. Every other run has a group of its own:
+# nothing on main or for a tag is cancelled or waits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -51,11 +58,12 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
       - name: Install shellcheck (macOS)
         if: runner.os == 'macOS'
@@ -82,8 +90,8 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/rel/$old.tar.gz" "https://github.com/${{ github.repository }}/releases/download/$MESHD_PREVIOUS_RELEASE/$old.tar.gz"
           tar -xzf "$RUNNER_TEMP/rel/$old.tar.gz" -C "$RUNNER_TEMP/rel"
           echo "MESHD_OLD=$RUNNER_TEMP/rel/$old/meshd" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: meshd built from this tree
         run: |
           cargo build --locked
@@ -98,11 +106,12 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
       - name: Download the release the installer is exercised with
         run: |
@@ -308,6 +317,41 @@ jobs:
           sudo journalctl -u meshd-lighthouse -u meshd -n 60 --no-pager || true
           ls -l /etc/systemd/system | grep meshd || true
 
+  # The lighthouse service's limits under a real systemd, with this tree's
+  # program and UDP and TCP 443: it still does its work, and from inside it the
+  # bus, systemd and ca.key are out of reach.
+  real-linux-box:
+    name: real systemd, what the lighthouse service can reach (ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo build --locked --release
+      - name: A lighthouse, installed by the wizard
+        run: |
+          set -eu
+          sudo chown root:root /usr/local /usr/local/bin
+          sudo chmod go-w /usr/local /usr/local/bin
+          sudo apt-get update
+          sudo apt-get install -y faketime
+          udp=$(tests/e2e/free-port.sh udp)
+          tcp=$(tests/e2e/free-port.sh tcp)
+          echo "the lighthouse of this job: UDP $udp, TCP $tcp"
+          printf 'UDP_PORT=%s\nTCP_PORT=%s\n' "$udp" "$tcp" >> "$GITHUB_ENV"
+          sh install.sh --binary target/release/meshd --packaging packaging \
+            --role lighthouse --endpoint "127.0.0.1:$udp" --tcp-port "$tcp" --yes
+      - name: It works, and what it cannot reach
+        run: sudo UDP_PORT="$UDP_PORT" TCP_PORT="$TCP_PORT" BOX_NEEDS="/run/docker.sock /run/containerd/containerd.sock" tests/e2e/service-box.sh
+
   real-macos:
     name: real launchd (macos)
     runs-on: macos-latest
@@ -315,11 +359,12 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
       - name: Download the release the installer is exercised with
         run: |
@@ -380,14 +425,15 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: meshd built from this tree
         run: |
           set -eu
@@ -515,14 +561,15 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: meshd built from this tree
         run: |
           set -eu
@@ -554,7 +601,7 @@ jobs:
           sleep 20
           systemctl is-active meshd-lighthouse
           [ "$(systemctl show -p InvocationID --value meshd-lighthouse)" = "$started" ]
-      - name: Moved to port 443, then refused a port that is taken
+      - name: Moved to a low port (443 if free), then refused a port that is taken
         run: |
           set -eu
           listens_on() {
@@ -563,15 +610,17 @@ jobs:
             sudo ss -ulnp | grep -E "[:.]$1[[:space:]].*meshd"
             sudo grep "^endpoint = \"127.0.0.1:$1\"" /var/lib/meshd/mesh.toml
           }
-          sh install.sh --lighthouse 127.0.0.1:443 --yes
-          listens_on 443
+          low=$(tests/e2e/free-port.sh udp)
+          echo "moving to UDP $low"
+          sh install.sh --lighthouse "127.0.0.1:$low" --yes
+          listens_on "$low"
           python3 -I -c 'import socket,time; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 5443)); time.sleep(120)' &
           holder=$!
           sleep 1
           if sh install.sh --lighthouse 127.0.0.1:5443 --yes > taken.out 2>&1; then cat taken.out; exit 1; fi
           cat taken.out
           grep -q 'already in use' taken.out
-          listens_on 443
+          listens_on "$low"
           kill "$holder"
       - name: Logs on failure
         if: failure()
@@ -587,14 +636,15 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: meshd built from this tree
         run: cargo build --locked
       - name: Ubuntu's Caddy
@@ -621,14 +671,15 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: meshd built from this tree
         run: |
           set -eu

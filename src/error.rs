@@ -4,7 +4,8 @@ use std::fmt;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The exit status for [`Error::NoDevice`] (`EX_CONFIG` of `sysexits.h`).
+/// The exit status for [`Error::NoDevice`] and [`Error::DirFormat`]
+/// (`EX_CONFIG` of `sysexits.h`).
 pub const EXIT_NO_DEVICE: u8 = 78;
 
 #[derive(Debug)]
@@ -31,6 +32,10 @@ pub enum Error {
     /// will not change that (`meshd` exits with [`EXIT_NO_DEVICE`], which
     /// the service file does not restart).
     NoDevice(String),
+    /// The `format` file of a lighthouse directory says that this program
+    /// must not use it (`meshd` exits with [`EXIT_NO_DEVICE`], so that a
+    /// service file can stop restarts at it).
+    DirFormat(String),
     Io(std::io::Error),
 }
 
@@ -57,7 +62,7 @@ impl fmt::Display for Error {
             Error::KeyMismatch => write!(f, "certificate key does not match the session key"),
             Error::Replay => write!(f, "replayed or stale packet"),
             Error::Crypto(m) => write!(f, "crypto error: {m}"),
-            Error::State(m) | Error::NoDevice(m) => write!(f, "{m}"),
+            Error::State(m) | Error::NoDevice(m) | Error::DirFormat(m) => write!(f, "{m}"),
             Error::Io(e) => write!(f, "i/o error: {e}"),
         }
     }

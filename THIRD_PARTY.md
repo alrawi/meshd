@@ -35,7 +35,7 @@ release archive.
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 |
 | ctr | 0.9.2 | MIT OR Apache-2.0 |
-| curve25519-dalek | 4.1.3 | BSD-3-Clause |
+| curve25519-dalek | 4.1.4 | BSD-3-Clause |
 | der | 0.7.10 | Apache-2.0 OR MIT |
 | digest | 0.10.7 | MIT OR Apache-2.0 |
 | ed25519 | 2.2.3 | Apache-2.0 OR MIT |

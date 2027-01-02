@@ -135,11 +135,21 @@ impl PadData {
         if matches!(kind, PacketKind::Handshake | PacketKind::Sized) {
             return 0;
         }
-        let base =
-            OVERHEAD + DATA_HEADER_LEN + crate::wire::AEAD_TAG_LEN + RELAY_HEADER_LEN + inner_len;
+        let base = relay_base(inner_len);
         let policy = self.policy(kind, Link::Lighthouse);
         u16::try_from(policy.amount(kind, base)).unwrap_or(0)
     }
+}
+
+/// A datagram that carries a RELAY of `inner_len` bytes, without padding.
+fn relay_base(inner_len: usize) -> usize {
+    OVERHEAD + DATA_HEADER_LEN + crate::wire::AEAD_TAG_LEN + RELAY_HEADER_LEN + inner_len
+}
+
+/// As much of the `pad` of a RELAY as still fits a datagram of `max` bytes.
+pub fn relay_pad_within(pad: u16, inner_len: usize, max: usize) -> u16 {
+    let room = max.saturating_sub(relay_base(inner_len));
+    pad.min(u16::try_from(room).unwrap_or(u16::MAX))
 }
 
 impl fmt::Display for PadData {
@@ -337,6 +347,37 @@ mod tests {
         assert_eq!(direct_max(), 1368);
         assert_eq!(relayed_max(), 1404);
         assert!(relayed_max() <= crate::obfs::MAX_DATAGRAM);
+    }
+
+    #[test]
+    fn padding_stops_at_what_an_ipv6_path_carries() {
+        use crate::obfs::MAX_DATAGRAM6;
+        for p in [PadData::Bucket(1472), PadData::Bucket(1000), PadData::Mtu] {
+            for base in [OVERHEAD + 1, 1001, 1400, MAX_DATAGRAM6, MAX_DATAGRAM6 + 1] {
+                let policy = p.policy(PacketKind::Data, Link::Peer);
+                let extra = policy
+                    .within(PacketKind::Data, base, MAX_DATAGRAM6)
+                    .amount(PacketKind::Data, base);
+                assert!(
+                    base + extra <= MAX_DATAGRAM6.max(base),
+                    "{p} {base} {extra}"
+                );
+                // and no less than the path allows
+                let free = policy.amount(PacketKind::Data, base);
+                assert_eq!(
+                    extra,
+                    free.min(MAX_DATAGRAM6.saturating_sub(base)),
+                    "{p} {base}"
+                );
+            }
+            // the padding inside a RELAY, the same
+            for inner in [1, 100, 1000, 1330] {
+                let pad = p.relay_pad(PacketKind::Data, inner);
+                let fit = relay_pad_within(pad, inner, MAX_DATAGRAM6);
+                assert!(relay_base(inner) + usize::from(fit) <= MAX_DATAGRAM6);
+                assert!(fit == pad || relay_base(inner) + usize::from(fit) == MAX_DATAGRAM6);
+            }
+        }
     }
 
     #[test]

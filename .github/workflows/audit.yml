@@ -1,0 +1,103 @@
+name: audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # a new advisory shows without a push (schedules run on the default branch)
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # deny.toml: advisories, licences, one copy of each crypto crate, crates.io
+  # as the only source.
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install cargo-deny
+        run: command -v cargo-deny || cargo install cargo-deny --version 0.22.3 --locked
+      - name: cargo deny
+        run: cargo deny --locked check
+      # the check must be able to fail: the same rules with one crate that
+      # meshd does use forbidden
+      - name: cargo deny refuses a forbidden crate
+        run: |
+          sed 's/^deny = \[$/deny = [\n    { crate = "libc" },/' deny.toml > "$RUNNER_TEMP/deny-control.toml"
+          grep -q 'crate = "libc"' "$RUNNER_TEMP/deny-control.toml"
+          log="$RUNNER_TEMP/deny-control.log"
+          if cargo deny --locked --color never --config "$RUNNER_TEMP/deny-control.toml" check bans > "$log" 2>&1; then
+            echo "a forbidden crate passed"; cat "$log"; exit 1
+          fi
+          # failed, and for that reason: not for an argument or a file
+          if ! grep -qF "error[banned]: crate 'libc = " "$log"; then
+            echo "cargo deny failed, but not with the ban of libc:"; cat "$log"; exit 1
+          fi
+
+  # fuzz/: every parser that takes bytes from outside, a short while each.
+  # A crash, a panic, an overflow or an allocation beyond its bound fails the
+  # job; an input that only took too long on a busy runner does not.
+  fuzz:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # 18 targets of 75 s, and the build with its instrumentation
+    timeout-minutes: 90
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
+            fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+      # a fixed nightly: a broken one must not stop a pull request
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-12-30
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: command -v cargo-fuzz || cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: The allocation bound is able to fail
+        run: cargo test --manifest-path fuzz/Cargo.toml --lib
+      - name: Fuzz every target
+        env:
+          TIMEOUT_EXITCODE: "0"
+          FUZZ_TOOLCHAIN: nightly-2026-12-30
+        run: fuzz/run.sh 75
+      - name: Keep findings and logs
+        if: success() || failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz
+          path: |
+            fuzz/artifacts/
+            fuzz/target/*.log
+          if-no-files-found: ignore

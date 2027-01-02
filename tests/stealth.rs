@@ -86,10 +86,11 @@ fn dialer(mesh: &Mesh, id: &Ident, target: SocketAddrV4) -> Dialer {
         ca_pub: mesh.ca_pub,
         crl: None,
         pad: PadData::default(),
-        target,
+        target: target.into(),
+        other: None,
         web: None,
         fwmark: None,
-        bound_if: None,
+        bound: Default::default(),
         timing: ClientTiming::default(),
     }
 }
@@ -811,7 +812,10 @@ fn a_check_in_brings_only_what_the_node_lacks() {
 fn going_to_rest_and_waking_pushes_nothing_to_the_others() {
     let mesh = Mesh::with_tcp();
     let b = mesh.node("b", NodeCfg::default());
-    let a = mesh.node("a", sleeper(4 * SEC));
+    // (with an IPv6 address to report, on a machine that has IPv6)
+    let mut cfg = sleeper(4 * SEC);
+    cfg.local_ips6 = vec!["fd00::5".parse().unwrap()];
+    let a = mesh.node("a", cfg);
     mesh.wait_peers(&[&a, &b]);
     answered_after(&a, &b, 1);
     rests(&a);
@@ -1034,7 +1038,7 @@ fn tcp_datagrams(mesh: &Mesh) -> (TcpClient, Receiver<ClientEvent>, Arc<Obfs>) {
     let SocketAddr::V4(target) = mesh.tcp_addr() else {
         panic!("not IPv4");
     };
-    client.set_route(Some(target), None);
+    client.set_route(Some(target.into()), None);
     client.set_wanted(true);
     assert!(matches!(rx.recv_timeout(WAIT), Ok(ClientEvent::Up(_))));
     (client, rx, obfs)
@@ -1461,22 +1465,6 @@ fn an_endpoint_only_the_node_refuses_is_not_sent_at_every_check_in() {
     assert_eq!(lists_sent(&mesh, &a, 10), 0);
 }
 
-/// A peer whose certificate has run out while its session goes on: a node
-/// that has not got it already refuses it.
-#[test]
-fn a_peer_with_an_expired_certificate_is_not_sent_at_every_check_in() {
-    let mesh = Mesh::with_tcp_custom(TcpLimits::default(), |t| t.peer_fresh = 3 * SEC);
-    let (mut cert, key) = issue(&mesh.ca_dir, "b", &[], false);
-    cert.not_after = meshd::cert::now_unix() + 4;
-    cert.sign(&ca::load_ca_key(&mesh.ca_dir).unwrap()).unwrap();
-    let _b = mesh.node_with("b", cert, key, &mesh.ca_pub, NodeCfg::default());
-    wait_until("b online", WAIT, || mesh.lh().stats().nodes_online == 1);
-    std::thread::sleep(6 * SEC);
-    assert_eq!(mesh.lh().stats().nodes_online, 1, "b goes on");
-    let a = mesh.node("a", sleeper(4 * SEC));
-    assert_eq!(lists_sent(&mesh, &a, 10), 0);
-}
-
 /// A node that never comes to have what the lighthouse has, whatever the
 /// cause (more nodes than it holds or than a `PeerList` names): the list goes
 /// again only when it changes.
@@ -1630,9 +1618,12 @@ fn the_end_of_a_grace_makes_no_node_forget_another() {
         .collect();
     let refs: Vec<&TestNode> = nodes.iter().collect();
     mesh.wait_peers(&refs);
-    for n in &nodes {
-        rests(n);
-    }
+    // behind one address the lighthouse lets two measure the router at a
+    // time: the first two rest after some 13 s, the others after 27 s,
+    // and any of the four may be among these
+    wait_until("all four to rest", 4 * WAIT, || {
+        nodes.iter().all(|n| state(n).starts_with("resting"))
+    });
     std::thread::sleep(4 * SEC);
     ca::rotate_secret(&mesh.ca_dir, 6, false).unwrap();
     let start = Instant::now();

@@ -64,8 +64,9 @@ pub const DEFAULT_REFRESH_SECS: u64 = 30;
 /// `exit_strict`'s blackhole).
 pub const DEFAULT_RULE_PRIORITY: u32 = 31900;
 /// The largest and smallest `rule_priority`: the four rules must fit
-/// between the `local` rule (0) and the `main` rule (32766).
-pub const MIN_RULE_PRIORITY: u32 = 2;
+/// between the `local` rule (0) and the `main` rule (32766), with one more
+/// place below them for the mesh network's rule.
+pub const MIN_RULE_PRIORITY: u32 = 3;
 pub const MAX_RULE_PRIORITY: u32 = 32763;
 
 fn default_route_table() -> u32 {
@@ -132,6 +133,30 @@ fn is_default_device(d: &DeviceMode) -> bool {
     *d == DeviceMode::Auto
 }
 
+/// What to add to a TOML error: a key that this program does not know may be
+/// one that a later release writes, after someone went back from it.
+pub(crate) fn newer_hint(error: &str) -> &'static str {
+    if error.contains("unknown field") {
+        " (a newer meshd may have written this)"
+    } else {
+        ""
+    }
+}
+
+fn parse_config(path: &Path, text: &str) -> Result<Config> {
+    toml::from_str(text).map_err(|e| {
+        let newer = newer_hint(e.message());
+        Error::state(format!("{}: {e}{newer}", path.display()))
+    })
+}
+
+// (for fuzz/ only: a way in to what has none; not in any build of meshd)
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_parse_config(text: &str) -> Result<Config> {
+    parse_config(Path::new("config.toml"), text)
+}
+
 /// `config.toml`. Unknown keys are an error so that a typo in a security
 /// relevant setting cannot silently leave it at its default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +173,11 @@ pub struct Config {
     /// the lighthouse.
     #[serde(default)]
     pub relay_only: bool,
+    /// `false`: no IPv6, neither to reach the others nor inside the mesh.
+    /// (IPv6 past an exit node is refused all the same.) A meshd older than
+    /// 1.0 does not start with the line.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub ipv6: bool,
     /// Install subnet routes advertised by peers' certificates.
     #[serde(default = "default_true")]
     pub accept_routes: bool,
@@ -300,6 +330,7 @@ impl Config {
             ca_pubkey: STANDARD.encode(ca_pub),
             listen_port: 0,
             relay_only: false,
+            ipv6: true,
             accept_routes: true,
             exit_node: None,
             forward: None,
@@ -415,8 +446,7 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Config> {
         let text = fs::read_to_string(path).map_err(|e| io_ctx(path, e))?;
-        let cfg: Config =
-            toml::from_str(&text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+        let cfg: Config = parse_config(path, &text)?;
         cfg.validate()
             .map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
         Ok(cfg)
@@ -465,8 +495,7 @@ pub fn set_lighthouse_tcp(dir: &Path, port: u16) -> Result<bool> {
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
-    let new: Config =
-        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    let new: Config = parse_config(&path, &new_text)?;
     new.validate()?;
     atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
     Ok(true)
@@ -498,8 +527,7 @@ pub fn set_lighthouse(dir: &Path, endpoint: &str) -> Result<bool> {
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
-    let new: Config =
-        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    let new: Config = parse_config(&path, &new_text)?;
     new.validate()?;
     atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
     Ok(true)
@@ -556,8 +584,7 @@ fn set_setting(
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
-    let new: Config =
-        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    let new: Config = parse_config(&path, &new_text)?;
     new.validate()?;
     atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
     Ok(true)
@@ -609,8 +636,7 @@ pub fn set_lighthouse_web(dir: &Path, web: Option<&str>) -> Result<bool> {
     }
     let new_text = doc.to_string();
     // never write a file meshd could not start from
-    let new: Config =
-        toml::from_str(&new_text).map_err(|e| Error::state(format!("{}: {e}", path.display())))?;
+    let new: Config = parse_config(&path, &new_text)?;
     new.validate()?;
     atomic_replace(&path, new_text.as_bytes()).map_err(|e| io_ctx(&path, e))?;
     Ok(true)
@@ -660,7 +686,7 @@ pub fn last_lighthouse_path(dir: &Path) -> PathBuf {
 /// `addr`, so that a node that cannot resolve the name later (its resolver
 /// is only reachable through the tunnel, and the tunnel needs the
 /// lighthouse) can still reach the lighthouse. Atomic, mode 0644.
-pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::SocketAddrV4) {
+pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::SocketAddr) {
     let path = last_lighthouse_path(dir);
     let text = format!("{lighthouse}\n{addr}\n");
     if let Err(e) = atomic_write(&path, text.as_bytes(), MODE_PUBLIC) {
@@ -672,7 +698,7 @@ pub fn save_last_lighthouse(dir: &Path, lighthouse: &str, addr: std::net::Socket
 }
 
 /// The saved address, if it was saved for this very `lighthouse` setting.
-pub fn load_last_lighthouse(dir: &Path, lighthouse: &str) -> Option<std::net::SocketAddrV4> {
+pub fn load_last_lighthouse(dir: &Path, lighthouse: &str) -> Option<std::net::SocketAddr> {
     let text = fs::read_to_string(last_lighthouse_path(dir)).ok()?;
     let mut lines = text.lines();
     if lines.next()? != lighthouse {
@@ -867,6 +893,22 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_is_on_unless_the_file_says_off() {
+        let d = tmp();
+        let p = config_path(&d);
+        let mut c = Config::new("vps.example.com:51820", &[7u8; 32]);
+        assert!(c.ipv6);
+        // not written while on: versions before 1.0 refuse unknown keys
+        c.save(&p).unwrap();
+        assert!(!fs::read_to_string(&p).unwrap().contains("ipv6"));
+        assert!(Config::load(&p).unwrap().ipv6);
+        c.ipv6 = false;
+        c.save(&p).unwrap();
+        assert!(fs::read_to_string(&p).unwrap().contains("ipv6 = false"));
+        assert!(!Config::load(&p).unwrap().ipv6);
+    }
+
+    #[test]
     fn pad_data_is_a_number_the_word_mtu_or_unset() {
         let d = tmp();
         let ca = [7u8; 32];
@@ -913,7 +955,7 @@ mod tests {
     #[test]
     fn the_last_lighthouse_address_is_remembered_for_the_same_setting_only() {
         let d = tmp();
-        let a: std::net::SocketAddrV4 = "203.0.113.1:51820".parse().unwrap();
+        let a: std::net::SocketAddr = "203.0.113.1:51820".parse().unwrap();
         assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), None);
         save_last_lighthouse(&d, "lh.example:51820", a);
         assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), Some(a));
@@ -926,7 +968,7 @@ mod tests {
                 & 0o777,
             0o644
         );
-        let b: std::net::SocketAddrV4 = "198.51.100.9:51820".parse().unwrap();
+        let b: std::net::SocketAddr = "198.51.100.9:51820".parse().unwrap();
         save_last_lighthouse(&d, "lh.example:51820", b);
         assert_eq!(load_last_lighthouse(&d, "lh.example:51820"), Some(b));
         fs::write(
@@ -976,12 +1018,12 @@ mod tests {
         bad.fwmark = 0;
         assert!(bad.validate().is_err());
         assert_eq!(c.rule_priority, 31900);
-        for p in [0, 1, 32764, 40000] {
+        for p in [0, 1, 2, 32764, 40000] {
             let mut bad = c.clone();
             bad.rule_priority = p;
             assert!(bad.validate().is_err(), "{p}");
         }
-        for p in [2, 100, 32763] {
+        for p in [3, 100, 32763] {
             let mut ok = c.clone();
             ok.rule_priority = p;
             assert!(ok.validate().is_ok(), "{p}");

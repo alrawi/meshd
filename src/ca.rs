@@ -39,6 +39,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -53,8 +54,8 @@ use crate::cert::{
 };
 use crate::error::{Error, Result};
 use crate::fsutil::{
-    atomic_replace, atomic_write, ensure_dir, lock_exclusive, remove_durable, rename_durable,
-    sync_dir, write_new, FileLock, MODE_PRIVATE, MODE_PUBLIC,
+    atomic_replace, atomic_write, ensure_dir, lock_exclusive_within, read_small, remove_durable,
+    rename_durable, sync_dir, write_new, FileLock, MODE_PRIVATE, MODE_PUBLIC,
 };
 use crate::pad::PadData;
 use crate::secrets::{self, SecretSet};
@@ -166,7 +167,58 @@ impl MeshConfig {
     }
 }
 
+/// The newest layout of the lighthouse directory that this program knows.
+const DIR_FORMAT: u64 = 1;
+/// One integer: the layout of the directory. Absent means 1, and nothing
+/// writes it yet; a release whose directory an older one would harm does.
+pub(crate) const FORMAT_FILE: &str = "format";
+
+/// What the [`FORMAT_FILE`] holds, if this program may use such a directory.
+/// `place` is where the file was found, for the message.
+pub(crate) fn check_format_text(text: &[u8], place: &str) -> Result<()> {
+    let text = String::from_utf8_lossy(text);
+    let text = text.trim();
+    let why = if text.is_empty() {
+        "it is empty".to_owned()
+    } else if text.bytes().all(|b| b.is_ascii_digit()) {
+        if text.parse::<u64>().is_ok_and(|n| n <= DIR_FORMAT) {
+            return Ok(());
+        }
+        let shown: String = text.chars().take(20).collect();
+        return Err(Error::DirFormat(format!(
+            "this directory was written by a newer meshd (format {shown}); use that release or \
+             a newer one"
+        )));
+    } else {
+        // (whatever the file holds goes to a terminal)
+        let shown: String = text
+            .chars()
+            .take(20)
+            .flat_map(char::escape_default)
+            .collect();
+        format!("it holds \"{shown}\"")
+    };
+    Err(Error::DirFormat(format!(
+        "the file `{FORMAT_FILE}` in {place} cannot be read: {why}; it should hold a number or \
+         not be there"
+    )))
+}
+
+/// Refuse a lighthouse directory that a newer program has marked as its own.
+/// Everything that opens the directory comes through here before it writes,
+/// whoever takes the lock comes through again once it has it, and the running
+/// lighthouse looks again and again.
+pub(crate) fn check_format(dir: &Path) -> Result<()> {
+    let path = p(dir, FORMAT_FILE);
+    match fs::read(&path) {
+        Ok(text) => check_format_text(&text, &dir.display().to_string()),
+        Err(e) if is_missing(&e) => Ok(()),
+        Err(e) => Err(io_ctx(&path, e)),
+    }
+}
+
 pub fn load_mesh(dir: &Path) -> Result<MeshConfig> {
+    check_format(dir)?;
     let s = fs::read_to_string(p(dir, "mesh.toml"))?;
     toml::from_str(&s).map_err(|e| Error::state(format!("bad mesh.toml: {e}")))
 }
@@ -207,10 +259,17 @@ pub(crate) fn validate_endpoint(ep: &str) -> Result<()> {
     let (host, port) = ep
         .rsplit_once(':')
         .ok_or_else(|| Error::invalid("endpoint must look like host:port"))?;
-    let host_ok = !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    // a name, an IPv4 address, or an IPv6 address in brackets (no zone)
+    let bracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    let host_ok = match bracketed {
+        Some(ip) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        }
+    };
     if !host_ok {
         return Err(Error::invalid("endpoint host has invalid characters"));
     }
@@ -647,9 +706,29 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
 // ---------- locking ----------
 
 /// Exclusive lock on `<dir>/ca.lock`, held until the guard is dropped.
+/// A wait for `ca.lock` is said after this, and given up after that.
+const LOCK_SAY_AFTER: Duration = Duration::from_secs(3);
+const LOCK_GIVE_UP: Duration = Duration::from_secs(60);
+
 pub(crate) fn lock_ca(dir: &Path) -> Result<FileLock> {
+    // (first: the lock file is a write)
+    check_format(dir)?;
     let path = p(dir, "ca.lock");
-    lock_exclusive(&path).map_err(|e| io_ctx(&path, e))
+    let holder = "another meshd command or the lighthouse service";
+    let said = || crate::errln!("meshd: waiting for {}: {holder} holds it", path.display());
+    let lock = lock_exclusive_within(&path, LOCK_SAY_AFTER, LOCK_GIVE_UP, said)
+        .map_err(|e| io_ctx(&path, e))?
+        .ok_or_else(|| {
+            Error::state(format!(
+                "{} has been held for {} s: stop what holds it (`sudo systemctl stop \
+                 meshd-lighthouse`, or another meshd command) and run this again",
+                path.display(),
+                LOCK_GIVE_UP.as_secs()
+            ))
+        })?;
+    // (again: the holder we waited for may have been a newer release)
+    check_format(dir)?;
+    Ok(lock)
 }
 
 // ---------- key files ----------
@@ -696,6 +775,7 @@ pub fn load_ca_key(dir: &Path) -> Result<SigningKey> {
 /// Load the lighthouse's X25519 private key. Refuses a key file that group or
 /// others can access.
 pub fn load_lighthouse_key(dir: &Path) -> Result<[u8; 32]> {
+    check_format(dir)?;
     read_private_key32(&p(dir, "lighthouse.key"))
 }
 
@@ -715,6 +795,12 @@ pub fn load_secrets(dir: &Path) -> Result<SecretSet> {
 /// which run unconfined: the lighthouse daemon never does this. Returns
 /// whether anything was moved.
 pub fn migrate_secrets(dir: &Path) -> Result<bool> {
+    // Nothing to move: nothing is written, not even the lock, and the
+    // directory's format is for the command that follows to judge. The
+    // service runs this before the daemon, which must be the one to say it.
+    if !secrets::has_legacy(dir) {
+        return Ok(false);
+    }
     let _lock = lock_ca(dir)?;
     secrets::migrate(dir)
 }
@@ -857,8 +943,14 @@ pub fn init_full(
             };
         }
     }
-    let _ = fs::remove_dir_all(&stage);
-    let join = res?;
+    let join = match res {
+        Ok(join) => {
+            // (emptied by now)
+            let _ = fs::remove_dir_all(&stage);
+            join
+        }
+        Err(e) => return Err(crate::fsutil::discard_stage(&stage, e)),
+    };
     sync_dir(dir)?;
     Ok(join)
 }
@@ -989,13 +1081,22 @@ struct PendingFile {
 
 fn read_pending(dir: &Path, name: &str) -> Result<Option<PendingRequest>> {
     let path = req_path(dir, name);
-    let s = match fs::read_to_string(&path) {
-        Ok(s) => s,
+    // (the daemon writes here, and root's commands read it)
+    let s = match read_small(&path).map(String::from_utf8) {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => {
+            let e = io::Error::new(io::ErrorKind::InvalidData, "is not text");
+            return Err(io_ctx(&path, e));
+        }
         Err(e) if is_missing(&e) => return Ok(None),
         Err(e) => return Err(io_ctx(&path, e)),
     };
-    let f: PendingFile = toml::from_str(&s)
-        .map_err(|e| Error::state(format!("{}: bad pending file: {e}", path.display())))?;
+    // The daemon writes this file, and the owner reads what it says on a
+    // terminal: nothing from it goes there as it is.
+    let f: PendingFile = toml::from_str(&s).map_err(|e| {
+        let what = e.message().escape_default().to_string();
+        Error::state(format!("{}: bad pending file: {what}", path.display()))
+    })?;
     let pubkey = STANDARD
         .decode(&f.pubkey)
         .ok()
@@ -1004,7 +1105,10 @@ fn read_pending(dir: &Path, name: &str) -> Result<Option<PendingRequest>> {
     Ok(Some(PendingRequest {
         name: name.to_owned(),
         pubkey,
-        source: f.source,
+        source: match f.source.parse::<SocketAddr>() {
+            Ok(a) => a.to_string(),
+            Err(_) => f.source.escape_default().take(60).collect(),
+        },
         requested_at: f.requested_at,
     }))
 }
@@ -1017,8 +1121,14 @@ pub enum EnrollStatus {
     NameTaken,
 }
 
-fn check_enroll_name(name: &str) -> Result<()> {
+/// A name that may become a new certificate. One that begins with `-` would be
+/// read as an option by the commands it is typed or passed to. (Certificates
+/// that have such a name still verify and renew.)
+pub(crate) fn check_enroll_name(name: &str) -> Result<()> {
     validate_name(name)?;
+    if name.starts_with('-') {
+        return Err(Error::invalid("a name may not begin with \"-\""));
+    }
     if name == LIGHTHOUSE_NAME {
         return Err(Error::invalid("the name \"lighthouse\" is reserved"));
     }
@@ -1104,14 +1214,23 @@ pub fn write_pending_at(
 
 /// Pending requests, oldest first.
 pub fn list_pending(dir: &Path) -> Result<Vec<PendingRequest>> {
-    let mut v = Vec::new();
+    Ok(list_pending_and_bad(dir)?.0)
+}
+
+/// [`list_pending`], and why each request that cannot be read was left out:
+/// one bad file does not hide the others.
+pub fn list_pending_and_bad(dir: &Path) -> Result<(Vec<PendingRequest>, Vec<String>)> {
+    check_format(dir)?;
+    let (mut v, mut bad) = (Vec::new(), Vec::new());
     for name in pending_names(dir)? {
-        if let Some(r) = read_pending(dir, &name)? {
-            v.push(r);
+        match read_pending(dir, &name) {
+            Ok(Some(r)) => v.push(r),
+            Ok(None) => {}
+            Err(e) => bad.push(e.to_string()),
         }
     }
     v.sort_by(|a, b| (a.requested_at, &a.name).cmp(&(b.requested_at, &b.name)));
-    Ok(v)
+    Ok((v, bad))
 }
 
 pub fn deny(dir: &Path, name: &str) -> Result<()> {
@@ -1150,11 +1269,43 @@ fn read_certs(path: &Path) -> Result<Vec<Cert>> {
 }
 
 pub fn list_issued(dir: &Path) -> Result<Vec<Cert>> {
+    check_format(dir)?;
     read_certs(&dir.join("issued"))
 }
 
 pub fn list_revoked(dir: &Path) -> Result<Vec<Cert>> {
     read_certs(&dir.join("revoked"))
+}
+
+/// The name under which `pubkey` was revoked, and when, if it was: the latest
+/// such time, `None` for a revocation that did not note it. The time is in the
+/// file's name (`<name>.<serial>.<time>.cert`), so a backup keeps it.
+fn revoked_with_key(dir: &Path, pubkey: &[u8; 32]) -> Result<Option<(String, Option<u64>)>> {
+    let path = dir.join("revoked");
+    let rd = match fs::read_dir(&path) {
+        Ok(rd) => rd,
+        Err(e) if is_missing(&e) => return Ok(None),
+        Err(e) => return Err(io_ctx(&path, e)),
+    };
+    let mut found: Option<(String, Option<u64>)> = None;
+    for entry in rd {
+        let entry = entry.map_err(|e| io_ctx(&path, e))?;
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') || !fname.ends_with(".cert") {
+            continue;
+        }
+        let file = entry.path();
+        let cert = Cert::decode(&read_file(&file)?).map_err(|e| file_ctx(&file, e))?;
+        if &cert.pubkey != pubkey {
+            continue;
+        }
+        // (a name has no dots)
+        let when = fname.split('.').nth(2).and_then(|t| t.parse::<u64>().ok());
+        if found.as_ref().is_none_or(|(_, w)| when > *w) {
+            found = Some((cert.name, when));
+        }
+    }
+    Ok(found)
 }
 
 /// Certificates that were replaced after they expired.
@@ -1239,6 +1390,16 @@ pub fn note_unrecorded(dir: &Path, cert: &Cert) -> io::Result<()> {
     }
 }
 
+/// The entries of `pending/`; none if the directory is not there (a lighthouse
+/// directory put together by hand may lack it: nothing is waiting then).
+fn read_pending_dir(pending: &Path) -> Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    match fs::read_dir(pending) {
+        Ok(entries) => Ok(Some(entries).into_iter().flatten()),
+        Err(e) if is_missing(&e) => Ok(None.into_iter().flatten()),
+        Err(e) => Err(io_ctx(pending, e)),
+    }
+}
+
 /// Put what [`note_unrecorded`] left on record, so that it is listed, renewed
 /// and can be revoked, and its address is not given again. Nothing is trusted
 /// but the CA's signature. `ca.lock` is held by the caller.
@@ -1253,12 +1414,12 @@ fn take_in_found(dir: &Path) -> Result<()> {
     let (ca_pub, crl) = (load_ca_pub(dir)?, load_crl(dir)?);
     let floor = restored_floor(dir)?;
     let pending = dir.join("pending");
-    for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
+    for entry in read_pending_dir(&pending)? {
         let path = entry.map_err(|e| io_ctx(&pending, e))?.path();
         if path.extension().is_none_or(|e| e != "found") {
             continue;
         }
-        let cert = fs::read(&path).ok().and_then(|b| Cert::decode(&b).ok());
+        let cert = read_small(&path).ok().and_then(|b| Cert::decode(&b).ok());
         let cert = cert.filter(|c| {
             c.kind == Kind::Node
                 && validate_name(&c.name).is_ok()
@@ -1363,6 +1524,8 @@ pub struct ApproveOpts {
     /// If set, refuse unless the pending request's key has this verification
     /// code (case-insensitive, dashes optional).
     pub expect_code: Option<String>,
+    /// Issue a certificate although the request's key has been revoked.
+    pub again: bool,
 }
 
 impl Default for ApproveOpts {
@@ -1373,6 +1536,7 @@ impl Default for ApproveOpts {
             exit: false,
             days: DEFAULT_DAYS,
             expect_code: None,
+            again: false,
         }
     }
 }
@@ -1504,6 +1668,17 @@ pub fn approve_at(dir: &Path, name: &str, opts: ApproveOpts, now: u64) -> Result
                 "verification code does not match the pending request for {name:?}; \
                  its key may have been replaced (check `meshd pending` and the code \
                  shown on the machine)"
+            )));
+        }
+    }
+    if !opts.again {
+        if let Some((was, when)) = revoked_with_key(dir, &req.pubkey)? {
+            let when = when.map_or_else(String::new, |t| {
+                format!(", on {}", crate::cert::format_time(t))
+            });
+            return Err(Error::state(format!(
+                "the key in this request was revoked (as {was:?}{when}): nothing is issued \
+                 unless you approve it with --again"
             )));
         }
     }
@@ -1690,7 +1865,9 @@ fn revoke_matching(
         .collect();
     serials.retain(|s| !expired.contains(s));
     let mut crl = Crl::new(0, serials);
-    if crl.serials.len() > MAX_CRL_SERIALS {
+    // (a longer list of an earlier release may be published again as it is)
+    let published = existing.as_ref().is_some_and(|e| e.serials == crl.serials);
+    if crl.serials.len() > MAX_CRL_SERIALS && !published {
         return Err(Error::state(format!(
             "cannot revoke {name:?}: the revocation list would hold {} certificates, and at \
              most {MAX_CRL_SERIALS} fit in one datagram (expired certificates are dropped \
@@ -1730,7 +1907,7 @@ fn revoke_matching(
     ensure_dir(&dir.join("revoked"))?;
     let moved = |c: &Cert| {
         dir.join("revoked")
-            .join(format!("{name}.{}.cert", c.serial))
+            .join(format!("{name}.{}.{now}.cert", c.serial))
     };
     // (the issued one last: it is what a re-run starts from)
     for c in &older {
@@ -1811,7 +1988,7 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
     let _lock = lock_ca(dir)?;
     let mut names = Vec::new();
     let pending = dir.join("pending");
-    for entry in fs::read_dir(&pending).map_err(|e| io_ctx(&pending, e))? {
+    for entry in read_pending_dir(&pending)? {
         let entry = entry.map_err(|e| io_ctx(&pending, e))?;
         let file = entry.file_name().to_string_lossy().into_owned();
         if let Some(name) = file.strip_suffix(".renew") {
@@ -1857,18 +2034,28 @@ pub fn renew_at(dir: &Path, dry_run: bool, now: u64) -> Result<Vec<Renewal>> {
             outcome,
         });
     }
+    let superseded = list_superseded(dir)?;
     for name in names {
-        let due = check_enroll_name(&name)
+        let due = validate_name(&name)
             .and_then(|()| lookup_issued(dir, &name))
             .map_err(|e| e.to_string())
             .and_then(|c| c.ok_or_else(|| "no certificate is issued for it".to_owned()))
             .and_then(|c| {
-                c.verify(&ca_pub, now, crl.as_ref())
+                // dated in the future, which a run with the clock far ahead
+                // leaves behind: the computer did not take it and goes on with
+                // the one before, so that one must not be left to run out
+                let from_the_future = now < c.not_before
+                    && superseded.iter().any(|s| {
+                        (&s.name, s.pubkey) == (&c.name, c.pubkey)
+                            && s.verify(&ca_pub, now, crl.as_ref()).is_ok()
+                    });
+                let at = if from_the_future { c.not_before } else { now };
+                c.verify(&ca_pub, at, crl.as_ref())
                     .map_err(|e| e.to_string())?;
                 if c.name != name || c.kind != Kind::Node {
                     return Err("the certificate on file is not this computer's".to_owned());
                 }
-                if !c.renewal_due(now) {
+                if !from_the_future && !c.renewal_due(now) {
                     return Err(format!("not due: valid until {}", format_date(c.not_after)));
                 }
                 Ok(c)
@@ -2136,6 +2323,28 @@ mod tests {
         super::load_crl(d)
             .unwrap()
             .is_some_and(|c| c.contains(cert.serial))
+    }
+
+    #[test]
+    fn an_endpoint_may_be_an_ipv6_address_in_brackets() {
+        for ok in [
+            "example.com:443",
+            "203.0.113.1:1",
+            "[2001:db8::1]:443",
+            "[::1]:9",
+        ] {
+            assert!(validate_endpoint(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "2001:db8::1:443",
+            "[2001:db8::1]",
+            "[fe80::1%eth0]:443",
+            "[example.com]:443",
+            "[]:443",
+            "[2001:db8::1]:0",
+        ] {
+            assert!(validate_endpoint(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -2683,6 +2892,73 @@ mod tests {
         }
     }
 
+    /// Whatever lies where root's commands read what the daemon wrote: none of
+    /// it makes them wait, and a link is not followed.
+    #[test]
+    fn a_pipe_or_a_link_in_pending_holds_up_nothing() {
+        let (d, _) = setup();
+        enroll(&d, "good", 1);
+        let pipe = |p: &Path| {
+            let ok = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        };
+        pipe(&d.join("pending/pipe.req"));
+        std::os::unix::fs::symlink(d.join("pending/good.req"), d.join("pending/link.req")).unwrap();
+        let mut big = fs::read(d.join("pending/good.req")).unwrap();
+        big.extend_from_slice("\n#".as_bytes());
+        big.resize(5000, b'x');
+        fs::write(d.join("pending/big.req"), big).unwrap();
+        fs::write(d.join(RESTORED_FLOOR), "1\n").unwrap();
+        pipe(&d.join("pending/x.1.found"));
+
+        let (send, done) = std::sync::mpsc::channel();
+        let dir = d.to_path_buf();
+        std::thread::spawn(move || {
+            take_in_found(&dir).unwrap();
+            let (good, bad) = list_pending_and_bad(&dir).unwrap();
+            let _ = send.send((good, bad));
+        });
+        let (good, bad) = done
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a pipe made it wait");
+        assert_eq!(good.iter().map(|r| &*r.name).collect::<Vec<_>>(), ["good"]);
+        for (name, why) in [
+            ("pipe", "not a regular file"),
+            ("link", "is a link"),
+            ("big", "too large"),
+        ] {
+            let said = |b: &String| b.contains(&format!("{name}.req")) && b.contains(why);
+            assert!(bad.iter().any(said), "{name}: {bad:?}");
+        }
+        assert!(!d.join("pending/x.1.found").exists());
+    }
+
+    #[test]
+    fn a_pipe_for_the_mesh_secrets_holds_up_nothing() {
+        let (d, _) = setup();
+        let path = secrets::path(&d);
+        fs::remove_file(&path).unwrap();
+        let ok = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let (send, done) = std::sync::mpsc::channel();
+        let dir = d.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = send.send(secrets::load(&dir).map(|_| ()));
+        });
+        let res = done
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a pipe made it wait");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
     #[test]
     fn pending_cap_and_deny() {
         let (d, _) = setup();
@@ -2910,6 +3186,68 @@ mod tests {
         let c = with(&new_code.to_lowercase().replace('-', "")).unwrap();
         assert_eq!(c.pubkey, [3; 32]);
         assert_eq!(verification_code(&c.name, &c.pubkey), new_code);
+    }
+
+    #[test]
+    fn a_revoked_key_is_not_certified_again_unless_told() {
+        let (d, _) = setup();
+        enroll(&d, "studio", 1);
+        approve(&d, "studio", ApproveOpts::default()).unwrap();
+        revoke(&d, "studio").unwrap();
+        // the same key, under its name or another, and nothing is issued
+        for name in ["studio", "laptop"] {
+            enroll(&d, name, 1);
+            let said = approve(&d, name, ApproveOpts::default())
+                .unwrap_err()
+                .to_string();
+            let day = crate::cert::format_date(now_unix());
+            assert!(said.contains("was revoked (as \"studio\", on "), "{said}");
+            assert!(said.contains(&day) && said.contains("--again"), "{said}");
+        }
+        assert!(list_issued(&d).unwrap().is_empty());
+        // another key is nobody's business
+        enroll(&d, "nas", 2);
+        approve(&d, "nas", ApproveOpts::default()).unwrap();
+        let again = ApproveOpts {
+            again: true,
+            ..ApproveOpts::default()
+        };
+        approve(&d, "studio", again).unwrap();
+    }
+
+    #[test]
+    fn a_pending_file_puts_nothing_of_its_own_on_the_terminal() {
+        let (d, _) = setup();
+        enroll(&d, "a", 1);
+        enroll(&d, "b", 2);
+        enroll(&d, "c", 3);
+        let file = |n: &str| d.join("pending").join(format!("{n}.req"));
+        let good = fs::read_to_string(file("a")).unwrap();
+        let source = good.lines().find(|l| l.starts_with("source")).unwrap();
+        let nasty = good.replace(source, "source = \"\\u001b[2Jx\\n\"");
+        fs::write(file("b"), nasty).unwrap();
+        fs::write(file("c"), "source = \u{1b}[31m").unwrap();
+        let (list, bad) = list_pending_and_bad(&d).unwrap();
+        let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("c.req"), "{bad:?}");
+        let said = list.iter().map(|r| &r.source).chain(&bad);
+        for text in said {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_name_does_not_begin_with_a_dash() {
+        let (d, _) = setup();
+        let from = "203.0.113.9:4000".parse().unwrap();
+        for name in ["--help", "-a"] {
+            assert!(write_pending(&d, name, &[9; 32], from).is_err(), "{name}");
+            assert!(approve(&d, name, ApproveOpts::default()).is_err(), "{name}");
+        }
+        assert!(list_pending(&d).unwrap().is_empty());
+        enroll(&d, "a-b-", 1);
     }
 
     // ----- S2: revoked addresses stay reserved -----
@@ -3376,8 +3714,9 @@ mod tests {
         let err = load_crl(&d).unwrap_err().to_string();
         assert!(err.contains("crl"), "{err}");
         fs::write(d.join("pending/b.req"), "not toml ===").unwrap();
-        let err = list_pending(&d).unwrap_err().to_string();
-        assert!(err.contains("b.req"), "{err}");
+        let (rest, bad) = list_pending_and_bad(&d).unwrap();
+        assert!(rest.is_empty() && bad.len() == 1, "{bad:?}");
+        assert!(bad[0].contains("b.req"), "{bad:?}");
     }
 
     /// A certificate file in `revoked/` as an earlier `revoke` would have
@@ -3496,6 +3835,7 @@ mod tests {
                 exit: true,
                 days: 400,
                 expect_code: None,
+                again: false,
             },
             now - 320 * SECS_PER_DAY,
         )
@@ -3646,6 +3986,27 @@ mod tests {
         assert!(renew_at(&d, false, now + day).unwrap().is_empty());
     }
 
+    /// The same for a computer's: it does not take a certificate dated in the
+    /// future, and its old one is signed again before it runs out.
+    #[test]
+    fn a_computers_certificate_from_the_future_is_renewed() {
+        let (d, _) = setup();
+        let ca = load_ca_pub(&d).unwrap();
+        let now = now_unix();
+        let old = aged(&d, "studio", 1, 700, 730);
+        mark_renewal(&d, "studio").unwrap();
+        renew_at(&d, false, now + 20 * SECS_PER_DAY).unwrap();
+        let ahead = lookup_issued(&d, "studio").unwrap().unwrap();
+        assert!(ahead.not_before > now);
+        // the right clock again: the computer still has `old`
+        mark_renewal(&d, "studio").unwrap();
+        renew_at(&d, false, now).unwrap();
+        let new = lookup_issued(&d, "studio").unwrap().unwrap();
+        new.verify(&ca, now, None).unwrap();
+        assert!(new.serial > ahead.serial && new.not_after > old.not_after);
+        assert_eq!((new.pubkey, new.ip), (old.pubkey, old.ip));
+    }
+
     /// Certificates that are due and that nothing renews are noticed.
     #[test]
     fn missing_renewal_is_noticed() {
@@ -3687,5 +4048,24 @@ mod tests {
         let crl = revoke(&d, "studio").unwrap();
         assert!(list_superseded(&d).unwrap().is_empty());
         assert!(!crl.contains(old.serial), "{:?}", crl.serials);
+    }
+
+    #[test]
+    fn the_format_mark_is_looked_at_again_once_the_lock_is_held() {
+        let d = std::env::temp_dir().join(format!("meshd-ca-mark-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let held = lock_ca(&d).unwrap();
+        let waiting = {
+            let d = d.clone();
+            std::thread::spawn(move || lock_ca(&d).map(drop).map_err(|e| e.to_string()))
+        };
+        // (it has looked at the directory and now waits for the lock)
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        fs::write(p(&d, FORMAT_FILE), "2\n").unwrap();
+        drop(held);
+        let err = waiting.join().unwrap().unwrap_err();
+        assert!(err.contains("format 2"), "{err}");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

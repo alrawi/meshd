@@ -213,6 +213,28 @@ pub fn macos_primary(defaults: &[MacDefault], exclude: &str) -> Option<Gateway> 
         .map(|d| d.route.clone())
 }
 
+/// The interface to bind IPv6 sockets to, from the `default` lines of
+/// `netstat -rn -f inet6`: the one IPv4 leaves by (`v4`) if it has such a
+/// line too, else the first unscoped one, else the first. A tunnel (`utun`:
+/// the system's own and other VPNs' have link-local default routes) and our
+/// own interface are never it.
+pub fn macos_ipv6_interface(
+    defaults: &[MacDefault],
+    v4: Option<&str>,
+    exclude: &str,
+) -> Option<String> {
+    let usable = || {
+        defaults
+            .iter()
+            .filter(|d| d.route.iface != exclude && !d.route.iface.starts_with("utun"))
+    };
+    usable()
+        .find(|d| Some(d.route.iface.as_str()) == v4)
+        .or_else(|| usable().find(|d| !d.scoped))
+        .or_else(|| usable().next())
+        .map(|d| d.route.iface.clone())
+}
+
 /// One IPv4 address of one interface, as `getifaddrs` reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IfEntry {
@@ -546,5 +568,33 @@ default            link#22            UCSIg           bridge100      !\n\
         assert_eq!(d.len(), 2);
         assert!(!d[0].proto1 && !d[0].scoped);
         assert!(d[1].proto1 && d[1].scoped);
+    }
+
+    #[test]
+    fn ipv6_is_bound_to_the_interface_its_own_default_route_leaves_by() {
+        let text = |lines: &[(&str, &str, &str)]| -> Vec<MacDefault> {
+            let text: String = lines
+                .iter()
+                .map(|(gw, flags, ifc)| format!("default  {gw}  {flags}  {ifc}\n"))
+                .collect();
+            parse_macos_defaults(&text)
+        };
+        let both = text(&[
+            ("fe80::%utun0", "UGcIg", "utun0"),
+            ("fe80::1%en5", "UGcg", "en5"),
+            ("fe80::1%en0", "UGcIg", "en0"),
+        ]);
+        let pick = |d: &[MacDefault], v4| macos_ipv6_interface(d, v4, "utun9");
+        // the same as IPv4's where that one has IPv6
+        assert_eq!(pick(&both, Some("en0")).as_deref(), Some("en0"));
+        // IPv4 elsewhere, or none at all: IPv6's own default
+        assert_eq!(pick(&both, Some("en7")).as_deref(), Some("en5"));
+        assert_eq!(pick(&both, None).as_deref(), Some("en5"));
+        // tunnels only, our own among them: none
+        let tunnels = text(&[
+            ("fe80::%utun0", "UGcg", "utun0"),
+            ("link#20", "UCSg", "utun9"),
+        ]);
+        assert_eq!(pick(&tunnels, Some("utun0")), None);
     }
 }

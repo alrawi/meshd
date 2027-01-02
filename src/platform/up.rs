@@ -12,27 +12,32 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::fsutil::{prepare_runtime_dir, try_lock_exclusive, FileLock};
 use crate::lighthouse::{self, LighthouseOpts};
-use crate::node::{bind_node_socket, initial_lighthouse, Node, NodeOpts, SocketOpts};
-use crate::platform::cmd::{Runner, SystemRunner};
+use crate::node::{
+    bind_node_socket, initial_lighthouse, Bound, Hooks as _, Node, NodeOpts, SocketOpts,
+};
+use crate::platform::cmd::{self, Phase, Runner, SystemRunner};
 use crate::platform::devsel;
+use crate::platform::guard::{self, Guard, Protected};
 use crate::platform::hosts;
-use crate::platform::iface::{configure_interface, mesh_mtu};
-use crate::platform::ifaddrs::list_interfaces;
+use crate::platform::iface::{configure_interface, configure_ipv6, mesh_mtu};
+use crate::platform::ifaddrs::{list_interfaces, list_ipv6};
 use crate::platform::loopback::SelfLoop;
 use crate::platform::marks;
 use crate::platform::nat::{
-    release_saved_pf, remove_stale_firewall, restore_saved_forwarding, Forwarding, Os,
-    LINUX_IP_FORWARD,
+    release_saved_pf, remove_stale_firewall, restore_saved_forwarding, restore_saved_ipv6,
+    Forwarding, Os, LINUX_IPV6_CONF, LINUX_IP_FORWARD,
 };
 use crate::platform::net::Gateway;
 use crate::platform::net::{default_network, local_nets, network_of, LocalNets};
 use crate::platform::routes::{ExitConfig, LinuxNet, MacNet, OsRoutes, RouteNet};
+use crate::platform::routewatch::RouteWatch;
 use crate::platform::signals::Shutdown;
 use crate::platform::state::{
     quarantine, Changes, StateFile, StatusBoard, LOCK_FILE, STATE_FILE, STATUS_FILE,
 };
 use crate::platform::sys;
 use crate::platform::teardown::Teardown;
+use crate::routing::{mesh6_addr, mesh6_prefix};
 
 /// Does this certificate make the node a router (and not `forward = false`)?
 pub fn should_forward(cert: &Cert, forward: Option<bool>) -> bool {
@@ -59,6 +64,51 @@ pub fn os_net(
     }
 }
 
+/// Sets [`Phase::Stop`] when dropped.
+struct StopPhase;
+
+impl Drop for StopPhase {
+    fn drop(&mut self) {
+        cmd::set_phase(Phase::Stop);
+    }
+}
+
+/// Put the routes right. What meshd just changed itself is not news, or a
+/// repair would call for the next one; another may have changed something
+/// meanwhile, so one more look follows, and no third.
+fn refresh_and_look(
+    refresh: impl FnOnce(),
+    changed: impl FnOnce() -> bool,
+    looks: &mut SecondLook,
+    second: bool,
+    now: Instant,
+) {
+    refresh();
+    if changed() && !second {
+        looks.ask(now);
+    }
+}
+
+/// One more look at the routes, 2 s after a refresh during which the routing
+/// table changed. That look calls for no third one.
+#[derive(Default)]
+struct SecondLook(Option<Instant>);
+
+impl SecondLook {
+    fn ask(&mut self, now: Instant) {
+        self.0 = Some(now + Duration::from_secs(2));
+    }
+
+    /// Is it time? Then it is taken.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self.0.is_some_and(|t| now >= t);
+        if due {
+            self.0 = None;
+        }
+        due
+    }
+}
+
 fn enumerate(mesh_if: &str) -> Result<LocalNets> {
     let all = list_interfaces()?;
     Ok(local_nets(&all, mesh_if))
@@ -80,13 +130,18 @@ fn old_names<'a>(config: &'a config::Config, prev: Option<&'a Changes>) -> Vec<&
     names
 }
 
-/// Remove the veth pairs a killed `meshd up` or probe left (for `uninstall`).
+/// Remove what a killed `meshd up` or probe left (for `uninstall`): routes,
+/// rules (the refusal of IPv6 among them, which stays until then), a router's
+/// forwarding and firewall, veth pairs and the names in `/etc/hosts`.
 /// Nothing is touched while a meshd runs with this node's runtime directory.
 pub fn remove_leftovers(dir: &Path) -> Result<()> {
-    let os = Os::current();
-    let runner = SystemRunner;
+    remove_leftovers_with(dir, Os::current(), Arc::new(SystemRunner))
+}
+
+fn remove_leftovers_with(dir: &Path, os: Os, shared: Arc<dyn Runner>) -> Result<()> {
+    let runner = &*shared;
     #[cfg(target_os = "linux")]
-    crate::platform::veth::remove_dead_probes(&runner);
+    crate::platform::veth::remove_dead_probes(runner);
     let path = config::config_path(dir);
     if !path.exists() {
         return Ok(());
@@ -101,17 +156,41 @@ pub fn remove_leftovers(dir: &Path) -> Result<()> {
     // the .mesh names of a meshd that was killed
     let tag = hosts_tag(&config, os);
     drop(hosts::Keeper::new(Path::new(hosts::HOSTS), &tag, true));
+    // an unusable state file only means that there are no older names
+    let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
+    remove_stale_routes(os, shared.clone(), &config, prev.as_ref());
+    // a killed run's forwarding, firewall and settings, as the next start
+    // would undo them: after an uninstall there is none
+    if let Some(p) = &prev {
+        recover(runner, os, p);
+    }
     if os != Os::Linux {
         return Ok(());
     }
-    // an unusable state file only means that there are no older names
-    let prev = StateFile::read(&runtime_dir.join(STATE_FILE)).unwrap_or(None);
+    guard::remove_stale_guard(runner, &config.interface);
+    if let Some(p) = &prev {
+        if !p.interface.is_empty() && p.interface != config.interface {
+            guard::remove_stale_guard(runner, &p.interface);
+        }
+    }
     #[cfg(target_os = "linux")]
     let owner = crate::platform::veth::owner_of(runtime_dir);
     #[cfg(not(target_os = "linux"))]
     let owner = String::new();
-    devsel::remove_stale(&runner, os, &owner, &old_names(&config, prev.as_ref()));
+    devsel::remove_stale(runner, os, &owner, &old_names(&config, prev.as_ref()));
     Ok(())
+}
+
+/// The routes and rules of a dead run, as the next start would remove them.
+/// The state file is left as it is.
+fn remove_stale_routes(
+    os: Os,
+    runner: Arc<dyn Runner>,
+    config: &config::Config,
+    prev: Option<&Changes>,
+) {
+    let state = Arc::new(StateFile::memory());
+    os_net(os, runner, config, &config.interface, state).remove_stale(prev);
 }
 
 /// What tells the block of this meshd in `/etc/hosts` from another's: the
@@ -164,13 +243,24 @@ fn recover(runner: &dyn Runner, os: Os, prev: &Changes) {
     );
     restore_saved_forwarding(runner, os, Path::new(LINUX_IP_FORWARD), prev);
     if os == Os::Linux {
+        restore_saved_ipv6(Path::new(LINUX_IPV6_CONF), prev);
+    }
+    if os == Os::Linux {
         marks::recover(runner, Path::new("/proc"), prev, &prev.interface);
+        if prev.guard && !prev.interface.is_empty() {
+            guard::remove_stale_guard(runner, &prev.interface);
+        }
     }
     if os == Os::MacOs {
         release_saved_pf(runner, prev);
     }
-    let firewall =
-        prev.nft_table || prev.iptables || prev.iptables_marks || prev.nft_marks || prev.pf_anchor;
+    let firewall = prev.nft_table
+        || prev.iptables
+        || prev.nft_table6
+        || prev.ip6tables
+        || prev.iptables_marks
+        || prev.nft_marks
+        || prev.pf_anchor;
     if firewall && !prev.interface.is_empty() {
         remove_stale_firewall(runner, os, &prev.interface);
     }
@@ -181,6 +271,7 @@ fn recover(runner: &dyn Runner, os: Os, prev: &Changes) {
 fn recover_unidentified(runner: &dyn Runner, os: Os, ifname: &str) {
     if os == Os::Linux {
         marks::remove_stale_marks(runner, ifname);
+        guard::remove_stale_guard(runner, ifname);
     }
     remove_stale_firewall(runner, os, ifname);
 }
@@ -211,6 +302,7 @@ pub fn run_up(
     // First of all: a signal during startup is then honoured at the first
     // check, instead of killing us half-configured.
     let shutdown = Shutdown::install()?;
+    cmd::set_phase(Phase::Start);
     if !sys::is_root() {
         return Err(Error::state(
             "`meshd up` must run as root (it creates a network interface and changes routes); \
@@ -258,6 +350,21 @@ fn followed_if_index(
             crate::errln!("meshd: cannot read the default gateway: {e}");
             bound
         }
+    }
+}
+
+/// What IPv6 sockets are bound to: the interface of IPv6's default route,
+/// else the one IPv4 uses. A table that could not be read changes nothing.
+fn followed_if_index6(
+    net: &dyn RouteNet,
+    index: impl Fn(&str) -> Option<u32>,
+    v4: Option<u32>,
+    bound: Option<u32>,
+) -> Option<u32> {
+    let primary = net.default_gateway().ok().flatten().map(|g| g.iface);
+    match net.ipv6_interface(primary.as_deref()) {
+        Ok(i) => i.and_then(|i| index(&i)).or(v4),
+        Err(_) => bound,
     }
 }
 
@@ -369,6 +476,8 @@ fn run_node(
     // Cleanup steps registered below run in reverse order, on success, on a
     // startup error and on a panic alike.
     let mut td = Teardown::new();
+    // (dropped before `td`: an error on the way up tears down as a stop does)
+    let _stopping = StopPhase;
 
     let saved = Arc::new(StateFile::new(state_path.clone(), &ifname));
     let board = Arc::new(StatusBoard::new());
@@ -386,11 +495,20 @@ fn run_node(
     } else {
         Some(forget)
     };
+    // With an address to fall back on, the lighthouse is looked up while a
+    // killed run's rules are all still in: the lookup can take seconds, and
+    // between removing them and putting ours in neither `exit_strict` nor the
+    // members' addresses may be open.
+    let resolve = || initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
+    let early = config::load_last_lighthouse(dir, &config.lighthouse).and_then(|_| resolve());
     if let Some(prev) = &prev {
         recover(&*runner, os, prev);
     }
     if unusable {
         recover_unidentified(&*runner, os, &ifname);
+    }
+    if config.exit_strict && config.exit_node.is_some() {
+        net.hold_strict();
     }
     net.remove_stale(prev.as_ref());
     // another rule at one of our priorities: not ours to remove, so not ours
@@ -403,7 +521,8 @@ fn run_node(
     } else if prev.is_some() {
         // unless it already is the new run's, with a route that could not be
         // removed carried over
-        if saved.snapshot().mac_scoped_if.is_none() {
+        let now = saved.snapshot();
+        if now.mac_scoped_if.is_none() && !now.mac_block6 {
             let _ = std::fs::remove_file(&state_path);
         }
     }
@@ -423,6 +542,48 @@ fn run_node(
         saved.update(|c| c.interface_ip = Some(ip.clone()))?;
     }
 
+    let cert_ca = config.ca_pub()?;
+    let mesh_net = (network_of(cert.ip, cert.prefix), cert.prefix);
+    // nothing reaches the mesh address but through the mesh: in before the
+    // address is, out after it is gone
+    let guard = if os == Os::Linux {
+        let v6 = sys::has_ipv6().then(|| {
+            let prefix = mesh6_prefix(&cert_ca);
+            let mut net = [0u8; 16];
+            net[..6].copy_from_slice(&prefix);
+            (mesh6_addr(prefix, cert.ip), std::net::Ipv6Addr::from(net))
+        });
+        let protect = Protected {
+            ip: cert.ip,
+            net: mesh_net,
+            v6,
+        };
+        let mut guard = Guard::new(
+            runner.clone(),
+            &ifname,
+            protect,
+            saved.clone(),
+            board.clone(),
+        );
+        guard.veth_owner = (opened.kind() == "veth").then(|| owner.clone());
+        let guard = Arc::new(guard);
+        let (g, s) = (guard.clone(), saved.clone());
+        td.push("inbound guard", move || {
+            if !g.remove() {
+                s.mark_dirty();
+            }
+        });
+        guard.sync();
+        // (steps run last first: the address goes, then the rules)
+        let (r, dev) = (runner.clone(), ifname.clone());
+        td.push("mesh address", move || {
+            let _ = r.run(&cmd::Cmd::new("ip", &["addr", "flush", "dev", &dev]));
+        });
+        Some(guard)
+    } else {
+        None
+    };
+
     configure_interface(
         &*runner,
         os,
@@ -432,8 +593,14 @@ fn run_node(
         mesh_mtu(config.repair),
         opened.kind() == "veth",
     )?;
-    let mesh_net = (network_of(cert.ip, cert.prefix), cert.prefix);
-
+    // IPv6 inside the mesh, where the machine does IPv6. A veth pair carries
+    // IPv4 alone.
+    let ipv6_inner = config.ipv6 && opened.kind() != "veth" && sys::has_ipv6() && {
+        let ip = mesh6_addr(mesh6_prefix(&config.ca_pub()?), cert.ip);
+        configure_ipv6(&*runner, os, &ifname, ip)
+            .map_err(|e| crate::errln!("meshd: no IPv6 inside the mesh: {e}"))
+            .is_ok()
+    };
     let mut local = enumerate(&ifname)?;
     let routes = OsRoutes::new(
         net.clone(),
@@ -466,6 +633,9 @@ fn run_node(
         td.push("forwarding", move || f.stop());
         forwarding = Some(fw);
     }
+    if let Some(fw) = &forwarding {
+        fw.nat_behind(&cert.routes, &*net);
+    }
     // A second signal while one of the steps above hangs: do what can be
     // done, without waiting for any lock the hung thread may hold. The
     // routes go first (a stranded machine is worse than a stray firewall).
@@ -473,10 +643,15 @@ fn run_node(
         let r = routes.clone();
         let f = forwarding.clone();
         let remove = opened.remover();
+        let g = guard.clone();
         shutdown.on_force(move || {
+            cmd::set_phase(Phase::Stop);
             r.cleanup_forced();
             if let Some(f) = &f {
                 f.stop_forced();
+            }
+            if let Some(g) = &g {
+                g.remove_forced();
             }
             if let Some(remove) = &remove {
                 remove();
@@ -493,14 +668,20 @@ fn run_node(
     // Bind the UDP socket before any route is installed: a route that
     // exists while the socket is not yet kept off the tunnel would carry
     // meshd's own packets into it.
-    let mut bound_if = if os == Os::MacOs {
+    let bound_if = if os == Os::MacOs {
         default_if_index(&*net)
     } else {
         None
     };
+    let mut bound = Bound {
+        v4: bound_if,
+        v6: (os == Os::MacOs)
+            .then(|| followed_if_index6(&*net, sys::if_index, bound_if, bound_if))
+            .flatten(),
+    };
     let socket_opts = SocketOpts {
         fwmark: (os == Os::Linux).then_some(config.fwmark),
-        bound_if,
+        bound,
     };
     let sock = bind_node_socket(dir, config.listen_port, socket_opts)
         .map_err(|e| Error::state(format!("cannot bind the UDP socket: {e}")))?;
@@ -508,7 +689,7 @@ fn run_node(
     net.set_socket_port(port);
     // The lighthouse's address, before any route can keep the resolver from
     // answering (its server may only be reachable through the tunnel).
-    let lighthouse_hint = initial_lighthouse(dir, &config.lighthouse, Duration::from_secs(5));
+    let lighthouse_hint = early.or_else(resolve);
     let mut opts = NodeOpts::new(
         dir.to_path_buf(),
         config.clone(),
@@ -530,6 +711,10 @@ fn run_node(
     }
     opts.hooks = routes.clone();
     opts.local_ips = local.ips.clone();
+    // (without them the lighthouse still has the address it sees)
+    let mut local6 = list_ipv6(&ifname).unwrap_or_default();
+    opts.local_ips6 = local6.clone();
+    opts.ipv6_inner = ipv6_inner;
     opts.local_subnets = local.subnets.clone();
     let network_of_route = |local: &LocalNets| {
         let gateway = net.default_gateway().ok().flatten()?;
@@ -541,14 +726,32 @@ fn run_node(
     opts.lighthouse_hint = lighthouse_hint;
     // what the configuration asks for before any peer is known (the mesh
     // network route on macOS, the blackhole of `exit_strict`)
+    routes.add_base_route(mesh_net);
+    if ipv6_inner {
+        let mut net6 = [0u8; 16];
+        net6[..6].copy_from_slice(&mesh6_prefix(&cert_ca));
+        routes.add_base_route6(net6.into());
+    }
     if os == Os::MacOs {
-        routes.add_base_route(mesh_net);
         routes.set_bound(bound_if.is_some());
+    }
+    if let Some(g) = &guard {
+        let g = g.clone();
+        routes.also_on_members(Box::new(move |members| g.set_members(members)));
     }
     routes.start()?;
     board.set("device", opened.status_lines());
     let lighthouse_addr = opts.config.lighthouse.clone();
     let handle = Node::start(opts)?;
+    // the computers that are remembered, before the engine has said anything
+    routes.on_members_changed(&handle.members());
+    // an exit node with IPv6 of its own carries that too (Linux)
+    if let Some(fw) = &forwarding {
+        if cert.exit && ipv6_inner && os == Os::Linux {
+            fw.carry_ipv6(mesh6_prefix(&config.ca_pub()?), LINUX_IPV6_CONF.into());
+            handle.set_carries6(fw.carries_ipv6());
+        }
+    }
     // `NAME.mesh` in /etc/hosts; a block left by a killed meshd is replaced
     let mut names = handle.names();
     let tag = hosts_tag(&config, os);
@@ -573,7 +776,14 @@ fn run_node(
     let every = Duration::from_secs(config.refresh_secs);
     let mut next = Instant::now() + every;
     let mut last_rebind = Instant::now();
+    // macOS tells of changed routes; another VPN switched on or off moves or
+    // removes them without any address changing
+    let mut route_watch = (os == Os::MacOs).then(RouteWatch::open).flatten();
+    let mut routes_moved = false;
+    let mut last_moved = Instant::now();
+    let mut looks = SecondLook::default();
     let mut fatal: Option<String> = None;
+    cmd::set_phase(Phase::Run);
     while !shutdown.sleep(Duration::from_millis(250)) {
         if let Some(e) = handle.fatal_error() {
             crate::errln!(
@@ -583,7 +793,8 @@ fn run_node(
             break;
         }
         board.set("device", opened.status_lines());
-        let mut due = Instant::now() >= next;
+        let second = looks.due(Instant::now());
+        let mut due = Instant::now() >= next || second;
         // macOS: the socket is bound to one interface; a failing send
         // usually means the default route moved
         // (and the routes may have asked to be looked at again)
@@ -592,6 +803,15 @@ fn run_node(
             && (handle.take_network_error() || routes.retry_soon())
         {
             last_rebind = Instant::now();
+            due = true;
+        }
+        routes_moved |= route_watch.as_mut().is_some_and(RouteWatch::changed);
+        // (in a fight over a route only the regular refresh repairs)
+        routes_moved &= !routes.contested();
+        // (at most once in 2 s: the other program may still be at work)
+        if routes_moved && last_moved.elapsed() >= Duration::from_secs(2) {
+            routes_moved = false;
+            last_moved = Instant::now();
             due = true;
         }
         // The addresses are cheap to list, so that is done on every tick: a
@@ -606,6 +826,7 @@ fn run_node(
                     );
                     handle.set_local(&now.ips, &now.subnets);
                     local = now;
+                    routes.forget_failures();
                     // the new network needs its routes and rules now
                     due = true;
                 }
@@ -614,10 +835,22 @@ fn run_node(
             Err(e) if due => crate::errln!("meshd: cannot list network interfaces: {e}"),
             Err(_) => {}
         }
+        // IPv6 addresses are only for the others to try: no route or rule
+        // here depends on them
+        if let Ok(now) = list_ipv6(&ifname) {
+            if now != local6 {
+                handle.set_local6(&now);
+                local6 = now;
+            }
+        }
         // a name learned (or revoked) goes in at once; the file itself is
         // looked at with every refresh, as other programs rewrite it
         if due || names_looked.elapsed() >= Duration::from_secs(1) {
             names_looked = Instant::now();
+            // a new bridge or default route, at once
+            if let Some(g) = &guard {
+                g.sync();
+            }
             let now = handle.names();
             if due || now != names {
                 names = now;
@@ -635,29 +868,48 @@ fn run_node(
         // *before* the socket is unbound and comes back only after it is
         // bound again.
         if os == Os::MacOs {
-            let idx = followed_if_index(net.default_gateway(), sys::if_index, bound_if);
-            if idx != bound_if {
-                if idx.is_none() {
+            let v4 = followed_if_index(net.default_gateway(), sys::if_index, bound.v4);
+            let now = Bound {
+                v4,
+                v6: followed_if_index6(&*net, sys::if_index, v4, bound.v6),
+            };
+            if now != bound {
+                if now.v4.is_none() {
                     routes.set_bound(false);
                 }
-                match handle.bind_interface(idx) {
+                match handle.bind_interfaces(now) {
                     Ok(()) => {
-                        crate::errln!("meshd: now sending through interface index {idx:?}");
-                        bound_if = idx;
+                        crate::errln!(
+                            "meshd: now sending through interface index {:?} (IPv6: {:?})",
+                            now.v4,
+                            now.v6
+                        );
+                        bound = now;
                     }
-                    Err(e) => crate::errln!("meshd: cannot bind to interface {idx:?}: {e}"),
+                    Err(e) => crate::errln!("meshd: cannot bind to interface {:?}: {e}", now.v4),
                 }
             }
-            routes.set_bound(bound_if.is_some());
+            routes.set_bound(bound.v4.is_some());
         }
         // re-assert rules and routes, whatever the interfaces did
-        routes.refresh();
+        refresh_and_look(
+            || routes.refresh(),
+            || route_watch.as_mut().is_some_and(RouteWatch::changed),
+            &mut looks,
+            second,
+            Instant::now(),
+        );
+        if let Some(g) = &guard {
+            g.refresh();
+        }
         if let Some(fw) = &forwarding {
             fw.refresh(&*net);
+            handle.set_carries6(fw.carries_ipv6());
         }
     }
 
     crate::errln!("meshd: shutting down");
+    cmd::set_phase(Phase::Stop);
     drop(names_file);
     // engine first (so no hook can run again), then (in this order) NAT and
     // forwarding, the routes and rules, and the state file; the interface
@@ -700,14 +952,21 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
     let report = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGUSR1, report.clone())?;
     let mut failed: Option<String> = None;
+    let mut refused: Option<String> = None;
     while !shutdown.sleep(Duration::from_millis(250)) {
         if report.swap(false, Ordering::Relaxed) {
             crate::outln!("{}", handle.stats().report());
         }
+        let failure = handle.worker_failure();
+        // (first: the thread that refused the directory has ended too)
+        if let Some(why) = handle.refusal() {
+            refused = Some(why.to_owned());
+            break;
+        }
         // A daemon with a dead worker must not go on looking alive: end
         // (after the usual cleanup) with a failure, so that systemd or
         // launchd start a new one.
-        if let Some(e) = handle.worker_failure() {
+        if let Some(e) = failure {
             crate::errln!("meshd: lighthouse: fatal: {e}; shutting down");
             failed = Some(e);
             break;
@@ -716,6 +975,10 @@ pub fn run_lighthouse(opts: LighthouseOpts) -> Result<()> {
     crate::outln!("meshd: lighthouse shutting down");
     handle.shutdown();
     crate::outln!("meshd: lighthouse stopped");
+    // (said once, by `main`, like any command that meets such a directory)
+    if let Some(why) = refused {
+        return Err(Error::DirFormat(why));
+    }
     match failed {
         None => Ok(()),
         Some(e) => Err(Error::state(format!(
@@ -729,6 +992,79 @@ mod tests {
     use super::*;
     use crate::cert::Kind;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn a_change_during_a_refresh_is_looked_at_once_more_and_no_third_time() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(60);
+        let mut looks = SecondLook::default();
+        refresh_and_look(|| (), || true, &mut looks, false, t0);
+        assert!(looks.due(later), "asked for");
+        refresh_and_look(|| (), || true, &mut looks, true, later);
+        assert!(!looks.due(later + Duration::from_secs(60)), "a third look");
+    }
+
+    #[test]
+    fn one_more_look_after_a_change_during_the_refresh() {
+        let now = Instant::now();
+        let mut looks = SecondLook::default();
+        assert!(!looks.due(now));
+        looks.ask(now);
+        assert!(!looks.due(now + Duration::from_secs(1)));
+        assert!(looks.due(now + Duration::from_secs(2)));
+        assert!(!looks.due(now + Duration::from_secs(60)), "taken");
+    }
+
+    #[test]
+    fn what_uninstall_removes_includes_the_routes_and_rules() {
+        let dir = std::env::temp_dir().join(format!("meshd-left-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = config::Config::new("lighthouse.example:51820", &[1; 32]);
+        config.runtime_dir = dir.join("run");
+        config.save(&config::config_path(&dir)).unwrap();
+        let runner = Arc::new(crate::platform::cmd::FakeRunner::new());
+        runner.on(|c| {
+            (c.args == ["-4", "rule", "show"]).then(|| {
+                Ok(crate::platform::cmd::Output::success(
+                    "31900:\tnot from all fwmark 0xcabc lookup main suppress_prefixlength 0\n",
+                ))
+            })
+        });
+        remove_leftovers_with(&dir, Os::Linux, runner.clone()).unwrap();
+        assert!(
+            runner
+                .lines()
+                .iter()
+                .any(|l| l.starts_with("ip -4 rule del priority 31900")),
+            "{:?}",
+            runner.lines()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_uninstall_removes_includes_a_killed_routers_firewall() {
+        let dir = std::env::temp_dir().join(format!("meshd-left-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = config::Config::new("lighthouse.example:51820", &[1; 32]);
+        config.runtime_dir = dir.join("run");
+        config.save(&config::config_path(&dir)).unwrap();
+        drop(acquire_lock(&config.runtime_dir).unwrap());
+        // (no sysctl values: those would be written to this computer's /proc)
+        StateFile::new(config.runtime_dir.join(STATE_FILE), "mesh0")
+            .update(|c| {
+                c.nft_table = true;
+                c.nft_table6 = true;
+            })
+            .unwrap();
+        let runner = Arc::new(crate::platform::cmd::FakeRunner::new());
+        remove_leftovers_with(&dir, Os::Linux, runner.clone()).unwrap();
+        for table in ["ip", "ip6"] {
+            let delete = format!("nft delete table {table} meshd-mesh0");
+            assert!(runner.lines().contains(&delete), "{:?}", runner.lines());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn cert(exit: bool, routes: Vec<(Ipv4Addr, u8)>) -> Cert {
         Cert {
@@ -794,6 +1130,49 @@ mod tests {
         // `forward = true` does not bypass the engine's certificate checks;
         // here it only turns the OS side on
         assert!(should_forward(&plain, Some(true)));
+    }
+
+    #[test]
+    fn ipv6_follows_its_own_default_route() {
+        use crate::platform::routes::{Installed, Want};
+        struct Net(Option<&'static str>, bool);
+        impl RouteNet for Net {
+            fn default_gateway(&self) -> Result<Option<Gateway>> {
+                Ok(self.0.map(|i| Gateway {
+                    ip: None,
+                    iface: i.to_owned(),
+                }))
+            }
+            fn ipv6_interface(&self, v4: Option<&str>) -> Result<Option<String>> {
+                if self.1 {
+                    return Err(Error::state("netstat failed"));
+                }
+                // en0 has IPv6 beside IPv4; else en5 is where IPv6 goes
+                Ok(match v4 {
+                    Some("en0") => Some("en0".to_owned()),
+                    Some("en7") => None,
+                    _ => Some("en5".to_owned()),
+                })
+            }
+            fn sync(&self, _: &Want) -> Installed {
+                Installed::default()
+            }
+            fn remove_stale(&self, _: Option<&Changes>) -> bool {
+                false
+            }
+            fn remove_all(&self) -> bool {
+                true
+            }
+        }
+        let index = |i: &str| Some(i[2..].parse::<u32>().unwrap() + 10);
+        let at = |n: Net, v4, was| followed_if_index6(&n, index, v4, was);
+        assert_eq!(at(Net(Some("en0"), false), Some(10), None), Some(10));
+        // no IPv4 network at all
+        assert_eq!(at(Net(None, false), None, None), Some(15));
+        // IPv6 has no default: as IPv4
+        assert_eq!(at(Net(Some("en7"), false), Some(17), Some(15)), Some(17));
+        // not to be read: nothing changes
+        assert_eq!(at(Net(Some("en0"), true), Some(10), Some(15)), Some(15));
     }
 
     #[test]

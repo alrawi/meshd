@@ -9,10 +9,11 @@
 //! the one time lines of the user have to move.)
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Seek, SeekFrom, Write};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::cert::validate_name;
 
@@ -33,7 +34,7 @@ fn starts(line: &[u8], marker: &str) -> bool {
 fn is_entry(line: &[u8]) -> bool {
     let line = String::from_utf8_lossy(line);
     let mut f = line.split_whitespace();
-    f.next().is_some_and(|a| a.parse::<Ipv4Addr>().is_ok())
+    f.next().is_some_and(|a| a.parse::<IpAddr>().is_ok())
         && f.next().is_some_and(|n| n.ends_with(".mesh"))
         && f.next().is_none()
 }
@@ -88,7 +89,7 @@ fn defined(lines: &[&[u8]]) -> HashSet<String> {
 
 /// `old` with the block of `tag` holding `names` (none: no block), and the
 /// names left out because the user's own lines define them.
-pub fn rewrite(old: &[u8], tag: &str, names: &[(Ipv4Addr, String)]) -> (Vec<u8>, Vec<String>) {
+pub fn rewrite(old: &[u8], tag: &str, names: &[(IpAddr, String)]) -> (Vec<u8>, Vec<String>) {
     let (keep, at) = outside(old, tag);
     let theirs = defined(&keep);
     let mut left_out = Vec::new();
@@ -99,7 +100,10 @@ pub fn rewrite(old: &[u8], tag: &str, names: &[(Ipv4Addr, String)]) -> (Vec<u8>,
         }
         let full = format!("{name}.mesh");
         if theirs.contains(&full) {
-            left_out.push(full);
+            // (once, though it has two addresses)
+            if !left_out.contains(&full) {
+                left_out.push(full);
+            }
         } else {
             block.push_str(&format!("{ip}\t{full}\n"));
         }
@@ -196,7 +200,7 @@ fn put(f: &mut impl Disk, old: &[u8], new: &[u8], users: usize) -> io::Result<()
 
 /// Bring the block of `tag` in the file at `path` up to date. Returns the
 /// names left out (see [`rewrite`]). Nothing is written if nothing changes.
-pub fn update(path: &Path, tag: &str, names: &[(Ipv4Addr, String)]) -> io::Result<Vec<String>> {
+pub fn update(path: &Path, tag: &str, names: &[(IpAddr, String)]) -> io::Result<Vec<String>> {
     let old = read_all(&mut File::open(path)?)?;
     let (new, left_out) = rewrite(&old, tag, names);
     if new == old {
@@ -204,7 +208,7 @@ pub fn update(path: &Path, tag: &str, names: &[(Ipv4Addr, String)]) -> io::Resul
     }
     let mut f = OpenOptions::new().read(true).write(true).open(path)?;
     // another meshd on this host writes the same file
-    f.lock()?;
+    lock(&f)?;
     // (read again right before the write: other programs do not lock)
     let old = read_all(&mut f)?;
     let (new, left_out) = rewrite(&old, tag, names);
@@ -213,6 +217,23 @@ pub fn update(path: &Path, tag: &str, names: &[(Ipv4Addr, String)]) -> io::Resul
         put(&mut f, &old, &new, users)?;
     }
     Ok(left_out)
+}
+
+/// An exclusive lock on the file, waited for a second at most: whoever can
+/// read the file can hold one for as long as they like, and the main loop must
+/// not stand still for them. The next look tries again.
+fn lock(f: &File) -> io::Result<()> {
+    for _ in 0..20 {
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "another program holds a lock on it",
+    ))
 }
 
 /// Keeps the block while `meshd up` runs; removes it when dropped.
@@ -240,13 +261,13 @@ impl Keeper {
         k
     }
 
-    pub fn keep(&mut self, names: &[(Ipv4Addr, String)]) {
+    pub fn keep(&mut self, names: &[(IpAddr, String)]) {
         if self.on {
             self.write(names);
         }
     }
 
-    fn write(&mut self, names: &[(Ipv4Addr, String)]) {
+    fn write(&mut self, names: &[(IpAddr, String)]) {
         match update(&self.path, &self.tag, names) {
             Ok(left_out) => {
                 self.failed = false;
@@ -288,7 +309,7 @@ mod tests {
 
     const USER: &str = "127.0.0.1\tlocalhost\n# a comment\n\n192.0.2.7   printer  # mine\n";
 
-    fn names(list: &[(&str, &str)]) -> Vec<(Ipv4Addr, String)> {
+    fn names(list: &[(&str, &str)]) -> Vec<(IpAddr, String)> {
         list.iter()
             .map(|(ip, n)| (ip.parse().unwrap(), (*n).to_owned()))
             .collect()
@@ -299,6 +320,27 @@ mod tests {
     }
 
     const TWO: &[(&str, &str)] = &[("10.77.0.2", "studio"), ("10.77.0.3", "nas")];
+
+    #[test]
+    fn a_lock_of_somebody_else_is_not_waited_for() {
+        let path =
+            std::env::temp_dir().join(format!("meshd-hosts-lock-{:016x}", rand::random::<u64>()));
+        std::fs::write(&path, USER).unwrap();
+        let theirs = File::open(&path).unwrap();
+        theirs.lock().unwrap();
+        let name = names(&[("10.77.0.2", "studio")]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        let n = name.clone();
+        std::thread::spawn(move || tx.send(update(&p, "mesh0", &n)));
+        let got = rx.recv_timeout(Duration::from_secs(10)).expect("waited");
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(theirs);
+        update(&path, "mesh0", &name).unwrap();
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(now.contains("studio.mesh"), "{now}");
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn a_block_is_added_replaced_and_removed() {

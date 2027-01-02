@@ -1,7 +1,8 @@
 #!/bin/sh
 # Test double for the installed binary: everything goes to the real meshd
 # ($REAL_MESHD) except `status` (canned), `probe-device` (FAKE_PROBE) and `remove-device` with FAKE_LEFTOVER (the real
-# one would look at this machine) and, with FAKE_JOIN set, `join`.
+# one would look at this machine), with FAKE_JOIN set, `join`, and what 1.0 adds
+# to `pending` and `approve` (FAKE_LEFT_OUT, FAKE_REVOKED).
 echo "meshd $(printf '%s' "$*" | cut -c1-200)" >> "${FAKE_LOG:-/dev/null}"
 [ -z "${FAKE_DUMP_ENV:-}" ] || env >> "$FAKE_STATE/environ"
 case "${1:-}" in
@@ -20,6 +21,22 @@ case "${1:-}" in
         exit 1 ;;
       *) echo "error: unrecognized subcommand 'probe-device'" >&2; exit 2 ;;
     esac ;;
+  pending)
+    # (1.0 and later: a request it cannot show is named on stderr)
+    [ -z "${FAKE_LEFT_OUT:-}" ] || echo "meshd: left out: $FAKE_LEFT_OUT" >&2 ;;
+  approve)
+    # (1.0 and later: a revoked key is let back in only with --again; the
+    # words are the program's)
+    if [ -n "${FAKE_REVOKED:-}" ]; then
+      again=0; n=$#
+      while [ "$n" -gt 0 ]; do
+        a=$1; shift; n=$((n - 1))
+        if [ "$a" = --again ]; then again=1; else set -- "$@" "$a"; fi
+      done
+      [ "$again" = 1 ] || {
+        echo 'meshd: the key in this request was revoked (as "studio", on 2026-12-31 10:00:00 UTC): nothing is issued unless you approve it with --again' >&2
+        exit 1; }
+    fi ;;
   remove-device)
     [ -z "${FAKE_LEFTOVER:-}" ] || { echo "meshd: removed the veth pair mesh0 that an earlier run left behind" >&2; exit 0; } ;;
   status)

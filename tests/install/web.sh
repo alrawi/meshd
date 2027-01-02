@@ -619,5 +619,59 @@ if [ -n "${MESHD_WEB_CADDYFILE:-}" ]; then
   a_same "$MESHD_CADDYFILE" "$T/Caddyfile.before" "off: as before"
 fi
 
+# Somebody saves the Caddyfile while this runs: the wizard waits in places, and
+# what they wrote must still be there afterwards.
+owners_line='# written by the owner meanwhile'
+edit_on_reload() { printf 'printf "%%s\\n" "%s" >> "%s"\n' "$owners_line" "$MESHD_CADDYFILE" > "$T/fake/on-reload"; }
+
+both "an edit while the wizard waits at its question is kept"
+mkfifo "$T/answers"
+exec 9<>"$T/answers"
+env PATH="$FAKE_BIN_ALL:$BASEPATH" MESHD_TTY="$T/answers" sh "$SCRIPT" --binary "$SHIM" --packaging "$PKG" --dir "$T/bin" --web "$SITE" >"$T/out" 2>&1 </dev/null &
+asking=$!
+i=0; until grep -q 'Continue?' "$T/out" || [ "$i" -gt 300 ]; do sleep 0.1; i=$((i + 1)); done
+a_out "Continue?" "it asks"
+printf '%s\n' "$owners_line" >> "$MESHD_CADDYFILE"
+echo y >&9
+RC=0; wait "$asking" || RC=$?
+exec 9>&-
+a_rc 1 "exit 1: it does not write over the edit"
+a_grep "$owners_line" "$MESHD_CADDYFILE" "the owner's line is still there"
+a_nogrep "reverse_proxy" "$MESHD_CADDYFILE" "and nothing was added"
+a_out "was changed" "says why"
+
+both "an edit before a rollback is kept"
+edit_on_reload
+echo 1 > "$T/fake/fail-reload"
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_grep "$owners_line" "$MESHD_CADDYFILE" "the owner's line is still there"
+a_out "changed by somebody else" "says so"
+a_noout "everything is as it was before" "and does not claim that all is as before"
+
+both "a rollback while the owner is half way through an edit leaves the website running"
+a_site
+# during the checks the lighthouse dies, and the owner then saves a file that is not finished
+# shellcheck disable=SC2016
+printf 'kill -9 $(cat "%s")\n(sleep 1; printf "other.example.org {\\n\\troot * /var/www/other\\n" >> "%s") >/dev/null 2>&1 &\n' \
+  "$T/fake/pid.meshd-lighthouse" "$MESHD_CADDYFILE" > "$T/fake/on-reload"
+web --web "$SITE" --yes
+a_rc 1 "exit 1"
+a_grep "other.example.org {" "$MESHD_CADDYFILE" "the owner's edit is still there"
+a_out "Caddy does not accept that file as it is now" "says so"
+sleep 1
+a_site
+
+both "an edit during the later waits is kept: the old line stays for now"
+web --web "$SITE" --yes
+a_rc 0 "on"
+"$REAL_MESHD" lighthouse web --new-path --dir "$T/lh" >/dev/null 2>&1
+edit_on_reload
+web --web "$SITE" --yes
+a_rc 0 "the new path: exit 0"
+a_grep "$owners_line" "$MESHD_CADDYFILE" "the owner's line is still there"
+a_out "was changed meanwhile" "says so"
+a_grep "reverse_proxy $(web_path) 127" "$MESHD_CADDYFILE" "the new path is in"
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

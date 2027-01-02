@@ -41,12 +41,30 @@ pub struct Changes {
     /// `net.inet.ip.forwarding` before meshd enabled it. `None`: meshd did
     /// not change it, so nobody must restore it.
     pub forwarding_orig: Option<String>,
+    /// Linux: interfaces that forwarded IPv4 by a setting of their own while
+    /// `ip_forward` was off: writing it back switches them off too.
+    pub forwarding_devs: Vec<String>,
+    /// Linux: `conf/all/accept_redirects` as it was: writing `ip_forward`
+    /// sets it to the opposite, so writing 0 back would switch it on.
+    pub accept_redirects_orig: Option<String>,
     /// The nft forwarding table `ip meshd-<interface>` was (about to be)
     /// installed.
     pub nft_table: bool,
     /// iptables forwarding rules tagged `meshd:<interface>` were (about to
     /// be) installed.
     pub iptables: bool,
+    /// Linux, an exit node that carries IPv6: the value of
+    /// `net.ipv6.conf.all.forwarding` before meshd enabled it.
+    pub forwarding6_orig: Option<String>,
+    /// Interfaces that forwarded IPv6 by a setting of their own while `all`
+    /// did not: writing `all` back switches them off too.
+    pub forwarding6_devs: Vec<String>,
+    /// The interfaces whose `accept_ra` meshd changed, with the old value.
+    pub accept_ra: Vec<(String, String)>,
+    /// The nft table `ip6 meshd-<interface>`, or ip6tables rules with the
+    /// tag, were (about to be) installed.
+    pub nft_table6: bool,
+    pub ip6tables: bool,
     /// Linux: the value of `net.ipv4.conf.all.src_valid_mark` before meshd
     /// set it to 1 for an exit route. `None`: meshd did not change it.
     pub src_valid_mark_orig: Option<String>,
@@ -56,6 +74,10 @@ pub struct Changes {
     /// Linux: iptables `mangle` CONNMARK rules tagged `meshd:<interface>`
     /// were (about to be) installed.
     pub iptables_marks: bool,
+    /// Linux: the nft table `inet meshd-in-<interface>`, or iptables chains
+    /// of that name in `raw`, were (about to be) installed. (Older releases
+    /// ignore the field.)
+    pub guard: bool,
     /// macOS: rules were (about to be) loaded into the pf anchor.
     pub pf_anchor: bool,
     /// macOS: the `pfctl -E` token to release.
@@ -73,6 +95,16 @@ pub struct Changes {
     /// (Older releases ignore both fields.)
     pub mac_scoped_if: Option<String>,
     pub mac_scoped_gw: Option<String>,
+    /// macOS: meshd (was about to) add the reject route that refuses global
+    /// IPv6 while an exit node is in use. It is on `lo0`, so it outlives the
+    /// interface.
+    pub mac_block6: bool,
+    /// Linux: the policy rule that keeps the mesh network in `main`, by its
+    /// network and priority.
+    pub mesh_rule: Option<String>,
+    pub mesh_rule_priority: Option<u32>,
+    /// The same rule for the mesh's IPv6 /48, at the same priority.
+    pub mesh_rule6: Option<String>,
     /// Linux: a veth pair was (about to be) made under this name. It outlives
     /// the process, and `interface` in config.toml may change before the next
     /// start. (Older releases ignore the field.)
@@ -115,6 +147,32 @@ impl Changes {
                 self.forwarding_orig
             ));
         }
+        if !sysctl_ok(&self.accept_redirects_orig) {
+            return Err(format!(
+                "accept_redirects_orig {:?} is not 0 or 1",
+                self.accept_redirects_orig
+            ));
+        }
+        if !sysctl_ok(&self.forwarding6_orig) {
+            return Err(format!(
+                "forwarding6_orig {:?} is not 0 or 1",
+                self.forwarding6_orig
+            ));
+        }
+        // (a VLAN's name has a dot; a path's part it must not be)
+        let part =
+            |dev: &str| !dev.is_empty() && !dev.contains(['/', '\\']) && !dev.starts_with('.');
+        for (dev, value) in &self.accept_ra {
+            if !part(dev) || value != "1" {
+                return Err(format!("accept_ra {dev:?} = {value:?} is not as written"));
+            }
+        }
+        if let Some(dev) = self.forwarding_devs.iter().find(|d| !part(d)) {
+            return Err(format!("forwarding_devs holds {dev:?}"));
+        }
+        if let Some(dev) = self.forwarding6_devs.iter().find(|d| !part(d)) {
+            return Err(format!("forwarding6_devs holds {dev:?}"));
+        }
         if !sysctl_ok(&self.src_valid_mark_orig) {
             return Err(format!(
                 "src_valid_mark_orig {:?} is not 0 or 1",
@@ -138,6 +196,15 @@ impl Changes {
         if let Some(gw) = &self.mac_scoped_gw {
             gw.parse::<std::net::Ipv4Addr>()
                 .map_err(|_| format!("mac_scoped_gw {gw:?} is not an IPv4 address"))?;
+        }
+        if let Some(net) = &self.mesh_rule {
+            crate::cert::parse_cidr(net)
+                .map_err(|_| format!("mesh_rule {net:?} is not a network"))?;
+        }
+        if let Some(net) = &self.mesh_rule6 {
+            net.strip_suffix("/48")
+                .and_then(|a| a.parse::<std::net::Ipv6Addr>().ok())
+                .ok_or_else(|| format!("mesh_rule6 {net:?} is not a /48"))?;
         }
         for r in &self.mac_routes {
             crate::cert::parse_cidr(r)
@@ -250,10 +317,14 @@ impl StateFile {
             crate::errln!("meshd: leaving the state file for the next start to finish the cleanup");
             return false;
         }
-        if self.lock().mac_scoped_if.is_some() {
+        let left = {
+            let c = self.lock();
+            c.mac_scoped_if.is_some() || c.mac_block6
+        };
+        if left {
             crate::errln!(
-                "meshd: the scoped default route could not be removed; leaving the state file \
-                 for the next start"
+                "meshd: the scoped default route or the IPv6 reject route could not be removed; \
+                 leaving the state file for the next start"
             );
             return false;
         }
@@ -415,6 +486,7 @@ mod tests {
         assert!(bad(&|c| c.src_valid_mark_orig = Some("yes".into())));
         assert!(bad(&|c| c.pf_token = Some("12 -X".into())));
         assert!(bad(&|c| c.mac_routes = vec!["default".into()]));
+        assert!(bad(&|c| c.mesh_rule = Some("main".into())));
         assert!(bad(&|c| c.mac_scoped_if = Some("en0;x".into())));
         assert!(bad(&|c| c.mac_scoped_gw = Some("link#4".into())));
         // and through the file: a bad value is an error, not a default

@@ -28,7 +28,8 @@ KillSignal=SIGTERM
 TimeoutStopSec=15
 
 # The daemon runs as root, but it is boxed in so that it cannot read the CA
-# private key (only `meshd approve` and `meshd revoke`, run by hand, do):
+# private key (only `meshd approve` and `meshd revoke`, run by hand, and the
+# daily `meshd-renew.service` do):
 # the key file is hidden from the service by the kernel, not by file modes.
 # It is boxed in the other way too: the state directory is read-only to it
 # except for three paths, so that a compromised daemon cannot rewrite what the
@@ -52,6 +53,28 @@ ProtectSystem=strict
 ExecStartPre=+/usr/local/bin/meshd lighthouse migrate --dir /var/lib/meshd
 ReadWritePaths=/var/lib/meshd/pending /var/lib/meshd/ca.lock /var/lib/meshd/secrets
 InaccessiblePaths=-/var/lib/meshd/ca.key
+# A state directory put aside holds a CA key too (put it under /root, which
+# ProtectHome hides; this covers the place meshd used to advise).
+InaccessiblePaths=-/var/lib/meshd.old
+# Root asks a daemon over its socket to run anything unconfined (systemd, the
+# system bus, Docker, containerd, Podman, snapd and more), and reads other
+# processes through /proc: take those ways away. (ptraceable, not invisible: the
+# latter hides nothing from a process of root.) They make the box harder to
+# leave; they are not a wall (see docs/SECURITY.md). An older systemd warns
+# about a line it does not know and ignores it.
+# Those sockets are under /run (and /var/run, a link to it), which the daemon
+# does not need: it gets an empty one. Only where /etc/resolv.conf may point is
+# left, as whole directories, since a file bound by itself is lost when it is
+# replaced: systemd-resolved, NetworkManager, resolvconf, ConnMan, netconfig.
+# LXD and Incus start anything for root too and keep their sockets outside
+# /run: their directories are hidden by name.
+TemporaryFileSystem=/run:ro
+InaccessiblePaths=-/var/snap/lxd/common/lxd -/var/lib/lxd -/var/lib/incus
+BindReadOnlyPaths=-/run/systemd/resolve -/run/NetworkManager -/run/resolvconf
+BindReadOnlyPaths=-/run/connman -/run/netconfig
+ProtectProc=ptraceable
+SystemCallFilter=~@debug process_vm_readv process_vm_writev
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # A port below 1024 (the default UDP 443, and TCP 443): the daemon runs as
 # root, but an empty bounding set takes every capability away, binding low

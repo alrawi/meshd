@@ -1,7 +1,7 @@
 //! Token-bucket rate limiting, per source IP, with a bounded table.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Instant;
 
 /// `burst` tokens, refilled at `per_sec` tokens per second.
@@ -52,11 +52,40 @@ impl TokenBucket {
 /// One bucket per source address. The table never exceeds `max_entries`: when
 /// it is full the least recently used bucket is evicted, so an attacker
 /// spraying spoofed addresses cannot grow memory (or lock everyone out).
+/// What a source counts as: an IPv4 address, or an IPv6 /64, of which one
+/// computer usually has all.
+pub fn source_key(ip: impl Into<IpAddr>) -> IpAddr {
+    match ip.into() {
+        IpAddr::V6(a) => {
+            let mut o = a.octets();
+            o[8..].fill(0);
+            IpAddr::V6(Ipv6Addr::from(o))
+        }
+        v4 => v4,
+    }
+}
+
+/// The /48 an IPv6 source lies in: a line or a server often has a whole one,
+/// and so as many sources as it likes.
+pub fn wide_key(ip: impl Into<IpAddr>) -> Option<IpAddr> {
+    match ip.into() {
+        IpAddr::V6(a) => {
+            let mut o = a.octets();
+            o[6..].fill(0);
+            Some(IpAddr::V6(Ipv6Addr::from(o)))
+        }
+        IpAddr::V4(_) => None,
+    }
+}
+
+/// How many shares of one source the sources of an IPv6 /48 may hold in all.
+pub const NET_SHARES: usize = 4;
+
 #[derive(Debug)]
 pub struct IpLimiter {
     limit: Limit,
     max_entries: usize,
-    buckets: HashMap<Ipv4Addr, TokenBucket>,
+    buckets: HashMap<IpAddr, TokenBucket>,
 }
 
 impl IpLimiter {
@@ -68,12 +97,13 @@ impl IpLimiter {
         }
     }
 
-    pub fn allow(&mut self, ip: Ipv4Addr, now: Instant) -> bool {
+    pub fn allow(&mut self, ip: impl Into<IpAddr>, now: Instant) -> bool {
         self.take(ip, 1.0, now)
     }
 
     /// Take `n` tokens from the bucket of `ip`, all or nothing.
-    pub fn take(&mut self, ip: Ipv4Addr, n: f64, now: Instant) -> bool {
+    pub fn take(&mut self, ip: impl Into<IpAddr>, n: f64, now: Instant) -> bool {
+        let ip = source_key(ip);
         if !self.buckets.contains_key(&ip) && self.buckets.len() >= self.max_entries {
             self.evict_oldest_eighth();
         }
@@ -89,7 +119,7 @@ impl IpLimiter {
     /// per n/8 packets rather than on every packet.
     fn evict_oldest_eighth(&mut self) {
         let k = (self.buckets.len() / 8).max(1);
-        let mut by_age: Vec<(Instant, Ipv4Addr)> =
+        let mut by_age: Vec<(Instant, IpAddr)> =
             self.buckets.iter().map(|(ip, b)| (b.last, *ip)).collect();
         by_age.select_nth_unstable(k - 1);
         for (_, ip) in &by_age[..k] {
@@ -109,6 +139,7 @@ impl IpLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use std::time::Duration;
 
     const L: Limit = Limit {
@@ -133,6 +164,25 @@ mod tests {
             assert!(b.allow(L, later));
         }
         assert!(!b.allow(L, later));
+    }
+
+    #[test]
+    fn an_ipv6_source_is_its_64() {
+        let mut l = IpLimiter::new(
+            Limit {
+                per_sec: 1.0,
+                burst: 1.0,
+            },
+            10,
+        );
+        let now = Instant::now();
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let same: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(l.allow(a, now));
+        assert!(!l.allow(same, now));
+        assert!(l.allow(other, now));
+        assert_eq!(l.len(), 2);
     }
 
     #[test]

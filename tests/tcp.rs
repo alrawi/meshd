@@ -6,7 +6,7 @@ mod common;
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -83,6 +83,73 @@ fn a_tcp_node_and_a_udp_node_exchange_identical_packets_through_the_relay() {
     let s = mesh.lh().stats();
     assert_eq!(s.tcp_connections, 1, "{s:?}");
     assert!(s.tcp_authenticated >= 1);
+}
+
+/// TCP is listened on over IPv6 wherever UDP is, and a node whose lighthouse
+/// address is an IPv6 one falls back to it there.
+#[test]
+fn a_tcp_node_reaches_an_ipv6_lighthouse_address() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    }
+    let mesh = Mesh::with_tcp_opts(|o| o.listen6 = Some("[::1]:0".parse().unwrap()));
+    let udp6 = mesh.lh().local_addr6().unwrap();
+    let tcp6 = SocketAddr::new(udp6.ip(), mesh.tcp_addr().port());
+    assert!(mesh.lh().tcp_addrs().contains(&tcp6));
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(udp6.to_string()),
+            lighthouse_tcp: Some(tcp6.to_string()),
+            ..NodeCfg::tcp()
+        },
+    );
+    let b = mesh.node("b", NodeCfg::default());
+    mesh.wait_peers(&[&a, &b]);
+    wait_until("a is up over tcp", WAIT, || up(&a));
+    assert_eq!(via(&a), Some(Transport::Tcp));
+    assert_eq!(a.status().lighthouse_addr, Some(tcp6));
+    exchange(&a, &b, 1);
+}
+
+/// A connection that leads nowhere over the lighthouse's IPv4 address is
+/// tried over its IPv6 one.
+#[test]
+fn the_other_address_of_the_lighthouse_is_tried() {
+    use meshd::tcp_client::{ClientTiming, TcpClient};
+    let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    };
+    // (nothing listens on this port over IPv4)
+    let port = listener.local_addr().unwrap().port();
+    let timing = ClientTiming {
+        backoff_min: Duration::from_millis(100),
+        ..ClientTiming::default()
+    };
+    let key = meshd::obfs::Obfs::new(&[7; 32]);
+    let client = TcpClient::start(timing, move || Some(key.newest_stream_key()), |_| {}).unwrap();
+    client.set_other(Some((
+        std::net::Ipv4Addr::LOCALHOST,
+        std::net::Ipv6Addr::LOCALHOST,
+    )));
+    client.set_target(Some(SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        port,
+    ))));
+    client.set_wanted(true);
+    listener.set_nonblocking(true).unwrap();
+    let mut held = Vec::new();
+    wait_until("a connection over IPv6", WAIT, || {
+        held.extend(listener.accept().ok());
+        !held.is_empty()
+    });
+    let there = Some(listener.local_addr().unwrap());
+    wait_until("it says where it is connected", WAIT, || {
+        client.peer() == there
+    });
+    client.shutdown();
 }
 
 #[test]
@@ -779,6 +846,38 @@ fn a_rotation_with_no_grace_closes_streams_keyed_by_the_old_secret() {
     assert_eq!(a.status().secret_epoch, 1);
 }
 
+/// Two changes close together: the node has taken the middle secret and its
+/// stream is still keyed by the first, which the second change retires. The
+/// last one is on its way on that stream, so it stays while the bridge is up.
+#[test]
+fn a_stream_two_rotations_behind_stays_while_the_last_secret_is_on_its_way() {
+    let mesh = Mesh::with_tcp();
+    let mut t = fast_timing();
+    // (the node has not yet moved its stream when the second change comes)
+    t.tcp_client.rekey_delay = (Duration::from_secs(600), Duration::from_secs(600));
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(t),
+            ..NodeCfg::tcp()
+        },
+    );
+    wait_until("a up over tcp", WAIT, || up(&a));
+    ca::rotate_secret(&mesh.ca_dir, 600, false).unwrap();
+    wait_until("epoch 2", WAIT, || a.status().secret_epoch == 2);
+    ca::rotate_secret(&mesh.ca_dir, 0, true).unwrap();
+    wait_until("the lighthouse to rotate", WAIT, || {
+        mesh.lh().stats().secret_epoch == 3
+    });
+    thread::sleep(Duration::from_millis(500));
+    let st = mesh.lh().stats();
+    assert_eq!(st.tcp_stale_key_closed, 0, "{st:?}");
+    wait_until("epoch 3", WAIT, || a.status().secret_epoch == 3);
+    wait_until("the stream closed once the bridge is gone", WAIT, || {
+        mesh.lh().stats().tcp_stale_key_closed >= 1
+    });
+}
+
 #[test]
 fn revocation_cuts_a_tcp_node_off_and_closes_its_connection() {
     let mesh = Mesh::with_tcp();
@@ -1324,10 +1423,7 @@ fn the_stream_has_no_structure_a_passive_observer_without_the_secret_can_see() {
             .unwrap(),
         );
         *client_slot.lock().unwrap() = Some(client.clone());
-        client.set_target(Some(match tap.addr {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        }));
+        client.set_target(Some(tap.addr));
         client.set_wanted(true);
         wait_until("an answer", WAIT, || answered.load(Ordering::Relaxed) > 0);
         client.shutdown();
@@ -1533,4 +1629,119 @@ fn a_flood_on_a_tcp_connection_cannot_fill_the_queue_of_the_udp_nodes() {
     wait_until("b up", WAIT, || up(&b));
     exchange(&a, &b, 20);
     drop(s);
+}
+
+/// A node on TCP renews its session by a first message on the connection it
+/// has. Past its source's limit the message may be dropped; the connection and
+/// the session on it stay, also while somebody behind the same address sends
+/// more than the limit over UDP.
+#[test]
+fn a_renewal_past_the_limit_leaves_the_tcp_connection_alone() {
+    let mesh = Mesh::with_tcp_custom(meshd::tcp::TcpLimits::default(), |t| {
+        t.handshake_per_ip = meshd::limiter::Limit {
+            burst: 2.0,
+            per_sec: 0.01,
+        };
+    });
+    let mut timing = fast_timing();
+    timing.rekey_after = Duration::from_millis(1500);
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(timing),
+            ..NodeCfg::tcp()
+        },
+    );
+    wait_until("a up over tcp", WAIT, || up(&a));
+    let flood = Wire::bind(&mesh.secret);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(6) {
+        flood.send_to(
+            &hs1_with_index(&fresh_msg1(), rand::random::<u32>() | 1),
+            mesh.lh_addr,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(up(&a), "the node lost the lighthouse");
+    }
+    let st = mesh.lh().stats();
+    assert!(st.handshakes_limited > 0, "the limit was not reached");
+    assert_eq!(st.tcp_violations, 0, "{st:?}");
+}
+
+/// A request that is marked for somebody else is dropped, over TCP as over
+/// UDP.
+#[test]
+fn a_request_for_somebody_else_leaves_the_tcp_connection_alone() {
+    use meshd::obfs::{now_ts, Addressee, PacketKind, PadPolicy};
+    let mesh = Mesh::with_tcp();
+    let obfs = Arc::new(meshd::obfs::Obfs::new(&mesh.secret));
+    let keys = obfs.clone();
+    let client = meshd::tcp_client::TcpClient::start(
+        meshd::tcp_client::ClientTiming::default(),
+        move || Some(keys.newest_stream_key()),
+        |_| {},
+    )
+    .unwrap();
+    client.set_target(Some(mesh.tcp_addr()));
+    client.set_wanted(true);
+    let request = |to| {
+        let p = meshd::wire::Packet::Hs1 {
+            init_idx: rand::random::<u32>() | 1,
+            msg: fresh_msg1(),
+        };
+        let pad = PadPolicy::Auto { pad_data: 0 };
+        let bytes = p.encode().unwrap();
+        obfs.seal_out(None, PacketKind::Handshake, &bytes, pad, now_ts(), Some(to))
+            .unwrap()
+    };
+    let first = request(Addressee::Lighthouse);
+    wait_until("the client is connected", WAIT, || {
+        client.send(first.clone(), false)
+    });
+    wait_until("the lighthouse has the connection", WAIT, || {
+        mesh.lh().stats().tcp_accepted == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let other = Addressee::Node(std::net::Ipv4Addr::new(10, 77, 0, 9));
+    assert!(client.send(request(other), false));
+    std::thread::sleep(Duration::from_millis(700));
+    let st = mesh.lh().stats();
+    assert_eq!(st.tcp_violations, 0, "{st:?}");
+    client.shutdown();
+}
+
+/// With the one enrollment place taken, a second
+/// join over TCP is
+/// refused a place, and a node still gets in.
+#[test]
+fn waiting_joins_take_no_place_of_a_node() {
+    use meshd::tcp::TcpLimits;
+    let m = Mesh::with_tcp_limits(TcpLimits {
+        max_enroll: 1,
+        ..TcpLimits::default()
+    });
+    let s = ca::make_join_string_tcp(
+        &m.lh_addr.to_string(),
+        &m.ca_pub,
+        &m.secret,
+        1,
+        Some(&m.tcp_addr().port().to_string()),
+    );
+    let mut joins = Vec::new();
+    for name in ["one", "two"] {
+        let mut o = JoinOpts::new(&s, name, m.tmp.join(name));
+        o.poll_interval = Duration::from_millis(100);
+        o.timeout = Duration::from_secs(4);
+        o.transport = Some(TransportMode::Tcp);
+        joins.push(std::thread::spawn(move || enroll::join(&o, |_| {})));
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    let n = m.node("a", NodeCfg::tcp());
+    wait_until("the node is up over TCP", WAIT, || {
+        n.handle.lighthouse_connected()
+    });
+    assert!(m.lh().stats().tcp_rejected_cap > 0, "no join was refused");
+    for j in joins {
+        let _ = j.join();
+    }
 }

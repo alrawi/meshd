@@ -17,7 +17,6 @@ Targets: macOS (arm64, x86_64) and Ubuntu Linux (x86_64, arm64). Language: Rust.
 
 ## Non-goals (for now)
 
-- IPv6, in the overlay or the underlay.
 - Windows.
 - DNS management.
 
@@ -48,49 +47,28 @@ the lighthouse only (see "TCP fallback").
 
 - CA: Ed25519 key pair created by `meshd lighthouse init` on the VPS.
 - Node identity: X25519 static key generated on the node; never leaves it.
-- Certificate: compact binary, signed by the CA.
-
-```
-version u8 (=1) | kind u8 (0 node, 1 lighthouse) | serial u64
-name (u8 len + utf8) | ip [4] | prefix u8 | pubkey [32]
-flags u8 (bit0 = may be exit node) | not_before u64 | not_after u64
-routes (u8 count, each [4] + prefix u8) | signature [64]
-```
-
-  Signature covers `"meshd-cert-v1" || all preceding bytes`. Integers big-endian.
-- Revocation list: `version u64 | count u32 | serials u64... | signature [64]`,
-  signature over `"meshd-crl-v1" || preceding bytes`. Serials are strictly
-  ascending (no duplicates); decoders reject anything else. Nodes keep the
-  highest version they have seen and persist it.
-- Certificate constraints enforced on both encode and decode: name
-  `[a-z0-9-]{1,32}`, prefix <= 32, at most 32 routes, route prefix <= 32 with no
-  host bits set, and a public key that is not all zero. Encoders return an error
-  rather than clamp an oversized length.
-- A certificate is accepted only if: signature valid, now within validity,
-  serial not revoked, and its pubkey equals the Noise remote static key.
+- Certificate: compact binary, signed by the CA. Its layout, the revocation
+  list's and the rules for accepting them are in
+  [PROTOCOL.md](PROTOCOL.md#12-certificates-and-revocation-list). Encoders
+  return an error rather than clamp an oversized length.
 
 ## Enrollment
 
 1. VPS: `meshd lighthouse init --network 10.77.0.0/24 --endpoint host:port`
-   prints a join string
-   `meshd://host:port/<base64url CA public key>/<base64url mesh secret>[/<epoch>]`
-   (the epoch part is absent for epoch 1, see "Secret rotation") and
+   prints a [join string](PROTOCOL.md#13-mesh-secret-join-string-rotation) and
    writes the 32-byte mesh secret to `secrets/mesh.secrets` (0600, in a 0700
    directory of its own) in the state directory. **The join string is a secret**: whoever holds it can fingerprint
    the mesh's traffic and talk to the enrollment endpoint (approval, with
    `--code`, is still the gate). `meshd lighthouse join-string` prints it again.
 2. New machine: `sudo meshd join <join-string> --name studio` generates a key,
-   then sends an unauthenticated request (inside the obfuscation layer, below)
-   every 3 s, give or take 20%:
-   `0x10 | pubkey [32] | name (u8 len + bytes)`. It prints a verification code:
-   the first 8 bytes of SHA-256(name || pubkey) as `XXXX-XXXX-XXXX-XXXX`. The
-   request is no longer readable on the wire, but anyone holding the join
-   string can read it, and a member-level attacker could try to grind a
-   different key to the same code; 64 bits makes that infeasible where 32
-   would not be.
+   then asks the lighthouse until it has an answer
+   ([PROTOCOL.md](PROTOCOL.md#11-enrollment-and-renewal)) and prints a
+   verification code of 64 bits. The request is not readable on the wire, but
+   anyone holding the join string can read it, and a member-level attacker could
+   try to grind a different key to the same code; 64 bits makes that infeasible
+   where 32 would not be.
 3. Lighthouse stores `pending/<name>.req` (first request for a name wins; at
-   most 64 pending; names are `[a-z0-9-]{1,32}`) and answers `0x11` (pending),
-   `0x12 | cert` (issued, pubkey matches) or `0x13` (name taken by another key).
+   most 64 pending).
 4. VPS: `meshd pending` lists name, source address and verification code.
    `meshd approve <name> [--code C] [--ip A] [--routes CIDR,...] [--exit] [--days N]`
    signs and writes `issued/<name>.cert`. `meshd deny <name>` discards.
@@ -115,6 +93,10 @@ reloads it, drops that node, and distributes the list. The list's version is
 above the old list's, above a floor kept in `crl.version`, and above the number
 of revocations on record, so losing or rolling back `crl` can neither un-revoke
 a serial nor make a version number repeat.
+
+A revoked certificate moves to `revoked/<name>.<serial>.<time>.cert`, and
+`approve` refuses a request whose key is in one of those files (naming it and
+the time) unless `--again` is given.
 
 An issued certificate past its `not_after` counts as absent: `join` with a new
 key gets "pending" rather than "name taken", and `approve` accepts it. On
@@ -156,6 +138,15 @@ superseded ones included, and serial and address allocation count them. A
 compromised daemon can at most have a due certificate renewed that would
 otherwise have run out; `revoke` stops that. A node before 0.9 never asks; its
 old certificate stays valid to its end.
+
+**A session ends with the certificate.** A certificate is checked at the
+handshake, and again for as long as the session lasts: when the newest
+certificate an end holds for the other has passed its `not_after` (same clock,
+no tolerance), it closes every session with it, at the node and at the
+lighthouse. A node keeps the peer's entry, so that a clock that was wrong for
+a while undoes nothing, but drops its routes; the exit node in use keeps its
+route, and traffic for it waits. So a revocation serial may be dropped from
+the list once the certificate has ended.
 
 All CA mutations (`init`, enrollment writes, `deny`, `approve`, `revoke`, `renew`) hold an
 exclusive lock on `ca.lock` in the state directory, so concurrent commands
@@ -206,178 +197,136 @@ asks again over TCP when UDP gets no answer and `config.toml` sets no
 
 ## Wire protocol (UDP)
 
-Every datagram on the UDP socket is wrapped in the obfuscation layer (next
-section). What follows describes the packet inside the wrapper; its first byte
-is the packet type.
+What is sent is written down in [PROTOCOL.md](PROTOCOL.md): packets, handshake,
+sessions, messages, limits, and what may change. Here is why.
 
-```
-0x01 HS1   | init_idx u32 | noise msg 1
-0x02 HS2   | resp_idx u32 | init_idx u32 | noise msg 2 (payload: responder cert)
-0x03 HS3   | resp_idx u32 | noise msg 3 (payload: initiator cert)
-0x04 DATA  | receiver_idx u32 | counter u64 | ciphertext
-0x10-0x13  enrollment (above)
-```
-
-- Handshake: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `"meshd-v4"`
-  (version 1 had `"meshd-v1"`; nothing was deployed, so there is no
-  compatibility with it, nor with its unwrapped wire format or two-part join
-  string).
-- **Wire version.** The prologue and the labels of the obfuscation keys
-  (`meshd-obfs-v4`, below) name the wire format, and a release that changes
-  the format changes them. Version 3 (meshd 0.2.0) was version 2 (0.1.x) plus
-  the `pad` field of RELAY (below). Version 4 (meshd 0.3.0) adds the mesh
-  secret epoch to REGISTER and the SECRET message (see "Secret rotation"): a
-  0.2 node would reject a longer REGISTER outright, and a 0.2 lighthouse
-  would reject the new REGISTER, so the two cannot work together and say so
-  loudly instead of failing in some quieter way. With the
-  labels changed, a peer of another release is refused at its first datagram. **The lighthouse and every node must run the same release.** A
-  0.3 lighthouse or node recognises a 0.2 peer's datagrams (their tag is
-  valid under the version 3 key; checked only for datagrams that fail the
-  current tag, at most 50 times a second), never accepts or answers them,
-  counts them (`from another meshd wire version` in the lighthouse's
-  `SIGUSR1` report) and logs at most once a minute per source `<ip> speaks a
-  different meshd wire version (an older release) ...`. A 0.2 lighthouse or
-  node cannot know the new version: it drops a 0.3 peer's datagrams like any
-  with a bad tag, and the 0.2 side, hearing nothing, prints the "no reply
-  from the lighthouse" hint, which now also asks whether both run the same
-  release. Old and new nodes cannot talk to each other at all, not even
-  directly; nodes of one release keep working with each other.
-  meshd 0.4.0 (TCP fallback) **keeps version 4**: no UDP message changed and
-  the only addition is the key label `meshd-obfs-v4 k_stream` used by the TCP
-  stream, so 0.3.0 nodes and a 0.4.0 lighthouse (and the reverse) work with
-  each other over UDP. A 0.3 node cannot use TCP, and a 0.3 lighthouse
-  cannot serve it. meshd 0.5.0 (the veth pair) changes nothing on the wire.
-  Upgrading is replacing the binary everywhere, lighthouse first; keys,
-  certificates and the mesh secret are unchanged (a bare 0.2 `mesh.secret` is
-  read as epoch 1 and moved to `secrets/mesh.secrets` by the tools), so
-  nobody re-enrolls (see INSTALL.md, "Upgrading").
+- **Wire version.** The prologue `meshd-v4` and the labels of the obfuscation
+  keys name the wire format. Version 1 was never deployed. Version 3 (meshd
+  0.2.0) was version 2 (0.1.x) plus the `pad` field of RELAY. Version 4 (meshd
+  0.3.0) added the mesh secret epoch to REGISTER and the SECRET message: a 0.2
+  program rejects a longer REGISTER outright, so the two could not work
+  together, and with the labels changed they say so at the first datagram
+  instead of failing in some quieter way. A program recognises datagrams of
+  version 3 (their tag is valid under that key; checked only for datagrams that
+  fail the current tag, at most 50 times a second), never answers them, counts
+  them (`from another meshd wire version`) and logs at most once a minute per
+  source. Since 0.4.0 the version has stayed 4 and releases talk to each other;
+  what each added are new messages, which older programs ignore. Upgrading is
+  replacing the binary, lighthouse first; keys, certificates and the mesh secret
+  stay (see INSTALL.md, "Upgrading").
 - The session API takes a required trust anchor (CA key, current CRL, time) and
-  verifies the peer's certificate itself: static-key binding, then CA signature,
-  validity and revocation, then the caller's own check. There is no way to obtain
-  a `Session` without CA verification. A failed handshake step consumes the
-  handshake object; start over with a new one.
-- Initiator checks the responder is who it expected (lighthouse kind, or the
-  expected mesh IP) before sending HS3.
-- Transport: stateless mode with the explicit counter as nonce and a 128-packet
-  sliding replay window, checked before and updated after decryption.
-- Either side may initiate; simultaneous handshakes yield two sessions, both
-  valid. Each side sends on its newest and receives on any. Liveness is per peer.
-- Initiator resends HS1 (1 s, 5 tries) and HS3 until the first authenticated
-  packet arrives. Each resend is a new datagram (fresh nonce, `ts` and padding).
-  Responder caches HS2 per HS1 to answer duplicates and caps
-  half-open handshakes at 256 for 10 s.
-- Rekey: the initiator of a node's newest session with a peer starts a fresh
-  handshake after 1 hour. The other end does so too, about 15 minutes later, if
-  that session is still its newest then: two nodes that call each other at the
+  verifies the peer's certificate itself, so there is no way to obtain a
+  `Session` without CA verification. A failed handshake step consumes the
+  handshake object.
+- A handshake that fails at the Noise level changes nothing, so forged or stale
+  packets cannot cancel a pending one or discard the packets queued behind it.
+  A direct HS2 from the wrong party (a stale NAT mapping now held by another
+  node) restarts the handshake at once, up to three times, keeping the queue; the
+  last time through the relay only, where no false answer can come from.
+- Both ends rekey, the responder later: two nodes that call each other at the
   same moment each hold the other's session as the newest, and neither is its
   initiator.
-- "5 tries" means five HS1 transmissions in total (the first plus four resends,
-  1 s apart); HS3 is resent every second, at most ten times, until the first
-  authenticated packet from the responder.
-- A packet that fails at the Noise level (garbage, truncated, forged) is
-  dropped and changes nothing: it does not cancel a pending handshake or
-  discard the packets queued behind it. A genuine HS2 whose certificate is
-  refused ends the handshake, except that a direct HS2 from the wrong party
-  (a stale NAT mapping now held by another node) restarts the handshake at
-  once, up to three times, keeping the queue. A direct HS2 is accepted only
-  from an address the HS1 was sent to (so a peer that answers from another
-  interface address is reached through the relay instead).
-- The responder sends a PING right after accepting HS3 (the lighthouse too).
-  The initiator treats its session as usable, and flushes its queue, only
-  once that first packet has arrived. A repeated HS3 for a session that has
-  not been heard from yet makes the responder send another PING.
-- Handshake packets may arrive directly from any address (a peer reaches us
-  over UDP without the lighthouse) or relayed. A relayed packet is attributed
-  to the mesh IP the lighthouse names, taken from the sender's authenticated
-  session, and an HS3 relayed from X (or answering an HS1 relayed from X) must
-  carry a certificate for X. A direct HS2 is accepted only from an address the
-  HS1 went to; HS2 from the lighthouse only directly.
-- Sessions are capped per peer (8 on a node, 4 per node on the lighthouse);
-  the oldest go first. A non-current session with no traffic for 60 s is
-  dropped; a peer silent for 60 s loses all its sessions.
-- Enrollment packets (0x10-0x13) are answered by the lighthouse only. The
-  lighthouse limits them per source IP (burst 10, one per second) and overall
-  (burst 100, 20 per second); excess requests get no answer, and the node
-  simply asks again 3 s later. Handshake initiations are limited per source IP
-  too (burst 64, 32 per second). These limits apply to datagrams that already
-  passed the obfuscation layer: they defend against holders of the mesh secret
-  (a stolen join string, a compromised member), not against outsiders, who
-  never reach them. The enrollment disk work runs on its own
-  thread so a busy `ca.lock` cannot stall relaying.
-- Handshake flood protection on a node (an HS1 costs three X25519 operations to
-  answer, and one source must not be able to occupy every slot):
-  HS1s that arrive over UDP are limited per source IP (burst 16, 4/s) and
-  overall (256/s); HS1s relayed by the lighthouse are limited per relayed mesh
-  IP (burst 8, 2/s). Half-open handshakes live in two tables of 128 for 10 s,
-  one for each way an HS1 arrived, and one source (an IP, or one relayed mesh
-  IP) may hold 4 in either, so a flood on one path cannot starve the other.
-  The lighthouse also limits the handshake packets one node has relayed to
-  others (burst 32, 8/s), and caps one source IP at 32 of its 256 half-open
-  slots. The Diffie-Hellman work for an admitted HS1 runs with the engine
-  lock released.
+- The initiator waits for the responder's first packet before it sends data, so
+  that nothing goes into a session the other side does not have.
+- A PONG proves a direct path only if it echoes a nonce sent a moment ago to the
+  address it came from; a node remembers at most 8 outstanding nonces per peer,
+  64 addresses each. Relayed PINGs prove nothing about a direct path.
+- The lighthouse's closing PONG means that a node with no peers and no CRL still
+  hears from it, which is what the node's silence timer listens for. PEER pushes
+  are coalesced (a change undone before it is sent is never sent). A node does
+  not re-verify a certificate it already holds, and delivers hook events
+  debounced (default 500 ms).
+- The lighthouse attributes a RELAY to the mesh IP of the sender's session,
+  never to anything the sender wrote.
+- The latest speaker wins: a second process with the same identity, or an
+  earlier run that was killed, must not keep the node unreachable. The 250 ms
+  for an older session is for packets reordered at a renewal. When the TCP
+  connection a node is on closes, the node goes back at once to the path it was
+  on before if that is still usable (another open connection, or UDP carrying
+  packets in the last 10 s).
+- Endpoint filtering: a node chooses what it registers, so nothing that leads to
+  the receiver itself, to a group of hosts, into the mesh or to the lighthouse
+  may reach another node's list. Tests, which run on 127.0.0.1, set
+  `allow_loopback_endpoints`; it cannot be set from `config.toml` or the command
+  line.
+- The limits on enrollment requests and handshakes apply to datagrams that
+  already passed the obfuscation layer: they defend against holders of the mesh
+  secret (a stolen join string, a compromised member), not against outsiders,
+  who never reach them. An HS1 costs three X25519 operations to answer, and one
+  source must not be able to occupy every slot; a node keeps the half-open
+  handshakes of the direct and the relayed path apart, so a flood on one cannot
+  starve the other, and the Diffie-Hellman work runs with the engine lock
+  released. The lighthouse's enrollment disk work has its own thread, so a busy
+  `ca.lock` cannot stall relaying.
 
-DATA plaintext, first byte is the message type:
+## IPv6 outside the tunnel
 
-```
-0  PING | nonce u64          1  IP packet                2  PONG | nonce u64
-10 REGISTER  | epoch u32 | n u8 | n x (ip [4] + port u16)   node -> lighthouse, every 10 s
-11 PEER      | n u8 | endpoints | cert              lighthouse -> node
-12 RELAY     | ip [4] | pad u16 | inner | pad zeros  to LH: destination; from LH: source
-13 CRL       | revocation list
-14 PAD_DATA  | value u16                            lighthouse -> node: mesh-wide pad_data
-15 SECRET    | epoch u32 | secret [32] | previous_not_after u64   lighthouse -> node
-```
+The lighthouse has a second UDP socket, IPv6 only, on the same port; a node
+has one too (same port if free). The address family of a destination picks the
+socket. A lighthouse name is looked up for A and AAAA; the session goes to the
+IPv4 address unless there is no way there.
 
-- A PING carries an 8-byte random nonce and the PONG echoes it. A node
-  remembers the nonces of its direct PINGs with the addresses they went to
-  (at most 8 outstanding per peer, 64 addresses each, 5 s each). A peer
-  counts as direct only if an authenticated PONG *arrived directly* from an
-  address that PING went to and echoes its nonce within that time; the
-  record is consumed. A PONG with another nonce, an old one, or from another
-  address does not prove the path. Relayed PINGs record nothing (their
-  PONGs come back relayed and prove nothing about a direct path). The
-  lighthouse's closing PONG after a REGISTER uses nonce 0; it answers no PING.
-- The lighthouse answers REGISTER with one PEER per other node seen in the
-  last 60 s, the CRL if there is one, PAD_DATA (the mesh-wide `pad_data`
-  default, see "Padding and overhead"), and always a final PONG, so a node with
-  no peers and no CRL still hears from it (that is what the node's 35 s
-  silence timer listens for). It also pushes a node's PEER to the others when
-  the node first registers or its endpoints really change, and pushes the CRL
-  to everyone when the file changes, so neither waits for the next REGISTER.
-- REGISTER churn is bounded: the lighthouse honours REGISTERs per session at
-  a burst of 3 and then one a second, dropping the rest unanswered (a node
-  sends one every 10 s); PEER pushes about one node are sent at most once a
-  second, and changes that arrive sooner are coalesced into the next push (a
-  change that is undone before it is sent is never sent). A node does not
-  re-verify a PEER certificate it already holds, and delivers hook events
-  debounced (default 500 ms, coalesced per kind, unchanged values dropped).
-- The `ip` in a RELAY *from* the lighthouse is taken from the sender's
-  authenticated session, never from anything the sender wrote. Inner packets
-  over 1398 bytes (`MAX_RELAY_INNER`, sized so the relayed datagram still fits
-  one 1472-byte UDP payload, see "Obfuscation"), relays to a node that is not online, and relays to oneself
-  are dropped. A RELAY is only honoured inside the node's lighthouse session
-  and only once: what it carries is processed like a UDP packet, with the
-  sender's mesh IP as the path.
-- **Which session and path the lighthouse sends a node on**: the latest
-  authenticated packet's (the latest speaker wins; a second process with the
-  same identity, an earlier run that was killed). A packet of an *older*
-  session within 250 ms of the node's newer session's data is taken for a
-  reordered straggler and does not move it back. When the TCP connection a
-  node is on closes, the node goes back at once to the path it was on before
-  if that is still usable (another open connection, or UDP carrying packets
-  in the last 10 s); otherwise it waits for the node's next packet.
-- Endpoint hygiene, applied by the lighthouse to REGISTER (and to the observed
-  address it adds) and again by every node to the endpoints in a PEER: an
-  endpoint is refused if its port is 0 or its address is in 0/8 (including the
-  unspecified address), loopback, link-local 169.254/16, multicast, 240/4
-  (including broadcast), inside the mesh network, or the lighthouse's own
-  address (any port). A node chooses what it registers, so none of these may
-  reach another node's candidate list. The lighthouse's own addresses are its
-  listening address (when specific) and what `mesh.toml` names. The
-  lighthouse reports the observed address first, then the self-reported ones,
-  at most 32 in total. Tests, which run everything on 127.0.0.1, set the
-  `allow_loopback_endpoints` field of `NodeOpts` / `LighthouseOpts`; it
-  defaults to false and cannot be set from `config.toml` or the command line.
+A node sends `REGISTER6` after each `REGISTER`, from the IPv6 socket to the
+lighthouse's IPv6 address if it has one. Its source is what the lighthouse
+tells others in `PEER6`, which only a node that has sent `REGISTER6` is sent.
+`REGISTER6` never moves the session. meshd 0.9 and older ignore both types.
+
+Nothing from type 29 on is sent over a session before a packet of the other
+side has arrived on it: 0.8 and 0.9 do not take a session into use if the
+first message on it is one they do not know. Since 1.0 an unreadable first
+message confirms a session like the PING.
+
+`REGISTER6` carries the node's own IPv6 addresses (not link-local ones) with
+the port of its IPv6 socket. A node adds what `PEER6` lists to the addresses
+it tries for a peer; `PEER` replaces the IPv4 ones only and `PEER6` the IPv6
+ones only. Paths are proven and kept as over IPv4. `peers.cache` holds IPv4
+addresses only.
+
+The TCP fallback listens on IPv6 too: for each `listen_tcp` entry on all
+addresses (or on the one UDP is on), the same port at the address UDP has over
+IPv6, IPv6 only. Its limits per source count an IPv6 /64 as one, as everything
+here does. A node whose TCP or HTTPS connection to the lighthouse's IPv4
+address leads nowhere tries the IPv6 one, and back; where there is a plain
+stream beside HTTPS, both are tried at one address first.
+
+## IPv6 inside the tunnel
+
+Every computer has an IPv6 mesh address that follows from the CA key and its
+IPv4 mesh address (docs/PROTOCOL.md), so no certificate, no enrollment and no
+lighthouse changes: a mesh of 1.0 and older computers needs no new anything.
+The addresses of one mesh are a /48 of its own under `fd`.
+
+A packet is taken only from the sender's derived address to the receiver's, so
+a peer can no more forge one than an IPv4 source, and nothing is forwarded to
+another computer on a peer's behalf: certified routes are IPv4 only, and the
+IPv6 table of peers is the IPv4 one read through the address.
+
+Whether a peer takes IPv6 it says itself (`CAPS`), as older releases drop such
+packets: until it has, none is sent to it and it has no AAAA name. The message
+is sent without an answer, again with the PINGs; the newest session that has
+had one speaks, and with no session the last word stays. A client calls a
+chosen exit node that it has never heard, as no IPv6 traffic would (it is
+refused until the exit node has said that it carries it). A packet for a peer that has not been heard yet is dropped, so
+a first connection over IPv6 may take one retry.
+
+The interface gets the address as a /48, which makes the route to the mesh. It stays
+off where the kernel has no IPv6 or refuses the address (an MTU below 1280,
+`disable_ipv6`), with `ipv6 = false`, and on the veth device, which carries
+IPv4 frames only.
+
+**Through an exit node** (Linux both ends). A Linux exit node with an IPv6
+default route turns on IPv6 forwarding, sets `accept_ra` to 2 first wherever it
+was 1, `default` too (forwarding drops advertised routes at once otherwise),
+and masquerades the /48 (`table ip6`, the same forward chain as for IPv4; or
+`ip6tables`). Everything is recorded in the state file before it is changed.
+Then its CAPS has bit 1. It forwards to global unicast (`2000::/3`) outside the
+/64s of its own addresses, and to its own addresses; it takes nothing else from
+a peer. A client whose exit node says bit 1 adds a default route through the
+mesh interface to meshd's table and the rule at `rule_priority + 1`, between
+the two rules of the refusal, which stay: whatever goes wrong (the word taken
+back, the route removed, a killed meshd), IPv6 is refused and not direct. From
+that exit node the client takes packets with any global source to its own mesh
+address.
 
 ## Obfuscation
 
@@ -403,7 +352,13 @@ What it does:
   answer, no error. A replay inside the 120 s window is refused by the replay
   cache (below); one outside it by the `ts` check. So a censor cannot confirm
   a meshd endpoint by replaying what it saw (the active probe used against
-  Shadowsocks).
+  Shadowsocks). A program also remembers the nonces of the requests it makes,
+  and does not answer one that is sent back to it. From 1.0 an HS1 and an
+  enrollment request say whom they are for (PROTOCOL.md section 2), so that
+  another of the mesh does not answer one recorded on its way. What is left: a
+  receiver restarted within the window has forgotten the nonce; and whoever
+  holds the original back and delivers his copy first gets the one answer. 0.8
+  and 0.9 send no mark and look at none.
 - **The silence looks filtered, not closed.** A host with no firewall answers
   a datagram to a closed UDP port with ICMP port-unreachable; meshd's port
   stays silent, so a scan reports it as `open|filtered`, unlike a closed port.
@@ -452,31 +407,14 @@ What it does not do:
 
 ### Layout
 
-```
-datagram = nonce [24, random] | masked | tag [8]
-masked   = XChaCha20(k_mask, nonce) XOR ( ts u32 BE | len u16 BE | packet | padding )
-tag      = BLAKE2s-MAC(k_tag, nonce | masked)[..8]
-k_mask   = BLAKE2s-MAC(key = secret, "meshd-obfs-v4 k_mask")
-k_tag    = BLAKE2s-MAC(key = secret, "meshd-obfs-v4 k_tag")
-```
-
-`secret` is the 32 bytes of the current secret in `mesh.secrets` (or, while a
-rotation's grace period runs, the previous one; see "Secret rotation"). The two keys are derived with
-different domain strings so the masking key never doubles as the MAC key. A
-receiver does, in this order: reject if the datagram is shorter than 38 bytes
-or longer than 1472; compute the tag over `nonce | masked` and compare it in
-constant time; only then unmask, read `ts` and `len` and cut `packet` out
-(`len` must fit inside the datagram and be non-zero; whatever follows it is
-padding and is ignored). Anything that fails is dropped silently, added to a
-counter (the lighthouse's `obfs_invalid`, the node's `drop_obfs`, both
-visible in the status output) and never logged per packet. Opening allocates
-nothing before the tag has verified, and afterwards no more than the
-datagram's own length.
-
-The nonce is 24 random bytes per datagram (XChaCha20 makes random nonces
-safe); the 8-byte tag gives a 2^-64 chance per forgery attempt, and every
-attempt costs the attacker a datagram and a MAC check at the receiver, with no
-oracle (nothing is ever answered).
+The bytes and the steps of a receiver are in
+[PROTOCOL.md](PROTOCOL.md#2-obfuscated-datagram). The masking key and the MAC key
+are derived with different domain strings so that one never doubles as the
+other. Anything that fails is dropped silently, added to a counter (the
+lighthouse's `obfs_invalid`, the node's `drop_obfs`) and never logged per
+packet. Opening allocates nothing before the tag has verified. A 24-byte random
+nonce is safe with XChaCha20; the 8-byte tag gives a 2^-64 chance per forgery,
+and every attempt costs the attacker a datagram, with no oracle.
 
 ### `ts` and the clock
 
@@ -490,11 +428,20 @@ no reply and no state change). 245 s because the window is 120 s either side
 of the receiver's clock, so a datagram can be accepted for 240 s (and, the
 window being inclusive and judged in whole seconds, 241): the entry outlives
 the last moment the datagram could pass the `ts` check, so one datagram is
-never accepted twice. The cache holds at most 65 536 nonces (a few MB); when
+never accepted twice. The cache holds at most 131 072 nonces (about 35 MB at
+the most, 40 while it grows, measured with each from another IPv6 /48); when
 it is full, *new* HS1s and enrollment requests are dropped and counted
 (`obfs_replay_full`) rather than evicting live entries, which would reopen
-the replay. Only secret-holders can fill it, and they are already bounded by
-the HS1 and enrollment limits. There is one cache per socket, shared by every
+the replay. Only secret-holders can add to it, and no one source can fill it:
+before a nonce is remembered its source (an IPv4 address, an IPv6 /64; over
+HTTPS the forwarded one) is asked for a limit with the numbers of the HS1
+limit, and may hold at most 8192 entries, an IPv6 /48 at most 16 384 in all
+(a source that keeps to the limit adds at most 7904 in 245 s). A
+datagram refused there is not remembered (counted among the limited); a repeat
+is a repeat whatever the limit says. What is left: many sources, or addresses
+made up in the UDP header, can still fill it. A first message relayed by the
+lighthouse is not a datagram of this layer and never enters the cache; the
+relay has limits of its own. There is one cache per socket, shared by every
 thread that reads it (on the lighthouse that includes the enrollment path,
 which is fed from the same socket loop). meshd's own retransmissions (HS1
 retries, repeated HS3, `join` polls) are sealed afresh every time, so they
@@ -543,7 +490,8 @@ on the command line, and in a lighthouse's advertisement). Padding never
 takes a datagram past **1472** bytes. For a bucket size that does not divide
 1472 the datagrams that are longer than the last multiple of `N` are sent as
 1472 bytes, a bucket of their own (with `N = 256` the buckets are 256, 512,
-768, 1024, 1280 and 1472).
+768, 1024, 1280 and 1472). On an IPv6 path the limit is **1452** bytes, for
+the padding inside a RELAY too.
 
 *Constant size* is the largest datagram the tunnel MTU (1300) allows on the
 link: **1368 bytes** to another node (a full-MTU IP packet: 1300 + 1 message
@@ -568,8 +516,7 @@ described under "What a padding lighthouse can be made to send" below.
 --pad-data` writes the setting into `mesh.toml`, `lighthouse run --pad-data`
 overrides it for the run (`0` turns it off); the one effective value both
 pads the lighthouse's datagrams and is the **mesh-wide default**: the
-lighthouse advertises it in a PAD_DATA message (type 14, a `u16`: 0 off,
-0xFFFF constant size, otherwise the bucket size) with every REGISTER reply, so
+lighthouse advertises it in a PAD_DATA message with every REGISTER reply, so
 a node with no setting of its own takes it within a REGISTER (and follows a
 change after the lighthouse restarts). The message arrives inside the node's
 authenticated lighthouse session, so nobody else can set a node's padding. A
@@ -584,8 +531,7 @@ fixed size) from relayed traffic, and a padding that depends on the class
 cannot be chosen there. The padding is therefore chosen by the **sender**, who
 knows the class, and carried where the lighthouse can repeat it:
 
-- RELAY has an explicit padding length: `RELAY | ip [4] | pad u16 | inner
-  packet | pad zero bytes`. The sender puts in `pad` what its class and its
+- RELAY has an explicit padding length. The sender puts in `pad` what its class and its
   `pad_data` call for: for a PING or PONG (control class) with `pad_data` off,
   a random 0..=63 bytes, for DATA with `pad_data` off none, for a bucket size
   or constant size the number of bytes that makes the datagram to the
@@ -725,8 +671,10 @@ sender passes 1000 packets a second. With padding off none of this exists.
 Revoking the certificate ends it.
 
 - A revocation list is one CRL message in one DATA datagram, never
-  fragmented: at most **166 serials** (`MAX_CRL_SERIALS`; 76 + 8 per serial
-  bytes inside the message). `meshd revoke` drops serials of certificates
+  fragmented: at most **163 serials** (`MAX_CRL_SERIALS`; 76 + 8 per serial
+  bytes inside the message), so that it fits a datagram over IPv6, 1452 bytes;
+  a longer list of 0.9 or older (up to 166) is read and sent over IPv4 and TCP
+  as before. `meshd revoke` drops serials of certificates
   that expired more than a day ago (their `not_after` is known from
   `revoked/`) and refuses, changing nothing, if the list would still be
   longer. A sender that cannot fit a packet in a datagram counts it
@@ -795,7 +743,9 @@ missing `CAP_NET_BIND_SERVICE`, a port in use) the lighthouse logs an error
 naming the cause, keeps serving UDP, retries the bind periodically and shows
 `tcp: NOT LISTENING` in the SIGUSR1 statistics. Datagrams that come from TCP
 connections have a bounded share of the lighthouse's input queue of their
-own, so a connection that floods valid frames cannot crowd out UDP nodes.
+own, so a connection that floods valid frames cannot crowd out UDP nodes. The
+share is one for all of them: such a connection does crowd out the other TCP
+nodes, which lose datagrams while it lasts.
 
 ### Scope and threat model
 
@@ -815,61 +765,29 @@ own, so a connection that floods valid frames cannot crowd out UDP nodes.
 
 ### Framing
 
-```
-client -> server:  nonce_c[24]  frame frame frame ...
-server -> client:  nonce_s[24]  frame frame frame ...      (only after the
-                                                            first frame is accepted)
-frame = masked_len[2]  datagram[len]
-```
+The bytes are in [PROTOCOL.md](PROTOCOL.md#10-tcp-fallback-and-its-https-form).
 
-**The nonce never travels alone.** Each side writes its nonce in the same
-`write_all` (one buffer, so one segment with `TCP_NODELAY`) as its first
-frames: the client's nonce, its HS1 (or enrollment request) and a cover frame;
-the server's nonce and its first reply frame. A bare 24-byte segment at the
-start of a connection, in both directions, would be a size-only signature
-that needs neither entropy tests nor probing. The cover frame is a validly
-sealed datagram in the handshake length range (a random length per datagram,
-like the HS1 before it) whose one-byte packet has a type nothing uses; the
-lighthouse opens it and ignores it. The first segment of the client is
-therefore 24 + 2 + |HS1| + 2 + |cover| bytes, and the server's 24 + 2 + |HS2|,
-both with random parts; `tests/tcp.rs` reads the segment sizes of 24
-connections off a recording proxy, and the netns e2e checks a `tcpdump` of 20+
-connections (`pcap_check.py tcpsegments`).
+**The nonce never travels alone.** A bare 24-byte segment at the start of a
+connection, in both directions, would be a size-only signature that needs
+neither entropy tests nor probing. So each side writes its nonce in the same
+`write_all` (one segment with `TCP_NODELAY`) as its first frames, and the client
+adds a cover frame of random length after its HS1. `tests/tcp.rs` reads the
+segment sizes of 24 connections off a recording proxy, and the netns e2e checks
+a `tcpdump` of 20+ connections (`pcap_check.py tcpsegments`).
 
-- `datagram` is exactly the UDP payload: `nonce[24] | masked | tag[8]`,
-  at most 1472 bytes. The datagram is already uniformly random.
-- `masked_len` is the u16 big-endian length XORed with the next two bytes of
-  an XChaCha20 keystream. The keystream key is BLAKE2s-MAC(`k_stream`,
-  `"meshd-stream c2s"` or `"meshd-stream s2c"`) and its nonce is the nonce
-  the sender opened the stream with, so the length field is not readable in
-  the byte stream, and the two directions use different streams. This hides
-  the field, not the length: where a frame ends is still inferable from TCP
-  segment sizes and timing (a small frame is usually one small segment, a
-  burst of full-size ones is bulk data), and the lengths themselves are
-  those of the datagrams. What hides them is `pad_data`, which rounds each
-  datagram up; the mask only keeps the length prefix from being a fixed
-  pattern in the stream. Frames consume the keystream in order;
-  a stream ends after 2^32 frames (the node reconnects).
-- `k_stream` derives from the mesh secret like the other obfuscation keys
-  and rotates with it. The server tries the current and the previous
-  secret's stream key, the same grace as for datagrams.
-- **A connection keeps its stream key until it ends**, so a rotation is
-  carried through to the stream explicitly. When a node adopts a new secret
-  epoch it replaces its TCP connection after a random 0.5-5 s (so a mesh does
-  not reconnect in one instant): the queued writes are finished, the
-  connection is closed and a new one is made at once, with new nonces and
-  stream keys under the new secret and a fresh lighthouse handshake as its
-  first frame; the node is without a lighthouse path for the length of one
-  connect and handshake. The lighthouse, for its part, closes every
-  connection whose stream key derives from a secret that is neither current
-  nor in its grace (at the end of the grace, or right after the bridge of a
-  `--grace 0` rotation), so a retired, possibly leaked, secret stops
-  unmasking the lengths of a stream within a second of its retirement
-  (`closed for a retired stream key` in the `SIGUSR1` report). A node that
-  was offline across the whole grace is cut off the same way, which only
-  repeats that its datagrams are no longer accepted.
-- A length of 0 or above 1472 is a violation. Padding (`pad_data`) applies to
-  the datagram as on UDP, so frame sizes hide packet sizes the same way.
+- The masked length hides the field, not the length: where a frame ends is still
+  inferable from segment sizes and timing. What hides sizes is `pad_data`; the
+  mask only keeps the length from being a fixed pattern in the stream.
+- The stream key derives from the mesh secret and rotates with it.
+- **A connection keeps its stream key until it ends**, so a rotation is carried
+  through to the stream explicitly. When a node adopts a new secret epoch it
+  replaces its TCP connection after a random 0.5-5 s (so a mesh does not
+  reconnect in one instant): the queued writes are finished, and a new
+  connection is made with a fresh lighthouse handshake as its first frame. The
+  lighthouse closes every connection whose stream key derives from a secret that
+  is neither current nor in its grace (`closed for a retired stream key` in the
+  `SIGUSR1` report), so a retired, possibly leaked, secret stops unmasking the
+  lengths within a second.
 
 ### Who speaks first, and probe resistance
 
@@ -903,8 +821,10 @@ random time and then closes, whatever it sends. Random bytes, a TLS
 ClientHello and an HTTP request are tested to get zero bytes back.
 
 Limits (`TcpLimits`): unauthenticated connections (including those that sent a
-valid first frame and are not bound yet) 256 in all and 8 per source IP;
-authenticated (bound) 1024 and 32 per IP; 2 per node (a newer connection closes
+valid first frame and are not bound yet) 256 in all, 8 per source IP and 32
+per IPv6 /48;
+authenticated (bound) 1024 and 32 per IP, of which those that only did an
+enrollment exchange 64 in all, 8 per IP and 32 per IPv6 /48; 2 per node (a newer connection closes
 the oldest); idle authenticated connections close after 90 s (nodes send
 something every 5-10 s); a write that stalls 15 s ends the connection.
 Connections above a cap are closed at accept, before any thread is made.
@@ -1086,6 +1006,19 @@ are Noise, not obfuscated, and the lighthouse seals each leg with that leg's
 key), and a refresh within one REGISTER interval (10 s). Direct and relayed
 handshakes recover by themselves; the integration tests lose no session.
 
+Two changes close together, the second with `--grace 0`, leave a computer that
+has already taken the middle secret but was last heard under the one before:
+the lighthouse answers a datagram of a session under the key that session's
+last packet came in, and that key is gone. So a key older than the previous one
+means the previous one, while it is held (here the bridge): the computer was
+sent that secret before. A computer that never got the middle secret is cut off
+by such a change (`--force` is needed for it) and comes back with `meshd
+rekey`. The same sealing serves the TCP and HTTPS connections. There a
+connection may still be keyed by the secret before the middle one, as the
+computer moves it only some seconds after it takes a new secret, and the
+copies are on their way on it: the lighthouse closes no connection for its key
+while a bridge is up, and closes that one when the bridge ends.
+
 **Expiry.** `previous_not_after` is a time on the receiver's clock. When it has
 passed, the previous key is erased from memory and the key ring stops trying it.
 The file is rewritten without it by a timer (the lighthouse, under `ca.lock`
@@ -1124,8 +1057,8 @@ running node watches `secrets/mesh.secrets` and picks a change up within a few
 seconds. `join` on an enrolled directory with a newer join string says to use
 `rekey`. The "no reply from the lighthouse" hint names this case.
 
-**Join string.** `meshd://host:port/<CA key>/<secret>[/<epoch>]`: no epoch part
-means epoch 1, so strings from `init` of 0.2 stay valid; later epochs say theirs.
+**Join string.** One without an epoch part means epoch 1, so strings from `init`
+of 0.2 stay valid.
 Joining with a string older than what the machine has is refused. `join`,
 `rekey` and the daemon's own saves serialise on the node lock and none of them
 writes a lower epoch than is on disk, except the online rekey, which is
@@ -1236,7 +1169,9 @@ power it lacked.
   anything else, in particular for the platform layer, only once it is
   *proven*: an authenticated PONG arrived directly from it.
 - A peer the lighthouse stops listing keeps its entry (and sessions) until it
-  has had no session for 5 minutes.
+  has had no session for 5 minutes. The exit node in use is the exception: it
+  is kept, with or without the lighthouse, until it is revoked, because
+  dropping it would take the exit route out and send the traffic directly.
 - Packets for a peer with no usable session are queued (16 per peer, extra
   ones dropped) while a handshake runs; if the handshake fails the queue is
   discarded. Packets for a mesh address with no known peer are dropped.
@@ -1247,12 +1182,16 @@ endpoints and the last proven direct address. It is written when its content
 changed, first 10 s after the start, then at most every 5 minutes, and at a
 clean stop. A file that does not parse is ignored whole. A certificate in it
 counts only if it verifies against the CA and the saved revocation list, and a
-newer list removes entries.
+newer list removes entries. The clock is left out of that: an ended certificate
+keeps its computer's name and address (no connection is made with it), so that
+whoever sets the clock cannot take them; such entries give way first when the
+list is full.
 
 With no lighthouse session for 5 s, the remembered peers are put in the peer
 table with those addresses; handshakes and PINGs then go to them as to any
-peer. They add no route and are no exit until they have a session, so no
-traffic calls a remembered exit node or router: one without a session is called
+peer. They add no route and are no exit until they have a session (an exit
+node once chosen stays chosen without one), so no traffic calls a remembered
+exit node or router: one without a session is called
 every 30 s meanwhile. When a lighthouse session comes up, those without a
 session are removed, and `PEER` brings back what is listed. A `relay_only` node
 does not use them.
@@ -1273,7 +1212,7 @@ that a restart wakes no resting node.
   mesh IP, or, when I forward, inside my certified routes or anything outside
   the mesh network if my certificate allows exit.
 - Only well-formed IPv4 packets pass in either direction: version 4, header
-  complete, total length within the buffer, at most 1370 bytes
+  complete, total length within the buffer, at most 1368 bytes
   (`MAX_IP_PACKET`; it was 1400 before the obfuscation layer, see
   "Obfuscation"). Multicast,
   broadcast and unspecified destinations are never routed or forwarded.
@@ -1309,8 +1248,90 @@ that a restart wakes no resting node.
   (traffic is going out directly)` in `meshd status`. `exit_strict = true`
   (Linux) closes it instead: a `blackhole` policy rule (below) while no exit
   route is up. An exit node that resolves but is offline is fail-closed
-  by construction: the route is in and the packets have no session to go to.
-  IPv6 is never tunnelled; see the warning in INSTALL.md.
+  by construction: the route is in and the packets have no session to go to;
+  status says so once nothing was heard from it for `peer_dead_after` and it is
+  unlisted or a handshake failed. Two certificates may carry the exit node's
+  name once an expired one's name was issued again: the higher serial wins (a
+  restored lighthouse numbers above everything it ever issued, so the newer one
+  has the higher). Two cases end it otherwise: the exit node's address given to
+  another computer replaces the certificate, and traffic goes out directly,
+  with the log line above; an expired exit certificate stays chosen and
+  blocked, and status says it does not answer.
+  A start after a killed strict run leaves that run's blackhole (and the
+  main-table rule ahead of it) where it is while it removes the rest, so there
+  is no moment in which traffic for the internet goes out directly.
+  A dead exit node is not dropped, so a lighthouse that has moved could never
+  be found again where the resolver is only reachable through it. Hence meshd
+  has a DNS query of its own: the system's resolver cannot be told to keep off
+  the tunnel, a DNS library would be far more code, and routing the name
+  servers around the tunnel would send the user's own lookups outside it. With
+  an exit node configured and no lighthouse session for
+  `lighthouse_dead_after`, an A and (where the node has IPv6) an AAAA query for
+  the lighthouse's name alone go to the system's name servers, of either
+  family, from a marked (Linux) or bound (macOS) socket, at most every 30 s (`src/dns.rs` parses, `src/node.rs` asks). Never to a server
+  that is not configured; a loopback stub is passed over
+  (`/run/systemd/resolve/resolv.conf`, `scutil --dns`). The address that
+  last worked is tried every second time, so wrong answers cannot lock the node
+  out; answers that can be no lighthouse (0/8, 127/8, 224/4, 240/4, the mesh)
+  are dropped.
+  While the exit route (or the strict blackhole) is in and the exit node does
+  not carry IPv6 (see "IPv6 inside the tunnel"), IPv6 is refused locally, as unreachable, so that programs fall back to
+  IPv4 at once. Linux: `not fwmark .. lookup main suppress_prefixlength 0` at
+  `rule_priority` and `not fwmark .. unreachable` at `rule_priority + 2`, in the
+  IPv6 rules; link-local and routes of /16 and longer (the LAN) go on, meshd's
+  marked sockets pass. The first rule says `suppress_prefixlength 15`: a
+  shorter route is no local network but a VPN's share of the internet (`::/1`,
+  `2000::/3`), `fc00::/7` with them, so another VPN's unique local addresses
+  are refused too while an exit is in use. macOS: reject routes for `2000::/3` and for `64:ff9b::/32`
+  (NAT64, which lies outside it). One that goes to `::1` as a reject route is
+  taken to be meshd's, also with no record of it (a lost state file must not
+  leave IPv6 dead until a reboot); any other is left alone. They stay in while
+  an exit node is in use and there is no IPv4 default route to reach it through
+  (between two networks IPv6 is often back first). That lasts as long
+  as the exit node is chosen. They are put back at every refresh, removed at stop and by the next
+  start, and `meshd remove-device` (run by the uninstaller) removes it on
+  a machine where meshd is not started again. After `kill -9` it stays: closed
+  is the safe side.
+  After installing, on both systems, meshd asks the kernel where an address
+  nobody has leads (`192.0.2.1`; `2001:db8::1` while IPv6 is refused). Another
+  program's more specific routes win over meshd's; then status and log say
+  which interface, and never that all traffic goes through the exit node or
+  that IPv6 is refused. meshd does not fight them.
+  macOS, where meshd watches the routing table: it does not wake for its own
+  changes, a route removed three times in a minute is put back only at the
+  30 s refresh from then on (one line says so), and a failed check of the exit
+  route is not repeated on the same uplink before that either.
+- **Another VPN on the same machine.** A VPN client with its exit node on may
+  take the networks of every other interface into its own tunnel, the mesh
+  network with them (Tailscale does). meshd keeps the mesh out of that:
+  - Linux: a policy rule `to <mesh network> lookup main
+    suppress_prefixlength 0` at priority 5100 (`rule_priority` - 26800, never
+    later than 5100), ahead
+    of such a client's rules, which come before `main` (Tailscale: table 52 at
+    5270). Where the machine has IPv6 inside the mesh, the same rule for the
+    mesh's /48: the names lead to both addresses.
+    A local network may hold addresses of the mesh range (a café's router
+    hands them out), and its routes in `main` are narrower than the mesh's.
+    Each known computer (the list the names come from) therefore has a /32
+    route through the mesh interface in meshd's table, and one rule ahead of
+    the one above (`to <mesh network> lookup <table>
+    suppress_prefixlength 0`, 5099) looks there first. A lookup for one card
+    (a DHCP client's) passes over those routes.
+    On macOS each known computer has a host route through the interface; a
+    router's route or a neighbour entry for that address is removed for it,
+    but not where the default router has the address.
+  - macOS: beside the mesh network's route meshd always has its two halves
+    (`/25`, `/25` for a `/24`) through its interface. They are more specific,
+    so they win when the whole route is taken over or removed. None are added
+    when the interface holding the range is a real network (a LAN with the
+    same addresses stays reachable). The IPv6 /48 gets its two /49 halves in
+    the same way.
+  `meshd status` and the log name the interface that holds the route. A client
+  that takes the halves or goes ahead of the rule is not fought; status then
+  says the mesh is not reachable. On macOS meshd also watches the routing
+  table (`PF_ROUTE`) and looks again within 2 to 3 seconds of a change to a
+  network or default route, or to a static route for one address, so the socket
+  follows the default route without waiting for the refresh.
 
 **Names (0.9).** While `meshd up` runs, `/etc/hosts` holds a block between
 `# meshd <interface> begin` and `# meshd <interface> end` (on macOS, where the
@@ -1345,9 +1366,9 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   `[A-Za-z0-9_.-]`).
 - macOS: a `utun` control socket (`com.apple.net.utun_control`, `sc_unit = 0`
   so the kernel picks the number, name read with `UTUN_OPT_IFNAME`). Every
-  packet carries a 4-byte address-family header, added (`AF_INET`, network
-  byte order) and stripped with `readv`/`writev`; anything that is not IPv4 is
-  dropped. `interface` is ignored there.
+  packet carries a 4-byte address-family header, added (`AF_INET` or `AF_INET6`, network
+  byte order) and stripped with `readv`/`writev`; anything that is neither IPv4
+  nor IPv6 is dropped. `interface` is ignored there.
 - MTU 1300. Configuration is done by running the OS tools (`ip`, `ifconfig`,
   `route`, `nft`, `iptables`, `sysctl`, `pfctl`): never through a shell,
   explicit arguments, exit status checked, the command line logged on failure.
@@ -1361,12 +1382,30 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
 - Where Linux has no `/dev/net/tun` the same trait is implemented on a veth
   pair (next section).
 - The engine reports changes through `Hooks`, called on their own thread in
-  order: the set of accepted subnet routes, the exit node, and the set of
-  underlay addresses for which exit routing needs host routes: the resolved
-  lighthouse address plus the endpoints of peers that are proven direct (a
+  order: the set of underlay addresses that meshd reaches outside the tunnel,
+  then the set of accepted subnet routes, then the exit node. The addresses are
+  the lighthouse's IPv4 address in use for UDP and the last known ones for TCP
+  and HTTPS (a lost connection does not take them out; an address it has left
+  is not kept) plus the endpoints of peers that are proven direct (a
   PONG sealed under the peer's session key arrived from that address within the
   direct window). Unproven candidates are never reported, so what a hostile
-  node registers cannot reach the host-route set.
+  node registers cannot keep a route out. The order matters: a subnet route
+  that covers one of these addresses must not be installed even briefly.
+- **meshd's own packets never go into the tunnel.** A route may still lead
+  there (put in by hand or by another program, or a macOS socket that is not
+  bound for a moment). Such a datagram would be wrapped for a peer into a
+  longer one to the same address, which the same route leads back, without
+  end. So the engine drops a packet from the device whose source is one of
+  this machine's addresses and that is UDP from the port of its own socket, or
+  TCP of its own connection to the lighthouse (with the later fragments of such
+  a datagram). It counts them all. It logs and shows in `meshd status` where
+  the first was going that was for the lighthouse or a proven peer: a probe of
+  some other address that a subnet route covers is dropped as well, and nothing
+  is wrong then. Nobody else can send from those ports at those addresses;
+  forwarded packets have other sources, and a second meshd has other ports.
+  A consequence on Linux: a member whose address on a local network lies in a
+  range that a subnet router advertises is not proven direct at that address
+  from elsewhere; it is relayed, or direct at another address.
 - `OsRoutes` implements `Hooks`. It keeps a *desired* state (last events, the
   machine's local subnets, its default gateway) and an *installed* state, and
   turns the difference into operations on a `RouteNet` (Linux or macOS). Every
@@ -1423,7 +1462,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     `rule_priority`; a start otherwise removes the stale rules and table of a
     dead run. Two meshes on one host need distinct `runtime_dir`, `interface`,
     `route_table`, `fwmark` and `rule_priority` (the nft table and the iptables
-    comment tag carry the interface name); only one of them can have an exit,
+    comment tag carry the interface name), and different mesh networks (the
+    member rules of one would take the other's); only one of them can have an exit,
     since each one's table rule would take the other's tunnel packets.
 
     **Reverse-path filtering and the connmark rules.** With the exit route in,
@@ -1453,10 +1493,30 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     the connmark rules it is not needed and is not used. The blackhole alone,
     with the connmark rules in place and `rp_filter` at 1 and at 2, keeps the
     lighthouse session up in the end-to-end test.
+
+    **The same for IPv6, where only a firewall checks.** The kernel has no
+    reverse-path filter for IPv6, but firewalls do (firewalld's
+    `IPv6_rpfilter`, on by default: `fib saddr . mark . iif oif missing drop`,
+    ahead of connection tracking in some versions). With IPv6 refused, that
+    lookup for a reply to meshd's sockets ends at the refusal unless the reply
+    already carries the mark. So while the refusal is in, an nft table
+    `ip6 meshd-mark-<if>` (prerouting, priority -310) gives a packet for a
+    socket with meshd's mark that mark (`socket mark <fwmark> meta mark set
+    <fwmark>`); without `nft`, `ip6tables -t raw` rules tagged `meshd:<if>`
+    with `-m socket --nowildcard --restore-skmark`, which do the same for
+    whatever socket the packet is for. No conntrack entry and no port is
+    involved, so it serves the UDP socket, the TCP fallback and the name
+    lookup alike. It goes with the refusal, is put back at a refresh, and a
+    leftover is removed by the next start. If it cannot be installed (no
+    socket match in the kernel), meshd warns and goes on.
   - **macOS: interface binding.** The UDP socket is bound to the default
     interface's index (`IP_BOUND_IF`, via `socket2`), re-bound when the default
     interface changes (the 30 s refresh) and immediately after a
-    `ENETUNREACH`/`EHOSTUNREACH` send error. Subnet routes and the exit halves
+    `ENETUNREACH`/`EHOSTUNREACH` send error. The IPv6
+    sockets are bound to the interface of IPv6's own default route
+    (`IPV6_BOUND_IF`): the one IPv4 uses if that one has IPv6, else the first
+    that is no tunnel, else IPv4's. A bound socket sends past the reject route
+    of the IPv6 refusal. Subnet routes and the exit halves
     `0.0.0.0/1`, `128.0.0.0/1` are `route -n add` (never `change`, so a route
     that another interface holds is skipped with a warning, and for a half of
     the exit route the exit is refused), and recorded in the state file.
@@ -1530,7 +1590,16 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     (`ip saddr <mesh net> oifname != "<mesh if>" masquerade`) and a `forward`
     chain: `iifname "<mesh if>" accept`, `oifname "<mesh if>" ct state
     established,related accept`, `oifname "<mesh if>" counter drop`; removed
-    with `nft delete table ip meshd-<if>`. If `nft` is missing or fails, `iptables`
+    with `nft delete table ip meshd-<if>`. Where meshd switched forwarding on,
+    the `forward` chain also closes the network cards off (no guest, no tunnel,
+    no bridge port; a VLAN, a bond, a bridge with a card in it, in a container
+    every `veth`): after `ct state established,related accept` and `ct status
+    dnat accept`, one `iifname "<card>" oifname != "<card>" counter drop` a
+    card, and before it a rule that notes the pair of interfaces in a set, for
+    `meshd status`. The question is where a packet comes *in*, so what appears
+    behind the cards later (a container bridge, a VPN's tunnel) needs no rule,
+    and gets out. A card that appears later is named at the next refresh. If
+    `nft` is missing or fails, `iptables`
     rules tagged `--comment meshd:<if>` are used: the same three rules *inserted* at
     the top of FORWARD (`-I FORWARD 1..3`, so a distribution's or Docker's
     earlier accept cannot pre-empt the drop), plus a MASQUERADE rule in `nat`
@@ -1544,15 +1613,31 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     com.apple/meshd -f -`: first the translation rule `nat on <egress if> from
     <mesh net> to any -> (<egress if>)`, then `pass in quick on <utun> inet from
     <mesh net> to any keep state` (stateful, so replies are allowed back) and
-    `block drop in quick on ! <utun> inet from any to <mesh net>`; then `pfctl
+    `block drop in quick on ! <utun> inet from any to <mesh net>` (where this
+    Mac has an address inside the mesh range on another interface, the block is
+    to a table of the range without it, loaded again when it changes: the Mac
+    is not cut off from that network); then `pfctl
     -E`, whose token is kept and released with `pfctl -X <token>` on shutdown,
-    after the anchor is flushed. The egress interface is the default route's; if
-    it changes (Wi-Fi to Ethernet) the rule is reloaded at the next refresh.
+    after the anchor is flushed. The egress interface is the default route's. A
+    subnet router has a `nat` rule more for every other interface that one of
+    its advertised networks lies behind (`route -n get`): hosts there know no
+    route to the mesh. When these interfaces change (Wi-Fi to Ethernet) the
+    rules are reloaded at the next refresh.
   - Other firewalls: a forward hook with a drop policy outside meshd's own
     rules (an nft base chain with `hook forward`, `policy drop`, or `iptables
     -P FORWARD DROP`) wins over meshd's accept. meshd looks for it at the start
     of a forwarding node and at every refresh, warns (log and `meshd status`)
     and points to INSTALL.md. It never modifies another table or chain.
+- What reaches this computer from outside the mesh (Linux, every node): table
+  `inet meshd-in-<if>`, `prerouting` at priority -300, or chains of that name
+  in `raw`. It drops what is for the mesh address or claims to come from the
+  mesh network; the order, with the exceptions for guests and for a local
+  network that lies inside the mesh network, is written once, at the top of
+  `src/platform/guard.rs`. It is in before the address is put on the interface
+  and goes after the address is gone, and it follows interfaces, addresses and
+  routes as they change (a new address within a quarter of a second). The other
+  rules need no exception of that kind: only public routes can go round an exit
+  node.
 - **Crash recovery and the state file.** `<runtime_dir>/state` (TOML) records
   what a run has changed: the original forwarding and `src_valid_mark` values
   (only if meshd changed them), the nft tables, iptables rules and pf anchor
@@ -1562,7 +1647,8 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   each change and removed by a clean shutdown (last, so that a failed cleanup
   leaves it for the next start). At start, meshd first undoes what a dead run's
   state file lists: restores forwarding to the recorded value if it is still
-  1, releases the pf token and flushes the anchor, removes the nft table and
+  1 (and switches forwarding on again for the Linux interfaces that had it by
+  a setting of their own, which the write takes away), releases the pf token and flushes the anchor, removes the nft table and
   tagged iptables rules, and removes the stale rules and table (or the macOS
   routes). Every value read back is validated (a table id may not be 0, 253,
   254 or 255; marks are non-zero; interface names follow the config rule;
@@ -1580,7 +1666,9 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   and start time, so a reader can tell a live status from an old one.
 - Startup and shutdown order. `meshd up` (root only) installs the signal
   handlers first, takes the instance lock, undoes a dead run's leftovers (and
-  refuses to start if a foreign rule has one of its priorities), creates the
+  refuses to start if a foreign rule has one of its priorities; with a
+  remembered lighthouse address the name is looked up first, so that a killed
+  run's rules are not gone while a slow resolver is waited for), creates the
   TUN, configures the address, binds the UDP socket, resolves the lighthouse
   name (5 s at most; the last known address is used otherwise), installs the
   routing rules, starts forwarding, then the engine. Every step registers its undo in a LIFO
@@ -1755,7 +1843,17 @@ same directory (two writers of the secrets file) does not start.
 service, and `meshd lighthouse renew` by `meshd-renew.service` (no network,
 no capabilities, only the state directory writable). There is no separate `meshd` user and no group-ownership scheme:
 the key is hidden from the daemon by systemd instead of by file modes, so a
-bug in the daemon cannot leak it.
+daemon that merely misbehaves cannot read it. The daemon still runs as root,
+and the limits are not a wall against an intruder who runs code in it
+(docs/SECURITY.md): the service also hides `/run`, where the sockets are that
+start programs as root (systemd, the system bus, container daemons), and other
+processes, and allows no debugging calls, which makes the way out longer but
+does not close it. One such way is narrowed to a moment: the
+daily renewal reads `ca.key` and has fewer rights than the daemon, so every
+command that may read the key first marks itself as not to be looked into
+(`PR_SET_DUMPABLE` 0, which also keeps the key out of core dumps). Its
+`/proc/PID/root` then takes `CAP_SYS_PTRACE`; only what was opened between the
+start of the program and that call stays open.
 
 ## Commands and files
 
@@ -1803,7 +1901,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   (`/var/run/meshd`), `interface` (`mesh0`; Linux only), `route_table`
   (51900), `fwmark` (51900), `pad_data` (unset, which follows the lighthouse's
   default and then means off; `0`, a number from 2 to 1472, or `"mtu"`; see
-  "Padding and overhead"), `rule_priority` (31900, 2 to 32763; the rules use
+  "Padding and overhead"), `rule_priority` (31900, 3 to 32763; the rules use
   P-1 to P+2) (Linux only), `refresh_secs` (30), `exit_strict` (false), `hosts` (true).
   Unknown keys are an error. A re-join replaces
   `lighthouse` and `ca_pubkey` and keeps everything else.
@@ -1975,10 +2073,26 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   that another interface holds is refused and left there; a scoped default
   added by hand is used and kept;
   the gateway and the default interface change (a `feth` pair); kill -9 and the
-  next start. A watchdog takes the routes out if the script gets stuck. It has
-  one machine, so no peer paths and no round trip through an exit node; those
-  first run on the owner's Mac. `cargo check` for both
-  `aarch64-apple-darwin` and `x86_64-apple-darwin` runs in CI.
+  next start. A watchdog takes the routes out if the script gets stuck.
+  `cargo check` for both `aarch64-apple-darwin` and `x86_64-apple-darwin` runs
+  in CI.
+- macOS round trips, `tests/e2e/macos-peers.sh`, `macos-renew.sh` and
+  `macos-launchd.sh` (root, a CI job of their own with the smoke test). The
+  real `meshd up` and a real lighthouse run on the runner; the other computers
+  are `tests/macos/player.rs`, the engine with a virtual device, one process
+  each, enrolled with `meshd join`. It answers ping, DNS and TCP from user
+  space, whatever address the packet is for, and sends its own probes. So one
+  program is a peer, a host behind a subnet router and everything behind an
+  exit node, and every answer comes back through meshd's `utun`. Where the Mac
+  is the router or the exit node, a played computer reaches a real DNS server
+  through pf's NAT. The computers meet on the address of the default interface
+  (which also exercises `IP_BOUND_IF`); the lighthouse has a second address,
+  because meshd takes no computer's endpoint on the lighthouse's address. A
+  further address must be on another network: a second alias on the same one
+  gets no route of its own, and the Mac then asks on the wire for itself. The
+  same scripts run on Linux in a namespace, to try a change without a Mac. What
+  they cover of the Linux tests is at the end of this document. All macOS
+  scripts refuse to run on a computer that has meshd installed or running.
 
 - Without `/dev/net/tun`: `tests/e2e/veth.sh` (root; two nodes in user
   namespaces of an ordinary user with an empty `/dev/net`, one of them subnet
@@ -1999,8 +2113,9 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   valid tag is dropped before any of that, so outsiders can neither reflect
   traffic nor spend a node's CPU or fill its tables. Someone *with* the secret
   (a leaked join string, a compromised member) is still bounded by the caps:
-  256 half-open handshakes, per-source HS1 limits (and, on a node, an overall
-  one). A spoofing secret-holder can still defeat the per-IP limits, use up a
+  256 half-open handshakes (of which the sources of one IPv6 /48 hold at most
+  four shares: two /48s together can fill the lighthouse's table), per-source
+  HS1 limits (and, on a node, an overall one). A spoofing secret-holder can still defeat the per-IP limits, use up a
   node's direct pool (peers then reach it through the relay) and the overall
   HS1 budget, and reflect: an HS1 is padded into the common handshake range
   now, so the reflection is about 1:1 rather than 7:1. A stateless cookie exchange would
@@ -2023,9 +2138,7 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   reply still grows with the number of online nodes, as it always did); and
   1:1 beyond that. The in/out length correlation of a relayed packet for an
   observer of both legs is separate and not hidden (see "The relayed leg").
-- **Certificate expiry and lighthouse restarts.** A certificate is checked when
-  a session is established (and again at each rekey), not while it runs, so a
-  session outlives its certificate by up to an hour. A restarted lighthouse
+- **Lighthouse restarts.** A restarted lighthouse
   has no sessions; nodes notice only after 35 s of silence and then
   re-handshake. An "unknown session" reply would shorten that.
 - **Endpoint proof (resolved).** "Proven direct" used to mean only that an
@@ -2043,7 +2156,9 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 - **Replay inside the `ts` window (closed).** A replay cache refuses a
   datagram whose nonce was accepted before (see "`ts` and the clock"); a
   recording replayed from any address gets no reply and changes no state. What
-  remains is the secret-holder case above.
+  remains is the secret-holder case above, and, for one without the secret, the
+  two in "Threat model": a receiver restarted within the window, and a copy
+  delivered before the original.
 - **Clock requirement.** Nodes whose clocks are more than two minutes off the
   lighthouse's cannot enroll or handshake and look, from the outside, like a
   node with the wrong secret. The lighthouse (and a node receiving such an
@@ -2059,12 +2174,8 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   through are not. Copies inside the Noise library, in kernel buffers and in the
   command line of `rekey <join string>` (visible in `ps`; the help says to use
   `--join-string-file` or standard input) are out of reach.
-- **IPv6.** Neither the overlay nor the underlay: the TUN drops IPv6 packets, a
-  node with an IPv6-only default route has no gateway for the exit route, and
-  IPv6 traffic bypasses an exit node (a leak, not a failure; meshd warns when
-  it activates an exit on a host with global IPv6, and INSTALL.md says how to
-  turn IPv6 off). Dual-stack needs a wire change (16-byte addresses in the
-  certificate and PEER) and a second family in every routing step.
+- **IPv6 on macOS through an exit node**, both as the client and as the exit:
+  refused today.
 - **What goes around an exit node on macOS.** New sockets bound to nothing go
   into the tunnel. For TCP connections open before the exit came up, and
   sockets bound to the uplink's address, it depends on
@@ -2079,15 +2190,23 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   mesh addresses, so no answer is expected (not tried). Sockets bound to the
   interface itself (`IP_BOUND_IF`, as meshd's are) always use the scoped
   default. Connected UDP sockets were not checked separately with forwarding
-  on.
-- **What has not run on macOS.** CI runs `meshd up` with an exit node on one
-  runner (the exit node is a second meshd there): meshd installs the routes,
-  its own sockets still get out through the real gateway and other traffic
-  goes into the `utun`. There is no full round trip through an exit node
-  there, and a Mac as the exit node has had only its pf rules tried, not mesh
-  traffic. Untested: changes that `configd` makes itself (the test changes
-  routes with `route`), sleep and wake, real Wi-Fi/Ethernet switching and PPP
-  uplinks.
+  on. Seen on a Mac with macOS 15.6, forwarding off, exit node on: no new TCP
+  connection went past the tunnel over IPv4 or IPv6, while connections opened
+  before went on directly over both; UDP to port 443 over IPv6 was seen too,
+  opened at an unknown time. A later mend could use `pf` to let connections
+  pass that were begun after the exit came up, and to answer the packets of
+  older ones with a reset, so that programs connect again through the tunnel.
+  It is not built.
+- **What has not run on macOS.** A second machine: the other computers are
+  played on the runner, so there is no NAT between them, no hole punching and
+  no real uplink that loses or changes anything. A change of the uplink's own
+  address, changes that `configd` makes itself (the tests change routes with
+  `route`), sleep and wake, real Wi-Fi/Ethernet switching and PPP uplinks. A
+  subnet router whose network is not behind its default interface. Packets
+  between the computers never cross the uplink (they go through the loopback
+  interface), so the round trips cannot show meshd's own packets looping into
+  the exit route, nor MTU trouble on the way; only the smoke test looks at where
+  meshd's packets leave.
 - **DNS under an exit node** is not managed on either OS (a resolver on the LAN
   keeps being used; macOS per-interface scoped resolvers may too).
 - **`rp_filter = 1` and peers never contacted.** With the connmark rules a
@@ -2114,9 +2233,8 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 - **Cookie exchange** (stateless, before the lighthouse or a node does any
   Diffie-Hellman for an HS1), against spoofing secret-holders; see Open
   questions.
-- **CRL fragmentation**, if a mesh ever needs more than 166 live revocations
+- **CRL fragmentation**, if a mesh ever needs more than 163 live revocations
   (today `revoke` refuses, see "Padding and overhead").
-- **IPv6** (overlay and underlay), see Open questions.
 
 ## HTTPS fallback (0.7.0)
 
@@ -2157,12 +2275,9 @@ someone who connects to the server to see what is there.
 
 ### On the wire
 
-```
-TCP 443 -> TLS 1.3 as Chrome, SNI = the domain, certificate verified
-  GET /<secret path> HTTP/1.1, Upgrade: websocket, headers and order as Chrome
-  101 Switching Protocols
-  the stream of "TCP fallback", unchanged: nonces, masked lengths, sealed datagrams
-```
+The node speaks TLS 1.3 as Chrome does, makes one WebSocket upgrade on a secret
+path, and then sends the stream of "TCP fallback"
+([PROTOCOL.md](PROTOCOL.md#10-tcp-fallback-and-its-https-form)).
 
 - Inside, nothing changes: a wrong certificate, a TLS-inspecting proxy or Caddy
   itself still sees only obfuscated Noise traffic. TLS is the disguise, not the
@@ -2193,7 +2308,8 @@ TCP 443 -> TLS 1.3 as Chrome, SNI = the domain, certificate verified
   server has the new one.
 - All connections come from 127.0.0.1, so the per-address limits use the last
   `X-Forwarded-For` entry, which Caddy sets. It is believed only on this listener.
-  Without one, or with anything but an IPv4 address, the request is refused.
+  Without one, or with anything but an address, the request is refused. IPv6
+  addresses count per /64.
 - **A local user of the server can connect to the listener directly and forge that
   entry.** What this gets them is what a stranger gets: they still need the path
   to be upgraded and the mesh secret to be answered. The waiting room of
@@ -2467,33 +2583,17 @@ sleep of the machine.
 
 ### Messages
 
-All inside authenticated sessions. An older meshd ignores types it does not
-know, so there is no wire version change.
+The messages (REST, RING, PEER_LIST and the rest) are in
+[PROTOCOL.md](PROTOCOL.md#9-resting-nodes).
 
-| Message | Direction | Meaning |
-| --- | --- | --- |
-| `Rest{nonce, answers, ring_in, have}` | node, on the doorbell | ring me here in `ring_in` seconds; `answers` is the ring being answered, 0 to begin; `have` is below |
-| `PeerList(addresses)` | lighthouse | the nodes there are; a resting node drops the others |
-| `RestAck(nonce)` | lighthouse | only for `answers = 0`: the lighthouse can do this |
-| `Ring(nonce)` | lighthouse | the check-in |
-| `RestProbe{nonce, ring_in}` | node, on a profile connection | ring this connection once, and send nothing else on it |
-| `ProbeRing(nonce)` | lighthouse | that ring |
-| `ProbeWait{nonce, ask_in, about}` | lighthouse | instead of serving a probe: not this node's turn |
-| `ProbeDone` | node | it has measured: the next one's turn |
-
-A check-in is three packets: Ring, Rest, TCP ACK.
-
-A resting node whose connection closes before its ring is due (a new stream key,
-a router that resets) counts as heard then, and has the usual time to make
-another. The lighthouse counts a resting node as online until 30 s after the
-ring was due, exempts the session and the connection from its idle limits, and switches
-TCP keepalives off on it. Relayed traffic goes down the doorbell at once. Peer
-address updates are not pushed to it (see below); revocations and secret rotations are
-sent at once. A datagram sent before the Rest that arrives after it does not
-end the rest. Profile connections never carry relayed traffic, do not count
-against the two connections a node may have nor against the listener's caps for
-nodes (`auth_per_ip`, `max_auth`), and are capped at 12 a node, two nodes at a
-time.
+A check-in is three packets: Ring, Rest, TCP ACK. A resting node whose
+connection closes before its ring is due (a new stream key, a router that
+resets) counts as heard then, and has the usual time to make another. The
+lighthouse switches TCP keepalives off on a resting node's connection. A datagram
+sent before the Rest that arrives after it does not end the rest. Profile
+connections never carry relayed traffic, do not count against the two
+connections a node may have nor against the listener's caps for nodes
+(`auth_per_ip`, `max_auth`), and two nodes measure at a time.
 
 ### Catching up at a check-in
 
@@ -2626,16 +2726,10 @@ behind a peer is not lowered there.
 
 ### Messages
 
-All inside the session, new types, no version bump. The session's packet
-counter is the sequence number, so none is sent: every sealed message uses one
-up, and the sender knows which carried a protected packet.
-
-| message | |
-| --- | --- |
-| `FlowIp(flow, fseq, packet)` | an IP packet while the guard is open. Flow 0: deliver at once. Flows 1 to 255 (a hash of addresses, protocol and ports): deliver in `fseq` order, holding what follows a gap |
-| `Ip(packet)` | while the guard is closed. Says: nothing more will be repaired, hand over all that is held |
-| `Repair(base, span, set, seed, hold_ms, symbol)` | a combination over GF(2^8) (polynomial 0x11d) of the protected packets of a set out of the `span` counters from `base` (1 to 240). Symbol: length, flow, `fseq`, packet, padded with zeros to the longest |
-| `Report(highest, received, silent, age_ms, missing, bitmap)` | counts of the session: highest counter, datagrams received, lost inside silences of more than 80 ms (dropouts), age of `highest`, lowest missing counter and a bitmap of the 1024 after it |
+The messages (FLOW_IP, REPAIR, REPORT) and the code are in
+[PROTOCOL.md](PROTOCOL.md#8-repair). The session's packet counter is the sequence
+number, so none is sent: every sealed message uses one up, and the sender knows
+which carried a protected packet.
 
 The longest repair fits the 1472 bytes of the relayed path; a packet too long
 for that (only with a raised MTU) is sent but not repaired.
@@ -2769,3 +2863,34 @@ rule; a simulated link with TCP-like senders (`src/repair/sim.rs`);
 off; a resting node); `tests/e2e/repair.sh` (the program in namespaces with
 the kernel's TCP and netem). `cargo test --release --lib repair::tests::cost --
 --ignored --nocapture` prints the costs.
+
+## The Mac beside Linux
+
+What each Linux end-to-end test has on macOS (CI, one machine; see Testing).
+"Engine" means the integration tests of `cargo test`, which run on macOS too,
+without the system's routes, firewall or interface.
+
+| Linux | macOS | not on macOS, and why |
+| --- | --- | --- |
+| netns 1: mesh, subnet route, a node killed and started again | peers direct and relayed, subnet route, restart and `kill -9` with traffic (10 s), `.mesh` names | hole punching through two NATs: one machine. Precedence within meshd's routing table: Linux only |
+| netns 2: exit node, both ends | played exit node: traffic there and back, nothing leaves the uplink, peers still reached, restart, `kill -9`, the exit route's halves deleted and put back, IPv6 refused while the exit is on (smoke test). The Mac as exit node: DNS and TCP through pf NAT. Over the Mac's exit node a played client gets the answer to its SYN only; no data is sent over that connection | "nothing from outside gets in": the pf rule is checked, no outside computer can send. A route covering the lighthouse, a peer or the gateway: unit test only (`os_routes_refuse_a_route_that_covers_the_lighthouse_a_peer_or_the_gateway`), the lighthouse here is this machine. A subnet router with a network on a second interface: pf translates on every interface an advertised subnet lies behind, unit test only (`macos_translates_on_every_interface_an_advertised_subnet_lies_behind`) |
+| netns 2b: strict reverse-path filtering | none | Linux only |
+| netns 2c: rules removed behind meshd's back | pf anchor and a subnet route put back | |
+| netns 2d: foreign rules, two instances | second `meshd up` refused; an exit route another interface holds is left alone | rule priorities: Linux only. |
+| netns 3: exit node unavailable | never online; goes away: nothing leaks for 75 s, past the 60 s after which its session is given up, and it comes back | what happens after more than 5 minutes: an engine test, not this one. `exit_strict` is not offered on macOS. An exit node coming back while the client rests: left out |
+| netns 3b: lighthouse by name, resolver off the LAN | lighthouse by name, moved while meshd runs | resolver only reachable through the tunnel: left out, needs a resolver on a played computer set as the system's |
+| netns 4: iptables | none | Linux only |
+| netns 5, 5b: relay only, unpunchable NAT | `relay_only` | a NAT with random ports: one machine |
+| netns 5c: padding lighthouse | engine | |
+| netns 5d: TCP fallback | UDP blocked by pf: over TCP and back to UDP, a new computer joins | rekey and exit node over TCP, probes and captures: engine or not done |
+| netns 6: crashes and kills | `kill -9`, a second signal while the stop hangs, corrupt and implausible state, runtime directory, second instance | interface deleted under meshd: a `utun` cannot be removed from outside |
+| netns 7, 7a, 7b: rotation, revocation | both, together, `meshd rekey` after two missed rotations; a revoked computer gets no datagram (capture) | TCP towards a revoked computer: not captured |
+| netns 8: clean stop | the smoke test compares after each part; the round trips after some blocks | |
+| netns F1: another VPN takes the mesh route | a second `utun` takes the route and the default route, in both orders | |
+| away | both restarted with the lighthouse gone | |
+| stealth | rests, a peer reaches it, its own traffic wakes it | a router that forgets idle connections, and what it sees: needs a NAT |
+| repair | most of what a lossy line drops is restored (dummynet) | speed with and without: needs the system's TCP at both ends |
+| renew | renewed while meshd runs, join again | a revocation covering both certificates of a name: engine |
+| move | the installer with the real launchd; the lighthouse moves to another port and another address; uninstall | backup, restore, a wrong address refused: engine |
+| https, veth, lxc | none | TLS part is engine; Caddy, veth and LXC are Linux |
+| (roaming) | the default route moves to another network and back | the uplink's own address changing: the runner has one uplink |

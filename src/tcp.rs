@@ -25,7 +25,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener,
+    TcpStream,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -34,6 +37,7 @@ use std::time::{Duration, Instant};
 use rand::Rng;
 
 use crate::cert::now_unix;
+use crate::limiter::{source_key, wide_key, NET_SHARES};
 use crate::obfs::{is_ts_checked, Drops, Obfs, Reject, StreamKey, NONCE_LEN};
 use crate::stream::{
     first_frame_candidates, Dir, FrameError, FrameReader, FrameWriter, LenMask, LEN_BYTES,
@@ -51,6 +55,11 @@ pub struct TcpLimits {
     /// hotel NAT puts many nodes behind one address).
     pub max_auth: usize,
     pub auth_per_ip: usize,
+    /// Connections that only did an enrollment exchange, in all and per
+    /// source, within the two above: anybody with the join string can make
+    /// them, and each lives for `enroll_lifetime`.
+    pub max_enroll: usize,
+    pub enroll_per_ip: usize,
     /// Connections one node (one certificate) may hold at a time; a newer one
     /// replaces the oldest.
     pub per_node: usize,
@@ -95,6 +104,8 @@ impl Default for TcpLimits {
             unauth_per_ip: 8,
             max_auth: 1024,
             auth_per_ip: 32,
+            max_enroll: 64,
+            enroll_per_ip: 8,
             per_node: 2,
             handshake_deadline: (Duration::from_secs(10), Duration::from_secs(15)),
             enroll_lifetime: Duration::from_secs(60),
@@ -275,8 +286,14 @@ pub enum CapKind {
 #[derive(Debug)]
 pub struct Caps {
     limits: TcpLimits,
-    unauth: HashMap<Ipv4Addr, usize>,
-    auth: HashMap<Ipv4Addr, usize>,
+    unauth: HashMap<IpAddr, usize>,
+    auth: HashMap<IpAddr, usize>,
+    /// The waiting connections of each IPv6 /48.
+    unauth_net: HashMap<IpAddr, usize>,
+    enroll: HashMap<IpAddr, usize>,
+    /// The enrollment connections of each IPv6 /48.
+    enroll_net: HashMap<IpAddr, usize>,
+    enroll_total: usize,
     unauth_total: usize,
     auth_total: usize,
 }
@@ -287,17 +304,30 @@ impl Caps {
             limits,
             unauth: HashMap::new(),
             auth: HashMap::new(),
+            unauth_net: HashMap::new(),
+            enroll: HashMap::new(),
+            enroll_net: HashMap::new(),
+            enroll_total: 0,
             unauth_total: 0,
             auth_total: 0,
         }
     }
 
-    pub fn admit(&mut self, ip: Ipv4Addr) -> Result<(), CapKind> {
+    pub fn admit(&mut self, ip: impl Into<IpAddr>) -> Result<(), CapKind> {
+        let ip = source_key(ip);
         if self.unauth_total >= self.limits.max_unauth {
             return Err(CapKind::UnauthTotal);
         }
         if self.unauth.get(&ip).copied().unwrap_or(0) >= self.limits.unauth_per_ip {
             return Err(CapKind::UnauthPerIp);
+        }
+        if let Some(net) = wide_key(ip) {
+            let share = self.limits.unauth_per_ip.saturating_mul(NET_SHARES);
+            let held = self.unauth_net.entry(net).or_insert(0);
+            if *held >= share {
+                return Err(CapKind::UnauthPerIp);
+            }
+            *held += 1;
         }
         *self.unauth.entry(ip).or_insert(0) += 1;
         self.unauth_total += 1;
@@ -305,7 +335,8 @@ impl Caps {
     }
 
     /// An unauthenticated connection authenticated.
-    pub fn promote(&mut self, ip: Ipv4Addr) -> Result<(), CapKind> {
+    pub fn promote(&mut self, ip: impl Into<IpAddr>) -> Result<(), CapKind> {
+        let ip = source_key(ip);
         if self.auth_total >= self.limits.max_auth {
             return Err(CapKind::AuthTotal);
         }
@@ -318,17 +349,68 @@ impl Caps {
         Ok(())
     }
 
-    pub fn release_unauth(&mut self, ip: Ipv4Addr) {
+    /// An authenticated connection that is an enrollment's.
+    pub fn admit_enroll(&mut self, ip: impl Into<IpAddr>) -> Result<(), CapKind> {
+        let ip = source_key(ip);
+        if self.enroll_total >= self.limits.max_enroll {
+            return Err(CapKind::AuthTotal);
+        }
+        if self.enroll.get(&ip).copied().unwrap_or(0) >= self.limits.enroll_per_ip {
+            return Err(CapKind::AuthPerIp);
+        }
+        if let Some(net) = wide_key(ip) {
+            let share = self.limits.enroll_per_ip.saturating_mul(NET_SHARES);
+            let held = self.enroll_net.entry(net).or_insert(0);
+            if *held >= share {
+                return Err(CapKind::AuthPerIp);
+            }
+            *held += 1;
+        }
+        *self.enroll.entry(ip).or_insert(0) += 1;
+        self.enroll_total += 1;
+        Ok(())
+    }
+
+    pub fn release_enroll(&mut self, ip: impl Into<IpAddr>) {
+        let ip = source_key(ip);
+        if let Some(n) = self.enroll.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                self.enroll.remove(&ip);
+            }
+            self.enroll_total -= 1;
+            if let Some(net) = wide_key(ip) {
+                if let Some(held) = self.enroll_net.get_mut(&net) {
+                    *held -= 1;
+                    if *held == 0 {
+                        self.enroll_net.remove(&net);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn release_unauth(&mut self, ip: impl Into<IpAddr>) {
+        let ip = source_key(ip);
         if let Some(n) = self.unauth.get_mut(&ip) {
             *n -= 1;
             if *n == 0 {
                 self.unauth.remove(&ip);
             }
             self.unauth_total -= 1;
+            if let Some(net) = wide_key(ip) {
+                if let Some(held) = self.unauth_net.get_mut(&net) {
+                    *held -= 1;
+                    if *held == 0 {
+                        self.unauth_net.remove(&net);
+                    }
+                }
+            }
         }
     }
 
-    pub fn release_auth(&mut self, ip: Ipv4Addr) {
+    pub fn release_auth(&mut self, ip: impl Into<IpAddr>) {
+        let ip = source_key(ip);
         if let Some(n) = self.auth.get_mut(&ip) {
             *n -= 1;
             if *n == 0 {
@@ -364,7 +446,7 @@ struct Waiting {
 struct Waiter {
     seq: u64,
     /// `None` until the request has been read.
-    client: Option<Ipv4Addr>,
+    client: Option<IpAddr>,
     stream: TcpStream,
 }
 
@@ -398,7 +480,8 @@ impl Waiting {
     }
 
     /// Its request named `client`. False if it was closed meanwhile.
-    fn identify(&mut self, seq: u64, client: Ipv4Addr, limits: &TcpLimits) -> (bool, u64) {
+    fn identify(&mut self, seq: u64, client: IpAddr, limits: &TcpLimits) -> (bool, u64) {
+        let client = source_key(client);
         let Some(at) = self.list.iter().position(|w| w.seq == seq) else {
             return (false, 0);
         };
@@ -460,7 +543,7 @@ pub struct TcpStats {
 /// One authenticated connection, as the lighthouse's packet thread sees it.
 pub struct Conn {
     pub id: u64,
-    pub peer: SocketAddrV4,
+    pub peer: SocketAddr,
     q: SendQueue,
     closed: AtomicBool,
     stream: TcpStream,
@@ -472,6 +555,8 @@ pub struct Conn {
     life: Mutex<Option<Instant>>,
     /// It was bound as a node's (never has a bounded life again).
     node: AtomicBool,
+    /// It is counted among the enrollment connections (under the `caps` lock).
+    enrolling: AtomicBool,
     /// It was bound as a probe's: counted against no authenticated cap.
     probe: AtomicBool,
     /// [`TcpEvent::Closed`] has been sent.
@@ -513,7 +598,7 @@ pub enum TcpEvent {
     /// connection `conn` of `peer`.
     Datagram {
         conn: u64,
-        peer: SocketAddrV4,
+        peer: SocketAddr,
         packet: Vec<u8>,
         datagram_len: usize,
         epoch: u32,
@@ -544,6 +629,9 @@ struct Inner {
     web_listening: AtomicBool,
 }
 
+/// How long [`TcpServer::shutdown`] waits for its accept threads.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
 /// The listeners and the table of connections.
 pub struct TcpServer {
     inner: Arc<Inner>,
@@ -556,6 +644,18 @@ pub struct TcpServer {
 #[derive(Clone)]
 pub struct TcpHub {
     inner: Arc<Inner>,
+}
+
+/// The same port over IPv6, IPv6 only: the IPv4 listener stays its own.
+fn bind6(a: &SocketAddrV6) -> io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    s.set_only_v6(true)?;
+    // (as `TcpListener::bind` does, so that a restart can bind again)
+    s.set_reuse_address(true)?;
+    s.bind(&SocketAddr::V6(*a).into())?;
+    s.listen(128)?;
+    Ok(s.into())
 }
 
 fn bind(a: &SocketAddrV4) -> io::Result<TcpListener> {
@@ -625,6 +725,15 @@ impl TcpServer {
         Ok(())
     }
 
+    /// Accept the plain stream on an IPv6 address too.
+    pub fn listen6(&self, listen: SocketAddrV6) -> io::Result<()> {
+        let l = bind6(&listen)?;
+        let addr = l.local_addr()?;
+        self.spawn_accept(l, accept_loop)?;
+        lock(&self.addrs).push(addr);
+        Ok(())
+    }
+
     /// Accept the web server's connections on the loopback address `listen`:
     /// an upgrade of the path set by [`TcpHub::set_web_path`], then the
     /// stream.
@@ -673,10 +782,11 @@ impl TcpServer {
         let mut addrs = self.local_addrs();
         addrs.extend(self.web_addr());
         for a in &addrs {
-            let ip = match a.ip() {
-                std::net::IpAddr::V4(v4) if v4.is_unspecified() => Ipv4Addr::LOCALHOST,
-                std::net::IpAddr::V4(v4) => v4,
-                _ => continue,
+            // (an IPv6 listener takes IPv6 only: each is woken on its own)
+            let ip: IpAddr = match a.ip() {
+                IpAddr::V4(v4) if v4.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+                IpAddr::V6(v6) if v6.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+                ip => ip,
             };
             let _ = TcpStream::connect_timeout(
                 &SocketAddr::from((ip, a.port())),
@@ -687,9 +797,18 @@ impl TcpServer {
         for c in conns {
             c.shut();
         }
+        // The connection of our own does not arrive when the listen address
+        // has gone from the machine, and accept(2) then never returns: such a
+        // thread is left behind, and ends with the process.
         let threads: Vec<_> = lock(&self.accept_threads).drain(..).collect();
+        let deadline = Instant::now() + STOP_WAIT;
+        while !threads.iter().all(thread::JoinHandle::is_finished) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         for t in threads {
-            let _ = t.join();
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -738,9 +857,26 @@ impl TcpHub {
         if c.closed.load(Ordering::Relaxed) {
             return false;
         }
+        // (one count for both listeners, under `caps`)
+        if what != Bind::Enroll {
+            if c.enrolling.swap(false, Ordering::Relaxed) {
+                caps.release_enroll(c.peer.ip());
+            }
+        } else if !c.bound.load(Ordering::Relaxed) && !c.enrolling.load(Ordering::Relaxed) {
+            if caps.admit_enroll(c.peer.ip()).is_err() {
+                drop(caps);
+                self.inner
+                    .stats
+                    .rejected_cap
+                    .fetch_add(1, Ordering::Relaxed);
+                c.shut();
+                return false;
+            }
+            c.enrolling.store(true, Ordering::Relaxed);
+        }
         if what == Bind::Probe {
             if !c.probe.swap(true, Ordering::Relaxed) {
-                let ip = *c.peer.ip();
+                let ip = c.peer.ip();
                 if c.bound.load(Ordering::Relaxed) {
                     match c.web {
                         Some(_) => lock(&self.inner.web_caps).release_auth(ip),
@@ -761,11 +897,11 @@ impl TcpHub {
         } else if !c.bound.load(Ordering::Relaxed) {
             let promoted = match c.web {
                 Some(seq) => {
-                    let promoted = lock(&self.inner.web_caps).promote(*c.peer.ip());
+                    let promoted = lock(&self.inner.web_caps).promote(c.peer.ip());
                     lock(&self.inner.waiting).leave(seq);
                     promoted
                 }
-                None => caps.promote(*c.peer.ip()),
+                None => caps.promote(c.peer.ip()),
             };
             if promoted.is_err() {
                 drop(caps);
@@ -904,16 +1040,15 @@ impl TcpHub {
 // ---------------------------------------------------------------------------
 
 /// The next connection, or `None` when the server is stopping.
-fn accept_next(inner: &Inner, l: &TcpListener) -> Option<(TcpStream, SocketAddrV4)> {
+fn accept_next(inner: &Inner, l: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
     loop {
         if inner.stop.load(Ordering::Relaxed) {
             return None;
         }
         match l.accept() {
-            Ok((stream, SocketAddr::V4(peer))) => {
+            Ok((stream, peer)) => {
                 return (!inner.stop.load(Ordering::Relaxed)).then_some((stream, peer));
             }
-            Ok(_) => {}
             Err(e) => {
                 if e.kind() != io::ErrorKind::Interrupted {
                     thread::sleep(Duration::from_millis(20));
@@ -933,7 +1068,7 @@ fn spawn_conn(serve: impl FnOnce() + Send + 'static) -> bool {
 
 fn accept_loop(inner: &Arc<Inner>, l: &TcpListener) {
     while let Some((stream, peer)) = accept_next(inner, l) {
-        if lock(&inner.caps).admit(*peer.ip()).is_err() {
+        if lock(&inner.caps).admit(peer.ip()).is_err() {
             // over a cap: not even a thread; the connection just goes away
             inner.stats.rejected_cap.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -941,7 +1076,7 @@ fn accept_loop(inner: &Arc<Inner>, l: &TcpListener) {
         inner.stats.accepted.fetch_add(1, Ordering::Relaxed);
         let inner2 = inner.clone();
         if !spawn_conn(move || serve(&inner2, stream, peer)) {
-            lock(&inner.caps).release_unauth(*peer.ip());
+            lock(&inner.caps).release_unauth(peer.ip());
         }
     }
 }
@@ -967,7 +1102,7 @@ fn accept_web_loop(inner: &Arc<Inner>, l: &TcpListener) {
 
 /// Read the one HTTP request and answer it. `Some`: it was upgraded; who it
 /// is for, and whatever came after the request.
-fn upgrade(inner: &Inner, stream: &mut TcpStream) -> Option<(Ipv4Addr, Vec<u8>)> {
+fn upgrade(inner: &Inner, stream: &mut TcpStream) -> Option<(IpAddr, Vec<u8>)> {
     let deadline = Instant::now() + inner.limits.head_deadline;
     let mut buf = Vec::new();
     let end = loop {
@@ -1009,13 +1144,7 @@ fn serve_web(inner: &Arc<Inner>, mut stream: TcpStream, seq: u64) {
             .fetch_add(evicted, Ordering::Relaxed);
         if ok {
             // the web server does not say which port the client uses
-            serve_stream(
-                inner,
-                stream,
-                SocketAddrV4::new(client, 0),
-                Some(seq),
-                early,
-            );
+            serve_stream(inner, stream, SocketAddr::new(client, 0), Some(seq), early);
         }
     }
     lock(&inner.waiting).leave(seq);
@@ -1120,7 +1249,7 @@ struct Authed {
 fn first_frame(
     inner: &Inner,
     stream: &mut TcpStream,
-    peer: SocketAddrV4,
+    peer: SocketAddr,
     deadline: Instant,
     mut buf: Vec<u8>,
 ) -> Result<Authed, FirstFailure> {
@@ -1146,7 +1275,7 @@ fn first_frame(
         read_to(inner, stream, &mut buf, head + c.len, deadline, None)
             .map_err(|_: Stop| FirstFailure::Stopped)?;
         let frame = &buf[head..head + c.len];
-        match inner.obfs.open_at(frame, now_unix()) {
+        match inner.obfs.open_from(frame, now_unix(), peer.ip()) {
             Ok(o) if is_ts_checked(&o.packet) => {
                 if o.previous {
                     inner.drops.count_previous_key();
@@ -1168,7 +1297,7 @@ fn first_frame(
         }
     }
     if let Some(r) = last {
-        if let Some(line) = inner.drops.reject(r, *peer.ip(), "lighthouse (tcp)") {
+        if let Some(line) = inner.drops.reject(r, peer.ip(), "lighthouse (tcp)") {
             crate::errln!("{line}");
         }
     }
@@ -1181,7 +1310,7 @@ enum FirstFailure {
     Violation,
 }
 
-fn serve(inner: &Arc<Inner>, stream: TcpStream, peer: SocketAddrV4) {
+fn serve(inner: &Arc<Inner>, stream: TcpStream, peer: SocketAddr) {
     tune(&stream, inner.limits.send_buffer);
     serve_stream(inner, stream, peer, None, Vec::new());
     // whatever it became, its slot was released there
@@ -1189,7 +1318,7 @@ fn serve(inner: &Arc<Inner>, stream: TcpStream, peer: SocketAddrV4) {
 
 /// Give back the slot of a connection that never authenticated. A web
 /// connection's is its place in the waiting room, given back by `serve_web`.
-fn release_unauth(inner: &Inner, ip: Ipv4Addr, web: Option<u64>) {
+fn release_unauth(inner: &Inner, ip: IpAddr, web: Option<u64>) {
     if web.is_none() {
         lock(&inner.caps).release_unauth(ip);
     }
@@ -1200,11 +1329,11 @@ fn release_unauth(inner: &Inner, ip: Ipv4Addr, web: Option<u64>) {
 fn serve_stream(
     inner: &Arc<Inner>,
     mut stream: TcpStream,
-    peer: SocketAddrV4,
+    peer: SocketAddr,
     web: Option<u64>,
     early: Vec<u8>,
 ) {
-    let ip = *peer.ip();
+    let ip = peer.ip();
     let deadline = Instant::now() + rand_between(inner.limits.handshake_deadline);
     let authed = match first_frame(inner, &mut stream, peer, deadline, early) {
         Ok(a) => a,
@@ -1245,6 +1374,7 @@ fn serve_stream(
         deadline,
         life: Mutex::new(None),
         node: AtomicBool::new(false),
+        enrolling: AtomicBool::new(false),
         probe: AtomicBool::new(false),
         told: AtomicBool::new(false),
         key_epoch: authed.key.epoch,
@@ -1284,6 +1414,9 @@ fn serve_stream(
         // `TcpHub::bind` holds this one while it promotes either kind
         let mut caps = lock(&inner.caps);
         let bound = conn.bound.load(Ordering::Relaxed);
+        if conn.enrolling.swap(false, Ordering::Relaxed) {
+            caps.release_enroll(ip);
+        }
         match web {
             _ if conn.probe.load(Ordering::Relaxed) => {}
             Some(_) if bound => lock(&inner.web_caps).release_auth(ip),
@@ -1327,7 +1460,7 @@ fn read_loop(
             match reader.next_frame() {
                 Ok(Some(frame)) => {
                     let n = frame.len();
-                    match inner.obfs.open_at(&frame, now_unix()) {
+                    match inner.obfs.open_from(&frame, now_unix(), conn.peer.ip()) {
                         Ok(o) => {
                             if o.previous {
                                 inner.drops.count_previous_key();
@@ -1343,6 +1476,16 @@ fn read_loop(
                                 previous: o.previous,
                             });
                         }
+                        // no fault of this connection: its source is past
+                        // its limit, there is no room, or the request is not
+                        // for this side. It is dropped, as over UDP, and the
+                        // session on the connection goes on.
+                        Err(
+                            r @ (Reject::Limited { .. } | Reject::ReplayFull | Reject::NotForUs),
+                        ) => {
+                            last_rx = Instant::now();
+                            inner.drops.count(r);
+                        }
                         Err(r) => {
                             // the secret this stream was opened under has
                             // just been retired: what no longer opens is the
@@ -1355,7 +1498,7 @@ fn read_loop(
                             }
                             if let Some(line) = inner.drops.reject(
                                 r,
-                                *conn.peer.ip(),
+                                conn.peer.ip(),
                                 if conn.web.is_some() {
                                     "lighthouse (https)"
                                 } else {
@@ -1488,6 +1631,74 @@ mod tests {
     }
 
     #[test]
+    fn both_listeners_of_a_port_stop_at_once() {
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            crate::errln!("skipped: no IPv6 on this machine");
+            return;
+        }
+        let server = TcpServer::start(
+            &["0.0.0.0:0".parse().unwrap()],
+            Arc::new(Obfs::new(&[7; 32])),
+            Arc::default(),
+            TcpLimits::default(),
+            |_| {},
+        )
+        .unwrap();
+        let port = server.local_addrs()[0].port();
+        // (IPv6 only, or the two could not share the port)
+        server
+            .listen6(format!("[::]:{port}").parse().unwrap())
+            .unwrap();
+        // (both threads in accept(2) first: one still starting would see the
+        // stop flag and leave without being woken)
+        thread::sleep(Duration::from_millis(200));
+        // a listener left unwoken is waited for until that deadline; anything
+        // sooner is a woken one, however busy the machine
+        let started = Instant::now();
+        server.shutdown();
+        assert!(started.elapsed() < STOP_WAIT);
+        for a in ["127.0.0.1", "::1"] {
+            let a = SocketAddr::new(a.parse().unwrap(), port);
+            assert!(TcpStream::connect(a).is_err(), "{a}");
+        }
+    }
+
+    #[test]
+    fn the_addresses_of_one_ipv6_network_count_as_one() {
+        let limits = TcpLimits {
+            unauth_per_ip: 2,
+            ..TcpLimits::default()
+        };
+        let mut caps = Caps::new(limits);
+        let at = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(caps.admit(at("2001:db8::1")).is_ok());
+        assert!(caps.admit(at("2001:db8::2:3:4:5")).is_ok());
+        assert_eq!(caps.admit(at("2001:db8::6")), Err(CapKind::UnauthPerIp));
+        assert!(caps.admit(at("2001:db8:0:1::1")).is_ok());
+        caps.release_unauth(at("2001:db8::ffff"));
+        assert!(caps.admit(at("2001:db8::6")).is_ok());
+    }
+
+    #[test]
+    fn a_listen_address_that_has_gone_does_not_hold_up_the_stop() {
+        let server = TcpServer::start(
+            &["127.0.0.1:0".parse().unwrap()],
+            Arc::new(Obfs::new(&[7; 32])),
+            Arc::default(),
+            TcpLimits::default(),
+            |_| {},
+        )
+        .unwrap();
+        // as after the address has gone: the wake-up connection reaches nobody
+        *lock(&server.addrs) = vec!["127.0.0.1:9".parse().unwrap()];
+        // (the accept thread is in accept(2) by then)
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        server.shutdown();
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
     fn a_full_queue_drops_the_oldest_data_first() {
         let q = SendQueue::new(1000);
         for i in 0..4u8 {
@@ -1568,6 +1779,61 @@ mod tests {
         assert!(t.join().unwrap().is_none());
         assert!(!q.push(d(10, 1), true).queued);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn enrollment_connections_have_a_cap_of_their_own() {
+        let mut c = Caps::new(TcpLimits {
+            max_enroll: 3,
+            enroll_per_ip: 2,
+            ..TcpLimits::default()
+        });
+        let ip = |n: u8| IpAddr::from([198, 51, 100, n]);
+        assert!(c.admit_enroll(ip(1)).is_ok());
+        assert!(c.admit_enroll(ip(1)).is_ok());
+        assert_eq!(c.admit_enroll(ip(1)), Err(CapKind::AuthPerIp));
+        assert!(c.admit_enroll(ip(2)).is_ok());
+        assert_eq!(c.admit_enroll(ip(3)), Err(CapKind::AuthTotal));
+        c.release_enroll(ip(1));
+        assert!(c.admit_enroll(ip(3)).is_ok());
+        // nodes are not counted here
+        assert!(c.admit(ip(1)).is_ok() && c.promote(ip(1)).is_ok());
+    }
+
+    #[test]
+    fn the_sources_of_one_ipv6_48_share_a_cap() {
+        let mut c = Caps::new(TcpLimits {
+            unauth_per_ip: 2,
+            ..TcpLimits::default()
+        });
+        let in48 = |net: u16| IpAddr::from([0x2001, 0xdb8, 1, net, 0, 0, 0, 1]);
+        for i in 0..8 {
+            assert!(c.admit(in48(i / 2)).is_ok(), "{i}");
+        }
+        assert_eq!(c.admit(in48(9)), Err(CapKind::UnauthPerIp));
+        assert!(c
+            .admit(IpAddr::from([0x2001, 0xdb8, 2, 0, 0, 0, 0, 1]))
+            .is_ok());
+        c.release_unauth(in48(0));
+        assert!(c.admit(in48(9)).is_ok());
+    }
+
+    #[test]
+    fn the_sources_of_one_ipv6_48_share_the_enrollment_places() {
+        let mut c = Caps::new(TcpLimits {
+            enroll_per_ip: 2,
+            ..TcpLimits::default()
+        });
+        let in48 = |net: u16| IpAddr::from([0x2001, 0xdb8, 1, net, 0, 0, 0, 1]);
+        for i in 0..8 {
+            assert!(c.admit_enroll(in48(i / 2)).is_ok(), "{i}");
+        }
+        assert_eq!(c.admit_enroll(in48(9)), Err(CapKind::AuthPerIp));
+        assert!(c
+            .admit_enroll(IpAddr::from([0x2001, 0xdb8, 2, 0, 0, 0, 0, 1]))
+            .is_ok());
+        c.release_enroll(in48(0));
+        assert!(c.admit_enroll(in48(9)).is_ok());
     }
 
     #[test]

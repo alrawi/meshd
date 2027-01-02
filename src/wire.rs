@@ -2,7 +2,7 @@
 //!
 //! Decoders are total: any byte string yields `Ok` or `Err`, never a panic.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use crate::cert::validate_name;
 use crate::codec::Reader;
@@ -42,6 +42,16 @@ pub const MSG_PROBE_DONE: u8 = 25;
 pub const MSG_FLOW_IP: u8 = 26;
 pub const MSG_REPAIR: u8 = 27;
 pub const MSG_REPORT: u8 = 28;
+/// IPv6 endpoints travel in messages of their own, which 0.8 and 0.9 ignore
+/// as they ignore every type they do not know.
+pub const MSG_REGISTER6: u8 = 29;
+pub const MSG_PEER6: u8 = 30;
+/// Node to node: what the sender takes and carries beyond 0.9.
+pub const MSG_CAPS: u8 = 31;
+/// Bit of [`Message::Caps`]: IPv6 packets may be sent to me.
+pub const CAPS_IPV6: u32 = 1;
+/// Bit of [`Message::Caps`]: as an exit node, I carry IPv6 as well.
+pub const CAPS_IPV6_EXIT: u32 = 2;
 
 /// The longest silence `ring_in` (of [`Message::Rest`] and
 /// [`Message::RestProbe`]) may ask for, in seconds; the shortest is 1. The
@@ -265,6 +275,19 @@ pub enum Message {
         epoch: u32,
         endpoints: Vec<SocketAddrV4>,
     },
+    /// Node to lighthouse, sent over IPv6: my IPv6 endpoints. The source of
+    /// the datagram is the address the lighthouse sees; it never moves the
+    /// session.
+    Register6(Vec<SocketAddrV6>),
+    /// Lighthouse to node, after the PEER it belongs to: that computer's
+    /// IPv6 endpoints.
+    Peer6 {
+        ip: Ipv4Addr,
+        endpoints: Vec<SocketAddrV6>,
+    },
+    /// Node to node: the bits [`CAPS_IPV6`] and [`CAPS_IPV6_EXIT`]. Bits not
+    /// known here are ignored.
+    Caps(u32),
     /// Lighthouse to node: another node's endpoints and certificate.
     Peer {
         endpoints: Vec<SocketAddrV4>,
@@ -480,6 +503,34 @@ fn put_endpoints(b: &mut Vec<u8>, eps: &[SocketAddrV4]) -> Result<()> {
     Ok(())
 }
 
+/// Each as `address [16] | port [2]`.
+fn put_endpoints6(b: &mut Vec<u8>, eps: &[SocketAddrV6]) -> Result<()> {
+    if eps.len() > MAX_ENDPOINTS {
+        return Err(Error::invalid("too many endpoints to encode"));
+    }
+    let n = u8::try_from(eps.len()).map_err(|_| Error::invalid("too many endpoints"))?;
+    b.push(n);
+    for ep in eps {
+        b.extend_from_slice(&ep.ip().octets());
+        b.extend_from_slice(&ep.port().to_be_bytes());
+    }
+    Ok(())
+}
+
+fn get_endpoints6(r: &mut Reader<'_>) -> Result<Vec<SocketAddrV6>> {
+    let n = usize::from(r.u8()?);
+    if n > MAX_ENDPOINTS {
+        return Err(Error::invalid("too many endpoints"));
+    }
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let ip = Ipv6Addr::from(r.array::<16>()?);
+        let port = r.u16()?;
+        v.push(SocketAddrV6::new(ip, port, 0, 0));
+    }
+    Ok(v)
+}
+
 fn get_endpoints(r: &mut Reader<'_>) -> Result<Vec<SocketAddrV4>> {
     let n = usize::from(r.u8()?);
     if n > MAX_ENDPOINTS {
@@ -516,6 +567,19 @@ impl Message {
                 b.push(MSG_REGISTER);
                 b.extend_from_slice(&epoch.to_be_bytes());
                 put_endpoints(&mut b, endpoints)?;
+            }
+            Message::Register6(endpoints) => {
+                b.push(MSG_REGISTER6);
+                put_endpoints6(&mut b, endpoints)?;
+            }
+            Message::Peer6 { ip, endpoints } => {
+                b.push(MSG_PEER6);
+                b.extend_from_slice(&ip.octets());
+                put_endpoints6(&mut b, endpoints)?;
+            }
+            Message::Caps(flags) => {
+                b.push(MSG_CAPS);
+                b.extend_from_slice(&flags.to_be_bytes());
             }
             Message::ProbeWait {
                 nonce,
@@ -685,6 +749,18 @@ impl Message {
                 r.finish()?;
                 Ok(Message::Register { epoch, endpoints })
             }
+            MSG_REGISTER6 => {
+                // (from 29 on, what follows the fields known here is ignored:
+                // a later version may add to a message)
+                let endpoints = get_endpoints6(&mut r)?;
+                Ok(Message::Register6(endpoints))
+            }
+            MSG_PEER6 => {
+                let ip = Ipv4Addr::from(r.array::<4>()?);
+                let endpoints = get_endpoints6(&mut r)?;
+                Ok(Message::Peer6 { ip, endpoints })
+            }
+            MSG_CAPS => Ok(Message::Caps(r.u32()?)),
             MSG_PEER_LIST => {
                 let rest = r.rest();
                 if !rest.len().is_multiple_of(4) || rest.len() > 4 * MAX_PEER_LIST {
@@ -925,6 +1001,50 @@ mod tests {
         assert_eq!(Message::decode(&enc).unwrap(), m);
         for n in 0..enc.len().min(min_len) {
             assert!(Message::decode(&enc[..n]).is_err(), "{m:?} prefix {n}");
+        }
+    }
+
+    /// The layouts of types 29 and 30.
+    #[test]
+    fn ipv6_endpoint_messages_are_laid_out_as_documented() {
+        let ep = SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 0x0102, 0, 0);
+        let mut one = ep.ip().octets().to_vec();
+        one.extend([1, 2]);
+        let register = Message::Register6(vec![ep]);
+        assert_eq!(register.encode().unwrap(), [&[29, 1][..], &one].concat());
+        let peer = Message::Peer6 {
+            ip: Ipv4Addr::new(10, 77, 0, 2),
+            endpoints: vec![ep, ep],
+        };
+        let want = [&[30, 10, 77, 0, 2, 2][..], &one, &one].concat();
+        assert_eq!(peer.encode().unwrap(), want);
+        check_msg(register, 20);
+        check_msg(peer, 42);
+        check_msg(Message::Register6(Vec::new()), 2);
+        let many = vec![ep; MAX_ENDPOINTS + 1];
+        assert!(Message::Register6(many).encode().is_err());
+        assert!(Message::decode(&[29, 33]).is_err(), "too many");
+    }
+
+    /// Unlike types 1 to 28, which are what they are, 29 and 30 may grow at
+    /// the end: a longer one is read as far as it is known.
+    #[test]
+    fn a_longer_register6_or_peer6_is_taken_and_a_shorter_one_is_not() {
+        let ep = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9, 0, 0);
+        for m in [
+            Message::Register6(vec![ep]),
+            Message::Register6(Vec::new()),
+            Message::Peer6 {
+                ip: Ipv4Addr::new(10, 77, 0, 2),
+                endpoints: vec![ep],
+            },
+        ] {
+            let mut enc = m.encode().unwrap();
+            for n in 0..enc.len() {
+                assert!(Message::decode(&enc[..n]).is_err(), "{m:?} cut at {n}");
+            }
+            enc.extend([0xff, 0, 7]);
+            assert_eq!(Message::decode(&enc).unwrap(), m);
         }
     }
 

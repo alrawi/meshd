@@ -28,14 +28,19 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # (part of a release's run: no action of anybody else and no cache, as in
+      # release.yml)
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - run: cargo build --locked --example web_hello
       - run: python3 -I tests/e2e/fingerprint.py selftest
       # A certificate or TLS failure against a real public site blocks; a network

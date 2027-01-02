@@ -56,6 +56,11 @@ case "$cmd ${1:-}" in
       d=$(dirname "$MESHD_CADDYFILE")
       mount --bind "$d" "$d" && mount -o remount,bind,ro "$d"
     fi
+    # "on-reload": what somebody else does meanwhile, run once
+    if [ -f "$FAKE_STATE/on-reload" ]; then
+      mv "$FAKE_STATE/on-reload" "$FAKE_STATE/on-reload.done"
+      sh "$FAKE_STATE/on-reload.done"
+    fi
     if [ -f "$FAKE_STATE/fail-reload" ]; then
       n=$(cat "$FAKE_STATE/fail-reload"); n=${n:-1}
       if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE_STATE/fail-reload"; echo "Job for caddy.service failed." >&2; exit 1; fi
@@ -74,6 +79,7 @@ case "$cmd" in
              exit 3 ;;
   show) case "$*" in
           *NRestarts*) if [ -f "$FAKE_STATE/restarting" ]; then n=$(cat "$FAKE_STATE/restarting"); echo $((n + 1)) > "$FAKE_STATE/restarting"; echo "$n"; else echo 0; fi ;;
+          *MainPID*) for a in "$@"; do :; done; [ ! -f "$FAKE_STATE/main.$a" ] || cat "$FAKE_STATE/main.$a" ;;
           *InvocationID*) [ -f "$FAKE_STATE/journal.inv" ] && echo 0123abcd ;;
         esac
         exit 0 ;;

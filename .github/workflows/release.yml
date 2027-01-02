@@ -15,11 +15,22 @@ on:
   # every pull request: all four targets must go on building
   pull_request:
 
+# A new push to a pull request replaces the runs of its older commits, which
+# would only queue behind each other. Every other run has a group of its own:
+# nothing on main or for a tag is cancelled or waits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # What a release is built with, named here only. The runner's own rustup
+  # installs it: this workflow runs no action of anybody else and takes no cache,
+  # since what it builds is run as root by everyone who installs.
+  RUST_VERSION: "1.101.0"
 
 jobs:
   build:
@@ -45,37 +56,44 @@ jobs:
       - name: Checkout (SHA-256 repository)
         env:
           TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
+            fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
 
       - name: Work out the version
+        env:
+          # (a tag's name may hold shell syntax: never written into the script)
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
           cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           echo "Cargo.toml version: $cargo_version"
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            tag="${{ github.ref_name }}"
+          if [ "$REF_TYPE" = tag ]; then
+            tag=$REF_NAME
             if [ "${tag#v}" != "$cargo_version" ]; then
               echo "::error::tag $tag does not match Cargo.toml version $cargo_version"
               exit 1
             fi
             version="$tag"
           else
-            version="0.0.0-$(printf '%s' "${{ github.sha }}" | cut -c1-7)"
+            version="0.0.0-$(printf '%s' "$SHA" | cut -c1-7)"
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "CARGO_VERSION=$cargo_version" >> "$GITHUB_ENV"
           echo "release version: $version"
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" "$TARGET"
+          rustup default "$RUST_VERSION"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          rustc --version
 
       - name: Install the build tools (Linux)
         if: runner.os == 'Linux'
@@ -163,13 +181,16 @@ jobs:
           cat "$name.tar.gz.sha256"
           ls -l "$name.tar.gz"
           tar -tzf "$name.tar.gz"
+          # the installer as a file of the release, from one of the builds
+          [ "$TARGET" != x86_64-unknown-linux-musl ] || cp ../install.sh .
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: meshd-${{ matrix.target }}
           path: |
             dist/meshd-*.tar.gz
             dist/meshd-*.tar.gz.sha256
+            dist/install.sh
           if-no-files-found: error
 
   # A release must look like the current Chrome. Not on pull requests, where ci.yml
@@ -191,7 +212,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -204,6 +225,7 @@ jobs:
           cd dist
           ls -l
           cat meshd-*.tar.gz.sha256 > SHA256SUMS
+          sha256sum install.sh >> SHA256SUMS
           sha256sum -c SHA256SUMS
           cat > ../notes.md <<NOTES
           Prebuilt \`meshd\` $TAG. No Rust toolchain needed.
@@ -215,7 +237,7 @@ jobs:
           | \`meshd-$TAG-aarch64-apple-darwin.tar.gz\` | Mac, Apple Silicon |
           | \`meshd-$TAG-x86_64-apple-darwin.tar.gz\` | Mac, Intel |
 
-          \`SHA256SUMS\` lists the checksum of every archive.
+          \`SHA256SUMS\` lists the checksum of every archive and of \`install.sh\`.
 
           **Upgrading a lighthouse from 0.8 or earlier:** use
           \`curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --upgrade\`,
@@ -246,7 +268,7 @@ jobs:
           # tag) already exists: add the files to it instead of creating it.
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$REPO" --clobber \
-              SHA256SUMS meshd-*.tar.gz meshd-*.tar.gz.sha256
+              SHA256SUMS install.sh meshd-*.tar.gz meshd-*.tar.gz.sha256
             # Keep what the author wrote and put the install notes under it.
             gh release view "$TAG" --repo "$REPO" --json body --jq .body > ../written.md
             if [ -s ../written.md ] && ! grep -q 'install.sh' ../written.md; then
@@ -257,5 +279,5 @@ jobs:
             fi
           else
             gh release create "$TAG" --repo "$REPO" --title "meshd $TAG" --notes-file ../notes.md \
-              SHA256SUMS meshd-*.tar.gz meshd-*.tar.gz.sha256
+              SHA256SUMS install.sh meshd-*.tar.gz meshd-*.tar.gz.sha256
           fi

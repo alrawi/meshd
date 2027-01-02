@@ -2,7 +2,7 @@
 //! beside the engine's: what a `stealth` profile probes with (see
 //! [`crate::stealth`]), dialled exactly like the doorbell it measures for.
 
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::cert::{now_unix, Crl, Kind};
 use crate::error::Error;
-use crate::obfs::{kind_of_message, Obfs, PacketKind};
+use crate::node::Bound;
+use crate::obfs::{kind_of_message, now_ts, Addressee, Obfs, PacketKind};
 use crate::pad::{Link, PadData};
 use crate::session::{Initiator, Session, TrustAnchor};
 use crate::stealth::{keepalive_period, ProbeResult};
@@ -29,10 +30,12 @@ pub struct Dialer {
     pub ca_pub: [u8; 32],
     pub crl: Option<Crl>,
     pub pad: PadData,
-    pub target: SocketAddrV4,
+    pub target: SocketAddr,
+    /// See [`TcpClient::set_other`].
+    pub other: Option<(Ipv4Addr, Ipv6Addr)>,
     pub web: Option<WebRoute>,
     pub fwmark: Option<u32>,
-    pub bound_if: Option<u32>,
+    pub bound: Bound,
     pub timing: ClientTiming,
 }
 
@@ -73,7 +76,8 @@ impl LhStream {
         let cover = d.obfs.clone();
         client.set_cover(move || cover.cover_datagram());
         client.set_silent(silent);
-        client.set_socket_opts(d.fwmark, d.bound_if);
+        client.set_socket_opts(d.fwmark, d.bound);
+        client.set_other(d.other);
         client.set_route(Some(d.target), d.web.clone());
         client.set_wanted(true);
 
@@ -210,7 +214,9 @@ impl LhStream {
 
 fn seal(obfs: &Obfs, pad: PadData, kind: PacketKind, pkt: &Packet) -> Result<Vec<u8>, String> {
     let bytes = pkt.encode().map_err(|e| e.to_string())?;
-    obfs.seal(kind, &bytes, pad.policy(kind, Link::Lighthouse))
+    let pad = pad.policy(kind, Link::Lighthouse);
+    let to = Some(Addressee::Lighthouse);
+    obfs.seal_out(None, kind, &bytes, pad, now_ts(), to)
         .ok_or_else(|| "packet too large".to_owned())
 }
 

@@ -13,7 +13,8 @@ directly keep doing so while the lighthouse is away.
 **New here? [docs/QUICKSTART.md](docs/QUICKSTART.md)**: a server and two
 computers in ten minutes, one command at a time.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full design and
+See [docs/DESIGN.md](docs/DESIGN.md) for the full design,
+[docs/PROTOCOL.md](docs/PROTOCOL.md) for what goes over the wire, and
 [docs/INSTALL.md](docs/INSTALL.md) for installing and running it.
 
 ## Status
@@ -35,8 +36,10 @@ mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
   or on Linux without one a veth pair,
   interface enumeration, OS routes for subnet routes and the exit node
   (Linux policy routing in a table of its own, macOS interface binding),
-  forwarding and NAT that only forward connections started from the mesh
-  (`nft`/`iptables`, `pf`), clean shutdown on SIGINT/SIGTERM, and recovery of
+  forwarding and NAT that let into the mesh nothing that was not started from
+  it (`nft`/`iptables`, `pf`; on Linux, where meshd switched forwarding on, the
+  other interfaces of that moment do not start to forward to each other),
+  clean shutdown on SIGINT/SIGTERM, and recovery of
   what a killed run left behind
 - packaging: systemd units for the node and the lighthouse, a launchd plist
   ([docs/INSTALL.md](docs/INSTALL.md))
@@ -44,15 +47,18 @@ mesh on Ubuntu Linux and macOS, including subnet routers and exit nodes.
 The Linux end-to-end test (`tests/e2e/netns.sh`: three nodes behind two NATs,
 a subnet router and an exit node, in network namespaces) and a macOS smoke test
 (`tests/e2e/macos-smoke.sh`) run in CI. The Linux path has been exercised end to
-end; on macOS the single-node smoke test is what has run so far, so expect rough
-edges with peers and exit nodes there. Not supported: IPv6, Windows, DNS
-management.
+end. On macOS CI runs one machine against peers on itself
+(`tests/e2e/macos-peers.sh`) as well; it has seen less use than Linux. Not supported: Windows, DNS management.
 
-**IPv6 is not tunnelled.** An exit node carries IPv4 only: on a machine with
-IPv6 connectivity, IPv6 traffic keeps going out directly, with the machine's
-real address, while an exit node is in use (meshd warns; see
-[docs/INSTALL.md](docs/INSTALL.md#ipv6-leak)). If the exit node is not
-available the client fails open and says so (`exit_strict = true` blocks IPv4
+**IPv6.** Every computer has an IPv6 mesh address beside the IPv4 one, and a
+Linux exit node with IPv6 of its own carries IPv6 for Linux clients. Otherwise
+(a macOS client or exit node, an exit node without IPv6, a release before 1.0)
+IPv6 beyond the local networks is refused while an exit node is in use, so that
+programs fall back to IPv4 and nothing leaves with the machine's real address
+(see [docs/INSTALL.md](docs/INSTALL.md#ipv6-and-exit-nodes)). An exit node in
+use that falls silent stays chosen: nothing goes out directly. If it cannot be
+used at all (never came up, after a restart while it is away, no longer
+allowed) the client fails open and says so (`exit_strict = true` blocks IPv4
 instead, on Linux).
 
 ## Install and set up (the wizard)
@@ -64,9 +70,9 @@ machine is, installs and starts the service, and checks that it works.
 curl -fsSL https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh
 ```
 
-(Without `curl`: `wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`.)
+(Without `curl`: `wget -qO- https://raw.githubusercontent.com/alrawi/meshd/main/install.sh | sh`; BusyBox's `wget` may check no certificate at all, so use `curl` there.)
 It detects the OS and CPU, downloads the matching release, verifies its
-SHA-256 checksum, and then walks you through the rest. Questions are read from
+SHA-256 checksum (which finds a damaged download, not a forged one), and then walks you through the rest. Questions are read from
 the terminal even though the script is piped; Enter accepts the answer in
 `[brackets]`.
 
@@ -180,7 +186,7 @@ macOS (Apple Silicon and Intel), each with a `.sha256` file. To install only the
 program with the script, add `--role binary`; a specific release is
 `... | sh -s -- --version vX.Y.Z`. Run the same release on every machine unless
 [docs/INSTALL.md](docs/INSTALL.md#upgrading) says two work together (0.5 to
-0.8 do).
+1.0 do).
 
 The repository is public, so plain `curl` works, with no GitHub
 account or tools needed:
@@ -204,7 +210,7 @@ machine, and the macOS note for downloads made in a browser, are in
 see [packaging/RELEASING.md](packaging/RELEASING.md).
 
 **Run the same release on the lighthouse and every node** unless the upgrade
-notes say that two work together (0.5 to 0.9 do). The wire format changes
+notes say that two work together (0.5 to 1.0 do). The wire format changes
 between some releases (0.2.0 changed it), and machines whose releases differ in
 it refuse each other's datagrams. To upgrade, replace the binary on
 every machine and restart, lighthouse first; keys, certificates and the join
@@ -285,7 +291,8 @@ datagram look like random bytes and makes meshd ignore anyone without it, so a
 port scan of the lighthouse, or a replay of recorded traffic, gets no answer
 (the port looks filtered, not closed; see INSTALL.md "Firewall"); whoever holds the string can
 recognise the traffic and ask to join (approval with `--code` is still the
-gate). The daemon never reads `ca.key`; only `approve` and `revoke` do.
+gate). The daemon never reads `ca.key`; only `approve`, `revoke` and the daily
+certificate renewal do.
 Clocks must agree to within two minutes (the handshake carries a timestamp).
 
 A computer whose line loses packets (a phone, a satellite link) can be told so
@@ -379,6 +386,11 @@ price of about N/2 bytes per datagram; `"mtu"` hides them entirely, costs nothin
 transfers of full-size packets, but 8 to 15 times the traffic for small
 packets and about 47 MB a day per idle peer. `meshd status` shows the value in
 use and where it came from. See DESIGN.md, "Padding and overhead".
+
+## Security
+
+What meshd protects and what it does not, where the keys are, what to do after
+a loss and how to report a fault: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## License
 

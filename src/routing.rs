@@ -5,7 +5,10 @@
 //! outputs say where an outbound packet goes and whether an inbound one may
 //! pass. DESIGN.md, "Routing", is the specification.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use blake2::digest::consts::U32;
+use blake2::{Blake2s, Digest as _};
 
 use crate::cert::{net_contains, nets_overlap, Cert, Kind};
 use crate::config::Config;
@@ -26,6 +29,8 @@ pub struct RouteEntry {
 pub struct ExitInfo {
     pub name: String,
     pub ip: Ipv4Addr,
+    /// It carries IPv6 to the internet, and we send it some.
+    pub ipv6: bool,
 }
 
 /// A route we refused to install, and why.
@@ -78,11 +83,122 @@ pub enum Outbound {
     Drop(DropReason),
 }
 
+/// The /48 of the IPv6 addresses inside a mesh: `fd` and 40 bits of a hash of
+/// the CA's public key.
+pub fn mesh6_prefix(ca_pub: &[u8; 32]) -> [u8; 6] {
+    let hash = Blake2s::<U32>::new()
+        .chain_update(b"meshd-ula-v1")
+        .chain_update(ca_pub)
+        .finalize();
+    [0xfd, hash[0], hash[1], hash[2], hash[3], hash[4]]
+}
+
+/// The IPv6 mesh address that goes with the IPv4 one: the prefix, zeros, and
+/// the IPv4 address in the last 32 bits. No certificate names it.
+pub fn mesh6_addr(prefix: [u8; 6], ip: Ipv4Addr) -> Ipv6Addr {
+    let mut a = [0u8; 16];
+    a[..6].copy_from_slice(&prefix);
+    a[12..].copy_from_slice(&ip.octets());
+    Ipv6Addr::from(a)
+}
+
+/// Addresses and length of an IPv6 packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6Info {
+    pub src: Ipv6Addr,
+    pub dst: Ipv6Addr,
+    /// The whole packet, header included.
+    pub len: usize,
+}
+
+pub fn parse_ipv6(pkt: &[u8]) -> Option<Ipv6Info> {
+    if pkt.len() < 40 || pkt[0] >> 4 != 6 {
+        return None;
+    }
+    let len = 40 + usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+    if len > pkt.len() || len > MAX_IP_PACKET {
+        return None;
+    }
+    let addr = |at: usize| <[u8; 16]>::try_from(&pkt[at..at + 16]).map(Ipv6Addr::from);
+    Some(Ipv6Info {
+        src: addr(8).ok()?,
+        dst: addr(24).ok()?,
+        len,
+    })
+}
+
+/// What tells the sender of a packet read from the device, as far as the
+/// packet says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    /// 6 is TCP, 17 UDP.
+    pub proto: u8,
+    /// Source and destination port; `None` in all but the first fragment.
+    pub ports: Option<(u16, u16)>,
+    /// The identification of a fragment; `None` in a packet that is whole.
+    pub fragment: Option<u32>,
+}
+
+/// The [`Sent`] of a TCP or UDP packet, whole or a fragment. IPv6 extension
+/// headers other than the fragment header are not looked past: the system
+/// puts none on an ordinary socket's packets.
+pub fn sent(pkt: &[u8]) -> Option<Sent> {
+    let (src, dst, proto, rest, offset, more, id): (IpAddr, IpAddr, u8, &[u8], u16, bool, u32) =
+        match pkt.first()? >> 4 {
+            4 => {
+                let h = parse_ipv4(pkt)?;
+                let ihl = usize::from(pkt[0] & 0x0f) * 4;
+                let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+                (
+                    h.src.into(),
+                    h.dst.into(),
+                    pkt[9],
+                    &pkt[ihl..h.len],
+                    frag & 0x1fff,
+                    frag & 0x2000 != 0,
+                    u32::from(u16::from_be_bytes([pkt[4], pkt[5]])),
+                )
+            }
+            6 => {
+                let h = parse_ipv6(pkt)?;
+                let (src, dst) = (h.src.into(), h.dst.into());
+                match (pkt[6], pkt.get(40..h.len)?) {
+                    (44, f) if f.len() >= 8 => {
+                        let frag = u16::from_be_bytes([f[2], f[3]]);
+                        let id = u32::from_be_bytes([f[4], f[5], f[6], f[7]]);
+                        (src, dst, f[0], &f[8..], frag >> 3, frag & 1 != 0, id)
+                    }
+                    (next, rest) => (src, dst, next, rest, 0, false, 0),
+                }
+            }
+            _ => return None,
+        };
+    if !matches!(proto, 6 | 17) {
+        return None;
+    }
+    let ports = match (offset, rest) {
+        (0, [a, b, c, d, ..]) => Some((u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d]))),
+        (0, _) => return None,
+        _ => None,
+    };
+    Some(Sent {
+        src,
+        dst,
+        proto,
+        ports,
+        fragment: (more || offset != 0).then_some(id),
+    })
+}
+
 /// Everything about *us* that routing depends on.
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub ip: Ipv4Addr,
     pub prefix: u8,
+    /// The mesh's IPv6 /48; `None`: no IPv6 inside the mesh here.
+    pub prefix6: Option<[u8; 6]>,
     /// Routes our own certificate grants us.
     pub routes: Vec<(Ipv4Addr, u8)>,
     pub exit: bool,
@@ -101,6 +217,7 @@ impl Policy {
         Policy {
             ip: own.ip,
             prefix: own.prefix,
+            prefix6: None,
             routes: own.routes.clone(),
             exit: own.exit,
             accept_routes: cfg.accept_routes,
@@ -108,6 +225,18 @@ impl Policy {
             forward: cfg.forward.unwrap_or(grants),
             local_subnets: local_subnets.to_vec(),
         }
+    }
+
+    /// Our IPv6 mesh address, if IPv6 is carried here.
+    pub fn ip6(&self) -> Option<Ipv6Addr> {
+        self.prefix6.map(|p| mesh6_addr(p, self.ip))
+    }
+
+    /// The IPv4 mesh address that `ip` goes with, if it is a mesh address.
+    pub fn mesh4_of(&self, ip: Ipv6Addr) -> Option<Ipv4Addr> {
+        let o = ip.octets();
+        let v4 = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+        (mesh6_addr(self.prefix6?, v4) == ip && self.mesh_contains(v4)).then_some(v4)
     }
 
     pub fn mesh_contains(&self, ip: Ipv4Addr) -> bool {
@@ -147,6 +276,7 @@ pub struct RouteTable {
 /// Compute the accepted routes and the exit node from peer certificates.
 pub fn build_table(policy: &Policy, peers: &[&Cert]) -> RouteTable {
     let mut t = RouteTable::default();
+    let mut exit_serial = 0;
     for peer in peers.iter().filter(|c| c.kind == Kind::Node) {
         if policy.accept_routes {
             for &(net, prefix) in &peer.routes {
@@ -166,10 +296,14 @@ pub fn build_table(policy: &Policy, peers: &[&Cert]) -> RouteTable {
                 }
             }
         }
-        if policy.is_exit(peer) && t.exit.is_none() {
+        // Two certificates with the exit node's name: an expired one that is
+        // still held, and its successor, which has the higher serial.
+        if policy.is_exit(peer) && (t.exit.is_none() || peer.serial > exit_serial) {
+            exit_serial = peer.serial;
             t.exit = Some(ExitInfo {
                 name: peer.name.clone(),
                 ip: peer.ip,
+                ipv6: false, // the engine knows what the peer said
             });
         }
     }
@@ -256,6 +390,64 @@ pub fn select_outbound(
     match &table.exit {
         Some(e) => Outbound::Peer(e.ip),
         None => Outbound::Drop(DropReason::NoRoute),
+    }
+}
+
+/// [`select_outbound`] for IPv6: a mesh address goes to its computer, the
+/// internet (global unicast) to `exit`, the exit node that carries IPv6.
+pub fn select_outbound6(
+    policy: &Policy,
+    peer_known: impl Fn(Ipv4Addr) -> bool,
+    exit: Option<Ipv4Addr>,
+    dst: Ipv6Addr,
+) -> Outbound {
+    match policy.mesh4_of(dst) {
+        Some(ip) if ip == policy.ip => Outbound::Drop(DropReason::ToSelf),
+        Some(ip) if peer_known(ip) => Outbound::Peer(ip),
+        Some(_) => Outbound::Drop(DropReason::UnknownPeer),
+        None => match exit {
+            Some(ip) if is_global6(dst) => Outbound::Peer(ip),
+            _ => Outbound::Drop(DropReason::NoRoute),
+        },
+    }
+}
+
+/// Global unicast, `2000::/3`.
+fn is_global6(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xe000 == 0x2000
+}
+
+/// What an exit node never forwards to over IPv6: anything but global
+/// unicast, and the /64 of each of its own addresses (`own`), where its
+/// neighbours are. Its own addresses themselves are its own services.
+pub fn is_exit_forbidden_dst6(ip: Ipv6Addr, own: &[Ipv6Addr]) -> bool {
+    let neighbour = own.iter().any(|o| o.segments()[..4] == ip.segments()[..4]);
+    !is_global6(ip) || (neighbour && !own.contains(&ip))
+}
+
+/// [`check_inbound`] for IPv6. From the sender's mesh address to ours, or
+/// through an exit node: from the internet if the sender is the exit node we
+/// chose, to the internet if `carry` says that we are one that carries IPv6
+/// (it holds our own addresses).
+pub fn check_inbound6(
+    policy: &Policy,
+    peer: &Cert,
+    carry: Option<&[Ipv6Addr]>,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+) -> std::result::Result<(), DropReason> {
+    let ours = Some(dst) == policy.ip6();
+    match policy.mesh4_of(src) {
+        Some(ip) if ip == peer.ip => {}
+        None if ours && policy.is_exit(peer) && is_global6(src) => return Ok(()),
+        _ => return Err(DropReason::SourceNotAllowed),
+    }
+    if ours {
+        return Ok(());
+    }
+    match carry {
+        Some(own) if !is_exit_forbidden_dst6(dst, own) => Ok(()),
+        _ => Err(DropReason::DestNotAllowed),
     }
 }
 
@@ -458,6 +650,106 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_mesh_addresses() {
+        let prefix = mesh6_prefix(&[1; 32]);
+        assert_eq!(prefix[0], 0xfd);
+        assert_ne!(prefix, mesh6_prefix(&[2; 32]));
+        let a = |last| mesh6_addr(prefix, ip(10, 77, 0, last));
+        let (own, peer) = (cert("a", 2, &[], false), cert("b", 3, &[], false));
+        let mut pol = policy(&own, |_| {}, &[]);
+        // off until there is a prefix
+        assert_eq!(pol.ip6(), None);
+        assert_eq!(pol.mesh4_of(a(3)), None);
+        pol.prefix6 = Some(prefix);
+        assert_eq!(pol.ip6(), Some(a(2)));
+        assert_eq!(pol.mesh4_of(a(3)), Some(ip(10, 77, 0, 3)));
+        // outside the IPv4 mesh, or not zero in between
+        assert_eq!(pol.mesh4_of(mesh6_addr(prefix, ip(10, 78, 0, 3))), None);
+        let mut o = a(3).octets();
+        o[8] = 1;
+        assert_eq!(pol.mesh4_of(Ipv6Addr::from(o)), None);
+
+        let known = |i| i == peer.ip;
+        let out = |dst| select_outbound6(&pol, known, None, dst);
+        assert_eq!(out(a(3)), Outbound::Peer(peer.ip));
+        assert_eq!(out(a(2)), Outbound::Drop(DropReason::ToSelf));
+        assert_eq!(out(a(4)), Outbound::Drop(DropReason::UnknownPeer));
+        let far: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert_eq!(out(far), Outbound::Drop(DropReason::NoRoute));
+
+        let ci = |src, dst| check_inbound6(&pol, &peer, None, src, dst);
+        assert_eq!(ci(a(3), a(2)), Ok(()));
+        for src in [a(2), a(4), far] {
+            assert_eq!(ci(src, a(2)), Err(DropReason::SourceNotAllowed));
+        }
+        for dst in [a(3), a(4), far] {
+            assert_eq!(ci(a(3), dst), Err(DropReason::DestNotAllowed));
+        }
+    }
+
+    #[test]
+    fn ipv6_through_an_exit_node() {
+        let prefix = mesh6_prefix(&[1; 32]);
+        let a = |last| mesh6_addr(prefix, ip(10, 77, 0, last));
+        let six = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        let (client, exit) = (cert("a", 2, &[], false), cert("x", 3, &[], true));
+        let far = six("2001:db8:9::1");
+        // the client, which chose x
+        let mut pol = policy(&client, |c| c.exit_node = Some("x".into()), &[]);
+        pol.prefix6 = Some(prefix);
+        let out = |e, dst| select_outbound6(&pol, |i| i == exit.ip, e, dst);
+        assert_eq!(out(Some(exit.ip), far), Outbound::Peer(exit.ip));
+        assert_eq!(out(None, far), Outbound::Drop(DropReason::NoRoute));
+        for local in ["fe80::1", "ff02::1", "fd00::1", "::1"] {
+            assert_eq!(
+                out(Some(exit.ip), six(local)),
+                Outbound::Drop(DropReason::NoRoute),
+                "{local}"
+            );
+        }
+        let from_exit = |src, dst| check_inbound6(&pol, &exit, None, src, dst);
+        assert_eq!(from_exit(far, a(2)), Ok(()));
+        assert_eq!(from_exit(a(3), a(2)), Ok(()));
+        assert_eq!(from_exit(a(4), a(2)), Err(DropReason::SourceNotAllowed));
+        for src in ["fe80::1", "fd00::1", "ff02::1", "::1"] {
+            assert_eq!(from_exit(six(src), a(2)), Err(DropReason::SourceNotAllowed));
+        }
+        assert_eq!(from_exit(far, a(4)), Err(DropReason::SourceNotAllowed));
+        // only the exit we chose may bring the internet
+        let other = cert("y", 4, &[], true);
+        assert_eq!(
+            check_inbound6(&pol, &other, None, far, a(2)),
+            Err(DropReason::SourceNotAllowed)
+        );
+
+        // the exit node
+        let mut pol = policy(&exit, |_| {}, &[]);
+        pol.prefix6 = Some(prefix);
+        let own = [six("2001:db8:1::5"), six("fd12::5")];
+        let from = |carry: bool, src, dst| {
+            check_inbound6(&pol, &client, carry.then_some(&own[..]), src, dst)
+        };
+        assert_eq!(from(true, a(2), far), Ok(()));
+        assert_eq!(from(true, a(2), own[0]), Ok(()));
+        assert_eq!(from(false, a(2), far), Err(DropReason::DestNotAllowed));
+        for dst in [
+            six("2001:db8:1::6"), // a neighbour
+            six("fd12::6"),
+            six("fe80::1"),
+            six("ff02::1"),
+            six("::1"),
+            a(4),
+        ] {
+            assert_eq!(
+                from(true, a(2), dst),
+                Err(DropReason::DestNotAllowed),
+                "{dst}"
+            );
+        }
+        assert_eq!(from(true, far, far), Err(DropReason::SourceNotAllowed));
+    }
+
+    #[test]
     fn longest_prefix_wins_and_ties_go_to_lowest_peer() {
         let me = cert("me", 2, &[], false);
         let wide = cert("wide", 5, &[(ip(192, 168, 0, 0), 16)], false);
@@ -533,6 +825,17 @@ mod tests {
     }
 
     #[test]
+    fn a_name_issued_again_means_the_newer_exit_node() {
+        let me = cert("me", 2, &[], false);
+        let (old, new) = (cert("gw", 3, &[], true), cert("gw", 4, &[], true));
+        let pol = policy(&me, |c| c.exit_node = Some("gw".into()), &[]);
+        for peers in [[&old, &new], [&new, &old]] {
+            let t = build_table(&pol, &peers);
+            assert_eq!(t.exit.map(|e| e.ip), Some(new.ip));
+        }
+    }
+
+    #[test]
     fn exit_node_resolution_by_name() {
         let me = cert("me", 2, &[], false);
         let exit = cert("gw", 3, &[], true);
@@ -543,7 +846,8 @@ mod tests {
             t.exit,
             Some(ExitInfo {
                 name: "gw".into(),
-                ip: ip(10, 77, 0, 3)
+                ip: ip(10, 77, 0, 3),
+                ipv6: false
             })
         );
         assert_eq!(

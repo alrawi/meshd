@@ -1016,6 +1016,15 @@ fn a_flood_of_tiny_relays_gets_padding_only_from_the_budget() {
             full += usize::from(len > 1000);
         }
     }
+    // a stall longer than the reader's wait: the rest is still to come
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while received < N && std::time::Instant::now() < end {
+        for (len, natural) in y.recv_lengths(Duration::from_millis(100)) {
+            received += 1;
+            added += len - natural;
+            full += usize::from(len > 1000);
+        }
+    }
     let elapsed = t0.elapsed().as_secs_f64();
     let st = s.lh.stats();
     println!(
@@ -1147,8 +1156,9 @@ fn relayed_packets_follow_the_session_the_node_is_still_using() {
 /// A packet of an older session that arrives a moment after the newer
 /// session's own (the network reordered them) does not take the node back to
 /// the older one: relayed packets keep going to the session that spoke last
-/// *in time*. Once the newer one has been quiet for a while, the older
-/// speaker wins again (see the test above).
+/// *in time*. What it asks to have relayed is relayed all the same. Once the
+/// newer one has been quiet for a while, the older speaker wins again (see
+/// the test above).
 #[test]
 fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
     let s = setup();
@@ -1167,7 +1177,7 @@ fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
         raw
     };
     let mut old = connect(&s);
-    let (mut y, _cy) = s.client("y");
+    let (mut y, cy) = s.client("y");
     let mut new = connect(&s);
     let relayed = |r: &mut Raw| {
         r.recv_all(SHORT)
@@ -1187,6 +1197,20 @@ fn a_reordered_packet_of_an_old_session_does_not_move_the_node_back() {
     });
     assert!(relayed(&mut new), "the newer session keeps the node");
     assert!(!relayed(&mut old), "the straggler took the node back");
+
+    // a straggler's own packet for another node still gets there
+    new.send(&Message::Ping(4));
+    old.send(&Message::Relay {
+        ip: cy.ip,
+        inner: vec![0x01, 7, 7, 7],
+        pad: 0,
+    });
+    assert!(
+        y.recv_all(SHORT)
+            .iter()
+            .any(|m| matches!(m, Message::Relay { inner, .. } if inner == &[0x01, 7, 7, 7])),
+        "the straggler's relayed packet was lost"
+    );
 
     // later, the older one is the one that speaks: it gets them
     std::thread::sleep(Duration::from_millis(600));
@@ -1283,4 +1307,358 @@ fn a_node_that_returns_to_its_address_is_told_to_the_others() {
     assert!(!y.recv_all(Duration::from_millis(100)).iter().any(of_x));
     x.send(&register);
     assert!(y.recv_all(SHORT).iter().any(of_x), "y is not told");
+}
+
+// ---- IPv6 -----------------------------------------------------------
+
+fn eps6(list: &[&str]) -> Vec<std::net::SocketAddrV6> {
+    list.iter().map(|s| s.parse().unwrap()).collect()
+}
+
+/// The next PEER6 about `about`; other messages are passed over.
+fn next_peer6(c: &mut Raw, about: Ipv4Addr) -> Vec<std::net::SocketAddrV6> {
+    loop {
+        match c.recv(WAIT).expect("a PEER6") {
+            Message::Peer6 { ip, endpoints } if ip == about => return endpoints,
+            _ => {}
+        }
+    }
+}
+
+/// The PONG to `nonce`: everything sent before the PING has been dealt with.
+fn settle(c: &mut Raw, nonce: u64) -> Vec<Message> {
+    c.send(&Message::Ping(nonce));
+    let mut seen = Vec::new();
+    loop {
+        match c.recv(WAIT).expect("a PONG") {
+            Message::Pong(n) if n == nonce => return seen,
+            m => seen.push(m),
+        }
+    }
+}
+
+#[test]
+fn ipv6_endpoints_go_to_those_who_sent_their_own() {
+    let s = setup();
+    let (mut x, cx) = s.client("x");
+    let (mut y, _) = s.client("y");
+    let (mut old, _) = s.client("old");
+
+    // Over IPv4, so that this runs on a machine without IPv6 too.
+    x.send(&Message::Register6(eps6(&[
+        "[2001:db8::5]:4000",
+        "[fd00::5]:4000",
+        "[fe80::5]:4000",
+        "[::ffff:192.0.2.1]:4000",
+        "[ff02::1]:4000",
+        "[2001:db8::5]:0",
+    ])));
+    let want = eps6(&["[2001:db8::5]:4000", "[fd00::5]:4000"]);
+    // Y's own comes after that change was pushed: it is told all the same.
+    y.recv_all(Duration::from_millis(1500));
+    y.send(&Message::Register6(Vec::new()));
+    assert_eq!(next_peer6(&mut y, cx.ip), want);
+
+    // a node that never sent one is told nothing new, in replies and pushes
+    old.send(&Message::Register {
+        epoch: 1,
+        endpoints: eps(&["192.168.1.5:4000"]),
+    });
+    let mut seen = old.recv_all(Duration::from_millis(1500));
+    seen.extend(settle(&mut old, 1));
+    assert!(seen
+        .iter()
+        .any(|m| matches!(m, Message::Peer { cert, .. } if Cert::decode(cert).unwrap() == cx)));
+    assert!(
+        !seen.iter().any(|m| matches!(m, Message::Peer6 { .. })),
+        "{seen:?}"
+    );
+
+    // and the addresses of one that has none left go too
+    x.send(&Message::Register6(Vec::new()));
+    loop {
+        if next_peer6(&mut y, cx.ip).is_empty() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn register6_does_not_move_where_a_node_is_answered() {
+    let s = setup();
+    let (mut x, _) = s.client("x");
+    let (mut y, cy) = s.client("y");
+
+    // the same session, from another socket
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    other.set_read_timeout(Some(SHORT)).unwrap();
+    let own = std::mem::replace(&mut x.sock, other);
+    x.send(&Message::Register6(Vec::new()));
+    let other = std::mem::replace(&mut x.sock, own);
+
+    y.send(&Message::Register6(eps6(&["[2001:db8::7]:4000"])));
+    assert_eq!(next_peer6(&mut x, cy.ip), eps6(&["[2001:db8::7]:4000"]));
+    let mut buf = [0u8; 2048];
+    assert!(other.recv_from(&mut buf).is_err(), "answered elsewhere");
+}
+
+/// What a REGISTER6 said stays through REGISTERs, which are IPv4's (they come
+/// without it over TCP, and first when a node wakes), until enough have come
+/// with no REGISTER6 among them. A REGISTER6 alone says nothing about IPv4.
+#[test]
+fn each_family_stays_known_while_only_the_other_speaks() {
+    let timing = meshd::lighthouse::Timing {
+        register_per_session: Limit {
+            burst: 64.0,
+            per_sec: 32.0,
+        },
+        ..fast_lh_timing()
+    };
+    let s = setup_full(true, None, timing);
+    let (mut x, cx) = s.client("x");
+    let (mut y, _) = s.client("y");
+    let six = eps6(&["[2001:db8::5]:4000"]);
+    let register = |c: &mut Raw, at: &str| {
+        c.send(&Message::Register {
+            epoch: 1,
+            endpoints: eps(&[at]),
+        });
+    };
+    let peer6_of_x = |m: &Message| match m {
+        Message::Peer6 { ip, endpoints } if *ip == cx.ip => Some(endpoints.clone()),
+        _ => None,
+    };
+
+    y.send(&Message::Register6(Vec::new()));
+    register(&mut y, "192.168.1.6:4000");
+    register(&mut x, "192.168.1.5:4000");
+    x.send(&Message::Register6(six.clone()));
+    y.recv_all(Duration::from_millis(1500));
+
+    // IPv4 speaks alone: IPv6 stays
+    for _ in 0..3 {
+        register(&mut x, "192.168.1.5:4000");
+    }
+    settle(&mut x, 1);
+    register(&mut y, "192.168.1.6:4000");
+    let told: Vec<_> = settle(&mut y, 2).iter().filter_map(peer6_of_x).collect();
+    assert_eq!(told, std::slice::from_ref(&six));
+
+    // IPv6 speaks alone: nothing is pushed about IPv4, not even when the
+    // node's address there looks different by now (seen from another socket)
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let own = std::mem::replace(&mut x.sock, other);
+    x.send(&Message::Ping(3));
+    assert!(x.recv(WAIT).is_some());
+    let other = std::mem::replace(&mut x.sock, own);
+    y.recv_all(Duration::from_millis(1500));
+    let before = s.lh.stats().peer_pushes;
+    x.send(&Message::Register6(six.clone()));
+    assert_eq!(y.recv_all(Duration::from_millis(1500)), []);
+    assert_eq!(s.lh.stats().peer_pushes, before);
+    drop(other);
+
+    // and IPv6 that stays away while the node goes on registering is dropped
+    for _ in 0..6 {
+        register(&mut x, "192.168.1.5:4000");
+    }
+    loop {
+        if next_peer6(&mut y, cx.ip).is_empty() {
+            break;
+        }
+    }
+}
+
+/// Over IPv6 itself; not run where the machine has none.
+#[test]
+fn a_node_reaches_the_lighthouse_over_ipv6() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    }
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
+    let mut o = meshd::lighthouse::LighthouseOpts::new(
+        ca_dir.clone(),
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    );
+    o.timing = fast_lh_timing();
+    o.allow_loopback_endpoints = true;
+    o.listen6 = Some("[::1]:0".parse().unwrap());
+    let lh = meshd::lighthouse::start(o).unwrap();
+    let connect = |name: &str, at: std::net::SocketAddr| {
+        let (cert, key) = issue(&ca_dir, name, &[], false);
+        let mut raw = Raw::connect(at, &secret, &cert, &key, &ca_pub, Kind::Lighthouse)
+            .expect("handshake with the lighthouse");
+        assert!(matches!(raw.recv(WAIT), Some(Message::Ping(_))));
+        (raw, cert)
+    };
+    let (mut six, c6) = connect("six", lh.local_addr6().unwrap());
+    let (mut four, c4) = connect("four", lh.local_addr());
+
+    six.send(&Message::Register6(Vec::new()));
+    four.send(&Message::Register6(Vec::new()));
+    let seen_at = six.sock.local_addr().unwrap();
+    let std::net::SocketAddr::V6(seen_at) = seen_at else {
+        panic!("{seen_at}")
+    };
+    loop {
+        // the address it was seen at, and nothing else
+        if next_peer6(&mut four, c6.ip) == [seen_at] {
+            break;
+        }
+    }
+
+    // relayed between the families, both ways
+    for (from, to, who) in [(0, 1, c6.ip), (1, 0, c4.ip)] {
+        let ends = [&mut six, &mut four];
+        let other = if to == 1 { c4.ip } else { c6.ip };
+        ends[from].send(&Message::Relay {
+            ip: other,
+            inner: vec![0x01, 1, 2, 3],
+            pad: 0,
+        });
+        loop {
+            if let Message::Relay { ip, .. } = ends[to].recv(WAIT).expect("relayed") {
+                assert_eq!(ip, who);
+                break;
+            }
+        }
+    }
+}
+
+/// Nothing from type 29 on goes over a session before the node has used it:
+/// 0.8 and 0.9 would not take such a session into use.
+#[test]
+fn a_peer6_waits_for_the_node_to_use_its_new_session() {
+    let s = setup();
+    let (cert, key) = issue(&s.ca_dir, "x", &[], false);
+    let connect = || {
+        let at = s.lh.local_addr();
+        Raw::connect(at, &s.secret, &cert, &key, &s.ca_pub, Kind::Lighthouse)
+            .expect("handshake with the lighthouse")
+    };
+    let mut old = connect();
+    assert!(matches!(old.recv(WAIT), Some(Message::Ping(_))));
+    let (mut y, cy) = s.client("y");
+    old.send(&Message::Register6(Vec::new()));
+    y.send(&Message::Register6(eps6(&["[2001:db8::7]:4000"])));
+    assert_eq!(next_peer6(&mut old, cy.ip), eps6(&["[2001:db8::7]:4000"]));
+
+    // a renewal: the lighthouse's first packet, and nothing from x yet
+    let mut new = connect();
+    assert!(matches!(new.recv(WAIT), Some(Message::Ping(_))));
+    y.send(&Message::Register6(eps6(&["[2001:db8::8]:4000"])));
+    assert_eq!(next_peer6(&mut old, cy.ip), eps6(&["[2001:db8::8]:4000"]));
+    let got = new.recv_all(SHORT);
+    assert!(
+        !got.iter().any(|m| matches!(m, Message::Peer6 { .. })),
+        "{got:?}"
+    );
+}
+
+/// After a restart every computer behind one address calls at once: thirty
+/// are within what one source may send and hold. (It guards against a limit
+/// that is too tight, and passes without one too.)
+#[test]
+fn thirty_computers_behind_one_address_all_start_at_once() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    let ca_pub = init_ca(&ca_dir);
+    let secret = secret_of(&ca_dir);
+    let lh = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    let idents: Vec<_> = (0..30)
+        .map(|i| issue(&ca_dir, &format!("n{i}"), &[], false))
+        .collect();
+    std::thread::scope(|s| {
+        for (cert, key) in &idents {
+            let (addr, secret, ca_pub) = (lh.local_addr(), &secret, &ca_pub);
+            s.spawn(move || {
+                Raw::connect(addr, secret, cert, key, ca_pub, Kind::Lighthouse)
+                    .expect("a handshake with the lighthouse");
+            });
+        }
+    });
+    assert_eq!(lh.stats().handshakes_limited, 0);
+}
+
+/// The lighthouse asks the limit before it remembers: what is refused for its source's limit is
+/// not remembered, so the same datagram again is limited and no repeat.
+#[test]
+fn the_lighthouse_asks_the_limit_before_it_remembers() {
+    use meshd::obfs::Obfs;
+    use std::net::UdpSocket;
+    let tmp = TempDir::new();
+    let dir = tmp.join("lh");
+    init_ca(&dir);
+    let mut timing = fast_lh_timing();
+    timing.handshake_per_ip = Limit {
+        burst: 1.0,
+        per_sec: 0.01,
+    };
+    let lh = start_lighthouse(&dir, 0, timing);
+    let obfs = Obfs::new(&secret_of(&dir));
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let hs1 = || {
+        let kp = meshd::session::generate_static_keypair().unwrap();
+        let mut i = meshd::session::Initiator::new(&kp.private, vec![1]).unwrap();
+        let p = Packet::Hs1 {
+            init_idx: 7,
+            msg: i.write_msg1().unwrap(),
+        };
+        seal_as(&obfs, PacketKind::Handshake, &p.encode().unwrap()).unwrap()
+    };
+    send_to(&sock, &hs1(), lh.local_addr());
+    let second = hs1();
+    send_to(&sock, &second, lh.local_addr());
+    send_to(&sock, &second, lh.local_addr());
+    wait_until("both are counted", WAIT, || {
+        let s = lh.stats();
+        s.handshakes_limited + s.obfs_replayed >= 2
+    });
+    let s = lh.stats();
+    assert_eq!((s.handshakes_limited, s.obfs_replayed), (2, 0));
+}
+
+/// Two daemons on one state directory would push against each other.
+#[test]
+fn a_second_lighthouse_on_the_same_directory_does_not_start() {
+    let tmp = TempDir::new();
+    let ca_dir = tmp.join("lh");
+    init_ca(&ca_dir);
+    let first = start_lighthouse(&ca_dir, 0, fast_lh_timing());
+    let second = meshd::lighthouse::start(meshd::lighthouse::LighthouseOpts {
+        timing: fast_lh_timing(),
+        allow_loopback_endpoints: true,
+        ..meshd::lighthouse::LighthouseOpts::new(ca_dir.clone(), "127.0.0.1:0".parse().unwrap())
+    });
+    let said = second.err().expect("a second one").to_string();
+    assert!(said.contains("another lighthouse is running"), "{said}");
+    drop(first);
+}
+
+/// Two certificates with one serial and two keys: the lighthouse stays with
+/// the one it has, so that the two cannot push each other out.
+#[test]
+fn a_second_key_with_the_same_serial_does_not_take_over() {
+    let mesh = Mesh::new();
+    let (cert, key) = issue(&mesh.ca_dir, "b", &[], false);
+    let kp = meshd::session::generate_static_keypair().unwrap();
+    let mut twin = cert.clone();
+    twin.pubkey = kp.public;
+    twin.sign(&meshd::ca::load_ca_key(&mesh.ca_dir).unwrap())
+        .unwrap();
+    let first = mesh.node_with("b", cert, key, &mesh.ca_pub, NodeCfg::default());
+    wait_until("b to reach the lighthouse", WAIT, || {
+        first.status().lighthouse == meshd::node::LighthouseState::Up
+    });
+    let second = mesh.node_with("twin", twin, kp.private, &mesh.ca_pub, NodeCfg::default());
+    wait_until("the second key to be refused", WAIT, || {
+        mesh.lh().stats().handshakes_rejected >= 1
+    });
+    assert_ne!(second.status().lighthouse, meshd::node::LighthouseState::Up);
+    assert_eq!(mesh.lh().stats().nodes_online, 1);
+    assert_eq!(first.status().lighthouse, meshd::node::LighthouseState::Up);
 }

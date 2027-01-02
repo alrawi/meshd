@@ -2,9 +2,10 @@
 //! private key is never readable by others, not even briefly.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Mode for private key material.
 pub const MODE_PRIVATE: u32 = 0o600;
@@ -40,6 +41,19 @@ fn write_temp(path: &Path, data: &[u8], mode: u32) -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "could not create a temporary file",
     ))
+}
+
+/// Remove a directory in which something was being built when `error` stopped
+/// it. If it cannot be removed, the error says so too, and names it: a key may
+/// be in it.
+pub(crate) fn discard_stage(stage: &Path, error: crate::Error) -> crate::Error {
+    match fs::remove_dir_all(stage) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => crate::Error::state(format!(
+            "{error}; {} could not be removed ({e}) and holds the CA key: delete it",
+            stage.display()
+        )),
+        _ => error,
+    }
 }
 
 /// fsync a directory so that renames, links and unlinks inside it survive a
@@ -139,6 +153,34 @@ pub fn lock_exclusive(path: &Path) -> io::Result<FileLock> {
     Ok(FileLock { _file: file })
 }
 
+/// [`lock_exclusive`] that says it is waiting and in the end gives up:
+/// `waiting` is called once after `tell_after`, and `Ok(None)` is returned
+/// after `give_up`.
+pub fn lock_exclusive_within(
+    path: &Path,
+    tell_after: Duration,
+    give_up: Duration,
+    waiting: impl FnOnce(),
+) -> io::Result<Option<FileLock>> {
+    let start = Instant::now();
+    let mut waiting = Some(waiting);
+    loop {
+        if let Some(lock) = try_lock_exclusive(path)? {
+            return Ok(Some(lock));
+        }
+        let waited = start.elapsed();
+        if waited >= give_up {
+            return Ok(None);
+        }
+        if waited >= tell_after {
+            if let Some(say) = waiting.take() {
+                say();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Like [`lock_exclusive`] but never waits: `Ok(None)` if another file
 /// description (another process, or another call in this one) holds the lock.
 pub fn try_lock_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
@@ -224,6 +266,36 @@ pub fn prepare_runtime_dir(dir: &Path, owner: u32, state_file: &str) -> io::Resu
         Err(e) => return Err(e),
     }
     Ok(())
+}
+
+/// The most that [`read_small`] takes: far more than a waiting request or a
+/// certificate needs.
+pub(crate) const SMALL_FILE: u64 = 4096;
+
+/// What a file holds that another program, with fewer rights, has put there:
+/// a regular file of at most [`SMALL_FILE`] bytes. A link is not followed, and
+/// a pipe is not waited on.
+pub(crate) fn read_small(path: &Path) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => io::Error::new(e.kind(), "is a link"),
+            _ => e,
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "is not a regular file",
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(SMALL_FILE + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > SMALL_FILE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "is too large"));
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -336,6 +408,23 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_for_a_lock_is_said_and_ends() {
+        let d = tmp();
+        let path = d.join("z.lock");
+        let (short, long) = (Duration::from_millis(100), Duration::from_millis(400));
+        let held = try_lock_exclusive(&path).unwrap().expect("free");
+        let mut told = 0;
+        let start = Instant::now();
+        let got = lock_exclusive_within(&path, short, long, || told += 1).unwrap();
+        assert!(got.is_none() && start.elapsed() >= long);
+        assert_eq!(told, 1);
+        drop(held);
+        let got = lock_exclusive_within(&path, short, long, || told += 1).unwrap();
+        assert!(got.is_some());
+        assert_eq!(told, 1, "a free lock is taken without a word");
+    }
+
+    #[test]
     fn lock_excludes_until_dropped() {
         let d = tmp();
         let path = d.join("x.lock");
@@ -352,5 +441,25 @@ mod tests {
         drop(first);
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_stage_that_stays_is_named() {
+        let d = std::env::temp_dir().join(format!("meshd-stage-{:016x}", rand::random::<u64>()));
+        let inner = d.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("ca.key"), "x").unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o500)).unwrap();
+        // (root is stopped by no mode: nothing to see then)
+        if fs::write(inner.join("probe"), "").is_err() {
+            let said = discard_stage(&d, crate::Error::state("first")).to_string();
+            assert!(said.starts_with("first; "), "{said}");
+            assert!(said.contains(&d.display().to_string()), "{said}");
+            assert!(said.contains("holds the CA key: delete it"), "{said}");
+        }
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).unwrap();
+        let said = discard_stage(&d, crate::Error::state("first")).to_string();
+        assert_eq!(said, "first");
+        assert!(!d.exists());
     }
 }

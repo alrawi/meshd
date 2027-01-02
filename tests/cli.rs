@@ -471,8 +471,11 @@ fn lighthouse_run_logs_clock_skew_and_prints_counters_on_sigusr1() {
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
     );
+    // 432 when a second ticked over on the way
     assert!(
-        se.contains("differs from this machine's by 431 s"),
+        ["431 s", "432 s"]
+            .iter()
+            .any(|d| se.contains(&format!("differs from this machine's by {d}"))),
         "stderr: {se}"
     );
     assert!(se.contains("behind"), "{se}");
@@ -1245,4 +1248,77 @@ fn node_lighthouse_tcp_sets_the_port_and_keeps_the_rest() {
     std::fs::create_dir_all(&empty).unwrap();
     assert!(!meshd(&["lighthouse-tcp", "443"], &empty).status.success());
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+}
+
+/// The lighthouse daemon is root with a capability or two, the daily renewal
+/// root with none: what the daemon may not read (`ca.key`), it must not reach
+/// through the renewal's `/proc` entry either.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_that_reads_the_ca_key_keeps_other_processes_out() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Child, Stdio};
+
+    let root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
+    // (as root: with the capabilities the two services have)
+    let with = |caps: &str, program: &str| {
+        if !root {
+            return Command::new(program);
+        }
+        let mut c = Command::new("setpriv");
+        c.arg(format!("--bounding-set=-all{caps}"))
+            .args(["--inh-caps=-all", program]);
+        c
+    };
+    let may_look = |child: &Child| {
+        with(",+net_bind_service", "readlink")
+            .arg(format!("/proc/{}/root", child.id()))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+
+    let dir = std::env::temp_dir().join(format!("meshd-hidden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    meshd::ca::init(&dir, "10.77.0.0/24", "203.0.113.1:443").unwrap();
+    // the renewal waits for this, and can be looked at meanwhile
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(dir.join("ca.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    // (so that `list` has something to record, and takes the lock for it)
+    std::fs::write(dir.join("restored.floor"), "1\n").unwrap();
+    std::fs::write(dir.join("pending/x.1.found"), "").unwrap();
+    let asking = |args: &[&str]| {
+        let mut c = with("", env!("CARGO_BIN_EXE_meshd"))
+            .args(args)
+            .arg("--dir")
+            .arg(&dir)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        BufReader::new(c.stderr.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        (c, said)
+    };
+    let (mut renew, said) = asking(&["lighthouse", "renew"]);
+    let (mut list, list_said) = asking(&["list"]);
+    let mut other = with("", "sleep").arg("30").spawn().unwrap();
+    // (until it is `sleep`, and not `setpriv` with more capabilities)
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let seen = (may_look(&other), may_look(&renew), may_look(&list));
+    for child in [&mut renew, &mut list, &mut other] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    for said in [said, list_said] {
+        assert!(said.contains("waiting for"), "{said}");
+    }
+    assert_eq!(seen, (true, false, false), "(control, the renewal, list)");
 }

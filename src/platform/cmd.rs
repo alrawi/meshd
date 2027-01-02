@@ -1,9 +1,15 @@
 //! Running the OS's own tools: never through a shell, always with explicit
 //! arguments, with the exit status checked and the command logged on failure.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
@@ -93,20 +99,45 @@ pub trait Runner: Send + Sync {
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
 }
 
-/// Runs the real programs found on `PATH`.
+/// Runs the real programs.
 pub struct SystemRunner;
+
+/// Where meshd looks for the tools it runs as root, whatever `PATH` it was
+/// started with: a `sudo` that keeps the caller's (macOS') has directories in
+/// it that the user can write to.
+#[cfg(target_os = "macos")]
+const TOOL_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+#[cfg(not(target_os = "macos"))]
+const TOOL_PATH: &str =
+    "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:/run/current-system/sw/bin";
+
+/// The program of `cmd`, looked for in [`TOOL_PATH`] if `fixed_path`. (A
+/// debug build is not: the test suites give it stand-ins by `PATH`.)
+fn command(cmd: &Cmd, fixed_path: bool) -> Command {
+    let mut c = Command::new(&cmd.prog);
+    c.args(&cmd.args);
+    if fixed_path {
+        c.env("PATH", TOOL_PATH);
+    }
+    c
+}
 
 impl Runner for SystemRunner {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
-        let mut c = Command::new(&cmd.prog);
-        c.args(&cmd.args)
-            .stdin(if cmd.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut c = command(cmd, !cfg!(debug_assertions));
+        c.stdin(if cmd.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let line = cmd.to_string();
+        let limit = limit_for(
+            PHASE.load(Ordering::Relaxed),
+            hung().get(&line).copied(),
+            HUNG_IN_STOP.load(Ordering::Relaxed),
+        );
         let mut child = c.spawn()?;
         if let Some(text) = &cmd.stdin {
             if let Some(mut si) = child.stdin.take() {
@@ -115,13 +146,143 @@ impl Runner for SystemRunner {
                 let _ = si.write_all(text.as_bytes());
             }
         }
-        let out = child.wait_with_output()?;
-        Ok(Output {
-            ok: out.status.success(),
-            code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        match finish(&mut child, limit)? {
+            Some((status, stdout, stderr)) => {
+                hung().remove(&line);
+                Ok(Output {
+                    ok: status.success(),
+                    code: status.code(),
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                })
+            }
+            None => {
+                HUNG_IN_STOP.store(true, Ordering::Relaxed);
+                let mut hung = hung();
+                let next = after_hang(hung.get(&line).copied());
+                hung.insert(line, next);
+                crate::errln!(
+                    "meshd: `{cmd}` did not end within {} s and was killed",
+                    limit.as_secs()
+                );
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "did not end in time",
+                ))
+            }
+        }
+    }
+}
+
+/// How long a tool may run, and at the start of `up`, when a slow machine
+/// loads modules and others hold the iptables lock.
+const LIMIT: Duration = Duration::from_secs(10);
+const START_LIMIT: Duration = Duration::from_secs(30);
+/// For a command that hung before, and for every one during a stop in which
+/// one hung: a stop runs many, and must end.
+const AFTER_A_HANG: Duration = Duration::from_secs(1);
+
+/// What meshd is doing; it sets how long a tool may run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Run,
+    Start,
+    Stop,
+}
+
+static PHASE: AtomicU8 = AtomicU8::new(Phase::Run as u8);
+static HUNG_IN_STOP: AtomicBool = AtomicBool::new(false);
+/// The commands that hung and have not ended since, with what each may take
+/// next: a second at first, so that a tool that is stuck holds little up, and
+/// twice as long after every further hang, so that one that is only slow is
+/// heard again.
+static HUNG: Mutex<BTreeMap<String, Duration>> = Mutex::new(BTreeMap::new());
+
+pub fn set_phase(phase: Phase) {
+    HUNG_IN_STOP.store(false, Ordering::Relaxed);
+    PHASE.store(phase as u8, Ordering::Relaxed);
+}
+
+fn limit_for(phase: u8, after_hang: Option<Duration>, one_hung_in_this_stop: bool) -> Duration {
+    let usual = if phase == Phase::Start as u8 {
+        START_LIMIT
+    } else {
+        LIMIT
+    };
+    match after_hang {
+        _ if phase == Phase::Stop as u8 && one_hung_in_this_stop => AFTER_A_HANG,
+        Some(next) => next.min(usual),
+        None => usual,
+    }
+}
+
+/// What a command that just hung may take the next time.
+fn after_hang(before: Option<Duration>) -> Duration {
+    before.map_or(AFTER_A_HANG, |d| (d * 2).min(LIMIT))
+}
+
+fn hung() -> MutexGuard<'static, BTreeMap<String, Duration>> {
+    HUNG.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The exit status and both outputs of `child`; `None`: it was still running
+/// after `limit` and has been killed.
+#[allow(clippy::type_complexity)]
+fn finish(
+    child: &mut Child,
+    limit: Duration,
+) -> io::Result<Option<(ExitStatus, Vec<u8>, Vec<u8>)>> {
+    let deadline = Instant::now() + limit;
+    // read beside the wait, or a tool that says much would never end
+    fn drain(mut from: impl io::Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = from.read_to_end(&mut all);
+            let _ = tx.send(all);
+        });
+        rx
+    }
+    let (out, err) = (
+        child.stdout.take().map(drain),
+        child.stderr.take().map(drain),
+    );
+    let read = |r: Option<mpsc::Receiver<Vec<u8>>>| match r {
+        Some(r) => r
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok(),
+        None => Some(Vec::new()),
+    };
+    let (out, err) = (read(out), read(err));
+    let mut pause = Duration::from_millis(1);
+    while out.is_some() && err.is_some() {
+        if let Some(status) = child.try_wait()? {
+            return Ok(out.zip(err).map(|(o, e)| (status, o, e)));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(None)
+}
+
+/// Is what `list` asks for seen to be gone? A tool that did not answer, or
+/// answered something else, has not said so.
+pub fn is_gone(runner: &dyn Runner, list: &Cmd) -> bool {
+    matches!(runner.run(list), Ok(o) if !o.ok && o.stderr.contains("No such file or directory"))
+}
+
+/// What `cmd` said: `None`, it did not answer in time, so nothing is known
+/// (a firewall that could not be listed is not a firewall that is gone);
+/// `Some(None)`, it failed; `Some(Some(_))`, it worked.
+pub fn answer(runner: &dyn Runner, cmd: &Cmd) -> Option<Option<Output>> {
+    match runner.run(cmd) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => None,
+        r => Some(r.ok().filter(|o| o.ok)),
     }
 }
 
@@ -238,6 +399,73 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_that_hangs_is_killed_and_gets_less_time_when_run_again() {
+        let hang = Cmd::new("sleep", &["60"]);
+        let start = Instant::now();
+        let e = SystemRunner.run(&hang).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        let start = Instant::now();
+        assert!(SystemRunner.run(&hang).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // much output and a normal end
+        let o = SystemRunner
+            .run(&Cmd::new("head", &["-c", "200000", "/dev/zero"]))
+            .unwrap();
+        assert!(o.ok && o.stdout.len() == 200_000);
+    }
+
+    #[test]
+    fn only_the_command_that_hung_and_a_stop_after_a_hang_are_hurried() {
+        let [run, start, stop] = [Phase::Run, Phase::Start, Phase::Stop].map(|p| p as u8);
+        let second = Some(AFTER_A_HANG);
+        assert_eq!(limit_for(run, None, false), LIMIT);
+        assert_eq!(limit_for(start, None, false), START_LIMIT);
+        assert_eq!(limit_for(stop, None, false), LIMIT);
+        for phase in [run, start, stop] {
+            assert_eq!(limit_for(phase, second, false), AFTER_A_HANG);
+        }
+        // another command: in a stop only
+        assert_eq!(limit_for(stop, None, true), AFTER_A_HANG);
+        assert_eq!(limit_for(run, None, true), LIMIT);
+        assert_eq!(limit_for(start, None, true), START_LIMIT);
+        // one that hangs again gets longer each time, up to the usual
+        let mut given = None;
+        let longer = [1, 2, 4, 8, 10, 10].map(|_| {
+            given = Some(after_hang(given));
+            limit_for(run, given, false).as_secs()
+        });
+        assert_eq!(longer, [1, 2, 4, 8, 10, 10]);
+    }
+
+    #[test]
+    fn a_tool_that_did_not_answer_has_not_said_that_a_thing_is_gone() {
+        let list = Cmd::new("nft", &["list", "table", "ip", "x"]);
+        let f = FakeRunner::new();
+        f.script(
+            "nft list",
+            Output::failure("Error: No such file or directory"),
+        );
+        assert!(is_gone(&f, &list));
+        for other in [Output::success("table ip x {}"), Output::failure("busy")] {
+            let f = FakeRunner::new();
+            f.script("nft list", other);
+            assert!(!is_gone(&f, &list));
+        }
+        let f = FakeRunner::new();
+        f.on(|_| Some(Err(io::ErrorKind::TimedOut.into())));
+        assert!(!is_gone(&f, &list));
+    }
+
+    #[test]
+    fn a_tool_is_not_looked_for_where_the_caller_says() {
+        let cmd = Cmd::new("sh", &["-c", "echo $PATH"]);
+        let out = command(&cmd, true).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), TOOL_PATH);
+        assert_eq!(command(&cmd, false).get_envs().count(), 0);
+    }
 
     #[test]
     fn display_shows_the_command_line() {

@@ -211,8 +211,14 @@ fn packets_during_the_handshake_are_queued_up_to_sixteen() {
     assert!(c.drop_queue_full >= 1, "{c:?}");
     // everything that was not dropped arrived intact and in order
     let mut got = Vec::new();
-    while let Some(p) = b.os.recv_timeout(Duration::from_millis(500)) {
-        got.push(p);
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match b.os.recv_timeout(Duration::from_millis(500)) {
+            Some(p) => got.push(p),
+            // quiet: the end, unless some are still to come
+            None if got.len() as u64 >= c.tx_ip || Instant::now() >= end => break,
+            None => {}
+        }
     }
     assert_eq!(got.len() as u64, c.tx_ip, "{c:?}");
     assert!(got.len() >= 16, "the queued packets must be delivered");
@@ -424,16 +430,19 @@ fn malformed_ip_packets_never_leave_the_node() {
     let b = mesh.node("b", NodeCfg::default());
     mesh.wait_peers(&[&a, &b]);
     let good = packet(a.ip(), b.ip(), 1);
-    let mut v6 = good.clone();
-    v6[0] = 0x60;
+    let mut v5 = good.clone();
+    v5[0] = 0x55;
+    // an IPv6 header cut short
+    let mut short6 = good[..39].to_vec();
+    short6[0] = 0x60;
     let mut lying = good.clone();
     lying[2..4].copy_from_slice(&500u16.to_be_bytes());
-    for bad in [&v6, &lying, &good[..10].to_vec(), &vec![]] {
+    for bad in [&v5, &short6, &lying, &good[..10].to_vec(), &vec![]] {
         a.os.inject(bad);
     }
     a.os.inject(&good);
     expect_next(&b.os, &good);
-    assert_eq!(a.status().counters.drop_malformed, 3 + u64::from(false));
+    assert_eq!(a.status().counters.drop_malformed, 4);
     assert!(b.os.try_recv().is_none());
 }
 
@@ -798,10 +807,10 @@ fn lighthouse_name_is_resolved_when_connecting() {
     mesh.wait_peers(&[&a, &b]);
     assert_eq!(
         a.status().lighthouse_addr,
-        Some(std::net::SocketAddrV4::new(
+        Some(std::net::SocketAddr::from((
             Ipv4Addr::LOCALHOST,
             mesh.lh_addr.port()
-        ))
+        )))
     );
     let p = packet(a.ip(), b.ip(), 1);
     a.os.inject(&p);
@@ -920,7 +929,7 @@ fn the_initiator_rekeys_without_interrupting_traffic() {
     let b = mesh.node("b", cfg(&t));
     mesh.wait_peers(&[&a, &b]);
     let mut max_sessions = 0;
-    for i in 0..60 {
+    for i in 0..120 {
         let p = packet(a.ip(), b.ip(), i);
         a.os.inject(&p);
         expect_next(&b.os, &p);
@@ -930,10 +939,13 @@ fn the_initiator_rekeys_without_interrupting_traffic() {
         max_sessions = max_sessions.max(a.status().peer("b").unwrap().sessions);
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(max_sessions >= 2, "no rekey happened in 3 s");
-    // a session is replaced every 0.7 s and idles out 1.5 s after its last
-    // packet: the new one plus at most three older ones
-    assert!(max_sessions <= 4, "old sessions pile up: {max_sessions}");
+    assert!(max_sessions >= 2, "no rekey happened in 6 s");
+    // A session is replaced every 0.7 s and idles out 1.5 s after its last
+    // packet: the new one and three older. The other side renews too if it
+    // has had no new session some 0.2 s past that time, which on a busy
+    // machine it has not: then two a period, up to seven. Eight (the cap) is
+    // what stays without the idling out, after the eight renewals run here.
+    assert!(max_sessions <= 7, "old sessions pile up: {max_sessions}");
 }
 
 /// B2 (the reviewer's R2): a hostile mesh node registers arbitrary
@@ -983,7 +995,7 @@ fn a_hostile_node_cannot_steer_endpoint_candidates_or_the_endpoint_hook() {
     wait_until("A to learn m", WAIT, || a.status().peer("m").is_some());
 
     // The only candidate A holds for m is the public one.
-    assert_eq!(a.status().peer("m").unwrap().endpoint, Some(public));
+    assert_eq!(a.status().peer("m").unwrap().endpoint, Some(public.into()));
 
     // A talks to m: handshakes go to the relay and to 203.0.113.9:53 only.
     a.os.inject(&packet(a.ip(), mcert.ip, 1));
@@ -1063,7 +1075,7 @@ fn a_hostile_member_cannot_get_an_address_it_does_not_control_marked_direct() {
         let status = e.status();
         let st = status.peer("x").unwrap();
         assert!(
-            st.path != PathState::Direct && st.endpoint != Some(a),
+            st.path != PathState::Direct && st.endpoint != Some(std::net::SocketAddr::from(a)),
             "an address x does not control was marked direct: {st:?}"
         );
     }
@@ -1079,7 +1091,7 @@ fn a_hostile_member_cannot_get_an_address_it_does_not_control_marked_direct() {
         let status = e.status();
         let st = status.peer("x").unwrap();
         if st.path == PathState::Direct {
-            assert_eq!(st.endpoint, Some(r));
+            assert_eq!(st.endpoint, Some(r.into()));
             return;
         }
     }
@@ -1316,7 +1328,7 @@ fn a_slow_lighthouse_lookup_does_not_stall_the_timer_or_shutdown() {
         c2.fetch_add(1, Ordering::SeqCst);
         thread::sleep(Duration::from_secs(4));
         match lh {
-            std::net::SocketAddr::V4(a) => Some(a),
+            std::net::SocketAddr::V4(a) => Some(std::net::SocketAddr::V4(a)),
             std::net::SocketAddr::V6(_) => None,
         }
     });
@@ -1381,7 +1393,7 @@ fn a_node_with_a_known_lighthouse_address_connects_without_the_resolver() {
         NodeCfg {
             resolver: Some(resolver),
             lighthouse_host: Some("lh.meshd.test:51820".into()),
-            lighthouse_hint: Some(v4(mesh.lh_addr)),
+            lighthouse_hint: Some(mesh.lh_addr),
             ..NodeCfg::default()
         },
     );
@@ -1407,7 +1419,7 @@ fn a_hanging_resolver_does_not_keep_a_node_with_a_known_address_from_connecting(
         NodeCfg {
             resolver: Some(resolver),
             lighthouse_host: Some("lh.meshd.test:51820".into()),
-            lighthouse_hint: Some(v4(mesh.lh_addr)),
+            lighthouse_hint: Some(mesh.lh_addr),
             ..NodeCfg::default()
         },
     );
@@ -1427,7 +1439,7 @@ fn the_resolved_lighthouse_address_is_remembered_in_the_node_directory() {
     use std::os::unix::fs::PermissionsExt;
     let mesh = Mesh::new();
     let lh = v4(mesh.lh_addr);
-    let resolver: meshd::node::Resolver = Arc::new(move |_| Some(lh));
+    let resolver: meshd::node::Resolver = Arc::new(move |_| Some(lh.into()));
     let a = mesh.node(
         "a",
         NodeCfg {
@@ -1443,7 +1455,7 @@ fn the_resolved_lighthouse_address_is_remembered_in_the_node_directory() {
     wait_until("the address to be saved", WAIT, || path.exists());
     assert_eq!(
         meshd::config::load_last_lighthouse(&a.dir, "lh.meshd.test:51820"),
-        Some(lh)
+        Some(lh.into())
     );
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -1584,4 +1596,114 @@ fn hooks_can_add_lines_to_the_status_file() {
         fs::read_to_string(a.runtime.join("status"))
             .is_ok_and(|s| s.contains("exit: NOT ACTIVE (traffic is going out directly)\n"))
     });
+}
+
+/// A node whose lighthouse address is an IPv6 one runs its session there and
+/// is a member like any other; the lighthouse learns where it is seen.
+#[test]
+fn a_node_reaches_the_mesh_through_an_ipv6_lighthouse_address() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("skipped: no IPv6 on this machine");
+        return;
+    }
+    let mesh = Mesh::with_ipv6();
+    let lh6 = mesh.lh().local_addr6().unwrap();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(lh6.to_string()),
+            ..NodeCfg::default()
+        },
+    );
+    let b = mesh.node("b", NodeCfg::default());
+    mesh.wait_peers(&[&a, &b]);
+    assert_eq!(a.status().lighthouse_addr, Some(lh6));
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let p = packet(from.ip(), to.ip(), 1);
+        from.os.inject(&p);
+        expect_next(&to.os, &p);
+    }
+
+    let (cert, key) = issue(&mesh.ca_dir, "spy", &[], false);
+    let mut spy = Raw::connect(
+        mesh.lh_addr,
+        &mesh.secret,
+        &cert,
+        &key,
+        &mesh.ca_pub,
+        meshd::cert::Kind::Lighthouse,
+    )
+    .expect("handshake with the lighthouse");
+    spy.send(&meshd::wire::Message::Register6(Vec::new()));
+    let end = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < end, "no PEER6 about a");
+        match spy.recv(WAIT) {
+            Some(meshd::wire::Message::Peer6 { ip, endpoints }) if ip == a.ip() => {
+                if let [seen] = endpoints[..] {
+                    assert_eq!(*seen.ip(), std::net::Ipv6Addr::LOCALHOST);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        // (a node's REGISTER6 ages out: ask again for what there is)
+        spy.send(&meshd::wire::Message::Ping(1));
+    }
+}
+
+/// A certificate that ends takes its sessions with it, at both nodes and at
+/// the lighthouse, although nobody revoked it.
+#[test]
+fn nothing_is_delivered_to_or_from_a_computer_whose_certificate_has_ended() {
+    let mesh = Mesh::new();
+    let mut t = fast_timing();
+    t.rekey_after = Duration::from_secs(1); // 1 h in the program
+    let cfg = || NodeCfg {
+        timing: Some(t.clone()),
+        ..NodeCfg::default()
+    };
+    let (mut cert, key) = issue(&mesh.ca_dir, "b", &[], false);
+    let end = meshd::cert::now_unix() + 8;
+    cert.not_after = end;
+    cert.sign(&meshd::ca::load_ca_key(&mesh.ca_dir).unwrap())
+        .unwrap();
+    let a = mesh.node("a", cfg());
+    let b = mesh.node_with("b", cert, key, &mesh.ca_pub, cfg());
+    mesh.wait_peers(&[&a, &b]);
+    deliver_eventually(&a.os, &b.os, &packet(a.ip(), b.ip(), 1), WAIT);
+    wait_until("the certificate to end", Duration::from_secs(20), || {
+        meshd::cert::now_unix() > end + 1
+    });
+    wait_until("the lighthouse to drop b", WAIT, || {
+        mesh.lh().stats().nodes_online == 1
+    });
+    for (i, (from, to)) in [(&a, &b), (&b, &a)].into_iter().enumerate() {
+        let p = packet(from.ip(), to.ip(), 2 + i as u32);
+        assert!(!try_deliver(&from.os, &to.os, &p, Duration::from_secs(2)));
+    }
+    assert!(a.status().peer("b").is_none_or(|p| p.sessions == 0));
+}
+
+/// A computer whose clock is behind its certificate is told so, and not sent
+/// to join again.
+#[test]
+fn a_clock_in_the_past_is_named_at_the_start() {
+    let mesh = Mesh::new();
+    let (mut cert, key) = issue(&mesh.ca_dir, "pi", &[], false);
+    cert.not_before = meshd::cert::now_unix() + 2 * 86_400;
+    cert.sign(&meshd::ca::load_ca_key(&mesh.ca_dir).unwrap())
+        .unwrap();
+    let (dev, _os) = meshd::device::mem_pair("mem-pi");
+    let config = meshd::config::Config::new(&mesh.lh_addr.to_string(), &mesh.ca_pub);
+    let set = meshd::secrets::SecretSet::initial(mesh.secret);
+    let dir = mesh.tmp.join("pi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = meshd::node::NodeOpts::new(dir, config, cert, key, set, dev);
+    let Err(e) = meshd::node::Node::start(opts) else {
+        panic!("it started");
+    };
+    let text = e.to_string();
+    assert!(text.contains("clock of this computer is behind"), "{text}");
+    assert!(!text.contains("meshd join"), "{text}");
 }

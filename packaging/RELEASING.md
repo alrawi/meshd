@@ -3,7 +3,8 @@
 Releases are built by `.github/workflows/release.yml` when a tag `vX.Y.Z` is
 pushed. It builds `meshd` for four targets (x86_64 and aarch64 Linux musl,
 aarch64 and x86_64 macOS), smoke-tests them, and publishes a GitHub Release with
-the archives, their `.sha256` files and a combined `SHA256SUMS`.
+the archives, their `.sha256` files, `install.sh` and a combined `SHA256SUMS`.
+The Rust version it builds with is `RUST_VERSION` in that file.
 
 1. Bump `version` in `Cargo.toml` to `X.Y.Z`, then refresh the lock file so the
    `meshd` entry in `Cargo.lock` matches (`cargo update -p meshd --offline`, or
@@ -30,7 +31,7 @@ carry it, `LICENSE` and the full licence texts.
 its `# meshd-setup-layout:` line, without which a newer wizard does not accept
 the copy. `meshd-setup --upgrade` runs the `install.sh` that the new release's
 archive carries. Say in `docs/INSTALL.md`, "Upgrading", that two releases work together
-only after checking it (0.5 to 0.9 do: the wire format is the same).
+only after checking it (0.5 to 1.0 do: the wire format is the same).
 
 **Same release everywhere.** Unless that section says otherwise, the lighthouse
 and all nodes run the same release: a release that changes the wire format (a packet layout, a field)
@@ -48,6 +49,13 @@ To redo a failed release, delete the release and the tag
 and tag again.
 
 ## Without a local clone
+
+Prefer pushing a tag where you can. A release made on the web page is "latest"
+at once, before it has any file: until the build is through, every install and
+upgrade fails. If the fingerprint job blocks the build (a new Chrome on the
+runner), that lasts until the TLS client is mended, also for a security fix.
+Nothing asks whether the tag is on `main` or `ci` was green: check both before
+you publish.
 
 On GitHub: Releases, "Draft a new release", type the new tag `vX.Y.Z` (target
 `main`), publish. Creating the tag starts the release workflow, which builds

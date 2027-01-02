@@ -100,6 +100,9 @@ enum Command {
         /// refuse to sign if the pending key's code differs
         #[arg(long)]
         code: Option<String>,
+        /// Issue a certificate although this key has been revoked before
+        #[arg(long)]
+        again: bool,
         #[command(flatten)]
         dir: LhDir,
     },
@@ -656,6 +659,16 @@ fn warn_if_no_device() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // before anything is opened: what another process holds open, it keeps
+    let may_read_ca_key = match &cli.command {
+        Command::Lighthouse { command } => !matches!(command, LighthouseCommand::Run { .. }),
+        // (`list` records what connected since a restore, and may sign for it)
+        Command::Approve { .. } | Command::Revoke { .. } | Command::List(_) => true,
+        _ => false,
+    };
+    if may_read_ca_key {
+        platform::sys::keep_from_other_processes();
+    }
     if let Some(path) = &cli.https_test_root {
         let pem = std::fs::read(path)
             .map_err(|e| Error::state(format!("cannot read {}: {e}", path.display())))?;
@@ -734,10 +747,11 @@ fn run(cli: Cli) -> Result<()> {
                             errln!("meshd: {}", meshd::backup::WRONG_PASSWORD);
                             tries += 1;
                         }
-                        done => break done?.created,
+                        done => break done?,
                     }
                 };
-                let made = format_date(made);
+                let unknown = made.unknown;
+                let made = format_date(made.created);
                 outln!(
                     "Restored the backup of {made} into {}.\n\
                      - The lighthouse it was made on must stay off: what one of two revokes, \
@@ -747,6 +761,12 @@ fn run(cli: Cli) -> Result<()> {
                      that renewed since is recorded here when it connects (`meshd list`).",
                     dir.dir.display()
                 );
+                if !unknown.is_empty() {
+                    outln!(
+                        "Put back as well, though this meshd does not know them: {}",
+                        unknown.join(", ")
+                    );
+                }
                 Ok(())
             }
             LighthouseCommand::Endpoint { address, dir } => {
@@ -869,7 +889,10 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
         Command::Pending(d) => {
-            let reqs = ca::list_pending(&d.dir)?;
+            let (reqs, bad) = ca::list_pending_and_bad(&d.dir)?;
+            for why in &bad {
+                errln!("meshd: left out: {why}");
+            }
             if reqs.is_empty() {
                 outln!("No pending requests.");
             }
@@ -892,6 +915,7 @@ fn run(cli: Cli) -> Result<()> {
             exit,
             days,
             code,
+            again,
             dir,
         } => {
             let cert = ca::approve(
@@ -903,6 +927,7 @@ fn run(cli: Cli) -> Result<()> {
                     exit,
                     days,
                     expect_code: code,
+                    again,
                 },
             )?;
             outln!("Issued: {}", describe(&cert));
@@ -1218,7 +1243,7 @@ fn main() -> ExitCode {
         Err(e) => {
             errln!("meshd: error: {e}");
             match e {
-                Error::NoDevice(_) => ExitCode::from(EXIT_NO_DEVICE),
+                Error::NoDevice(_) | Error::DirFormat(_) => ExitCode::from(EXIT_NO_DEVICE),
                 _ => ExitCode::FAILURE,
             }
         }

@@ -55,7 +55,7 @@ cleanup() {
   fi
   [ -z "$APPROVER" ] || kill "$APPROVER" 2>/dev/null
   [ -z "$LH" ] || kill "$LH" 2>/dev/null
-  for c in $C1 $C2; do
+  for c in $C1 $C2 meshd-c3; do
     lxc-stop -n "$c" -k >/dev/null 2>&1
     lxc-destroy -n "$c" >/dev/null 2>&1
   done
@@ -194,6 +194,25 @@ ok "c2: the unit has failed" in_ct "$C2" 'systemctl is-failed meshd'
 ok "c2: with exit status 78" in_ct "$C2" '[ "$(systemctl show -p ExecMainStatus --value meshd)" = 78 ]'
 ok "c2: and was not restarted" in_ct "$C2" '[ "$(systemctl show -p NRestarts --value meshd)" = 0 ]'
 ok "c2: the log gives the Proxmox command" in_ct "$C2" 'journalctl -u meshd --no-pager | grep -q "pct set <CTID> --dev0 /dev/net/tun"'
+
+info "the lighthouse service's limits, in an unprivileged container"
+C3=meshd-c3
+lxc-create -n "$C3" -f "$WORK/lxc.conf" -t download -- -d ubuntu -r noble -a amd64 >"$WORK/create-$C3.log" 2>&1 ||
+  { cat "$WORK/create-$C3.log"; die "cannot create $C3"; }
+lxc-start -n "$C3" || die "cannot start $C3"
+eventually "$C3 boots systemd" 90 booted "$C3" || die "$C3 did not boot"
+eventually "$C3 has an address" 60 has_addr "$C3" || die "$C3 has no network"
+in_ct "$C3" 'apt-get update -qq && apt-get install -y -qq iproute2 python3 faketime' >/dev/null ||
+  die "cannot get ip, python3 and faketime into $C3"
+tar -C "$REPO" -cf - install.sh packaging tests/e2e/service-box.sh | lxc-attach -n "$C3" -- tar -C /root -xf - || die "copy"
+lxc-attach -n "$C3" -- sh -c 'cat >/root/meshd && chmod 755 /root/meshd' <"$MESHD" || die "copy"
+in_ct "$C3" 'cd /root && sh install.sh --binary /root/meshd --packaging /root/packaging --role lighthouse \
+  --endpoint 127.0.0.1:443 --tcp-port 443 --yes' >"$WORK/install-$C3.log" 2>&1
+rc=$?
+cat "$WORK/install-$C3.log"
+ok "$C3: the wizard sets up a lighthouse (exit $rc)" test "$rc" = 0
+if in_ct "$C3" 'cd /root && tests/e2e/service-box.sh'; then pass "$C3: the service works and is boxed in"
+else fail "$C3: service-box.sh (above)"; fi
 
 echo
 echo "$PASSES passed, $FAILS failed"

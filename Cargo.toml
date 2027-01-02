@@ -1,6 +1,6 @@
 [package]
 name = "meshd"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
 description = "Lightweight mesh overlay for personal computers"
 license = "MIT"
@@ -35,9 +35,18 @@ brotli-decompressor = "6"
 # The web's root certificates, built in: no dependence on what the machine has.
 webpki-root-certs = "1"
 
+# fuzz/ builds the crate with --cfg fuzzing, which opens a few parsers to it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [dev-dependencies]
 # The test server's side of certificate compression.
 brotli = "9"
+
+# The other computers in the macOS end-to-end test (tests/e2e/macos-peers.sh).
+[[example]]
+name = "player"
+path = "tests/macos/player.rs"
 
 [profile.release]
 lto = true

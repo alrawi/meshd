@@ -72,6 +72,60 @@ fn nonces(datagrams: &[Vec<u8>]) -> HashSet<Vec<u8>> {
     datagrams.iter().map(|d| d[..24].to_vec()).collect()
 }
 
+/// A node's own HS1, which it sends to every address listed for a peer and
+/// somebody on the way can pick up: sent back to it, it is not answered, so
+/// that nobody learns from that what listens there.
+#[test]
+fn a_nodes_own_hs1_sent_back_to_it_is_not_answered() {
+    let mesh = Mesh::new();
+    // the "lighthouse" only takes what the node sends it
+    let hole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    hole.set_read_timeout(Some(WAIT)).unwrap();
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(hole.local_addr().unwrap().to_string()),
+            ..NodeCfg::default()
+        },
+    );
+    let mut buf = [0u8; 4096];
+    let n = hole.recv(&mut buf).unwrap();
+    let stranger = [UdpSocket::bind("127.0.0.1:0").unwrap()];
+    stranger[0].set_nonblocking(true).unwrap();
+    assert_eq!(
+        replay_from(&stranger, &buf[..n], a.addr()),
+        0,
+        "answered its own HS1"
+    );
+}
+
+/// What is recorded on its way to the lighthouse is not answered by another
+/// computer of the mesh either.
+#[test]
+fn an_hs1_for_the_lighthouse_shown_to_a_computer_is_not_answered() {
+    let mesh = Mesh::new();
+    let tap = Tap::start(mesh.lh_addr);
+    let b = mesh.node("b", NodeCfg::default());
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            lighthouse_host: Some(tap.addr.to_string()),
+            ..NodeCfg::default()
+        },
+    );
+    wait_until("a to reach the lighthouse through the tap", WAIT, || {
+        a.status().lighthouse == LighthouseState::Up
+    });
+    let hs1 = tap.up()[0].clone();
+    let stranger = [UdpSocket::bind("127.0.0.1:0").unwrap()];
+    stranger[0].set_nonblocking(true).unwrap();
+    assert_eq!(
+        replay_from(&stranger, &hs1, b.addr()),
+        0,
+        "b answered what was sent to the lighthouse"
+    );
+}
+
 #[test]
 fn a_recorded_node_hs1_replayed_from_many_addresses_gets_no_answer_and_changes_no_state() {
     let mesh = Mesh::new();

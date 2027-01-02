@@ -3,7 +3,9 @@
 //! overall and per source so that no single source can fill it.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
+
+use crate::limiter::{source_key, wide_key, NET_SHARES};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -40,9 +42,18 @@ pub struct HalfOpen<T> {
     /// Caller context (for example the path the HS1 arrived on).
     pub ctx: T,
     key: Hs1Key,
-    src: Ipv4Addr,
+    src: IpAddr,
     resp_idx: u32,
+    /// Third messages that did not fit.
+    failures: u8,
 }
+
+/// A half-open handshake is let go after this many third messages that do not
+/// fit. Each costs Diffie-Hellman work, which only the first message is
+/// limited for. The price: somebody with the join string who hears the packets
+/// and can send, but cannot hold any back (on the same Wi-Fi, say), can end a
+/// handshake this way; a new one is then started.
+pub const HS3_TRIES: u8 = 4;
 
 impl<T> HalfOpen<T> {
     /// The Noise state, to be consumed by reading msg3. Hand it back with
@@ -60,10 +71,20 @@ impl<T> HalfOpen<T> {
 pub struct HalfOpenTable<T> {
     map: HashMap<u32, HalfOpen<T>>,
     dups: HashMap<Hs1Key, u32>,
-    per_src: HashMap<Ipv4Addr, usize>,
+    per_src: HashMap<IpAddr, usize>,
+    per_net: HashMap<IpAddr, usize>,
     cap: usize,
     per_source_cap: usize,
     expiry: Duration,
+}
+
+fn drop_one(of: &mut HashMap<IpAddr, usize>, key: IpAddr) {
+    if let Some(n) = of.get_mut(&key) {
+        *n -= 1;
+        if *n == 0 {
+            of.remove(&key);
+        }
+    }
 }
 
 /// Cache key for an HS1: the initiator's index plus a hash of the message.
@@ -79,6 +100,7 @@ impl<T> HalfOpenTable<T> {
             map: HashMap::new(),
             dups: HashMap::new(),
             per_src: HashMap::new(),
+            per_net: HashMap::new(),
             cap,
             per_source_cap,
             expiry,
@@ -109,18 +131,25 @@ impl<T> HalfOpenTable<T> {
         self.map.len() >= self.cap
     }
 
-    /// Does `src` already hold its share?
-    pub fn source_full(&self, src: Ipv4Addr) -> bool {
-        self.per_src.get(&src).copied().unwrap_or(0) >= self.per_source_cap
+    /// Does `src`, or the IPv6 /48 it lies in, already hold its share?
+    pub fn source_full(&self, src: impl Into<IpAddr>) -> bool {
+        let src = source_key(src);
+        let held = |of: &HashMap<IpAddr, usize>, k| of.get(&k).copied().unwrap_or(0);
+        held(&self.per_src, src) >= self.per_source_cap
+            || wide_key(src).is_some_and(|net| {
+                held(&self.per_net, net) >= self.per_source_cap.saturating_mul(NET_SHARES)
+            })
     }
 
     /// Is there room for one more handshake from `src`?
-    pub fn has_room(&self, src: Ipv4Addr) -> bool {
+    pub fn has_room(&self, src: impl Into<IpAddr>) -> bool {
+        let src = source_key(src);
         !self.is_full() && !self.source_full(src)
     }
 
     /// Entries held by `src`.
-    pub fn held_by(&self, src: Ipv4Addr) -> usize {
+    pub fn held_by(&self, src: impl Into<IpAddr>) -> usize {
+        let src = source_key(src);
         self.per_src.get(&src).copied().unwrap_or(0)
     }
 
@@ -143,12 +172,13 @@ impl<T> HalfOpenTable<T> {
         &mut self,
         resp_idx: u32,
         key: Hs1Key,
-        src: Ipv4Addr,
+        src: impl Into<IpAddr>,
         responder: Responder,
         hs2: Vec<u8>,
         now: Instant,
         ctx: T,
     ) -> bool {
+        let src = source_key(src);
         if !self.has_room(src) {
             return false;
         }
@@ -161,12 +191,16 @@ impl<T> HalfOpenTable<T> {
             key,
             src,
             resp_idx,
+            failures: 0,
         });
         true
     }
 
     fn put(&mut self, h: HalfOpen<T>) {
         *self.per_src.entry(h.src).or_insert(0) += 1;
+        if let Some(net) = wide_key(h.src) {
+            *self.per_net.entry(net).or_insert(0) += 1;
+        }
         self.dups.insert(h.key, h.resp_idx);
         self.map.insert(h.resp_idx, h);
     }
@@ -174,8 +208,12 @@ impl<T> HalfOpenTable<T> {
     /// Return an entry that was taken but whose msg3 turned out to be
     /// garbage, so a stray datagram cannot cancel a real handshake. Keeps the
     /// original creation time, so it still expires on schedule.
-    pub fn put_back(&mut self, h: HalfOpen<T>) {
-        self.put(h);
+    /// After [`HS3_TRIES`] such tries it stays out.
+    pub fn put_back(&mut self, mut h: HalfOpen<T>) {
+        h.failures = h.failures.saturating_add(1);
+        if h.failures < HS3_TRIES {
+            self.put(h);
+        }
     }
 
     pub fn take(&mut self, resp_idx: u32) -> Option<HalfOpen<T>> {
@@ -183,11 +221,9 @@ impl<T> HalfOpenTable<T> {
         if self.dups.get(&h.key) == Some(&resp_idx) {
             self.dups.remove(&h.key);
         }
-        if let Some(n) = self.per_src.get_mut(&h.src) {
-            *n -= 1;
-            if *n == 0 {
-                self.per_src.remove(&h.src);
-            }
+        drop_one(&mut self.per_src, h.src);
+        if let Some(net) = wide_key(h.src) {
+            drop_one(&mut self.per_net, net);
         }
         Some(h)
     }
@@ -197,6 +233,7 @@ impl<T> HalfOpenTable<T> {
 mod tests {
     use super::*;
     use crate::session::generate_static_keypair;
+    use std::net::Ipv4Addr;
 
     const SRC: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
@@ -235,6 +272,42 @@ mod tests {
         assert_eq!((h.init_idx, h.ctx), (5, 42));
         assert!(t.cached_hs2(&k).is_none());
         assert!(t.take(50).is_none());
+    }
+
+    #[test]
+    fn a_handshake_has_a_few_tries_at_its_third_message() {
+        let t0 = Instant::now();
+        let mut t: HalfOpenTable<()> = HalfOpenTable::new(4, 4, Duration::from_secs(10));
+        let k = hs1_key(5, b"x");
+        t.insert(50, k, SRC, responder(), vec![1], t0, ());
+        for tried in 1..HS3_TRIES {
+            let h = t.take(50).unwrap();
+            t.put_back(h);
+            assert!(t.contains(50), "after {tried}");
+        }
+        let h = t.take(50).unwrap();
+        t.put_back(h);
+        assert!(!t.contains(50));
+        assert!(t.cached_hs2(&k).is_none());
+        assert_eq!((t.held_by(SRC), t.len()), (0, 0));
+    }
+
+    #[test]
+    fn the_sources_of_one_ipv6_48_share_a_part_of_the_table() {
+        let t0 = Instant::now();
+        let in48 = |net: u16| IpAddr::from([0x2001, 0xdb8, 1, net, 0, 0, 0, 1]);
+        let other = IpAddr::from([0x2001, 0xdb8, 2, 0, 0, 0, 0, 1]);
+        let mut t: HalfOpenTable<()> = HalfOpenTable::new(100, 2, Duration::from_secs(10));
+        let mut put = |i: u32, src| t.insert(i, hs1_key(i, b"x"), src, responder(), vec![], t0, ());
+        for i in 0..8 {
+            assert!(put(i, in48(i as u16 / 2)), "{i}");
+        }
+        assert!(!put(8, in48(9)), "the /48 holds its share");
+        assert!(put(9, other));
+        t.take(0).unwrap();
+        assert!(t.has_room(in48(9)));
+        t.purge(t0 + Duration::from_secs(10));
+        assert!(t.per_net.is_empty() && t.per_src.is_empty());
     }
 
     #[test]
