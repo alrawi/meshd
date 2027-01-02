@@ -56,8 +56,9 @@ while time.time() - start < 60 and got < want:
             caplen, _, hdrlen = struct.unpack_from("=IIH", data, at + 8)
             f = data[at + hdrlen : at + hdrlen + caplen]
             at += (hdrlen + caplen + 3) & ~3
-            if f[12:14] == b"\x08\x06" and f[38:42] == src:
-                os.write(bpf, f[6:12] + own + b"\x08\x06" + f[14:20] + b"\x00\x02" + own + src + f[22:32])
+            # the machine asks for the way there: the far end or a gateway
+            if f[12:14] == b"\x08\x06" and f[20:22] == b"\x00\x01" and f[38:42] != dst:
+                os.write(bpf, f[6:12] + own + b"\x08\x06" + f[14:20] + b"\x00\x02" + own + f[38:42] + f[22:32])
                 continue
             if f[12:14] != b"\x08\x00" or f[23] != 6 or f[26:30] != dst or f[30:34] != src:
                 continue
