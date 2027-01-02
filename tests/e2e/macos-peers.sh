@@ -258,8 +258,9 @@ ok "DNS to it and the answer back" dns_to 10.99.0.53
 ok "the router saw this machine's mesh address" heard router "served ping from $MAC to 10.99.0.7"
 
 # ---- this machine as a subnet router ----------------------------------------
-info "this machine as a subnet router: a played computer reaches 1.1.1.1 through it"
-eventually "(control) this machine reaches 1.1.1.1 itself" 5 dns_to 1.1.1.1
+SRV=$(answering 1.1.1.1 9.9.9.9)
+info "this machine as a subnet router: a played computer reaches $SRV through it"
+eventually "(control) this machine reaches $SRV itself" 20 dns_to "$SRV"
 # what was on the wire and in the tunnel, shown if the DNS answer does not come
 watch_dns() { # server
   tcpdump -l -v -nn -i "$DEFAULT_IF" "udp and host $1" >"$WORK/dns-up" 2>/dev/null &
@@ -297,25 +298,26 @@ check_all() { # description player kind address port
   if all_answered "$@"; then pass "$d"; else fail "$d"; fi
 }
 [ "$OS" != Darwin ] || pfctl -a com.apple/meshd -s nat 2>&1
-watch_dns 1.1.1.1
-probes peer "dns 1.1.1.1" "syn 1.1.1.1 443"
-eventually "DNS through this router: the answer comes back (pf NAT)" 30 heard peer "reply dns 1.1.1.1"
-eventually "TCP through this router: the SYN is answered" 30 heard peer "reply syn 1.1.1.1 443"
+watch_dns "$SRV"
+probes peer "dns $SRV" "syn $SRV 443"
+eventually "DNS through this router: the answer comes back (pf NAT)" 30 heard peer "reply dns $SRV"
+eventually "TCP through this router: the SYN is answered" 30 heard peer "reply syn $SRV 443"
 probes peer
-check_all "... and every one of a series of DNS queries" peer dns 1.1.1.1 ""
-check_all "... and every one of a series of TCP connections" peer syn 1.1.1.1 443
+check_all "... and every one of a series of DNS queries" peer dns "$SRV" ""
+check_all "... and every one of a series of TCP connections" peer syn "$SRV" 443
 unwatch_dns peer
 
 # ---- this machine as an exit node -------------------------------------------
-info "this machine as an exit node: a played client reaches 8.8.8.8 through it"
-eventually "(control) this machine reaches 8.8.8.8 itself" 5 dns_to 8.8.8.8
-watch_dns 8.8.8.8
-probes client "dns 8.8.8.8" "syn 8.8.8.8 443"
-eventually "DNS through this exit node: the answer comes back (pf NAT)" 30 heard client "reply dns 8.8.8.8"
-eventually "TCP through this exit node: the SYN is answered" 30 heard client "reply syn 8.8.8.8 443"
+SRV=$(answering 8.8.8.8 9.9.9.9)
+info "this machine as an exit node: a played client reaches $SRV through it"
+eventually "(control) this machine reaches $SRV itself" 20 dns_to "$SRV"
+watch_dns "$SRV"
+probes client "dns $SRV" "syn $SRV 443"
+eventually "DNS through this exit node: the answer comes back (pf NAT)" 30 heard client "reply dns $SRV"
+eventually "TCP through this exit node: the SYN is answered" 30 heard client "reply syn $SRV 443"
 probes client
-check_all "... and every one of a series of DNS queries" client dns 8.8.8.8 ""
-check_all "... and every one of a series of TCP connections" client syn 8.8.8.8 443
+check_all "... and every one of a series of DNS queries" client dns "$SRV" ""
+check_all "... and every one of a series of TCP connections" client syn "$SRV" 443
 unwatch_dns client
 
 info "meshd's rules and routes are removed behind its back"
@@ -338,11 +340,11 @@ for _ in 1 2; do remove_them >/dev/null 2>&1 && { gone=1; break; }; sleep 1; don
 if [ -n "$gone" ]; then
   pass "(setup) they are gone"
   forget client
-  probes client "dns 8.8.8.8"
+  probes client "dns $SRV"
   # (looked for every refresh_secs: 30 unless set)
   eventually "the NAT rule is put back" 45 nat_there
   forget client
-  eventually "... and the client's query is answered again" 15 heard client "reply dns 8.8.8.8"
+  eventually "... and the client's query is answered again" 15 heard client "reply dns $SRV"
   eventually "the subnet route is put back" 45 ping1 10.99.0.7
   probes client
 else
@@ -438,7 +440,8 @@ stop_up
 disarm_watchdog
 ok "after the stop an address out there is not in the tunnel" test "$(route_iface 203.0.113.9)" = "$DEFAULT_IF"
 # (one query to the real internet can be lost: tried again)
-eventually "... and this machine reaches the internet again" 5 dns_to 8.8.8.8
+internet() { dns_to 8.8.8.8 || dns_to 9.9.9.9; }
+eventually "... and this machine reaches the internet again" 20 internet
 stop_after exit
 
 # ---- an exit node that itself uses one --------------------------------------
@@ -457,7 +460,7 @@ if [ "$OS" = Darwin ]; then
       start_up --exit-node gw
       eventually "the exit becomes active (rules on: $CARDS)" 45 status_has '^exit: ACTIVE'
       forget client
-      probes client "dns 8.8.8.8" "syn 203.0.113.9 80"
+      probes client "dns $SRV" "syn 203.0.113.9 80"
       sleep 10
       probes client
       GOT+=("dns=$(heard client "reply dns" && echo yes || echo no) tcp=$(heard client "reply syn" && echo yes || echo no)")

@@ -533,3 +533,15 @@ sys.exit(0 if a[:2] == b"\x12\x34" and a[6:8] != b"\0\0" else 1)
 ' "$1"
 }
 
+# The first of these public servers that answers this machine itself (the first
+# named if none does): one server's silence is no fault of meshd's.
+answering() { # server...
+  local s
+  for _ in 1 2 3 4 5; do
+    for s in "$@"; do
+      if dns_to "$s" >/dev/null 2>&1; then echo "$s"; return; fi
+    done
+  done
+  echo "$1"
+}
+
