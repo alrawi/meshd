@@ -989,7 +989,21 @@ probed() { nsx a nft list table ip probes | grep -q 'counter packets [1-9]'; }
 start_node a
 eventually "A and B are direct again" 60 direct_to a b
 ip -n "$P-nat1" route del "$A_IP/32"
+# (A probes C's other addresses only while it has no direct path to C, and may
+# have met C before the subnet route was in. So: the route first, and then
+# what comes from C's public address is dropped until A probes again.)
+subnet_in() { nsx a ip route show table "$TABLE" | grep -q '^192\.168\.50\.0/24 dev mesh0'; }
+eventually "A has the route to C's LAN" 30 subnet_in
+nsx a nft -f - <<'EOT'
+table ip probes {
+  chain cut {
+    type filter hook input priority 0;
+    ip saddr 198.51.100.10 meta l4proto udp drop
+  }
+}
+EOT
 eventually "A's probe of C's address on its LAN comes out of mesh0" 60 probed
+nsx a nft delete chain ip probes cut
 sleep 3
 no_astray_warning() { ! status_has "$1" "leads meshd's own packets"; }
 ok "meshd status on A does not warn of it" no_astray_warning a
