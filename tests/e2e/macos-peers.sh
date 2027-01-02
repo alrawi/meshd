@@ -346,8 +346,6 @@ eventually "DNS through this router: the answer comes back (pf NAT)" 30 heard pe
 eventually "TCP through this router: the SYN is answered" 30 heard peer "reply syn $SRV 443"
 probes peer
 if [ "$SRV" = 9.9.9.9 ]; then ALT=1.1.1.1; else ALT=9.9.9.9; fi
-# TRIAL: the NAT rule gone, both series must be red
-if [ "${TRIAL:-}" = nonat ]; then pfctl -a com.apple/meshd -F nat 2>&1; fi
 check_all "... and every one of a series of DNS queries" peer dns "" "$SRV" "$ALT"
 check_all "... and every one of a series of TCP connections" peer syn 443 "$SRV" "$ALT"
 unwatch_dns peer
@@ -362,7 +360,6 @@ eventually "DNS through this exit node: the answer comes back (pf NAT)" 30 heard
 eventually "TCP through this exit node: the SYN is answered" 30 heard client "reply syn $SRV 443"
 probes client
 if [ "$SRV" = 9.9.9.9 ]; then ALT=8.8.8.8; else ALT=9.9.9.9; fi
-if [ "${TRIAL:-}" = nonat ]; then pfctl -a com.apple/meshd -F nat 2>&1; fi
 check_all "... and every one of a series of DNS queries" client dns "" "$SRV" "$ALT"
 check_all "... and every one of a series of TCP connections" client syn 443 "$SRV" "$ALT"
 unwatch_dns client

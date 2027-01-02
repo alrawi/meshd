@@ -299,7 +299,7 @@ ok "the first one is untouched" lighthouse_up
 # through meshd's own utun from here, so the packet (a DNS query) comes in
 # through a utun of the test's, which gets a mesh address of its own.
 ok "pf and forwarding carry a mesh source address out and the answer back" \
-  python3 -I "$HERE/macos_nat.py" 10.77.0.200 1.1.1.1
+  python3 -I "$HERE/macos_nat.py" 10.77.0.200 1.1.1.1 9.9.9.9
 
 # smoke.mesh is in /etc/hosts while meshd runs, and resolves
 eventually "/etc/hosts names this computer smoke.mesh" 10 grep -q "^$MESH_IP.smoke\.mesh$" /etc/hosts

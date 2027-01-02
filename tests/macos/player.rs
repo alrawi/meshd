@@ -120,14 +120,6 @@ fn dns_answer(q: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn say(line: String) {
-    // TRIAL: every second answer to a probe is thrown away on arrival
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if std::env::var("TRIAL").as_deref() == Ok("halfdrop")
-        && (line.starts_with("reply dns") || line.starts_with("reply syn"))
-        && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 1
-    {
-        return;
-    }
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
 }

@@ -1006,6 +1006,19 @@ are Noise, not obfuscated, and the lighthouse seals each leg with that leg's
 key), and a refresh within one REGISTER interval (10 s). Direct and relayed
 handshakes recover by themselves; the integration tests lose no session.
 
+Two changes close together, the second with `--grace 0`, leave a computer that
+has already taken the middle secret but was last heard under the one before:
+the lighthouse answers a datagram of a session under the key that session's
+last packet came in, and that key is gone. So a key older than the previous one
+means the previous one, while it is held (here the bridge): the computer was
+sent that secret before. A computer that never got the middle secret is cut off
+by such a change (`--force` is needed for it) and comes back with `meshd
+rekey`. The same sealing serves the TCP and HTTPS connections. There a
+connection may still be keyed by the secret before the middle one, as the
+computer moves it only some seconds after it takes a new secret, and the
+copies are on their way on it: the lighthouse closes no connection for its key
+while a bridge is up, and closes that one when the bridge ends.
+
 **Expiry.** `previous_not_after` is a time on the receiver's clock. When it has
 passed, the previous key is erased from memory and the key ring stops trying it.
 The file is rewritten without it by a timer (the lighthouse, under `ca.lock`

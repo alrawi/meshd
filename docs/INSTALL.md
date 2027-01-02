@@ -1192,7 +1192,10 @@ in:
   sharing by the Mac's own address among them, **may end too**, unless they come
   from a local network. There is no exception for a port: reach the Mac by its
   mesh address, which is not touched. meshd's rules let nothing in: what comes
-  in from outside is still decided by your own rules.
+  in from outside is still decided by your own rules. While the exit is on, a
+  *new* connection from an address out there to this Mac's own address is as a
+  rule not answered at all: the answer goes into the tunnel, with or without
+  these rules (seen on played network cards).
 - Connections with the local networks (the private ranges, link-local addresses
   and the networks of the Mac's cards) and meshd's own, to the addresses of the
   lighthouse it uses or is about to try, are left alone.

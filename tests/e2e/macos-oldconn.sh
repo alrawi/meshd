@@ -170,9 +170,12 @@ exit_in() {
 # ---- the mesh ---------------------------------------------------------------
 init_mesh
 start_lighthouse
-enroll mac --exit --routes 10.99.0.0/24
+# (10.205.0.0/24, the played card's network: this Mac is a subnet router for it,
+# so that computers of the mesh reach it by the card's address)
+enroll mac --exit --routes 10.99.0.0/24,10.205.0.0/24
+enroll peer
 enroll gw --exit
-for n in mac gw; do
+for n in mac gw peer; do
   configure "$n" "lighthouse_tcp = \"$LHIP:$TCPPORT\""
 done
 configure mac "listen_port = $((PORT + 3))"
@@ -181,6 +184,7 @@ MAC=$(mesh_ip mac)
 sed -i.bak "s|^runtime_dir = .*|runtime_dir = \"$WORK/run\"|" "$WORK/nodes/mac/config.toml"
 cp "$WORK/nodes/mac/config.toml" "$WORK/config.toml.mac"
 start_player gw
+start_player peer
 sw_vers
 pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"' || pfctl -f /etc/pf.conf >/dev/null 2>&1
 PF_BEFORE=$(pf_status)
@@ -254,6 +258,13 @@ ok "other UDP opened before goes on directly" goes_on old.log u9999 "$GO"
 ok "UDP to port 443 is blocked" said old.log wg4 error
 ok "UDP to port 443 is blocked (IPv6)" said old.log wg6 error
 ok "status says they were ended" tells_ended
+# its answer leaves by the tunnel from the card's address
+forget peer
+probes peer "syn 10.205.0.1 2222"
+eventually "a computer of the mesh that reaches this Mac by its card's address is answered" 15 \
+  heard peer "reply syn 10.205.0.1 "
+probes peer
+echo "---- the tunnel"; ifconfig "$(route_iface "$(mesh_ip gw)")"
 ok "... and the log" grep -q "EXIT NODE ACTIVE: new IPv4 connections.* were ended" "$WORK/up.log"
 ok "meshd's forwarding rules are in beside these" bash -c "pfctl -a com.apple/meshd -s nat 2>/dev/null | grep -q '^nat '"
 echo "---- counters"; pfctl -a "$OURS" -vs rules 2>/dev/null

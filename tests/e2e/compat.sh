@@ -631,7 +631,18 @@ rotation() { # lighthouse a b c
   # a computer that missed two rotations: rekey
   stop a
   ctl "$lv" lighthouse rotate-secret --grace 1h --dir "$LHDIR" >>"$LOG/$OLD-cli.log" 2>&1
+  epoch=$(epoch_of "$LHDIR")
+  for n in b c; do
+    eventually "$n ($(label "${VER[$n]}")) holds the middle secret, epoch $epoch" 20 status_has "$n" "^mesh secret: epoch $epoch\$"
+  done
+  # a released lighthouse goes by the key it last heard a computer under, so it
+  # must hear each one under the middle secret before that one is dropped
+  [ "$lv" = new ] || sleep 12
   ok "rotate-secret --grace 0 --force" bash -c "ip netns exec $P-inet '$(bin "$lv")' lighthouse rotate-secret --grace 0 --force --dir '$LHDIR' >>'$LOG/$OLD-cli.log' 2>&1"
+  epoch=$(epoch_of "$LHDIR")
+  for n in b c; do
+    eventually "$n ($(label "${VER[$n]}")) picked up epoch $epoch, the change right after the other" 20 status_has "$n" "^mesh secret: epoch $epoch\$"
+  done
   sleep 10   # (the lighthouse still answers the previous secret for a moment)
   local jstr
   jstr=$(ctl "$lv" lighthouse join-string --dir "$LHDIR" | grep -o 'meshd://[^ ]*' | head -1)
