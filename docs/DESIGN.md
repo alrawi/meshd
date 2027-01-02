@@ -1655,7 +1655,11 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     carried data again, a new one went into the tunnel, and a WireGuard-like
     exchange on the port went on after the block.
   - on the `utun`, the same blocks for the cards' addresses: with forwarding on,
-    macOS moves old connections into the tunnel, with the card's address.
+    macOS moves old connections into the tunnel, with the card's address. Only
+    for what is not bound for the local networks or the mesh (the mesh's
+    networks are in the same table): a computer of the mesh, or of a network
+    behind one, that reaches this Mac by a card's address is answered through
+    the tunnel from that address.
 
   The cards are those that are up with an address, and the interface of the
   default route whatever its name (`ppp0`). No rule has `quick`, so another
