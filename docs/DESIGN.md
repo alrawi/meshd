@@ -1665,20 +1665,29 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   default route whatever its name (`ppp0`). No rule has `quick`, so another
   firewall's rules after `anchor "com.apple/*"` still decide. Before the anchor
   they would be overruled: every `block` without `quick` that can match outgoing
-  TCP or UDP and is read before meshd's (main ruleset, earlier anchors) keeps
+  TCP or UDP and is read before meshd's (main ruleset, earlier anchors), and every
+  `pass` without `quick` there that names a way (`route-to`, `reply-to`,
+  `dup-to`, `rtable`), keeps
   meshd's rules out, and the status names it. That, and that the main ruleset
   still looks into `com.apple/*`, is checked at every refresh.
 
   Programs using Network.framework or URLSession send on a user-space path that
-  `pf` does not see. Loading an anchor that is not Apple's takes that path away,
-  and the open connections on it fail within a quarter of a second (TCP and
-  QUIC, on `feth` cards with `nxattach`, macOS 15 and 26).
+  `pf` does not see. Loading an anchor that is not Apple's takes that path away
+  from new connections. On macOS 26.7.3 the open ones fail within a quarter of
+  a second (TCP and QUIC; on a runner's virtual card and on `feth` with
+  `nxattach`). On macOS 15.8.3 they failed on `feth` but not on the runner's
+  card, over more than ten runs; tried there in vain: the default and the scoped
+  route out and in, reject routes tied to the card, the card down and up, another
+  MTU (taking the card's address away and back did it once out of two). So before
+  Darwin 25, or where the version cannot be told, status and log do not say they
+  were ended. An anchor is also made by a flush of one that is not there, with
+  the same effect: a start flushes meshd's two anchors only if they are listed.
 
   The order is routes, then rules, then `pfctl -k` for each card address each
   time the exit comes on, as states bypass rules. Going out: anchor, then the
   `pfctl -E` token (its own), then the routes; also before an unreadable routing
   table takes the exit route out. Both are recorded in the state file; every
-  start and `remove-device` flush the anchor by its name. The rules follow
+  start and `remove-device` flush the anchor by its name, if it is there. The rules follow
   cards, addresses and the lighthouse within about a second. A load or a `-k`
   that fails does not hold the exit back: status and log say it, and it is tried
   again at the next refresh.

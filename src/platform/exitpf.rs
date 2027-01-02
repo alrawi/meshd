@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::platform::cmd::{failure_text, Cmd, Output, Runner};
-use crate::platform::nat::{parse_pf_token, PF_ANCHOR};
+use crate::platform::nat::{flush_if_there, parse_pf_token, PF_ANCHOR};
 use crate::platform::state::StateFile;
 
 /// The anchor of these rules (the one for forwarding is another).
@@ -154,11 +154,19 @@ fn but(ports: &BTreeSet<u16>) -> Vec<String> {
 }
 
 /// Would a pass rule of meshd's, coming after it, overrule this line of
-/// `pfctl -s rules`: a `block` without `quick` that can match TCP or UDP
-/// going out by a card?
+/// `pfctl -s rules`: a rule without `quick` that can match TCP or UDP going
+/// out by a card, and that blocks or says which way the packet goes?
 fn overruled(line: &str, cards: &BTreeMap<String, Vec<(IpAddr, u8)>>) -> bool {
+    // (a label may say anything)
+    let line = line.split(" label \"").next().unwrap_or_default();
     let words: Vec<&str> = line.split_whitespace().collect();
-    if words.first() != Some(&"block") || words.contains(&"quick") || words.contains(&"in") {
+    let routed = ["route-to", "reply-to", "dup-to", "rtable"];
+    let counts = match words.first() {
+        Some(&"block") => true,
+        Some(&"pass") => words.iter().any(|w| routed.contains(w)),
+        _ => false,
+    };
+    if !counts || words.contains(&"quick") || words.contains(&"in") {
         return false;
     }
     let after = |word: &str| {
@@ -272,9 +280,21 @@ pub enum Ended {
     Not,
     /// The connections opened before the exit are ended.
     Yes,
+    /// They are, but for those of programs on macOS's own network code:
+    /// before macOS 26 the rules do not end them.
+    ButApples,
     /// The rules could not be put in, and why.
     Failed(String),
 }
+
+/// What was ended, as [`Ended::Yes`] and [`Ended::ButApples`] say it.
+pub const ENDED_ALL: &str = "TCP and QUIC connections opened before it came up were ended";
+pub const ENDED_BUT_APPLES: &str = "TCP and QUIC connections opened before it came up were \
+                                    ended, but not those of programs on macOS's own network \
+                                    code (Safari, Mail): restart these";
+
+/// The Darwin of macOS 26.
+const DARWIN_ENDS_APPLES: u32 = 25;
 
 #[derive(Default)]
 struct Inner {
@@ -361,6 +381,21 @@ impl ExitPf {
             Ok(o) if o.ok => Ok(o),
             Ok(o) => Err(format!("`{cmd}` failed: {}", failure_text(&o))),
             Err(e) => Err(format!("cannot run pfctl: {e}")),
+        }
+    }
+
+    /// What the rules end, by the system's version. One that cannot be told
+    /// is taken for an old one.
+    fn ended(&self) -> Ended {
+        let cmd = Cmd::new("sysctl", &["-n", "kern.osrelease"]);
+        let darwin = self.runner.run(&cmd).ok().filter(|o| o.ok).and_then(|o| {
+            let major = o.stdout.trim().split('.').next()?;
+            major.parse::<u32>().ok()
+        });
+        if darwin.is_some_and(|v| v >= DARWIN_ENDS_APPLES) {
+            Ended::Yes
+        } else {
+            Ended::ButApples
         }
     }
 
@@ -510,7 +545,7 @@ impl ExitPf {
                     if g.loaded.is_some() && self.enabled() == Ok(true) && self.anchor_full() =>
                 {
                     self.failed(g, why);
-                    return Ended::Yes;
+                    return self.ended();
                 }
                 Err(why) => {
                     self.remove(g);
@@ -528,12 +563,16 @@ impl ExitPf {
             }
             g.killed = true;
         }
+        let ended = self.ended();
         if g.why.take().is_some() {
-            crate::errln!(
-                "meshd: exit: TCP and QUIC connections opened before it came up were ended"
-            );
+            let what = if ended == Ended::Yes {
+                ENDED_ALL
+            } else {
+                ENDED_BUT_APPLES
+            };
+            crate::errln!("meshd: exit: {what}");
         }
-        Ended::Yes
+        ended
     }
 
     /// Note why, and say it once.
@@ -602,7 +641,11 @@ impl ExitPf {
         match self.pfctl(&["-X", &token]) {
             Ok(()) => g.token = None,
             Err(why) => {
-                if self.enabled() == Ok(false) {
+                // (nor one that `pf` no longer knows: it never will)
+                let unknown = self
+                    .list(&["-s", "References"])
+                    .is_ok_and(|all| !all.split_whitespace().any(|w| w == token));
+                if unknown || self.enabled() == Ok(false) {
                     g.token = None;
                 } else {
                     crate::errln!("meshd: {why}");
@@ -669,11 +712,11 @@ impl ExitPf {
         }
     }
 
-    /// At every start: empty the anchor by its name, whatever the record
+    /// At every start: empty the anchor, if there is one by its name, whatever the record
     /// says, and give back the reference of a run that did not.
     pub fn remove_stale(&self, token: Option<&str>) -> bool {
         let mut g = lock(&self.inner);
-        let _ = self.pfctl(&["-a", ANCHOR, "-F", "all"]);
+        flush_if_there(&*self.runner, ANCHOR);
         let Some(token) = token else {
             return false;
         };
@@ -807,6 +850,8 @@ mod tests {
         release_fails: bool,
         flush_fails: bool,
         no_anchor: bool,
+        /// What `sysctl -n kern.osrelease` says (none: it fails).
+        release: Option<&'static str>,
         /// Filter rules of the main ruleset before `com.apple/*`, and after.
         before: String,
         after: String,
@@ -826,12 +871,21 @@ mod tests {
 
     impl Fake {
         fn new() -> Fake {
-            let pf = Arc::new(Mutex::new(Pf::default()));
+            let pf = Arc::new(Mutex::new(Pf {
+                release: Some("25.6.0\n"),
+                ..Pf::default()
+            }));
             let runner = Arc::new(FakeRunner::new());
             let p = pf.clone();
             runner.on(move |c| {
                 let mut pf = p.lock().unwrap();
                 let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                if c.prog == "sysctl" {
+                    return Some(Ok(match pf.release {
+                        Some(r) => Output::success(r),
+                        None => Output::failure("unknown oid"),
+                    }));
+                }
                 let out = match args[..] {
                     ["-s", "info"] => {
                         let now = if pf.on { "Enabled" } else { "Disabled" };
@@ -850,6 +904,8 @@ mod tests {
                     ["-a", "com.apple", "-s", "Anchors"] => pf
                         .anchors
                         .keys()
+                        .map(String::as_str)
+                        .chain((!pf.anchor.is_empty()).then_some(ANCHOR))
                         .filter(|k| k.starts_with("com.apple/"))
                         .map(|k| format!("  {k}\n"))
                         .collect(),
@@ -878,6 +934,12 @@ mod tests {
                         (pf.on, pf.held) = (true, true);
                         format!("pf enabled\nToken : {TOKEN}\n")
                     }
+                    ["-s", "References"] if pf.held => {
+                        format!(
+                            "TOKENS:\nPID  Process Name  TOKEN  TIMESTAMP\n1  pfctl  {TOKEN}  0\n"
+                        )
+                    }
+                    ["-s", "References"] => "No pf starter references held\n".to_owned(),
                     ["-X", _] if pf.release_fails => {
                         return Some(Ok(Output::failure("no -X")));
                     }
@@ -919,7 +981,9 @@ mod tests {
         fn changes(&self) -> Vec<String> {
             let mut log = self.runner.log.lock().unwrap();
             let all: Vec<String> = log.drain(..).map(|c| c.to_string()).collect();
-            all.into_iter().filter(|l| !l.contains(" -s ")).collect()
+            all.into_iter()
+                .filter(|l| !l.contains(" -s ") && !l.starts_with("sysctl "))
+                .collect()
         }
 
         fn anchor(&self) -> String {
@@ -1206,6 +1270,52 @@ mod tests {
         assert!(f.state.snapshot().is_empty());
     }
 
+    /// Somebody switched `pf` off and another program on again: it no longer
+    /// knows the reference, and never will.
+    #[test]
+    fn a_reference_that_pf_no_longer_lists_is_dropped() {
+        let f = Fake::new();
+        f.exit.up("en0");
+        {
+            let mut pf = f.pf.lock().unwrap();
+            (pf.held, pf.theirs, pf.release_fails) = (false, true, true);
+        }
+        f.exit.down();
+        assert!(f.state.snapshot().is_empty());
+        f.changes();
+        f.exit.down();
+        assert_eq!(f.changes(), Vec::<String>::new());
+    }
+
+    /// A later `pass` without a route of its own takes the route away; and a
+    /// label's words are not the rule's.
+    #[test]
+    fn a_route_of_somebody_elses_keeps_ours_out_and_labels_are_not_read() {
+        let refused = |rule: &str| {
+            let f = Fake::new();
+            f.pf.lock().unwrap().before = format!("{rule}\n");
+            let ended = f.exit.up("en0");
+            matches!(ended, Ended::Failed(_)) && f.anchor().is_empty()
+        };
+        for rule in [
+            "pass out on en0 route-to (utun9 10.1.1.1) all flags S/SA keep state",
+            "pass out reply-to (en0 10.1.1.1) proto tcp all",
+            "pass out on en0 dup-to (utun9 10.1.1.1) all",
+            "pass all flags S/SA keep state rtable 1",
+            "block drop out all label \"nothing in or out\"",
+            "block drop out all label \"quick\"",
+        ] {
+            assert!(refused(rule), "{rule}");
+        }
+        for rule in [
+            "pass out quick on en0 route-to (utun9 10.1.1.1) all",
+            "pass out on en0 all label \"route-to nowhere\"",
+            "pass out on lo0 route-to (utun9 10.1.1.1) all",
+        ] {
+            assert!(!refused(rule), "{rule}");
+        }
+    }
+
     #[test]
     fn a_flush_that_fails_stays_on_record() {
         let f = Fake::new();
@@ -1318,10 +1428,35 @@ mod tests {
     }
 
     #[test]
+    fn before_macos_26_those_of_apples_own_code_are_not_said_to_be_ended() {
+        for (release, ended) in [
+            (Some("25.6.0\n"), Ended::Yes),
+            (Some("26.0.0\n"), Ended::Yes),
+            (Some("24.6.0\n"), Ended::ButApples),
+            (Some("?\n"), Ended::ButApples),
+            (None, Ended::ButApples),
+        ] {
+            let f = Fake::new();
+            f.pf.lock().unwrap().release = release;
+            assert_eq!(f.exit.up("en0"), ended, "{release:?}");
+        }
+    }
+
+    #[test]
     fn a_start_empties_the_anchor_and_gives_back_the_old_reference() {
         let f = Fake::new();
+        // no anchor, and none made: that alone would end connections
+        assert!(!f.exit.remove_stale(None));
+        assert_eq!(f.changes(), Vec::<String>::new());
+        // nor by the exit going off where nothing was loaded
+        assert!(f.exit.down());
+        assert_eq!(f.changes(), Vec::<String>::new());
+        f.pf.lock().unwrap().anchor = "block".to_owned();
         assert!(!f.exit.remove_stale(None));
         assert_eq!(f.changes(), [FLUSH]);
+        // an empty one is there too
+        let empty = (ANCHOR.to_owned(), String::new());
+        f.pf.lock().unwrap().anchors.extend([empty]);
         assert!(f.exit.remove_stale(Some("123")));
         assert_eq!(f.changes(), [FLUSH, "pfctl -X 123"]);
     }

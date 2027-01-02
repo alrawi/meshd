@@ -51,7 +51,7 @@ use crate::cert::{format_cidr, net_contains};
 use crate::error::{Error, Result};
 use crate::node::{ExitInfo, Hooks, RouteEntry};
 use crate::platform::cmd::{failure_text, Cmd, Output, Runner};
-use crate::platform::exitpf::{Cards, Ended, ExitPf};
+use crate::platform::exitpf::{Cards, Ended, ExitPf, ENDED_ALL, ENDED_BUT_APPLES};
 use crate::platform::ifaddrs::{list_addrs, list_interfaces};
 use crate::platform::marks::Marks;
 use crate::platform::net::{
@@ -3523,8 +3523,8 @@ const IPV6_WAITING: &str = "IPv6 stays refused while IPv4 has no network to reac
 const OPENED_BEFORE: &str = "connections opened before it came up may still go out directly: \
                              restart those programs";
 
-const OPENED_ENDED: &str = "TCP and QUIC connections opened before it came up were ended; \
-                            other UDP opened before may go on directly";
+/// After what was ended.
+const OPENED_OTHER: &str = "other UDP opened before may go on directly";
 
 const EXIT_CONTESTED: &str = "warning: exit: NOT ACTIVE all the time: something keeps removing \
      meshd's exit routes (another VPN?), and in between IPv4 goes out DIRECTLY";
@@ -3894,8 +3894,9 @@ impl Inner {
                 if self.net.keeps_open_connections() {
                     let but = if whole { "" } else { " (not all: see above)" };
                     let old = match self.have.ended {
-                        Ended::Yes => OPENED_ENDED,
-                        Ended::Not | Ended::Failed(_) => OPENED_BEFORE,
+                        Ended::Yes => format!("{ENDED_ALL}; {OPENED_OTHER}"),
+                        Ended::ButApples => format!("{ENDED_BUT_APPLES}; {OPENED_OTHER}"),
+                        Ended::Not | Ended::Failed(_) => OPENED_BEFORE.to_owned(),
                     };
                     crate::errln!(
                         "meshd: EXIT NODE ACTIVE: new IPv4 connections{but} now go through \
@@ -3996,7 +3997,8 @@ impl Inner {
         if self.net.keeps_open_connections() && lines.iter().any(|l| l.starts_with("exit: ACTIVE"))
         {
             lines.push(match &self.have.ended {
-                Ended::Yes => format!("exit: {OPENED_ENDED}"),
+                Ended::Yes => format!("exit: {ENDED_ALL}; {OPENED_OTHER}"),
+                Ended::ButApples => format!("exit: {ENDED_BUT_APPLES}; {OPENED_OTHER}"),
                 Ended::Not => format!("exit: {OPENED_BEFORE}"),
                 Ended::Failed(why) => {
                     format!("exit: {OPENED_BEFORE} (they could not be ended: {why})")
@@ -6303,6 +6305,15 @@ mod tests {
                  opened before may go on directly",
             ]
         );
+        // before macOS 26
+        *net.ended.lock().unwrap() = Ended::ButApples;
+        os.refresh();
+        assert_eq!(
+            board.lines()[1],
+            "exit: TCP and QUIC connections opened before it came up were ended, but not \
+             those of programs on macOS's own network code (Safari, Mail): restart these; \
+             other UDP opened before may go on directly"
+        );
         *net.ended.lock().unwrap() = Ended::Failed("`pfctl -E` failed: no".into());
         os.refresh();
         assert_eq!(
@@ -6889,9 +6900,11 @@ mod tests {
                 prefix: 24,
             }]
         });
-        // no exit, nothing of pf
+        // no exit, nothing of pf, nor at a stop without one
         net.sync(&want(&["192.168.50.0/24"], false, false));
+        assert!(net.remove_all());
         assert!(!runner.lines().iter().any(|l| l.starts_with("pfctl")));
+        runner.script("sysctl -n kern.osrelease", Output::success("25.0.0\n"));
         assert_eq!(net.sync(&exit_want()).ended, Ended::Yes);
         let lines = runner.lines();
         assert!(at(&lines, "route -n add -net 128.0.0.0/1") < at(&lines, LOAD));

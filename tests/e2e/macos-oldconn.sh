@@ -32,7 +32,11 @@ OTHER_TOKEN=""
 PROGRAMS=()
 FWD4=$(sysctl -n net.inet.ip.forwarding)
 FWD6=$(sysctl -n net.inet6.ip6.forwarding)
-ENDED='^exit: TCP and QUIC connections opened before it came up were ended; other UDP opened before may go on directly$'
+ENDED='^exit: TCP and QUIC connections opened before it came up were ended'
+# (before macOS 26 not those of programs on macOS's own network code)
+[ "$(uname -r | cut -d. -f1)" -ge 25 ] ||
+  ENDED+=", but not those of programs on macOS's own network code \(Safari, Mail\): restart these"
+ENDED+='; other UDP opened before may go on directly$'
 
 now() { python3 -I -c 'import time; print("%.3f" % time.time())'; }
 ether() { ifconfig "$1" | awk '$1 == "ether" { print $2 }'; }
@@ -190,27 +194,121 @@ sw_vers
 pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"' || pfctl -f /etc/pf.conf >/dev/null 2>&1
 PF_BEFORE=$(pf_status)
 echo "before: pf=$PF_BEFORE forwarding=$FWD4 $FWD6"
-echo "#### no meshd at all: which pfctl call takes the path away"
-swiftc -O -o "$WORK/nw" "$HERE/macos-nw.swift" || { fail "swift"; finish; }
+export MESHD_TEST_PF_CARDS=none
+echo "#### without the rules"
+# ---- a card with the path of macOS's own network code ------------------------
+# (first: once any rules but Apple's are in pf, macOS gives that path to no new
+# connection)
+info "Network.framework on a card that takes its user-space path"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+swiftc -O -o "$WORK/nw" "$HERE/macos-nw.swift" || { fail "(setup) the Swift program"; finish; }
 sysctl -w net.link.fake.nxattach=1 net.link.fake.user_access=1 >/dev/null
-card_up 5 || { fail "card"; finish; }
+card_up 5 || { fail "(setup) a played card"; finish; }
 sleep 3
+rm -f "$WORK/go"
 beyond_by_card
 "$WORK/nw" nw4 203.0.113.9 8000 >"$WORK/nw.log" 2>&1 &
-PROGRAMS+=($!)
+NW=$!
+PROGRAMS+=("$NW")
 sleep 4
-ok "on that path" bash -c "lsof -nP -p ${PROGRAMS[${#PROGRAMS[@]}-1]} 2>/dev/null | grep -qE 'CHAN +flowsw'"
-step() { # words, command...
-  local d=$1 t; shift
-  t=$(now); "$@" >/dev/null 2>&1; sleep 6
-  echo "#### $d: at $t; anchors: $(pfctl -a com.apple -s Anchors 2>/dev/null | tr -d ' ' | tr '\n' ' ')"
-  if left_card nw4 "$(later "$t" 2)"; then echo "data still leaves"; else echo "NO data leaves"; fi
-  cat "$WORK/nw.log"
-}
-step "nothing" true
-step "pfctl -s rules and -s info and -s References" sh -c 'pfctl -s rules; pfctl -s info; pfctl -s References'
-step "listing of an anchor that is not there" pfctl -a com.apple/meshd-exit -s rules
-step "flush of an anchor that is not there" pfctl -a com.apple/meshd-exit -F all
+ok "(setup) it is on that path" bash -c "lsof -nP -p $NW 2>/dev/null | grep -qE 'CHAN +flowsw'"
+echo "---- anchors"; pfctl -a com.apple -s Anchors 2>/dev/null
+ok "(control) its data left the card" left_card nw4 0
+# The card's route to the far end stays, so that nothing but meshd's rules can
+# end the connection; no forwarding, whose rules would go in before them
+configure mac 'forward = false'
+rm -f "$WORK/full"
+arm_watchdog 250
+# a start and a stop with no exit load nothing of meshd's, and make no anchor
+T=$(now)
+start_up
+setup "meshd is up with no exit" 45 is_up
+sleep 5
+ok "with a meshd that has no exit, its data still leaves the card" left_card nw4 "$(later "$T" 4)"
+stop_up
+T=$(now)
+sleep 3
+ok "... and after that one's stop" left_card nw4 "$(later "$T" 1)"
+(
+  for _ in $(seq 1 600); do
+    if anchor_has "block return-rst"; then now >"$WORK/full"; break; fi
+    sleep 0.1
+  done
+) &
+POLL=$!
+START=$(now)
+start_up --exit-node gw
+setup "the exit is active" 45 exit_on
+sleep 6
+kill "$POLL" 2>/dev/null
+wait "$POLL" 2>/dev/null
+ok "the rules went in" test -s "$WORK/full"
+FULL=$(cat "$WORK/full" 2>/dev/null || now)
+ok "its data still left the card while meshd started, before the rules" left_between nw4 "$START" "$FULL"
+ok "... and none from a second after they were in" not_left_card nw4 "$(later "$FULL" 1)"
+ok "status says they were ended" tells_ended
+show nw.log
+stop_up
+disarm_watchdog
+cards_down
+sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
+
+export MESHD_TEST_PF_CARDS=feth5,feth3
+echo "#### with the rules"
+# ---- a card with the path of macOS's own network code ------------------------
+# (first: once any rules but Apple's are in pf, macOS gives that path to no new
+# connection)
+info "Network.framework on a card that takes its user-space path"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+swiftc -O -o "$WORK/nw" "$HERE/macos-nw.swift" || { fail "(setup) the Swift program"; finish; }
+sysctl -w net.link.fake.nxattach=1 net.link.fake.user_access=1 >/dev/null
+card_up 5 || { fail "(setup) a played card"; finish; }
+sleep 3
+rm -f "$WORK/go"
+beyond_by_card
+"$WORK/nw" nw4 203.0.113.9 8000 >"$WORK/nw.log" 2>&1 &
+NW=$!
+PROGRAMS+=("$NW")
+sleep 4
+ok "(setup) it is on that path" bash -c "lsof -nP -p $NW 2>/dev/null | grep -qE 'CHAN +flowsw'"
+echo "---- anchors"; pfctl -a com.apple -s Anchors 2>/dev/null
+ok "(control) its data left the card" left_card nw4 0
+# The card's route to the far end stays, so that nothing but meshd's rules can
+# end the connection; no forwarding, whose rules would go in before them
+configure mac 'forward = false'
+rm -f "$WORK/full"
+arm_watchdog 250
+# a start and a stop with no exit load nothing of meshd's, and make no anchor
+T=$(now)
+start_up
+setup "meshd is up with no exit" 45 is_up
+sleep 5
+ok "with a meshd that has no exit, its data still leaves the card" left_card nw4 "$(later "$T" 4)"
+stop_up
+T=$(now)
+sleep 3
+ok "... and after that one's stop" left_card nw4 "$(later "$T" 1)"
+(
+  for _ in $(seq 1 600); do
+    if anchor_has "block return-rst"; then now >"$WORK/full"; break; fi
+    sleep 0.1
+  done
+) &
+POLL=$!
+START=$(now)
+start_up --exit-node gw
+setup "the exit is active" 45 exit_on
+sleep 6
+kill "$POLL" 2>/dev/null
+wait "$POLL" 2>/dev/null
+ok "the rules went in" test -s "$WORK/full"
+FULL=$(cat "$WORK/full" 2>/dev/null || now)
+ok "its data still left the card while meshd started, before the rules" left_between nw4 "$START" "$FULL"
+ok "... and none from a second after they were in" not_left_card nw4 "$(later "$FULL" 1)"
+ok "status says they were ended" tells_ended
+show nw.log
+stop_up
+disarm_watchdog
 cards_down
 sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
 

@@ -1184,23 +1184,34 @@ in:
   connection whose two ends agreed on an idle time longer than 90 s would go on
   directly.
 - **Programs that use macOS's own network code** (Safari, Mail and others) do
-  not send through `pf` as long as no rules like meshd's are loaded. Loading
-  them ends their open TCP and QUIC connections by itself, within a quarter of a
-  second, and what they open afterwards goes through `pf`. This was tried on
-  played network cards on macOS 15 and 26, not on a real Wi-Fi or Ethernet card.
+  not send through `pf` as long as no rules like meshd's are loaded.
+  - macOS 26: loading the rules ends their open TCP and QUIC connections by
+    itself, within a quarter of a second, and what they open afterwards goes
+    through `pf`. Their connections to the local network (AirPlay, screen
+    sharing, a printer) are lost once too, and connect again.
+  - macOS 15 and older: their open connections **may go on directly until the
+    program is restarted**; what it opens afterwards goes through the tunnel.
+    Restart them once the exit is on.
+
+  This was seen on macOS 15.8.3 and 26.7.3, on a test runner's virtual network
+  card; it has not been tried on a real Wi-Fi card, nor on macOS 14 and older.
+  iCloud Private Relay may be off while the exit is on (not tried).
 - **Other UDP** that was open before (a call, a game, a VPN on another port)
   **may go on directly**.
 - **Connections from outside** to this Mac that were open before, SSH and screen
   sharing by the Mac's own address among them, **may end too**, unless they come
   from a local network. There is no exception for a port: reach the Mac by its
   mesh address, which is not touched. meshd's rules let nothing in: what comes
-  in from outside is still decided by your own rules. While the exit is on, a
-  *new* connection from an address out there to this Mac's own address is as a
-  rule not answered at all: the answer goes into the tunnel, with or without
-  these rules (seen on played network cards).
+  in from outside is still decided by your own rules. While the exit is on, on
+  a Mac that forwards (a router or exit node) a *new* connection from an
+  address out there to this Mac's own address is as a rule not answered: the
+  answer goes into the tunnel, with or without these rules. On any other Mac it
+  is answered directly, as without meshd (seen on played network cards).
 - Connections with the local networks (the private ranges, link-local addresses
   and the networks of the Mac's cards) and meshd's own, to the addresses of the
-  lighthouse it uses or is about to try, are left alone.
+  lighthouse it uses or is about to try, are left alone. (Under a firewall of
+  your own that lets in only what `pf` holds a state for, a connection to the
+  local network that was already open may hang.)
 
 Each time the exit comes on, meshd also removes the states that `pf` holds for
 connections starting at the cards' addresses (`pfctl -k`), whoever made them:
@@ -1209,11 +1220,14 @@ So a restart of meshd with the exit on ends connections once more, those bound
 to a card among them; what began through the tunnel is left alone.
 
 `meshd status` says, under `exit: ACTIVE`, that TCP and QUIC connections opened
-before were ended. If the rules cannot be put in, the exit is on all the same,
+before were ended, and before macOS 26 that those of programs on macOS's own
+network code were not. If the rules cannot be put in, the exit is on all the same,
 status and log say why, and meshd tries again at each refresh: until then
 restart or reconnect your programs. That is so when the main `pf` ruleset has no
 `anchor "com.apple/*"` (see "macOS and pf" below), and when a `block` rule
-**without `quick`** that can match TCP or UDP going out is read before meshd's
+**without `quick`** that can match TCP or UDP going out, or a `pass` rule
+without `quick` that sends it another way (`route-to`, `reply-to`, `dup-to`,
+`rtable`), is read before meshd's
 anchor: above `anchor "com.apple/*"`, or in an anchor that comes before
 `com.apple/meshd-exit`. meshd's `pass` rules would overrule it, so meshd loads
 none; give the rule `quick`, or put it after that line. meshd's rules have no
@@ -1304,7 +1318,8 @@ up go on directly.
   **not** refused, because meshd's own packets need it to get out. `meshd
   status` has a `warning:` line that says so.
 - macOS: TCP and QUIC connections over IPv6 opened before the exit came up are
-  ended like those over IPv4 (see "What goes around the exit on macOS"); other
+  ended like those over IPv4, with the same exception before macOS 26 (see "What
+  goes around the exit on macOS"); other
   UDP opened before may go on directly. New ones are refused. Programs bound to
   the interface have not been tried with IPv6.
 - macOS: two reject routes to `::1`, `2000::/3` and `64:ff9b::/32` (the

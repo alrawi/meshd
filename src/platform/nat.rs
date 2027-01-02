@@ -773,12 +773,25 @@ pub fn restore_saved_ipv6(conf: &std::path::Path, prev: &Changes) {
     }
 }
 
+/// macOS: empty `anchor`, if there is one. A flush makes an anchor that is not
+/// there, and that alone ends connections of programs on macOS's own network
+/// code. Where the anchors cannot be listed it is flushed all the same.
+pub fn flush_if_there(runner: &dyn Runner, anchor: &str) {
+    let list = Cmd::new("pfctl", &["-a", "com.apple", "-s", "Anchors"]);
+    let gone = runner
+        .run(&list)
+        .is_ok_and(|o| o.ok && !o.stdout.lines().any(|l| l.trim() == anchor));
+    if !gone {
+        let _ = runner.run(&Cmd::new("pfctl", &["-a", anchor, "-F", "all"]));
+    }
+}
+
 /// macOS: release the `pfctl -E` reference an earlier run left, and empty
 /// its anchor.
 pub fn release_saved_pf(runner: &dyn Runner, prev: &Changes) -> bool {
     let mut did = false;
     if prev.pf_anchor {
-        let _ = runner.run(&Cmd::new("pfctl", &["-a", PF_ANCHOR, "-F", "all"]));
+        flush_if_there(runner, PF_ANCHOR);
         did = true;
     }
     if let Some(tok) = &prev.pf_token {
@@ -820,8 +833,7 @@ pub fn remove_stale_firewall(runner: &dyn Runner, os: Os, mesh_if: &str) -> bool
             remove_tagged_ip6tables(runner, "stale", &tag) | failed
         }
         Os::MacOs => {
-            let flush = Cmd::new("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
-            let _ = runner.run(&flush);
+            flush_if_there(runner, PF_ANCHOR);
             false
         }
     }
@@ -2833,6 +2845,24 @@ mod tests {
     }
 
     #[test]
+    fn an_anchor_is_flushed_only_if_it_may_be_there() {
+        const LIST: &str = "pfctl -a com.apple -s Anchors";
+        const FLUSH: &str = "pfctl -a com.apple/meshd -F all";
+        for (listed, flushed) in [
+            (Output::success("  com.apple/200.AirDrop\n"), false),
+            (Output::success("  com.apple/meshd-exit\n"), false),
+            (Output::success("  com.apple/meshd\n"), true),
+            (Output::failure("busy"), true),
+        ] {
+            let runner = FakeRunner::new();
+            runner.script(LIST, listed);
+            flush_if_there(&runner, PF_ANCHOR);
+            let want: &[&str] = if flushed { &[LIST, FLUSH] } else { &[LIST] };
+            assert_eq!(runner.lines(), want);
+        }
+    }
+
+    #[test]
     fn macos_pf_lifecycle() {
         let runner = Arc::new(FakeRunner::new());
         runner.script("sysctl -n net.inet.ip.forwarding", Output::success("0\n"));
@@ -2856,8 +2886,12 @@ mod tests {
         .unwrap();
         let lines = runner.lines();
         assert_eq!(
-            lines[0], "pfctl -a com.apple/meshd -F all",
-            "stale anchor flushed first"
+            lines[0], "pfctl -a com.apple -s Anchors",
+            "a look for a stale anchor first"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("-F")),
+            "none listed, none made: {lines:?}"
         );
         assert!(lines.contains(&"sysctl -w net.inet.ip.forwarding=1".to_owned()));
         let load = runner
@@ -3159,6 +3193,11 @@ table ip filter {\n\
             }
             let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
             match a.as_slice() {
+                ["-a", "com.apple", "-s", "Anchors"] => {
+                    let there = !rules.lock().unwrap().is_empty();
+                    let list = if there { "  com.apple/meshd\n" } else { "" };
+                    Some(Ok(Output::success(list)))
+                }
                 ["-a", _, "-f", "-"] => {
                     *rules.lock().unwrap() = c.stdin.clone().unwrap_or_default();
                     Some(Ok(Output::success("")))
