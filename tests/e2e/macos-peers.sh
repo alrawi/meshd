@@ -441,6 +441,47 @@ ok "after the stop an address out there is not in the tunnel" test "$(route_ifac
 eventually "... and this machine reaches the internet again" 5 dns_to 8.8.8.8
 stop_after exit
 
+# ---- an exit node that itself uses one --------------------------------------
+# Two sets of pf rules at once: the forwarding's (com.apple/meshd) and those
+# that end what was open before the exit (com.apple/meshd-exit), here on a
+# played card so that this computer's own connections are left alone. A client
+# of this exit node gets the same with the second set as without it.
+if [ "$OS" = Darwin ]; then
+  info "this machine as an exit node and a router, itself using an exit node"
+  if ifconfig feth5 create && ifconfig feth6 create && ifconfig feth5 peer feth6 &&
+    ifconfig feth5 inet 10.205.0.1/24 up && ifconfig feth6 up; then
+    GOT=()
+    for CARDS in none feth5; do
+      export MESHD_TEST_PF_CARDS=$CARDS
+      arm_watchdog 120
+      start_up --exit-node gw
+      eventually "the exit becomes active (rules on: $CARDS)" 45 status_has '^exit: ACTIVE'
+      forget client
+      probes client "dns 8.8.8.8" "syn 203.0.113.9 80"
+      sleep 10
+      probes client
+      GOT+=("dns=$(heard client "reply dns" && echo yes || echo no) tcp=$(heard client "reply syn" && echo yes || echo no)")
+      echo "a client of this exit node, rules on $CARDS: ${GOT[${#GOT[@]} - 1]}"
+      ok "this machine's own TCP goes through the exit node" echo_from 203.0.113.9 80 gw "$MAC"
+      if [ "$CARDS" = feth5 ]; then
+        ok "the forwarding's rules are in" bash -c "pfctl -a com.apple/meshd -s nat 2>/dev/null | grep -q '^nat '"
+        ok "... and beside them those for the card" bash -c "pfctl -a com.apple/meshd-exit -s rules 2>/dev/null | grep -q 'block return-rst out on feth5 '"
+        ok "... and for what leaves the card's address through the tunnel" bash -c "pfctl -a com.apple/meshd-exit -s rules 2>/dev/null | grep -q 'on utun.* from 10.205.0.1 '"
+        ok "the mesh's address is in no rule" bash -c "! pfctl -a com.apple/meshd-exit -s rules 2>/dev/null | grep -q 'from $MAC '"
+      fi
+      stop_up
+      disarm_watchdog
+    done
+    ok "a client of this exit node gets the same with the rules as without" test "${GOT[0]}" = "${GOT[1]}"
+    ok "after the stop the anchor for the card is empty" test -z "$(pfctl -a com.apple/meshd-exit -s rules 2>/dev/null)"
+    export MESHD_TEST_PF_CARDS=none
+  else
+    fail "(setup) no played card"
+  fi
+  ifconfig feth5 destroy 2>/dev/null
+  ifconfig feth6 destroy 2>/dev/null
+fi
+
 # ---- a second signal during the stop ----------------------------------------
 if [ "$OS" = Darwin ]; then
   info "a second signal while the stop hangs"

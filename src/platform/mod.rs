@@ -21,6 +21,7 @@
 
 pub mod cmd;
 pub mod devsel;
+pub mod exitpf;
 pub mod guard;
 pub mod hosts;
 pub mod iface;

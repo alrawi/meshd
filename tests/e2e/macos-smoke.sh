@@ -42,6 +42,9 @@ PORT=${PORT:-41820}
 DEFAULT_IF=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')
 PRIMARY_IP=$( [ -n "$DEFAULT_IF" ] && ipconfig getifaddr "$DEFAULT_IF" 2>/dev/null )
 LH_BIND=${LH_BIND:-${PRIMARY_IP:-127.0.0.1}}
+# no pf rules of the exit node on this computer's own card: they would end its
+# connections (macos-oldconn.sh tries them on played cards)
+export MESHD_TEST_PF_CARDS=none
 MESH_NET=10.77.0.0/24
 ROUTE_NET=10.99.0.0/24
 
