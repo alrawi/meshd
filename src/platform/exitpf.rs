@@ -78,6 +78,8 @@ pub struct Plan {
     pub lighthouse: BTreeSet<SocketAddr>,
     /// The ports of meshd's UDP sockets.
     pub udp_ports: BTreeSet<u16>,
+    /// The mesh's networks.
+    pub mesh: BTreeSet<(IpAddr, u8)>,
 }
 
 fn link_local(ip: IpAddr) -> bool {
@@ -186,6 +188,12 @@ pub fn rules(plan: &Plan, block_udp: bool) -> String {
             }
         }
     }
+    for &(ip, prefix) in &plan.mesh {
+        let net = network(ip, prefix);
+        if !local.contains(&net) {
+            local.push(net);
+        }
+    }
     let mut out = format!("table <meshd_local> const {{ {} }}\n", local.join(", "));
     for card in plan.cards.keys() {
         let _ = writeln!(
@@ -237,17 +245,19 @@ pub fn rules(plan: &Plan, block_udp: bool) -> String {
         }
     }
     // what began on a card and is now led into the tunnel (forwarding on)
-    // still has the card's address
+    // still has the card's address. So have this machine's answers to computers
+    // of the mesh, and of networks behind them, that reach it by that address:
+    // only what is on its way past all of those is ended
     for &(ip, _) in plan.cards.values().flatten() {
         let tunnel = &plan.tunnel;
         let _ = writeln!(
             out,
-            "block return-rst out on {tunnel} proto tcp from {ip} to any"
+            "block return-rst out on {tunnel} proto tcp from {ip} to ! <meshd_local>"
         );
         if block_udp {
             let _ = writeln!(
                 out,
-                "block return out on {tunnel} proto udp from {ip} to any port = 443"
+                "block return out on {tunnel} proto udp from {ip} to ! <meshd_local> port = 443"
             );
         }
     }
@@ -288,6 +298,7 @@ struct Inner {
     stale: bool,
     lighthouse: BTreeSet<SocketAddr>,
     udp_ports: BTreeSet<u16>,
+    mesh: BTreeSet<(IpAddr, u8)>,
 }
 
 pub struct ExitPf {
@@ -327,6 +338,12 @@ impl ExitPf {
         let at: BTreeSet<SocketAddr> = at.iter().copied().take(LIGHTHOUSES).collect();
         g.stale |= g.lighthouse != at;
         g.lighthouse = at;
+    }
+
+    /// A network of the mesh.
+    pub fn add_mesh(&self, net: IpAddr, prefix: u8) {
+        let mut g = lock(&self.inner);
+        g.stale |= g.mesh.insert((net, prefix));
     }
 
     /// A port meshd's UDP is sent from.
@@ -477,6 +494,7 @@ impl ExitPf {
             tunnel: self.mesh_if.clone(),
             lighthouse: g.lighthouse.clone(),
             udp_ports: g.udp_ports.clone(),
+            mesh: g.mesh.clone(),
         };
         let block_udp = since.elapsed() < self.udp_block;
         let text = rules(&plan, block_udp);
@@ -713,6 +731,7 @@ mod tests {
             tunnel: "utun4".to_owned(),
             lighthouse: ["198.51.100.4:443".parse().unwrap()].into(),
             udp_ports: [51820].into(),
+            mesh: BTreeSet::new(),
         }
     }
 
@@ -759,10 +778,10 @@ mod tests {
         }
         for from in ["203.0.113.7", "2001:db8:5::7", "192.168.7.2"] {
             at(&format!(
-                "block return-rst out on utun4 proto tcp from {from} to any"
+                "block return-rst out on utun4 proto tcp from {from} to ! <meshd_local>"
             ));
             at(&format!(
-                "block return out on utun4 proto udp from {from} to any port = 443"
+                "block return out on utun4 proto udp from {from} to ! <meshd_local> port = 443"
             ));
         }
         // what goes into the tunnel from the tunnel's address is not touched
@@ -988,6 +1007,26 @@ mod tests {
             } else if let Some(rule) = line.strip_suffix(" no state") {
                 assert_eq!(lines[i + 1], format!("{rule} flags S/SA keep state"));
             }
+        }
+    }
+
+    /// This machine's answers to computers of the mesh that reach it by a
+    /// card's address go out through the tunnel from that address: only what
+    /// is on its way past the local networks and the mesh is ended there.
+    #[test]
+    fn the_rules_on_the_tunnel_leave_the_mesh_out() {
+        let f = Fake::new();
+        f.exit.add_mesh("100.64.0.0".parse().unwrap(), 10);
+        f.exit.add_mesh("fd12:3456:789a::".parse().unwrap(), 48);
+        assert_eq!(f.exit.up("en0"), Ended::Yes);
+        let text = f.anchor();
+        let table = text.lines().next().unwrap();
+        assert!(table.contains(" 100.64.0.0/10,"), "{table}");
+        assert!(table.contains("fd12:3456:789a::/48"), "{table}");
+        let on_tunnel: Vec<&str> = text.lines().filter(|l| l.contains(" on utun4 ")).collect();
+        assert!(!on_tunnel.is_empty());
+        for line in on_tunnel {
+            assert!(line.contains(" to ! <meshd_local>"), "{line}");
         }
     }
 
@@ -1228,7 +1267,7 @@ mod tests {
         std::thread::sleep(LOOK);
         f.exit.tick();
         assert_eq!(f.changes(), [LOAD]);
-        assert!(f.anchor().contains("from 203.0.113.8 to any"));
+        assert!(f.anchor().contains("from 203.0.113.8 to ! <meshd_local>"));
         // no card left: nothing to hold pf on for
         f.cards.lock().unwrap().clear();
         std::thread::sleep(LOOK);
