@@ -1636,34 +1636,48 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   `com.apple/meshd-exit` (the forwarding's `com.apple/meshd` is not touched),
   with rules on every network card (up, not a loopback or tunnel interface,
   with an address that is not link-local):
-  - `block return-rst out` for TCP, then, as the last match wins, `pass in` and
-    `pass out ... flags S/SA keep state` (what begins from now on), `pass out
-    ... no state` to the local networks (private ranges, link-local, the cards'
-    on-link prefixes) and to the lighthouse's addresses on its TCP and HTTPS
-    ports (all addresses its names have). An old connection's next packet has no
-    state and is answered with a reset.
+  - `block return-rst out` for TCP, then, as the last match wins, `pass out ...
+    flags S/SA keep state` (what begins here from now on) and `flags SA/SA keep
+    state` (the answer to what begins outside: a state only where the other
+    rules let the SYN in, so nothing here lets anything in). An old connection's
+    next packet has no state and is answered with a reset. Then, to the local
+    networks (private ranges, link-local, the cards' on-link prefixes of /8 or
+    /32 and longer) and to the lighthouse's addresses in use or next to be tried
+    (16 at most): `no state` for what is on its way and `flags S/SA keep state`
+    for what begins, so its answer gets back in under a firewall that wants a
+    state.
   - for 90 s, `block return out` for UDP to port 443, but to the local
-    networks and from meshd's own UDP ports. QUIC cannot be told old from new
-    by a filter rule; a session that hears nothing for its idle time ends.
-    Tried with real QUIC (aioquic, Network.framework, idle 30 s and 60 s): none
+    networks and from meshd's own UDP ports, and `block drop in` for what comes
+    from port 443 beyond the local networks to other ports: a server that goes
+    on sending would make a state under somebody else's `pass in`. QUIC cannot
+    be told old from new by a filter rule; a session that hears nothing for its
+    idle time ends. Tried with real QUIC (aioquic, idle 30 s and 60 s): none
     carried data again, a new one went into the tunnel, and a WireGuard-like
     exchange on the port went on after the block.
   - on the `utun`, the same blocks for the cards' addresses: with forwarding on,
     macOS moves old connections into the tunnel, with the card's address.
 
-  No rule has `quick`: with it, `pass in ... keep state` would let every new
-  connection past a block that another firewall has after `anchor
-  "com.apple/*"`. The order is routes, then rules, then (only if `pf` was on
-  before meshd asked for it, and once for each time the exit comes on) `pfctl
-  -k` for each card address, as states bypass rules. Going out: anchor, then
-  the `pfctl -E` token (its own), then the routes. Both are recorded in the
-  state file; every start and `remove-device` flush the anchor by its name. The
-  rules follow cards, addresses and the lighthouse within about a second. A
-  load that fails does not hold the exit back: status and log say it, and it is
-  tried again with each look at the routes. Restarts: the states live in the
-  kernel and `pf` is switched off in between only if meshd's was the last
-  reference, so what began through the tunnel is left alone, and what was opened
-  while meshd was down is ended.
+  The cards are those that are up with an address, and the interface of the
+  default route whatever its name (`ppp0`). No rule has `quick`, so another
+  firewall's rules after `anchor "com.apple/*"` still decide. Before the anchor
+  they would be overruled: every `block` without `quick` that can match outgoing
+  TCP or UDP and is read before meshd's (main ruleset, earlier anchors) keeps
+  meshd's rules out, and the status names it. That, and that the main ruleset
+  still looks into `com.apple/*`, is checked at every refresh.
+
+  Programs using Network.framework or URLSession send on a user-space path that
+  `pf` does not see. Loading an anchor that is not Apple's takes that path away,
+  and the open connections on it fail within a quarter of a second (TCP and
+  QUIC, on `feth` cards with `nxattach`, macOS 15 and 26).
+
+  The order is routes, then rules, then `pfctl -k` for each card address each
+  time the exit comes on, as states bypass rules. Going out: anchor, then the
+  `pfctl -E` token (its own), then the routes; also before an unreadable routing
+  table takes the exit route out. Both are recorded in the state file; every
+  start and `remove-device` flush the anchor by its name. The rules follow
+  cards, addresses and the lighthouse within about a second. A load or a `-k`
+  that fails does not hold the exit back: status and log say it, and it is tried
+  again at the next refresh.
 - What reaches this computer from outside the mesh (Linux, every node): table
   `inet meshd-in-<if>`, `prerouting` at priority -300, or chains of that name
   in `raw`. It drops what is for the mesh address or claims to come from the
@@ -2096,7 +2110,11 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   (root, CI): the real `meshd up` and a played exit node, the connections on
   played cards (`feth`), the only ones the rules go on there
   (`MESHD_TEST_PF_CARDS`, read by a debug build alone; the other macOS scripts
-  name none, so that the runner's own card is never ruled).
+  name none, so that the runner's own card is never ruled). Also there:
+  a 20 MB transfer to a connection from outside with window scale 7, blocks of
+  the owner's before the anchor, a kill followed by a start, a replaced main
+  ruleset, a card that computes checksums, and a Network.framework connection
+  on a card with the user-space path.
 - macOS end-to-end, `tests/e2e/macos-smoke.sh` (root, run on the macOS CI
   runner): a real utun with the mesh address, routes, forwarding, the pf main
   ruleset evaluating `com.apple/*` and the anchor's NAT and filter rules, a

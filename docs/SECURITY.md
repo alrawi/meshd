@@ -135,7 +135,8 @@ through the mesh. A Mac does not have this rule yet.
   90 s so that its connections are given up), but **other UDP opened before may
   go on directly**, and so do programs that bind to the network interface and,
   where `pf` cannot be used (status says so), everything opened before. The
-  rules are no firewall: they stop nothing that is opened later.
+  rules are no firewall: they let nothing in, and where they would overrule a
+  `block` of another firewall meshd does not load them.
 - Reaching a Mac's mesh address from its local network: meshd puts in no rule
   for it on a Mac that is no router and relies on macOS, which, as tested on
   macOS 26.7.3, takes no packet for that address from another link (IPv4 and
