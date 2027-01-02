@@ -21,7 +21,8 @@ DEADLINE=${DEADLINE:-960} # (the CI step has 18 min)
 init_mesh
 start_lighthouse
 info "enrolling"
-enroll mac --exit --routes 1.1.1.0/24
+# (both public servers the router part may ask: which one is chosen there)
+enroll mac --exit --routes 1.1.1.0/24,9.9.9.0/24
 enroll peer
 enroll far
 enroll gw --exit
