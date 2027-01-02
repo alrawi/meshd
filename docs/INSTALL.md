@@ -1176,6 +1176,11 @@ versions may differ):
   are sent into the tunnel with your own address as source and get no answer
   from there, so they stop working until reopened.
 
+TCP over IPv6 that was open before goes on as over IPv4 (seen on macOS 15.6,
+forwarding `0`), with your own IPv6 address; new connections over IPv6 are
+refused. QUIC (UDP to port 443) over IPv6 was seen to go out too; when those
+connections were opened is not known.
+
 If you use the exit for privacy, restart or reconnect programs once `meshd
 status` says `exit: ACTIVE`; a program that binds to the interface or its
 address stays outside regardless while forwarding is off.
@@ -1239,9 +1244,11 @@ Nothing has to be set up.
 **Refused.** So that nothing goes around the exit node with your real address,
 IPv6 beyond the local networks is refused on a client that does not send it
 through (macOS; an exit node without IPv6, on macOS or before 1.0) while an
-exit node is in use (and, with `exit_strict`, while it is configured). Programs
-get "network unreachable" at once and use IPv4. `meshd status` says
-`ipv6: refused while the exit node is in use`.
+exit node is in use (and, with `exit_strict`, while it is configured).
+Programs get "network unreachable" at once and use IPv4. `meshd status` says
+`ipv6: refused while the exit node is in use`. A Mac is the exception for what
+was open before: TCP connections over IPv6 that were open when the exit came
+up go on directly.
 
 - Link-local addresses and your LAN's own IPv6 prefix go on working. A route
   shorter than /16 is no local network: a company's `fd00::/8` through another
@@ -1260,9 +1267,11 @@ get "network unreachable" at once and use IPv4. `meshd status` says
 - Linux behind a 464XLAT translator (`clatd`, an IPv6-only network): IPv6 is
   **not** refused, because meshd's own packets need it to get out. `meshd
   status` has a `warning:` line that says so.
-- macOS: connections opened before the exit came up, and programs bound to the
-  interface, are described above for IPv4; how they behave with IPv6 has not
-  been tried.
+- macOS: TCP connections over IPv6 opened before the exit came up go on
+  directly, as over IPv4 (see "What goes around the exit on macOS"; seen on
+  macOS 15.6, forwarding `0`). New ones are refused. QUIC over IPv6 was seen
+  too; when it was opened is not known. Programs bound to the interface have
+  not been tried with IPv6.
 - macOS: two reject routes to `::1`, `2000::/3` and `64:ff9b::/32` (the
   addresses by which an IPv6-only network with NAT64 reaches IPv4 sites).
   Unique local (`fd..`) addresses go on working. On such a network it is not

@@ -817,11 +817,11 @@ impl Ring {
             .map(|(k, _)| k)
     }
 
-    /// The key to seal with: the one of `epoch` if the caller names one we
-    /// still hold, else the newest.
+    /// The key to seal with: the previous one, while it is accepted, if the
+    /// caller names its epoch or an earlier one, else the newest.
     fn key_for(&self, epoch: Option<u32>, now: u64) -> &KeySet {
         match (epoch, self.live_previous(now)) {
-            (Some(e), Some(prev)) if e == prev.epoch && e != self.current.epoch => prev,
+            (Some(e), Some(prev)) if e <= prev.epoch && e != self.current.epoch => prev,
             _ => &self.current,
         }
     }
@@ -1019,10 +1019,12 @@ impl Obfs {
         self.seal_under(None, kind, packet, pad, ts)
     }
 
-    /// [`Obfs::seal_at`] under the key of `epoch`, if that is the previous
-    /// key and it is still accepted: how a reply is made to a peer that has
-    /// not learned the new secret yet. Any other `epoch` means the newest
-    /// key, so asking for a key that is gone can only ever fall forward.
+    /// [`Obfs::seal_at`] under the previous key, if `epoch` is its epoch or
+    /// an earlier one and it is still accepted: how a reply is made to a
+    /// peer that has not learned the new secret yet. An earlier epoch is
+    /// that of a peer last heard two changes ago, which was sent the one in
+    /// between. A newer or unknown later epoch, none, and any epoch once the
+    /// previous key is gone mean the newest key.
     pub fn seal_under(
         &self,
         epoch: Option<u32>,
@@ -2507,8 +2509,8 @@ mod tests {
         let d = seal_under(Some(1));
         assert!(reader_old.open_counting(&d, NOW).0.is_some());
         assert!(reader_new.open_counting(&d, NOW).0.is_none());
-        // epoch 2, unknown epochs and no preference: the newest key
-        for e in [Some(2), Some(9), Some(0), None] {
+        // epoch 2, later ones and no preference: the newest key
+        for e in [Some(2), Some(9), None] {
             let d = seal_under(e);
             assert!(reader_new.open_counting(&d, NOW).0.is_some(), "{e:?}");
             assert!(reader_old.open_counting(&d, NOW).0.is_none(), "{e:?}");
@@ -2520,6 +2522,33 @@ mod tests {
             .unwrap();
         assert!(reader_new.open_counting(&d, NOW).0.is_some());
         assert!(reader_old.open_counting(&d, NOW).0.is_none());
+    }
+
+    #[test]
+    fn an_epoch_before_the_previous_key_means_that_key_while_it_lasts() {
+        // what a lighthouse holds after two changes close together: it last
+        // heard the computer under epoch 2, and the computer has 3 by now
+        let set = SecretSet::from_parts(4, [4u8; 32], None).unwrap();
+        let o = ring_at(&set);
+        o.install_bridge(&set, 3, &[3u8; 32], u64::from(u32::MAX));
+        let pkt = [0x04u8; 40];
+        let middle = ring_at(&SecretSet::from_parts(3, [3u8; 32], None).unwrap());
+        let newest = ring_at(&set);
+        let seal = |e: Option<u32>| {
+            o.seal_under(e, PacketKind::Data, &pkt, PadPolicy::None, NOW as u32)
+                .unwrap()
+        };
+        for e in [Some(2), Some(1), Some(3)] {
+            let d = seal(e);
+            assert!(middle.open_counting(&d, NOW).0.is_some(), "{e:?}");
+            assert!(newest.open_counting(&d, NOW).0.is_none(), "{e:?}");
+        }
+        for e in [Some(4), Some(5), None] {
+            assert!(newest.open_counting(&seal(e), NOW).0.is_some(), "{e:?}");
+        }
+        // and with that key gone there is only the newest
+        assert!(o.expire(u64::from(u32::MAX)));
+        assert!(newest.open_counting(&seal(Some(2)), NOW).0.is_some());
     }
 
     #[test]

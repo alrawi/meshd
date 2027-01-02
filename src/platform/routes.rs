@@ -465,6 +465,11 @@ pub trait RouteNet: Send + Sync {
     fn set_base_route6(&self, _net: Ipv6Addr) {}
     /// The port of meshd's bound UDP socket (Linux: for the connmark rules).
     fn set_socket_port(&self, _port: u16) {}
+    /// TCP connections that were open before the exit route went in go on
+    /// by the way they had (macOS), so status and log speak of new ones.
+    fn keeps_open_connections(&self) -> bool {
+        false
+    }
     /// How many times the backend had to install its own firewall rules
     /// again because something removed them.
     fn repairs(&self) -> u32 {
@@ -2952,6 +2957,10 @@ impl MacNet {
 }
 
 impl RouteNet for MacNet {
+    fn keeps_open_connections(&self) -> bool {
+        true
+    }
+
     fn default_gateway(&self) -> Result<Option<Gateway>> {
         Ok(macos_primary(&self.table()?.defaults, &self.mesh_if))
     }
@@ -3451,6 +3460,9 @@ const IPV6_WAITING: &str = "IPv6 stays refused while IPv4 has no network to reac
                             node through (to have IPv6 without the exit node, take \
                             `exit_node` out of config.toml and restart meshd)";
 
+const OPENED_BEFORE: &str = "connections opened before it came up may still go out directly: \
+                             restart those programs";
+
 const EXIT_CONTESTED: &str = "warning: exit: NOT ACTIVE all the time: something keeps removing \
      meshd's exit routes (another VPN?), and in between IPv4 goes out DIRECTLY";
 
@@ -3815,12 +3827,21 @@ impl Inner {
         self.exit_state = now;
         match now {
             ExitState::Active => {
-                let what = if self.have.around.is_none() && self.have.dns.is_none() {
-                    "all IPv4 traffic"
+                let whole = self.have.around.is_none() && self.have.dns.is_none();
+                if self.net.keeps_open_connections() {
+                    let but = if whole { "" } else { " (not all: see above)" };
+                    crate::errln!(
+                        "meshd: EXIT NODE ACTIVE: new IPv4 connections{but} now go through \
+                         {name}; {OPENED_BEFORE}"
+                    );
                 } else {
-                    "IPv4 traffic (not all: see above)"
-                };
-                crate::errln!("meshd: EXIT NODE ACTIVE: {what} now goes through {name}");
+                    let what = if whole {
+                        "all IPv4 traffic"
+                    } else {
+                        "IPv4 traffic (not all: see above)"
+                    };
+                    crate::errln!("meshd: EXIT NODE ACTIVE: {what} now goes through {name}");
+                }
                 if self.have.ipv6_blocked && self.have.bypass6.is_none() {
                     crate::errln!(
                         "meshd: exit: IPv6 beyond the local networks is refused while the exit \
@@ -3879,7 +3900,11 @@ impl Inner {
                 exit_bypassed(other)
             } else if self.have.exit && self.exit.is_some() {
                 if self.have.around.is_none() && self.have.dns.is_none() {
-                    format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
+                    if self.net.keeps_open_connections() {
+                        format!("exit: ACTIVE (new IPv4 connections go through {name})")
+                    } else {
+                        format!("exit: ACTIVE (all IPv4 traffic goes through {name})")
+                    }
                 } else {
                     format!("exit: ACTIVE (through {name}), BUT NOT for all traffic")
                 }
@@ -3900,6 +3925,10 @@ impl Inner {
             } else {
                 "exit: NOT ACTIVE (traffic is going out directly)".to_owned()
             });
+        }
+        if self.net.keeps_open_connections() && lines.iter().any(|l| l.starts_with("exit: ACTIVE"))
+        {
+            lines.push(format!("exit: {OPENED_BEFORE}"));
         }
         lines.extend(self.have.around.as_deref().map(exit_around));
         lines.extend(self.have.dns.as_deref().map(dns_beside));
@@ -5984,9 +6013,14 @@ mod tests {
         refuse: Mutex<Option<String>>,
         cleaned: Mutex<u32>,
         forced: Mutex<u32>,
+        /// As on macOS.
+        keeps_open: Mutex<bool>,
     }
 
     impl RouteNet for FakeNet {
+        fn keeps_open_connections(&self) -> bool {
+            *self.keeps_open.lock().unwrap()
+        }
         fn default_gateway(&self) -> Result<Option<Gateway>> {
             Ok(self.gateway.lock().unwrap().clone())
         }
@@ -6149,6 +6183,29 @@ mod tests {
         assert!(w.subnets.contains(&cidr("198.51.100.0/24")));
         assert!(!w.subnets.contains(&cidr("203.0.113.0/24")));
         assert_eq!(board.lines().len(), 2);
+    }
+
+    #[test]
+    fn where_open_connections_go_on_the_status_speaks_of_new_ones() {
+        let (os, net, board) = os_routes(Some("c"), false);
+        *net.keeps_open.lock().unwrap() = true;
+        os.on_exit_changed(Some(&exit_info()));
+        assert_eq!(
+            board.lines(),
+            vec![
+                "exit: ACTIVE (new IPv4 connections go through c)",
+                "exit: connections opened before it came up may still go out directly: restart \
+                 those programs",
+                "ipv6: refused while the exit node is in use"
+            ]
+        );
+        // nothing of it without an exit route
+        os.on_exit_changed(None);
+        let lines = board.lines();
+        assert!(
+            !lines.iter().any(|l| l.contains("opened before")),
+            "{lines:?}"
+        );
     }
 
     #[test]

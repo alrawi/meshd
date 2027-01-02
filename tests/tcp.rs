@@ -846,6 +846,38 @@ fn a_rotation_with_no_grace_closes_streams_keyed_by_the_old_secret() {
     assert_eq!(a.status().secret_epoch, 1);
 }
 
+/// Two changes close together: the node has taken the middle secret and its
+/// stream is still keyed by the first, which the second change retires. The
+/// last one is on its way on that stream, so it stays while the bridge is up.
+#[test]
+fn a_stream_two_rotations_behind_stays_while_the_last_secret_is_on_its_way() {
+    let mesh = Mesh::with_tcp();
+    let mut t = fast_timing();
+    // (the node has not yet moved its stream when the second change comes)
+    t.tcp_client.rekey_delay = (Duration::from_secs(600), Duration::from_secs(600));
+    let a = mesh.node(
+        "a",
+        NodeCfg {
+            timing: Some(t),
+            ..NodeCfg::tcp()
+        },
+    );
+    wait_until("a up over tcp", WAIT, || up(&a));
+    ca::rotate_secret(&mesh.ca_dir, 600, false).unwrap();
+    wait_until("epoch 2", WAIT, || a.status().secret_epoch == 2);
+    ca::rotate_secret(&mesh.ca_dir, 0, true).unwrap();
+    wait_until("the lighthouse to rotate", WAIT, || {
+        mesh.lh().stats().secret_epoch == 3
+    });
+    thread::sleep(Duration::from_millis(500));
+    let st = mesh.lh().stats();
+    assert_eq!(st.tcp_stale_key_closed, 0, "{st:?}");
+    wait_until("epoch 3", WAIT, || a.status().secret_epoch == 3);
+    wait_until("the stream closed once the bridge is gone", WAIT, || {
+        mesh.lh().stats().tcp_stale_key_closed >= 1
+    });
+}
+
 #[test]
 fn revocation_cuts_a_tcp_node_off_and_closes_its_connection() {
     let mesh = Mesh::with_tcp();

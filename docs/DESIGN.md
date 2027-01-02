@@ -1006,6 +1006,19 @@ are Noise, not obfuscated, and the lighthouse seals each leg with that leg's
 key), and a refresh within one REGISTER interval (10 s). Direct and relayed
 handshakes recover by themselves; the integration tests lose no session.
 
+Two changes close together, the second with `--grace 0`, leave a computer that
+has already taken the middle secret but was last heard under the one before:
+the lighthouse answers a datagram of a session under the key that session's
+last packet came in, and that key is gone. So a key older than the previous one
+means the previous one, while it is held (here the bridge): the computer was
+sent that secret before. A computer that never got the middle secret is cut off
+by such a change (`--force` is needed for it) and comes back with `meshd
+rekey`. The same sealing serves the TCP and HTTPS connections. There a
+connection may still be keyed by the secret before the middle one, as the
+computer moves it only some seconds after it takes a new secret, and the
+copies are on their way on it: the lighthouse closes no connection for its key
+while a bridge is up, and closes that one when the bridge ends.
+
 **Expiry.** `previous_not_after` is a time on the receiver's clock. When it has
 passed, the previous key is erased from memory and the key ring stops trying it.
 The file is rewritten without it by a timer (the lighthouse, under `ca.lock`
@@ -2177,7 +2190,13 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   mesh addresses, so no answer is expected (not tried). Sockets bound to the
   interface itself (`IP_BOUND_IF`, as meshd's are) always use the scoped
   default. Connected UDP sockets were not checked separately with forwarding
-  on.
+  on. Seen on a Mac with macOS 15.6, forwarding off, exit node on: no new TCP
+  connection went past the tunnel over IPv4 or IPv6, while connections opened
+  before went on directly over both; UDP to port 443 over IPv6 was seen too,
+  opened at an unknown time. A later mend could use `pf` to let connections
+  pass that were begun after the exit came up, and to answer the packets of
+  older ones with a reset, so that programs connect again through the tunnel.
+  It is not built.
 - **What has not run on macOS.** A second machine: the other computers are
   played on the runner, so there is no NAT between them, no hole punching and
   no real uplink that loses or changes anything. A change of the uplink's own
