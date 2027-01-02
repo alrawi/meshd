@@ -2,6 +2,9 @@
 # shellcheck disable=SC2034,SC2154,SC2329,SC2317,SC2015,SC2086,SC2143,SC2153,SC1091
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
+# the version of this tree, which a meshd built from it reports
+THIS=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n 1)
+[ -n "$THIS" ] || { echo "no version in $ROOT/Cargo.toml"; exit 2; }
 FAKE_BIN="$HERE/fakes"
 export FAKE_BIN
 PASS=0; FAIL=0; TESTNO=0

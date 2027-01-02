@@ -1239,12 +1239,6 @@ fn a_late_packet_over_udp_does_not_end_the_rest() {
         seal_as(&udp.obfs, PacketKind::Control, &data.encode().unwrap()).unwrap()
     };
     let late = seal(&Message::Ping(1));
-    let rest = seal(&Message::Rest {
-        nonce: 1,
-        answers: 0,
-        ring_in: 600,
-        have: Have::default(),
-    });
     // the same session's `Rest`, on a connection
     let (client, rx, obfs) = tcp_datagrams(&mesh);
     let cert = a.cert.encode().unwrap();
@@ -1252,8 +1246,19 @@ fn a_late_packet_over_udp_does_not_end_the_rest() {
     let hs1 = Packet::Hs1 { init_idx: 9, msg };
     let hs1 = seal_as(&obfs, PacketKind::Handshake, &hs1.encode().unwrap()).unwrap();
     assert!(client.send(hs1, false));
-    assert!(client.send(rest, false));
-    wait_until("a to rest", WAIT, || resting(&mesh) == ["a"]);
+    // (the session's last handshake message went over UDP and may reach the
+    // lighthouse after this: sent again, sealed anew, until a rests)
+    wait_until("a to rest", WAIT, || {
+        let rest = seal(&Message::Rest {
+            nonce: 1,
+            answers: 0,
+            ring_in: 600,
+            have: Have::default(),
+        });
+        assert!(client.send(rest, false));
+        std::thread::sleep(SEC / 10);
+        resting(&mesh) == ["a"]
+    });
     while rx.recv_timeout(SEC).is_ok() {}
     udp.sock.send_to(&late, udp.peer).unwrap();
     std::thread::sleep(SEC);

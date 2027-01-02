@@ -13,6 +13,9 @@
 MESHD=${MESHD:-$HERE/../../target/debug/meshd}
 PLAYER=${PLAYER:-$(dirname "$MESHD")/examples/player}
 PORT=${PORT:-41830}
+# No pf rules of the exit node on this computer's own cards: they would end its
+# connections (macos-oldconn.sh names played cards; only a debug build asks).
+export MESHD_TEST_PF_CARDS=${MESHD_TEST_PF_CARDS:-none}
 TCPPORT=$((PORT + 1))
 ECHOPORT=$((PORT + 2))
 OS=$(uname -s)
@@ -230,6 +233,7 @@ dump() {
   if [ "$OS" = Darwin ]; then
     echo "----- routes"; netstat -rn -f inet 2>&1 | head -40
     echo "----- pf"; pfctl -a com.apple/meshd -s nat 2>&1; pfctl -a com.apple/meshd -s rules 2>&1
+    echo "----- pf exit"; pfctl -a com.apple/meshd-exit -s rules 2>&1
   else
     echo "----- routes"; ip route show table all 2>&1 | head -40
   fi
@@ -527,5 +531,17 @@ s.send(b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01")
 a = s.recv(2000)
 sys.exit(0 if a[:2] == b"\x12\x34" and a[6:8] != b"\0\0" else 1)
 ' "$1"
+}
+
+# The first of these public servers that answers this machine itself (the first
+# named if none does): one server's silence is no fault of meshd's.
+answering() { # server...
+  local s
+  for _ in 1 2 3 4 5; do
+    for s in "$@"; do
+      if dns_to "$s" >/dev/null 2>&1; then echo "$s"; return; fi
+    done
+  done
+  echo "$1"
 }
 

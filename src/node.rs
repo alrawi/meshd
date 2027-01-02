@@ -250,6 +250,10 @@ pub trait Hooks: Send + Sync {
     /// tunnel by `SO_MARK` / `IP_BOUND_IF`); it uses the list to refuse
     /// subnet routes that would cover them.
     fn on_endpoints_changed(&self, _ips: &[Ipv4Addr]) {}
+    /// Where meshd's TCP connection to the lighthouse may go changed: the
+    /// addresses in use or to be tried next, with the ports of the plain
+    /// stream and of the HTTPS fallback. Delivered at once.
+    fn on_lighthouse_changed(&self, _at: &[SocketAddr]) {}
     /// Extra lines for the status file (platform state: exit route, skipped
     /// routes, warnings). Called from the status writer every few seconds;
     /// must not block.
@@ -1050,6 +1054,8 @@ enum HookEvent {
     Routes(Vec<RouteEntry>),
     Exit(Option<ExitInfo>),
     Endpoints(Vec<Ipv4Addr>),
+    /// Not held back either: a connection there follows at once.
+    Lighthouse(Vec<SocketAddr>),
 }
 
 struct Hs3 {
@@ -1379,6 +1385,7 @@ struct Engine {
     dirty: bool,
     warned: HashSet<(Ipv4Addr, u8, String)>,
     notified_endpoints: Vec<Ipv4Addr>,
+    notified_lighthouse: Vec<SocketAddr>,
     notified_members: Vec<(Ipv4Addr, String)>,
     members_due: Option<Instant>,
     events: Option<Sender<HookEvent>>,
@@ -1629,6 +1636,7 @@ impl Engine {
             dirty: false,
             warned: HashSet::new(),
             notified_endpoints: Vec::new(),
+            notified_lighthouse: Vec::new(),
             notified_members: Vec::new(),
             members_due: None,
             events,
@@ -5101,8 +5109,32 @@ impl Engine {
         }
     }
 
+    /// See [`Hooks::on_lighthouse_changed`].
+    fn tell_lighthouse(&mut self) {
+        let lh = &self.lh;
+        let tcp = [lh.tcp_addr, lh.tcp_plain];
+        let mut at: Vec<SocketAddr> = Vec::new();
+        for port in tcp.into_iter().flatten().map(|a| a.port()) {
+            let heard = [
+                lh.addr,
+                lh.addr6.map(SocketAddr::V6),
+                lh.tcp_addr,
+                lh.tcp_plain,
+            ];
+            let ips = heard.into_iter().flatten().map(|a| a.ip());
+            at.extend(ips.map(|ip| SocketAddr::new(ip, port)));
+        }
+        at.sort();
+        at.dedup();
+        if at != self.notified_lighthouse {
+            self.notified_lighthouse.clone_from(&at);
+            self.send_event(HookEvent::Lighthouse(at));
+        }
+    }
+
     /// Recompute routes and notify hooks, if peers or addresses changed.
     fn finish(&mut self, now: Instant) {
+        self.tell_lighthouse();
         // (a list of revocations or the clock changes names without touching a
         // peer: looked at every second besides)
         if self.dirty || self.members_due.is_none_or(|due| now >= due) {
@@ -6439,6 +6471,7 @@ fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>, debounce: Duration)
         loop {
             match next.take() {
                 Some(HookEvent::Members(v)) => hooks.on_members_changed(&v),
+                Some(HookEvent::Lighthouse(v)) => hooks.on_lighthouse_changed(&v),
                 Some(ev) => batch.push(ev),
                 None => {}
             }
@@ -6456,7 +6489,7 @@ fn hook_loop(rx: Receiver<HookEvent>, hooks: Arc<dyn Hooks>, debounce: Duration)
         let (mut r, mut x, mut e) = (None, None, None);
         for ev in batch {
             match ev {
-                HookEvent::Members(_) => {}
+                HookEvent::Members(_) | HookEvent::Lighthouse(_) => {}
                 HookEvent::Routes(v) => r = Some(v),
                 HookEvent::Exit(v) => x = Some(v),
                 HookEvent::Endpoints(v) => e = Some(v),
@@ -6802,6 +6835,11 @@ impl NodeHandle {
     pub fn lighthouse_transport(&self) -> Option<Transport> {
         let e = lock(&self.shared.state);
         e.ctl.active().filter(|_| e.lh_usable())
+    }
+
+    /// The port of the IPv6 UDP socket, if there is one.
+    pub fn local_port6(&self) -> Option<u16> {
+        lock(&self.shared.state).port6
     }
 
     /// The UDP address the node listens on (port is the bound one).
@@ -10566,6 +10604,37 @@ mod tests {
     }
 
     #[test]
+    fn the_platform_is_told_where_the_lighthouse_tcp_connection_may_go() {
+        let w = World::new();
+        let me = w.party("e", 2);
+        let mut f = engine(&w, &me);
+        let told = |rx: &Receiver<HookEvent>| {
+            rx.try_iter()
+                .filter_map(|e| match e {
+                    HookEvent::Lighthouse(at) => Some(at),
+                    _ => None,
+                })
+                .last()
+        };
+        let now = w.at(0);
+        f.e.lh.addr = Some(LH_ADDR);
+        f.e.update_tcp_addr();
+        f.e.finish(now);
+        let tcp = f.e.lh.tcp_addr.expect("this configuration has TCP");
+        assert_eq!(told(&f.events), Some(vec![tcp]));
+        // nothing new, nothing said
+        f.e.finish(now);
+        assert_eq!(told(&f.events), None);
+        // another address the lighthouse was found at, on the same port
+        let other = SocketAddrV6::new("2001:db8::7".parse().unwrap(), 51820, 0, 0);
+        f.e.lh.addr6 = Some(other);
+        f.e.finish(now);
+        let mut all = vec![tcp, SocketAddr::new((*other.ip()).into(), tcp.port())];
+        all.sort();
+        assert_eq!(told(&f.events), Some(all));
+    }
+
+    #[test]
     fn the_platform_has_the_lighthouse_address_before_a_route() {
         let w = World::new();
         let me = w.party("e", 2);
@@ -10594,7 +10663,7 @@ mod tests {
         let events: Vec<HookEvent> = f
             .events
             .try_iter()
-            .filter(|e| !matches!(e, HookEvent::Members(_)))
+            .filter(|e| !matches!(e, HookEvent::Members(_) | HookEvent::Lighthouse(_)))
             .collect();
         let [HookEvent::Endpoints(ips), HookEvent::Routes(_)] = &events[..] else {
             panic!(

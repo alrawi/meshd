@@ -1628,6 +1628,69 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
     -P FORWARD DROP`) wins over meshd's accept. meshd looks for it at the start
     of a forwarding node and at every refresh, warns (log and `meshd status`)
     and points to INSTALL.md. It never modifies another table or chain.
+- Connections opened before the exit (macOS): the exit route takes new
+  connections only. One that is open keeps its source address and is routed by
+  it, through the scoped default, past the tunnel. Routes cannot say "what was
+  open before"; `pf` can, as it knows which connections it saw begin. While the
+  exit route is in, `src/platform/exitpf.rs` holds an anchor of its own,
+  `com.apple/meshd-exit` (the forwarding's `com.apple/meshd` is not touched),
+  with rules on every network card (up, not a loopback or tunnel interface,
+  with an address that is not link-local):
+  - `block return-rst out` for TCP, then, as the last match wins, `pass out ...
+    flags S/SA keep state` (what begins here from now on) and `flags SA/SA keep
+    state` (the answer to what begins outside: a state only where the other
+    rules let the SYN in, so nothing here lets anything in). An old connection's
+    next packet has no state and is answered with a reset. Then, to the local
+    networks (private ranges, link-local, the cards' on-link prefixes of /8 or
+    /32 and longer) and to the lighthouse's addresses in use or next to be tried
+    (16 at most): `no state` for what is on its way and `flags S/SA keep state`
+    for what begins, so its answer gets back in under a firewall that wants a
+    state.
+  - for 90 s, `block return out` for UDP to port 443, but to the local
+    networks and from meshd's own UDP ports, and `block drop in` for what comes
+    from port 443 beyond the local networks to other ports: a server that goes
+    on sending would make a state under somebody else's `pass in`. QUIC cannot
+    be told old from new by a filter rule; a session that hears nothing for its
+    idle time ends. Tried with real QUIC (aioquic, idle 30 s and 60 s): none
+    carried data again, a new one went into the tunnel, and a WireGuard-like
+    exchange on the port went on after the block.
+  - on the `utun`, the same blocks for the cards' addresses: with forwarding on,
+    macOS moves old connections into the tunnel, with the card's address. Only
+    for what is not bound for the local networks or the mesh (the mesh's
+    networks are in the same table): a computer of the mesh, or of a network
+    behind one, that reaches this Mac by a card's address is answered through
+    the tunnel from that address.
+
+  The cards are those that are up with an address, and the interface of the
+  default route whatever its name (`ppp0`). No rule has `quick`, so another
+  firewall's rules after `anchor "com.apple/*"` still decide. Before the anchor
+  they would be overruled: every `block` without `quick` that can match outgoing
+  TCP or UDP and is read before meshd's (main ruleset, earlier anchors), and every
+  `pass` without `quick` there that names a way (`route-to`, `reply-to`,
+  `dup-to`, `rtable`), keeps
+  meshd's rules out, and the status names it. That, and that the main ruleset
+  still looks into `com.apple/*`, is checked at every refresh.
+
+  Programs using Network.framework or URLSession send on a user-space path that
+  `pf` does not see. Loading an anchor that is not Apple's takes that path away
+  from new connections. On macOS 26.7.3 the open ones fail within a quarter of
+  a second (TCP and QUIC; on a runner's virtual card and on `feth` with
+  `nxattach`). On macOS 15.8.3 they failed on `feth` but not on the runner's
+  card, over more than ten runs; tried there in vain: the default and the scoped
+  route out and in, reject routes tied to the card, the card down and up, another
+  MTU (taking the card's address away and back did it once out of two). So before
+  Darwin 25, or where the version cannot be told, status and log do not say they
+  were ended. An anchor is also made by a flush of one that is not there, with
+  the same effect: a start flushes meshd's two anchors only if they are listed.
+
+  The order is routes, then rules, then `pfctl -k` for each card address each
+  time the exit comes on, as states bypass rules. Going out: anchor, then the
+  `pfctl -E` token (its own), then the routes; also before an unreadable routing
+  table takes the exit route out. Both are recorded in the state file; every
+  start and `remove-device` flush the anchor by its name, if it is there. The rules follow
+  cards, addresses and the lighthouse within about a second. A load or a `-k`
+  that fails does not hold the exit back: status and log say it, and it is tried
+  again at the next refresh.
 - What reaches this computer from outside the mesh (Linux, every node): table
   `inet meshd-in-<if>`, `prerouting` at priority -300, or chains of that name
   in `raw`. It drops what is for the mesh address or claims to come from the
@@ -2056,6 +2119,15 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
   corrupt state file, a state file with a table id of 254 and unsafe runtime
   directory permissions. Every "connected" check requires a status
   written by the process it started.
+- macOS, connections open before an exit node, `tests/e2e/macos-oldconn.sh`
+  (root, CI): the real `meshd up` and a played exit node, the connections on
+  played cards (`feth`), the only ones the rules go on there
+  (`MESHD_TEST_PF_CARDS`, read by a debug build alone; the other macOS scripts
+  name none, so that the runner's own card is never ruled). Also there:
+  a 20 MB transfer to a connection from outside with window scale 7, blocks of
+  the owner's before the anchor, a kill followed by a start, a replaced main
+  ruleset, a card that computes checksums, and a Network.framework connection
+  on a card with the user-space path.
 - macOS end-to-end, `tests/e2e/macos-smoke.sh` (root, run on the macOS CI
   runner): a real utun with the mesh address, routes, forwarding, the pf main
   ruleset evaluating `com.apple/*` and the anchor's NAT and filter rules, a
@@ -2177,26 +2249,13 @@ meshd lighthouse-tcp [PORT]                        (node: the TCP port to try)
 - **IPv6 on macOS through an exit node**, both as the client and as the exit:
   refused today.
 - **What goes around an exit node on macOS.** New sockets bound to nothing go
-  into the tunnel. For TCP connections open before the exit came up, and
-  sockets bound to the uplink's address, it depends on
-  `net.inet.ip.forwarding` (seen on macOS 26.7.3 runners; `pf` made no
-  difference; other versions may differ). Off, the usual state of a client:
-  they keep leaving through the uplink, outside the exit. On (a Mac that
-  routes, or Internet Sharing): their packets go into the `utun` with the
-  uplink's address as source, so they stall rather than leak. The exit node
-  drops them (`check_inbound` takes only the client's mesh address or one in
-  its certified routes, `drop_inbound_src`), unless the client is a router
-  for its uplink's network: then they pass, but the exit's NAT covers only
-  mesh addresses, so no answer is expected (not tried). Sockets bound to the
-  interface itself (`IP_BOUND_IF`, as meshd's are) always use the scoped
-  default. Connected UDP sockets were not checked separately with forwarding
-  on. Seen on a Mac with macOS 15.6, forwarding off, exit node on: no new TCP
-  connection went past the tunnel over IPv4 or IPv6, while connections opened
-  before went on directly over both; UDP to port 443 over IPv6 was seen too,
-  opened at an unknown time. A later mend could use `pf` to let connections
-  pass that were begun after the exit came up, and to answer the packets of
-  older ones with a reset, so that programs connect again through the tunnel.
-  It is not built.
+  into the tunnel. A connection open before the exit came up, and a socket bound
+  to the uplink's address, would go on by the card (the system routes by source
+  address, through the scoped default) or, with forwarding on, into the `utun`
+  with the card's address as source (seen on macOS 26.7.3). `pf` ends them, see
+  "Connections opened before the exit (macOS)". Left: other UDP that was open
+  before, QUIC with an idle time over 90 s, and sockets bound to the interface
+  itself (`IP_BOUND_IF`, as meshd's are).
 - **What has not run on macOS.** A second machine: the other computers are
   played on the runner, so there is no NAT between them, no hole punching and
   no real uplink that loses or changes anything. A change of the uplink's own

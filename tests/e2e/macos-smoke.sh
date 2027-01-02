@@ -42,6 +42,9 @@ PORT=${PORT:-41820}
 DEFAULT_IF=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')
 PRIMARY_IP=$( [ -n "$DEFAULT_IF" ] && ipconfig getifaddr "$DEFAULT_IF" 2>/dev/null )
 LH_BIND=${LH_BIND:-${PRIMARY_IP:-127.0.0.1}}
+# no pf rules of the exit node on this computer's own card: they would end its
+# connections (macos-oldconn.sh tries them on played cards)
+export MESHD_TEST_PF_CARDS=none
 MESH_NET=10.77.0.0/24
 ROUTE_NET=10.99.0.0/24
 
@@ -296,7 +299,7 @@ ok "the first one is untouched" lighthouse_up
 # through meshd's own utun from here, so the packet (a DNS query) comes in
 # through a utun of the test's, which gets a mesh address of its own.
 ok "pf and forwarding carry a mesh source address out and the answer back" \
-  python3 -I "$HERE/macos_nat.py" 10.77.0.200 1.1.1.1
+  python3 -I "$HERE/macos_nat.py" 10.77.0.200 1.1.1.1 9.9.9.9
 
 # smoke.mesh is in /etc/hosts while meshd runs, and resolves
 eventually "/etc/hosts names this computer smoke.mesh" 10 grep -q "^$MESH_IP.smoke\.mesh$" /etc/hosts

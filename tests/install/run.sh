@@ -755,19 +755,19 @@ upgraded_checks 0.5.0
 old_stop
 
 new_test "--upgrade: one command installs the latest release and restarts, without the menu"
-old_install; make_real_release v1.0.0 "$MESHD_NEW"; echo v1.0.0 > "$T/srv/latest"
+old_install; make_real_release "v$THIS" "$MESHD_NEW"; echo "v$THIS" > "$T/srv/latest"
 printf '\n\n' > "$T/ans"   # (Enter, should the service file differ)
 RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
 a_rc 0 "exit 0"
-upgraded_checks 1.0.0
+upgraded_checks "$THIS"
 a_noout "What next?" "no menu"
 a_noout "Upgrade this machine now" "no question about upgrading"
 old_stop
 
 new_test "--web on a machine with an older meshd upgrades it without asking"
-old_install; make_real_release v1.0.0 "$MESHD_NEW"; echo v1.0.0 > "$T/srv/latest"
+old_install; make_real_release "v$THIS" "$MESHD_NEW"; echo "v$THIS" > "$T/srv/latest"
 run_dl --web mesh.example.org --yes
-a_out "upgraded meshd 0.5.0 -> 1.0.0" "upgraded"
+a_out "upgraded meshd 0.5.0 -> $THIS" "upgraded"
 a_out "needs a newer one" "and says why"
 # (this machine has no Caddy: it stops there)
 a_rc 1 "exit 1"
@@ -788,11 +788,11 @@ a_log "meshd join - --name one" "and passed to meshd"
 unset FAKE_JOIN
 
 new_test "safe: upgrading a 0.5.0 layout moves it"
-old_install; make_real_release v1.0.0 "$MESHD_NEW"
-run_dl --role lighthouse --version v1.0.0 --yes
+old_install; make_real_release "v$THIS" "$MESHD_NEW"
+run_dl --role lighthouse --version "v$THIS" --yes
 a_rc 0 "exit 0"
-upgraded_checks 1.0.0
-a_out "upgraded meshd 0.5.0 -> 1.0.0" "upgraded"
+upgraded_checks "$THIS"
+a_out "upgraded meshd 0.5.0 -> $THIS" "upgraded"
 a_out "is running the new version" "verified"
 old_stop
 
@@ -2067,7 +2067,7 @@ echo v0.5.0 > "$T/srv/latest"; FAKE_RUN=1; export FAKE_RUN
 run_dl --role lighthouse --endpoint "127.0.0.1:$P" --yes
 a_rc 0 "set up with v0.5.0"
 a_nofile "$(timer)" "which has no timer"
-make_real_release v1.0.0 "$MESHD_NEW"; echo v1.0.0 > "$T/srv/latest"
+make_real_release "v$THIS" "$MESHD_NEW"; echo "v$THIS" > "$T/srv/latest"
 printf '\n\n' > "$T/ans"
 RC=0; split_run /dev/null env PATH="$FAKE_BIN:$BASEPATH" MESHD_TTY="$T/ans" sh "$SCRIPT" --dir "$T/bin" --upgrade
 a_rc 0 "upgrade: exit 0"
