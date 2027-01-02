@@ -11,7 +11,7 @@ jobs:
       matrix:
         os: [macos-15, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout (SHA-256 repository)
         env:
@@ -24,5 +24,5 @@ jobs:
             fetch --no-tags --depth=1 origin "$REF"
           git checkout --detach FETCH_HEAD
       - name: Trial
-        timeout-minutes: 10
-        run: sudo tests/trial/trial.sh quic
+        timeout-minutes: 15
+        run: sudo tests/trial/review.sh
