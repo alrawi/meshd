@@ -18,7 +18,7 @@
 # No pipefail: see macos-smoke.sh.
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-DEADLINE=${DEADLINE:-900} # (the CI step has 17 min)
+DEADLINE=${DEADLINE:-1200} # (the CI step has 22 min)
 PORT=${PORT:-41870}
 export MESHD_TEST_PF_CARDS=feth5,feth3
 if [ "$(uname -s)" != Darwin ]; then echo "this script is for macOS" >&2; exit 2; fi
@@ -27,7 +27,7 @@ if [ "$(uname -s)" != Darwin ]; then echo "this script is for macOS" >&2; exit 2
 
 OURS=com.apple/meshd-exit
 OTHER=com.apple/100.meshd-test # another program's rules, before meshd's
-LATER=com.apple/999.meshd-test # and after them
+LATER=com.apple/zzz.meshd-test # and after them
 OTHER_TOKEN=""
 PROGRAMS=()
 FWD4=$(sysctl -n net.inet.ip.forwarding)
@@ -74,6 +74,7 @@ cards_down() {
 }
 at_exit() {
   cards_down
+  sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 net.link.fake.hwcsum=0 >/dev/null 2>&1
   pfctl -a "$OTHER" -F all >/dev/null 2>&1
   pfctl -a "$LATER" -F all >/dev/null 2>&1
   pfctl -a "$OURS" -F all >/dev/null 2>&1
@@ -112,6 +113,20 @@ sys.exit(0 if s.recv(100) else 1)
 ' "$@"
 }
 not_from_card() { ! from_card "$@"; }
+# whether something with this in it left feth5 after a time
+left_card() { awk -v w="$1" -v t="$2" '$1 > t && $2 == "rx" && index($0, w)' "$WORK/played5.log" | grep -q .; }
+not_left_card() { ! left_card "$@"; }
+later() { awk -v t="$1" -v d="$2" 'BEGIN { printf "%.3f", t + d }'; }
+# a main ruleset of the owner's, with these rules before Apple's anchors
+owners_main() {
+  : >"$WORK/main-replaced"
+  {
+    printf '%s anchor "com.apple/*"\n' scrub nat rdr
+    printf '%s\n' "$@" 'anchor "com.apple/*"'
+  } | pfctl -f - >/dev/null 2>&1
+}
+main_back() { pfctl -f /etc/pf.conf >/dev/null 2>&1 && rm -f "$WORK/main-replaced"; }
+mismatches() { pfctl -vs info 2>/dev/null | awk '$1 == "state-mismatch" { print $2 }'; }
 show() { for f in "$@"; do echo "---- $f"; head -60 "$WORK/$f"; done; }
 
 # the connections that are open before the exit
@@ -127,11 +142,11 @@ open_old() {
     "card2,tcp,203.0.113.9,8000,if=feth3,$w" \
     "lan4,tcp,10.205.0.3,8000,$w" "lan6,tcp,2001:db8:c5::3,8000,$w" \
     wg4,udp,203.0.113.9,443,if=feth5 wg6,udp,2001:db8:beef::9,443,if=feth5 \
-    u9999,udp,203.0.113.9,9999,if=feth5
+    wgpush,udp,203.0.113.9,443,if=feth5 u9999,udp,203.0.113.9,9999,if=feth5
   echo "in-beyond 203.0.113.77 10.205.0.1 2222" >>"$WORK/commands5"
   echo "in-lan 10.205.0.3 10.205.0.1 2222" >>"$WORK/commands5"
   local n
-  for n in tcp4 tcp4b tcp6 tcp6b card2 lan4 lan6 wg4 wg6 u9999; do
+  for n in tcp4 tcp4b tcp6 tcp6b card2 lan4 lan6 wg4 wg6 wgpush u9999; do
     eventually "(before) $n is open and answered" 10 answered old.log "$n"
   done
   eventually "(before) a connection from beyond to this machine" 10 got_since in-beyond 0
@@ -206,6 +221,7 @@ done
 ok "the local network survives (IPv4)" goes_on old.log lan4 "$GO"
 ok "the local network survives (IPv6)" goes_on old.log lan6 "$GO"
 ok "the connection from beyond is cut" not_got_since in-beyond "$GO"
+ok "UDP 443 stays out though the server goes on sending" not_left_card wgpush "$(later "$GO" 1)"
 ok "the connection from the local network goes on" got_since in-lan "$GO"
 ok "other UDP opened before goes on directly" goes_on old.log u9999 "$GO"
 ok "UDP to port 443 is blocked" said old.log wg4 error
@@ -230,6 +246,17 @@ ok "its block is in effect" not_from_card feth5 203.0.113.9 8001
 ok "(control) and port 8000 still answers" from_card feth5 203.0.113.9 8000
 pfctl -a "$LATER" -F all >/dev/null 2>&1
 
+info "a large window from outside, whose state is made by our answer"
+python3 -I "$HERE/macos_bulk.py" serve 2223 20000000 >"$WORK/give.log" 2>&1 &
+PROGRAMS+=($!)
+sleep 1
+MISMATCH=$(mismatches)
+ok "20 MB arrive, window scale 7" python3 -I "$HERE/macos_bulk.py" feth6 "$(ether feth6)" "$(ether feth5)" \
+  203.0.113.77 10.205.0.1 2223 20000000
+ok "... and pf took none of it for bad ($MISMATCH, $(mismatches))" test "$(mismatches)" = "$MISMATCH"
+disarm_watchdog
+arm_watchdog 250
+
 info "UDP to port 443 goes on once the time is up"
 udp_back() { [ "$(said old.log wg4 answered | wc -l)" -ge 2 ] && [ "$(said old.log wg6 answered | wc -l)" -ge 2 ]; }
 eventually "the WireGuard-like exchanges on port 443 are answered again" 100 udp_back
@@ -245,6 +272,13 @@ card_up 3
 eventually "a card that comes is ruled" 15 anchor_has "on feth3"
 pfctl -a "$OURS" -F all >/dev/null 2>&1
 eventually "rules flushed behind meshd's back are put back" 15 anchor_has "block return-rst"
+
+info "the main ruleset is replaced while the exit is on"
+: >"$WORK/main-replaced"
+echo 'pass all' | pfctl -f - >/dev/null 2>&1
+eventually "status says they could not be ended" 15 status_has 'they could not be ended: .*com.apple'
+main_back
+eventually "... and that they were, once it is back" 20 tells_ended
 
 info "the exit goes out and comes back"
 disarm_watchdog
@@ -277,15 +311,20 @@ T=$(now)
 sleep 12
 show new.log
 ok "the connection begun through the tunnel is not cut" goes_on new.log tun "$T"
-ok "the one bound to the card is not cut either (pf was off before meshd)" goes_on new.log bound "$T"
+# (said in INSTALL.md: the states are ended each time the exit comes on)
+ok "a restart ends a bound connection once more" is_ended new.log bound
 ok "one opened while meshd was down is ended" is_ended new.log down
 
 info "kill -9, a start, a clean stop"
 kill_up
 ok "(control) the rules are still in after kill -9" anchor_has "block return-rst"
+rm -f "$WORK/gap.log"
+programs gap.log "gap,tcp,203.0.113.9,8000,if=feth5"
+eventually "(setup) a direct connection after the kill" 10 answered gap.log gap
 start_up --exit-node gw
 eventually "the next start removes the rules of the dead one" 20 grep -q "removed the pf rules for the exit node of an earlier run" "$WORK/up.log"
 eventually "... and puts its own in" 45 anchor_has "block return-rst"
+eventually "what was opened after the kill is ended" 15 is_ended gap.log gap
 stop_up
 disarm_watchdog
 ok "after a clean stop the anchor is empty" anchor_empty
@@ -307,10 +346,13 @@ open_old
 ok "(control) the other program holds states for them" bash -c "pfctl -s states 2>/dev/null | grep -q '203.0.113.9:8000'"
 exit_in
 echo "---- references"; pfctl -s References 2>/dev/null
-for n in tcp4 tcp4b tcp6b card2; do
+for n in tcp4 tcp4b tcp6 tcp6b card2; do
   eventually "$n is ended in spite of its state" 10 is_ended old.log "$n"
 done
 ok "the local network survives" goes_on old.log lan4 "$GO"
+ok "UDP to port 443 is blocked" said old.log wg4 error
+ok "UDP to port 443 is blocked (IPv6)" said old.log wg6 error
+ok "UDP 443 stays out though the server goes on sending" not_left_card wgpush "$(later "$GO" 1)"
 ok "status says they were ended" tells_ended
 rm -f "$WORK/new.log"
 programs new.log "bound,tcp,203.0.113.9,8000,if=feth5"
@@ -319,8 +361,7 @@ stop_up
 start_up --exit-node gw
 eventually "after a restart the exit is active" 45 exit_on
 sleep 6
-# (said in INSTALL.md: with pf on by somebody else, states are ended again)
-ok "with pf on by another, a restart ends a bound connection once more" is_ended new.log bound
+ok "with pf on by another too, a restart ends a bound connection once more" is_ended new.log bound
 stop_up
 disarm_watchdog
 ok "after the stop the anchor is empty" anchor_empty
@@ -350,5 +391,93 @@ ok "... and the log" grep -q "connections opened before it came up were ended" "
 stop_up
 disarm_watchdog
 ok "after the stop the anchor is empty" anchor_empty
+main_back
+cards_down
+
+# ---- the owner's own blocks before Apple's anchors ---------------------------
+info "the owner blocks what comes in, and lets out only with a state"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+owners_main 'block in on feth5 all' 'pass out on feth5 all keep state' \
+  'pass in on feth5 proto tcp from any to any port = 2224'
+OTHER_TOKEN=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p')
+card_up 5 || { fail "(setup) a played card"; finish; }
+sleep 3
+rm -f "$WORK/server.log" "$WORK/open.log"
+beyond_by_card
+programs server.log serve 2222
+programs open.log serve 2224
+sleep 1
+echo "in-closed 203.0.113.80 10.205.0.1 2222" >>"$WORK/commands5"
+sleep 4
+ok "(control) the owner's block holds without the exit" not_got_since in-closed 0
+rm -f "$WORK/go"
+exit_in
+eventually "the rules are in" 15 anchor_has "flags SA/SA"
+echo "in-closed2 203.0.113.81 10.205.0.1 2222" >>"$WORK/commands5"
+echo "in-open 203.0.113.82 10.205.0.1 2224" >>"$WORK/commands5"
+eventually "(control) what the owner lets in from outside is answered" 10 \
+  grep -q "server got in-open " "$WORK/open.log"
+ok "the owner's block holds with the exit on" not_got_since in-closed2 0
+ok "the local network answers what begins now" from_card feth5 10.205.0.3 8000
+ok "... and the exit node is usable" echo_from 203.0.113.9 80 gw "$MAC"
+stop_up
+disarm_watchdog
+
+info "the owner blocks something that goes out, without quick"
+owners_main 'block return out on feth5 proto tcp from any to any port = 8001'
+beyond_by_card
+ok "(control) port 8001 is blocked" not_from_card feth5 203.0.113.9 8001
+exit_in
+eventually "status says why nothing was ended" 15 status_has 'they could not be ended: a rule of another firewall, .*port = 8001'
+ok "... no rules of meshd's are in" anchor_empty
+ok "... and port 8001 is still blocked" not_from_card feth5 203.0.113.9 8001
+ok "(control) and port 8000 answers" from_card feth5 203.0.113.9 8000
+stop_up
+disarm_watchdog
+pfctl -X "$OTHER_TOKEN" >/dev/null 2>&1
+OTHER_TOKEN=""
+main_back
+cards_down
+
+# ---- a card that computes TCP checksums itself -------------------------------
+info "checksum offload: no reset gets through, and nothing leaves"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+sysctl -w net.link.fake.hwcsum=1 >/dev/null
+card_up 5 && card_up 3 || { fail "(setup) the played cards"; finish; }
+sleep 3
+ok "(setup) the card computes checksums" bash -c "ifconfig feth5 | grep -q TXCSUM"
+open_old
+ok "(control) its data left the card" left_card tcp4b 0
+exit_in
+ok "nothing of the old connection leaves the card" not_left_card tcp4b "$(later "$GO" 1)"
+echo "---- the program, which is not told"; grep ' tcp4b ' "$WORK/old.log"
+stop_up
+disarm_watchdog
+cards_down
+sysctl -w net.link.fake.hwcsum=0 >/dev/null
+
+# ---- a card with the path of macOS's own network code ------------------------
+info "Network.framework on a card that takes its user-space path"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+swiftc -O -o "$WORK/nw" "$HERE/macos-nw.swift" || { fail "(setup) the Swift program"; finish; }
+sysctl -w net.link.fake.nxattach=1 net.link.fake.user_access=1 >/dev/null
+card_up 5 || { fail "(setup) a played card"; finish; }
+sleep 3
+rm -f "$WORK/go"
+beyond_by_card
+"$WORK/nw" nw4 203.0.113.9 8000 >"$WORK/nw.log" 2>&1 &
+NW=$!
+PROGRAMS+=("$NW")
+sleep 4
+ok "(setup) it is on that path" bash -c "lsof -nP -p $NW 2>/dev/null | grep -qE 'CHAN +flowsw'"
+ok "(control) its data left the card" left_card nw4 0
+exit_in
+ok "nothing of it leaves the card once the exit is on" not_left_card nw4 "$(later "$GO" 1)"
+ok "status says they were ended" tells_ended
+show nw.log
+stop_up
+disarm_watchdog
+cards_down
+sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
 
 finish

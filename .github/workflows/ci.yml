@@ -204,7 +204,7 @@ jobs:
         run: sudo tests/e2e/macos-peers.sh
       - name: End-to-end, macOS connections open before an exit node
         if: success() || failure()
-        timeout-minutes: 17
+        timeout-minutes: 22
         run: sudo tests/e2e/macos-oldconn.sh
       - name: End-to-end, macOS certificate renewal
         if: success() || failure()

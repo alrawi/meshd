@@ -1,7 +1,8 @@
 """macos-oldconn.sh: the gateway of a played network, on one end of a feth pair, by
 BPF. It answers ARP and neighbour discovery for ADDRESS..., accepts TCP
 connections to any address, echoes TCP and UDP, opens connections to the
-machine when told to, and writes down every packet that comes out of the card.
+machine when told to, goes on sending to a UDP sender whose data begins with
+"wgpush", and writes down every packet that comes out of the card.
 
   macos_played.py IF OWN_MAC CARD_MAC COMMANDS ADDRESS...
 """
@@ -63,6 +64,14 @@ def tcp(src, sport, dst, dport, seq, ack, flags, data=b""):
     send(src, dst, 6, head + data)
 
 
+pushes = {}  # (near, far, near port, far port) -> what is sent again and again
+pushed = 0.0
+
+
+def udp(src, sport, dst, dport, data):
+    send(src, dst, 17, struct.pack("!4H", sport, dport, 8 + len(data), 0) + data)
+
+
 conns = {}  # (far, far port, near, near port) -> state; far is the machine
 
 
@@ -116,7 +125,9 @@ def on_ip(src, dst, proto, seg):
         sport, dport = struct.unpack("!HH", seg[:4])
         data = seg[8:]
         log("rx udp", text(src), sport, text(dst), dport, "len=%d" % len(data), repr(data[:40].rstrip()))
-        send(dst, src, 17, struct.pack("!4H", dport, sport, 8 + len(data), 0) + data)
+        udp(dst, dport, src, sport, data)
+        if data.startswith(b"wgpush"):
+            pushes[(dst, src, dport, sport)] = data
     elif proto == 58 and len(seg) >= 24 and seg[0] == 135 and seg[8:24] in mine:
         target = seg[8:24]
         na = struct.pack("!BBHI", 136, 0, 0, 0x60000000) + target + b"\x02\x01" + own
@@ -165,6 +176,10 @@ while True:
         tcp(key[2], port, key[0], key[1], 5000, 0, SYN)
     done = max(done, len(lines))
     now = time.time()
+    if now >= pushed + 0.2:
+        pushed = now
+        for (near, far, nport, fport), data in pushes.items():
+            udp(near, nport, far, fport, data)
     for (far, fport, near, nport), c in list(conns.items()):
         if c.get("up") and now >= c["next"]:
             c["next"] = now + 0.5
