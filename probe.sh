@@ -25,7 +25,7 @@ case $V in routes | both)
   python3 -I -c '
 import socket, time
 s = socket.socket(socket.PF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL)
-s.connect(("com.apple.net.utun_control", 0))
+s.connect("com.apple.net.utun_control")
 print(s.getsockopt(socket.SYSPROTO_CONTROL, 2, 20).rstrip(b"\0").decode(), flush=True)
 time.sleep(40)' > /tmp/utun.txt & U=$!
   sleep 1; T=$(cat /tmp/utun.txt); ifconfig "$T" 10.77.0.2 10.77.0.2 netmask 255.255.255.0 up
@@ -38,7 +38,7 @@ case $V in
   elsewhere) text feth99 | pfctl -a $A -f - 2>/dev/null; TOK=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p'); echo "rules at $(now)" ;;
   rules | both) text "$card" | pfctl -a $A -f - 2>/dev/null; TOK=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p'); echo "rules at $(now)" ;;
 esac
-L=$(now)
+L=$(now); sleep 2; echo "a new connection's way now: $(route -n get 104.16.123.96 2>/dev/null | awk '/interface:/ { print $2 }')"
 sleep 18; echo "--- after"; flows; sysctl net.filter_state
 route -n delete -net 0.0.0.0/1 > /dev/null 2>&1; route -n delete -net 128.0.0.0/1 > /dev/null 2>&1
 pfctl -a $A -vs rules 2>/dev/null | head -14

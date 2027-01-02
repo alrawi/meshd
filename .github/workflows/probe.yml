@@ -9,8 +9,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
-        variant: [none, elsewhere, rules, routes, both]
+        os: [macos-14, macos-15, macos-26]
+        variant: [routes, both]
+        round: [1, 2]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
