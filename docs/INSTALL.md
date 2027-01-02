@@ -1213,7 +1213,9 @@ before were ended. If the rules cannot be put in, the exit is on all the same,
 status and log say why, and meshd tries again at each refresh: until then
 restart or reconnect your programs. That is so when the main `pf` ruleset has no
 `anchor "com.apple/*"` (see "macOS and pf" below), and when a `block` rule
-**without `quick`** that can match TCP or UDP going out is read before meshd's
+**without `quick`** that can match TCP or UDP going out, or a `pass` rule
+without `quick` that sends it another way (`route-to`, `reply-to`, `dup-to`,
+`rtable`), is read before meshd's
 anchor: above `anchor "com.apple/*"`, or in an anchor that comes before
 `com.apple/meshd-exit`. meshd's `pass` rules would overrule it, so meshd loads
 none; give the rule `quick`, or put it after that line. meshd's rules have no

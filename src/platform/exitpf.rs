@@ -154,11 +154,19 @@ fn but(ports: &BTreeSet<u16>) -> Vec<String> {
 }
 
 /// Would a pass rule of meshd's, coming after it, overrule this line of
-/// `pfctl -s rules`: a `block` without `quick` that can match TCP or UDP
-/// going out by a card?
+/// `pfctl -s rules`: a rule without `quick` that can match TCP or UDP going
+/// out by a card, and that blocks or says which way the packet goes?
 fn overruled(line: &str, cards: &BTreeMap<String, Vec<(IpAddr, u8)>>) -> bool {
+    // (a label may say anything)
+    let line = line.split(" label \"").next().unwrap_or_default();
     let words: Vec<&str> = line.split_whitespace().collect();
-    if words.first() != Some(&"block") || words.contains(&"quick") || words.contains(&"in") {
+    let routed = ["route-to", "reply-to", "dup-to", "rtable"];
+    let counts = match words.first() {
+        Some(&"block") => true,
+        Some(&"pass") => words.iter().any(|w| routed.contains(w)),
+        _ => false,
+    };
+    if !counts || words.contains(&"quick") || words.contains(&"in") {
         return false;
     }
     let after = |word: &str| {
@@ -602,7 +610,11 @@ impl ExitPf {
         match self.pfctl(&["-X", &token]) {
             Ok(()) => g.token = None,
             Err(why) => {
-                if self.enabled() == Ok(false) {
+                // (nor one that `pf` no longer knows: it never will)
+                let unknown = self
+                    .list(&["-s", "References"])
+                    .is_ok_and(|all| !all.split_whitespace().any(|w| w == token));
+                if unknown || self.enabled() == Ok(false) {
                     g.token = None;
                 } else {
                     crate::errln!("meshd: {why}");
@@ -878,6 +890,12 @@ mod tests {
                         (pf.on, pf.held) = (true, true);
                         format!("pf enabled\nToken : {TOKEN}\n")
                     }
+                    ["-s", "References"] if pf.held => {
+                        format!(
+                            "TOKENS:\nPID  Process Name  TOKEN  TIMESTAMP\n1  pfctl  {TOKEN}  0\n"
+                        )
+                    }
+                    ["-s", "References"] => "No pf starter references held\n".to_owned(),
                     ["-X", _] if pf.release_fails => {
                         return Some(Ok(Output::failure("no -X")));
                     }
@@ -1204,6 +1222,52 @@ mod tests {
         f.exit.down();
         assert!(f.changes().contains(&format!("pfctl -X {TOKEN}")));
         assert!(f.state.snapshot().is_empty());
+    }
+
+    /// Somebody switched `pf` off and another program on again: it no longer
+    /// knows the reference, and never will.
+    #[test]
+    fn a_reference_that_pf_no_longer_lists_is_dropped() {
+        let f = Fake::new();
+        f.exit.up("en0");
+        {
+            let mut pf = f.pf.lock().unwrap();
+            (pf.held, pf.theirs, pf.release_fails) = (false, true, true);
+        }
+        f.exit.down();
+        assert!(f.state.snapshot().is_empty());
+        f.changes();
+        f.exit.down();
+        assert_eq!(f.changes(), Vec::<String>::new());
+    }
+
+    /// A later `pass` without a route of its own takes the route away; and a
+    /// label's words are not the rule's.
+    #[test]
+    fn a_route_of_somebody_elses_keeps_ours_out_and_labels_are_not_read() {
+        let refused = |rule: &str| {
+            let f = Fake::new();
+            f.pf.lock().unwrap().before = format!("{rule}\n");
+            let ended = f.exit.up("en0");
+            matches!(ended, Ended::Failed(_)) && f.anchor().is_empty()
+        };
+        for rule in [
+            "pass out on en0 route-to (utun9 10.1.1.1) all flags S/SA keep state",
+            "pass out reply-to (en0 10.1.1.1) proto tcp all",
+            "pass out on en0 dup-to (utun9 10.1.1.1) all",
+            "pass all flags S/SA keep state rtable 1",
+            "block drop out all label \"nothing in or out\"",
+            "block drop out all label \"quick\"",
+        ] {
+            assert!(refused(rule), "{rule}");
+        }
+        for rule in [
+            "pass out quick on en0 route-to (utun9 10.1.1.1) all",
+            "pass out on en0 all label \"route-to nowhere\"",
+            "pass out on lo0 route-to (utun9 10.1.1.1) all",
+        ] {
+            assert!(!refused(rule), "{rule}");
+        }
     }
 
     #[test]

@@ -1665,7 +1665,9 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   default route whatever its name (`ppp0`). No rule has `quick`, so another
   firewall's rules after `anchor "com.apple/*"` still decide. Before the anchor
   they would be overruled: every `block` without `quick` that can match outgoing
-  TCP or UDP and is read before meshd's (main ruleset, earlier anchors) keeps
+  TCP or UDP and is read before meshd's (main ruleset, earlier anchors), and every
+  `pass` without `quick` there that names a way (`route-to`, `reply-to`,
+  `dup-to`, `rtable`), keeps
   meshd's rules out, and the status names it. That, and that the main ruleset
   still looks into `com.apple/*`, is checked at every refresh.
 
