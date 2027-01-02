@@ -430,10 +430,13 @@ impl ExitPf {
     /// nothing read before them may be undone by them.
     fn may_load(&self, cards: &BTreeMap<String, Vec<(IpAddr, u8)>>) -> Result<(), String> {
         let main = self.list(&["-s", "rules"])?;
-        let Some((before, _)) = main.split_once("anchor \"com.apple/*\"") else {
+        // (the filter rules' line, not `scrub-anchor` and its like)
+        let ours = |l: &str| l.trim_start().starts_with("anchor \"com.apple/*\"");
+        if !main.lines().any(ours) {
             return Err("the main pf ruleset has no anchor \"com.apple/*\"".to_owned());
-        };
-        self.look("", before, cards, DEPTH)?;
+        }
+        let before: Vec<&str> = main.lines().take_while(|l| !ours(l)).collect();
+        self.look("", &before.join("\n"), cards, DEPTH)?;
         // (`com.apple/*` reads them in the order of their names)
         for path in self.read_by("", "com.apple/*")? {
             if path.as_str() < ANCHOR && path != PF_ANCHOR {
@@ -821,7 +824,9 @@ mod tests {
                         } else {
                             "anchor \"com.apple/*\" all\n"
                         };
-                        format!("{}{ours}{}", pf.before, pf.after)
+                        // (as macOS's own ruleset has it: this line first)
+                        let scrub = "scrub-anchor \"com.apple/*\" all fragment reassemble\n";
+                        format!("{scrub}{}{ours}{}", pf.before, pf.after)
                     }
                     ["-a", "com.apple", "-s", "Anchors"] => pf
                         .anchors
