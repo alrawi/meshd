@@ -3489,8 +3489,13 @@ impl Core {
     }
 
     /// Close the TCP connections whose stream keys derive from a secret
-    /// that is no longer current or in grace.
+    /// that is no longer current or in grace. Not while a bridge is up: a
+    /// computer connected under the secret before the bridge's (two changes
+    /// close together) has its copies coming on that connection.
     fn close_stale_streams(&self) {
+        if self.bridge_ends.is_some() {
+            return;
+        }
         if let Some(h) = self.tcp.get() {
             let n = h.close_stale_keys();
             if n > 0 {
