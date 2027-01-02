@@ -197,10 +197,6 @@ sw_vers
 pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"' || pfctl -f /etc/pf.conf >/dev/null 2>&1
 PF_BEFORE=$(pf_status)
 echo "before: pf=$PF_BEFORE forwarding=$FWD4 $FWD6"
-card_up 5 || { fail "(setup) a played card"; finish; }
-card_up 3 || { fail "(setup) a second played card"; finish; }
-sleep 3 # (IPv6 addresses are tentative for a moment)
-
 # ---- a card with the path of macOS's own network code ------------------------
 # (first: once any rules but Apple's are in pf, macOS gives that path to no new
 # connection)
@@ -227,6 +223,10 @@ stop_up
 disarm_watchdog
 cards_down
 sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
+
+card_up 5 || { fail "(setup) a played card"; finish; }
+card_up 3 || { fail "(setup) a second played card"; finish; }
+sleep 3 # (IPv6 addresses are tentative for a moment)
 
 # ---- without the rules: old connections go on by the card -------------------
 info "(control) the same with no card to put rules on, as 1.0 does it"
