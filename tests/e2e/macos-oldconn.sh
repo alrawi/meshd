@@ -198,38 +198,40 @@ rm -f "$WORK/server.log"
 programs server.log serve 2222
 MESH_MAC=$(mesh_ip mac)
 look() { # name, then meshd is up
-  local u; u=$(route_iface "$(mesh_ip gw)")
-  echo "#### $1: tunnel $u, MESHD_TEST_PF_CARDS=$MESHD_TEST_PF_CARDS"
-  echo "## routes"; netstat -rn -f inet | grep -e default -e '/1 ' -e '^10\.'
-  echo "## route to the peer, scoped to the card"; route -n get -ifscope feth5 "$(mesh_ip peer)" 2>&1 | grep -e interface -e gateway -e destination
-  echo "## pf"; pfctl -s info 2>/dev/null | head -1; pfctl -sr 2>/dev/null; pfctl -a com.apple/meshd -s rules 2>/dev/null; pfctl -a com.apple/meshd-exit -s rules 2>/dev/null
-  local i pids=()
-  for i in "$u" feth5 en0 lo0; do
-    tcpdump -l -nn -i "$i" 'tcp port 2222' >"$WORK/cap-$i" 2>/dev/null & pids+=($!)
-  done
+  local u i; u=$(route_iface "$(mesh_ip gw)")
+  echo "#### $1: tunnel $u"
+  tcpdump -l -nn -i "$u" 'icmp or tcp port 2222' >"$WORK/cap" 2>"$WORK/cap.err" &
+  local pid=$!
   sleep 2
   forget peer
-  probes peer "syn 10.205.0.1 2222" "ping 10.205.0.1" "ping $MESH_MAC"
-  sleep 5
+  probes peer "syn 10.205.0.1 2222" "ping $MESH_MAC"
+  for i in $(seq 1 25); do
+    sleep 1
+    echo "t=$i pings answered so far: $(grep -c "^reply ping $MESH_MAC" "$WORK/player-peer.log")"
+  done
   probes peer
   sleep 1
-  kill "${pids[@]}" 2>/dev/null; wait "${pids[@]}" 2>/dev/null
-  for i in "$u" feth5 en0 lo0; do echo "## on $i"; head -8 "$WORK/cap-$i"; done
-  echo "## the peer heard"; grep -e '^reply' "$WORK/player-peer.log" | cut -d' ' -f1-3 | sort | uniq -c
-  echo "## the gateway of the played card got"; grep -e ' 10\.77\.' "$WORK/played5.log" | head -5
+  kill $pid; wait $pid 2>/dev/null
+  echo "## tcpdump said:"; tail -3 "$WORK/cap.err"
+  echo "## on $u: echo requests $(grep -c 'echo request' "$WORK/cap"), echo replies $(grep -c 'echo reply' "$WORK/cap"), SYNs to 2222 $(grep -c '\.2222: Flags \[S\]' "$WORK/cap")"
+  head -6 "$WORK/cap"
+  echo "## SYNs answered, as the peer heard: $(grep -c '^reply syn' "$WORK/player-peer.log")"
 }
-info "no exit"
-arm_watchdog 200
-start_up
-setup "meshd is up" 30 lighthouse_up
-sleep 5
-look "no exit"
-stop_up
 info "exit on, no rules of meshd's"
+arm_watchdog 250
 start_up --exit-node gw
 setup "the exit is active" 45 exit_on
-sleep 2
-look "exit on"
+look "exit on, first"
+stop_up
+info "no exit"
+start_up
+setup "meshd is up" 30 lighthouse_up
+look "no exit, second"
+stop_up
+info "exit on again"
+start_up --exit-node gw
+setup "the exit is active" 45 exit_on
+look "exit on, third"
 stop_up
 disarm_watchdog
 cards_down
