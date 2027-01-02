@@ -3380,12 +3380,10 @@ impl RouteNet for MacNet {
 
     fn set_base_route(&self, net: (Ipv4Addr, u8)) {
         *lock_set(&self.base) = Some(net);
-        self.pf.add_mesh(net.0.into(), net.1);
     }
 
     fn set_base_route6(&self, net: Ipv6Addr) {
         *lock_set(&self.base6) = Some(net);
-        self.pf.add_mesh(net.into(), 48);
     }
 
     fn remove_stale(&self, prev: Option<&Changes>) -> bool {
@@ -6930,17 +6928,7 @@ mod tests {
                 prefix: 24,
             }]
         });
-        // the mesh's network reaches the rules
-        net.set_base_route((Ipv4Addr::new(100, 64, 0, 0), 10));
         net.sync(&exit_want());
-        let named = |c: &Cmd| {
-            c.stdin.as_deref().is_some_and(|t| {
-                t.lines()
-                    .next()
-                    .is_some_and(|l| l.contains(" 100.64.0.0/10,") || l.contains(" 100.64.0.0/10 "))
-            })
-        };
-        assert!(runner.log.lock().unwrap().iter().any(named));
         runner.log.lock().unwrap().clear();
         *k.netstat_fails.lock().unwrap() = 1000;
         net.sync(&exit_want());

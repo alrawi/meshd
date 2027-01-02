@@ -313,13 +313,13 @@ impl StateFile {
         self.lock().clone()
     }
 
+    /// A cleanup step failed: keep the file.
     /// Is the file to stay for the next start?
     #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::SeqCst)
     }
 
-    /// A cleanup step failed: keep the file.
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }

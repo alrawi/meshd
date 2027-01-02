@@ -441,6 +441,31 @@ ok "after the stop the anchor is empty" anchor_empty
 main_back
 cards_down
 
+# ---- a Mac that forwards nothing, reached by its card's address --------------
+# (no rules of the forwarding's then, whose `pass in quick` would hold a state
+# for what comes in from the mesh)
+info "forwarding off: the mesh reaches this Mac by its card's address"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+configure mac 'forward = false'
+sysctl -w net.inet.ip.forwarding=0 net.inet6.ip6.forwarding=0 >/dev/null
+card_up 5 || { fail "(setup) a played card"; finish; }
+sleep 3
+rm -f "$WORK/go" "$WORK/server.log"
+beyond_by_card
+programs server.log serve 2222
+exit_in
+eventually "the rules are in" 15 anchor_has "on utun"
+ok "(control) nothing of the forwarding's is in pf" bash -c "! pfctl -a com.apple/meshd -s rules 2>/dev/null | grep -q '^pass in'"
+forget peer
+probes peer "syn 10.205.0.1 2222"
+eventually "a computer of the mesh that reaches this Mac by its card's address is answered" 15 \
+  heard peer "reply syn 10.205.0.1 "
+probes peer
+stop_up
+disarm_watchdog
+cards_down
+sysctl -w net.inet.ip.forwarding="$FWD4" net.inet6.ip6.forwarding="$FWD6" >/dev/null
+
 # ---- the owner's own blocks before Apple's anchors ---------------------------
 info "the owner blocks what comes in, and lets out only with a state"
 cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
