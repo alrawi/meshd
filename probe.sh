@@ -48,6 +48,9 @@ case $W in
   twice) dflt delete; scoped delete; sleep 0.3; dflt add; scoped add ;;
   reject) for h in 0.0.0.0/1 128.0.0.0/1; do route -n add -ifscope "$card" -net $h 127.0.0.1 -reject; done; sleep 1
     for h in 0.0.0.0/1 128.0.0.0/1; do route -n delete -ifscope "$card" -net $h 127.0.0.1; done ;;
+  mtu) ifconfig "$card" mtu 1400; sleep 0.3; ifconfig "$card" mtu 1500 ;;
+  addr) a=$(ifconfig "$card" | awk '$1 == "inet" { print $2; exit }')
+    ifconfig "$card" inet "$a" delete; sleep 0.1; ifconfig "$card" inet "$a" netmask 255.255.255.0; sleep 0.2; dflt add; scoped add ;;
   downup) ifconfig "$card" down; sleep 0.3; ifconfig "$card" up; sleep 1; dflt add; scoped add ;;
 esac
 echo "done at $(now)"; netstat -rn -f inet | grep -e '^default' -e '^0/1' -e '^128'
@@ -60,3 +63,7 @@ kill $P $C $U 2>/dev/null; sleep 1
 echo "--- the program"; cat /tmp/nw.txt
 echo "--- its packets that left by the card: before and after the change"
 awk -v t="$L" '/nwprobe/ && / out/ { if ($1 < t) b++; else { a++; last = $1 } } END { printf "before %d, after %d, the last %.1f s after\n", b, a, a ? last - t : 0 }' /tmp/cap.txt
+echo "--- the capture: $(grep -c . /tmp/cap.txt) lines, of this connection:"
+LP=$(sed -n 's/.*state ready path [0-9.]*:\([0-9]*\).*/\1/p' /tmp/nw.txt | head -1)
+grep "[.]$LP " /tmp/cap.txt | head -3 | cut -c1-200
+grep "[.]$LP > " /tmp/cap.txt | awk -v t="$L" '{ if ($1 < t) b++; else { a++; last = $1 } } END { printf "out: before %d, after %d, the last %.1f s after\n", b, a, a ? last - t : 0 }'
