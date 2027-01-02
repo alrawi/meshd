@@ -133,7 +133,9 @@ through the mesh. A Mac does not have this rule yet.
   (`exit_strict = true`, Linux, blocks that while meshd runs). On a Mac, meshd ends the TCP
   connections opened before the exit came up (`pf` rules; QUIC is blocked for
   90 s so that its connections are given up), but **other UDP opened before may
-  go on directly**, and so do programs that bind to the network interface and,
+  go on directly**, and so may, before macOS 26, connections of programs on
+  macOS's own network code (Safari, Mail) until these are restarted; so do
+  programs that bind to the network interface and,
   where `pf` cannot be used (status says so), everything opened before. The
   rules are no firewall: they let nothing in, and where they would overrule a
   `block` of another firewall meshd does not load them.

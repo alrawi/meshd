@@ -1672,9 +1672,16 @@ Code lives in `src/platform/`. `unsafe` is allowed only there (the crate is
   still looks into `com.apple/*`, is checked at every refresh.
 
   Programs using Network.framework or URLSession send on a user-space path that
-  `pf` does not see. Loading an anchor that is not Apple's takes that path away,
-  and the open connections on it fail within a quarter of a second (TCP and
-  QUIC, on `feth` cards with `nxattach`, macOS 15 and 26).
+  `pf` does not see. Loading an anchor that is not Apple's takes that path away
+  from new connections. On macOS 26.7.3 the open ones fail within a quarter of
+  a second (TCP and QUIC; on a runner's virtual card and on `feth` with
+  `nxattach`). On macOS 15.8.3 they failed on `feth` but not on the runner's
+  card, over more than ten runs; tried there in vain: the default and the scoped
+  route out and in, reject routes tied to the card, the card down and up, another
+  MTU (taking the card's address away and back did it once out of two). So before
+  Darwin 25, or where the version cannot be told, status and log do not say they
+  were ended. An anchor is also made by a flush of one that is not there, with
+  the same effect: a start flushes meshd's two anchors only if they are listed.
 
   The order is routes, then rules, then `pfctl -k` for each card address each
   time the exit comes on, as states bypass rules. Going out: anchor, then the

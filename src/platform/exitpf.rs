@@ -280,9 +280,21 @@ pub enum Ended {
     Not,
     /// The connections opened before the exit are ended.
     Yes,
+    /// They are, but for those of programs on macOS's own network code:
+    /// before macOS 26 the rules do not end them.
+    ButApples,
     /// The rules could not be put in, and why.
     Failed(String),
 }
+
+/// What was ended, as [`Ended::Yes`] and [`Ended::ButApples`] say it.
+pub const ENDED_ALL: &str = "TCP and QUIC connections opened before it came up were ended";
+pub const ENDED_BUT_APPLES: &str = "TCP and QUIC connections opened before it came up were \
+                                    ended, but not those of programs on macOS's own network \
+                                    code (Safari, Mail): restart these";
+
+/// The Darwin of macOS 26.
+const DARWIN_ENDS_APPLES: u32 = 25;
 
 #[derive(Default)]
 struct Inner {
@@ -369,6 +381,21 @@ impl ExitPf {
             Ok(o) if o.ok => Ok(o),
             Ok(o) => Err(format!("`{cmd}` failed: {}", failure_text(&o))),
             Err(e) => Err(format!("cannot run pfctl: {e}")),
+        }
+    }
+
+    /// What the rules end, by the system's version. One that cannot be told
+    /// is taken for an old one.
+    fn ended(&self) -> Ended {
+        let cmd = Cmd::new("sysctl", &["-n", "kern.osrelease"]);
+        let darwin = self.runner.run(&cmd).ok().filter(|o| o.ok).and_then(|o| {
+            let major = o.stdout.trim().split('.').next()?;
+            major.parse::<u32>().ok()
+        });
+        if darwin.is_some_and(|v| v >= DARWIN_ENDS_APPLES) {
+            Ended::Yes
+        } else {
+            Ended::ButApples
         }
     }
 
@@ -518,7 +545,7 @@ impl ExitPf {
                     if g.loaded.is_some() && self.enabled() == Ok(true) && self.anchor_full() =>
                 {
                     self.failed(g, why);
-                    return Ended::Yes;
+                    return self.ended();
                 }
                 Err(why) => {
                     self.remove(g);
@@ -536,12 +563,16 @@ impl ExitPf {
             }
             g.killed = true;
         }
+        let ended = self.ended();
         if g.why.take().is_some() {
-            crate::errln!(
-                "meshd: exit: TCP and QUIC connections opened before it came up were ended"
-            );
+            let what = if ended == Ended::Yes {
+                ENDED_ALL
+            } else {
+                ENDED_BUT_APPLES
+            };
+            crate::errln!("meshd: exit: {what}");
         }
-        Ended::Yes
+        ended
     }
 
     /// Note why, and say it once.
@@ -819,6 +850,8 @@ mod tests {
         release_fails: bool,
         flush_fails: bool,
         no_anchor: bool,
+        /// What `sysctl -n kern.osrelease` says (none: it fails).
+        release: Option<&'static str>,
         /// Filter rules of the main ruleset before `com.apple/*`, and after.
         before: String,
         after: String,
@@ -838,12 +871,21 @@ mod tests {
 
     impl Fake {
         fn new() -> Fake {
-            let pf = Arc::new(Mutex::new(Pf::default()));
+            let pf = Arc::new(Mutex::new(Pf {
+                release: Some("25.6.0\n"),
+                ..Pf::default()
+            }));
             let runner = Arc::new(FakeRunner::new());
             let p = pf.clone();
             runner.on(move |c| {
                 let mut pf = p.lock().unwrap();
                 let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                if c.prog == "sysctl" {
+                    return Some(Ok(match pf.release {
+                        Some(r) => Output::success(r),
+                        None => Output::failure("unknown oid"),
+                    }));
+                }
                 let out = match args[..] {
                     ["-s", "info"] => {
                         let now = if pf.on { "Enabled" } else { "Disabled" };
@@ -939,7 +981,9 @@ mod tests {
         fn changes(&self) -> Vec<String> {
             let mut log = self.runner.log.lock().unwrap();
             let all: Vec<String> = log.drain(..).map(|c| c.to_string()).collect();
-            all.into_iter().filter(|l| !l.contains(" -s ")).collect()
+            all.into_iter()
+                .filter(|l| !l.contains(" -s ") && !l.starts_with("sysctl "))
+                .collect()
         }
 
         fn anchor(&self) -> String {
@@ -1381,6 +1425,21 @@ mod tests {
         f.pf.lock().unwrap().no_anchor = true;
         assert!(matches!(f.exit.up("en0"), Ended::Failed(why) if why.contains("com.apple/*")));
         assert!(!f.changes().contains(&LOAD.to_owned()));
+    }
+
+    #[test]
+    fn before_macos_26_those_of_apples_own_code_are_not_said_to_be_ended() {
+        for (release, ended) in [
+            (Some("25.6.0\n"), Ended::Yes),
+            (Some("26.0.0\n"), Ended::Yes),
+            (Some("24.6.0\n"), Ended::ButApples),
+            (Some("?\n"), Ended::ButApples),
+            (None, Ended::ButApples),
+        ] {
+            let f = Fake::new();
+            f.pf.lock().unwrap().release = release;
+            assert_eq!(f.exit.up("en0"), ended, "{release:?}");
+        }
     }
 
     #[test]
