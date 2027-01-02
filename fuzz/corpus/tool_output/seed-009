@@ -1,0 +1,5 @@
+table ip meshd-mark-mesh0 {
+	chain in {
+		udp dport 51820 ct mark set meta mark
+	}
+}

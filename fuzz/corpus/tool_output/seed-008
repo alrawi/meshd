@@ -1,0 +1,6 @@
+table ip meshd-mesh0 {
+	chain postrouting {
+		type nat hook postrouting priority srcnat;
+		ip saddr 10.77.0.0/24 oifname != "mesh0" masquerade
+	}
+}

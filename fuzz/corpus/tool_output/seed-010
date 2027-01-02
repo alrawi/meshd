@@ -1,0 +1,1 @@
+-A FORWARD -i mesh0 -m comment --comment "meshd mesh0" -j ACCEPT

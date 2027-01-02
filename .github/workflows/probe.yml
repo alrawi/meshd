@@ -6,29 +6,35 @@ permissions:
   contents: read
 jobs:
   probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-        round: [1, 2, 3]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    runs-on: macos-15
+    timeout-minutes: 10
     steps:
-      - name: Checkout (SHA-256 repository)
-        env:
-          TOKEN: ${{ github.token }}
+      - name: What a Mac prints for a guided test
         run: |
-          git init --object-format=sha256 .
-          git remote add origin "https://github.com/${{ github.repository }}"
-          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" \
-            fetch --no-tags --depth=1 origin "${{ github.ref }}"
-          git checkout --detach FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --no-fail-fast --test stealth --test lighthouse --test mesh
-      - name: sessions alive under rekeying, 20 runs
-        if: always()
-        run: |
-          for i in $(seq 20); do
-            cargo test -q --locked --test mesh the_initiator_rekeys -- --nocapture 2>&1 | grep -E 'Q2 |pile' || true
-          done | sort | uniq -c
+          sw_vers; sudo sysctl net.filter_state net.inet.ip.forwarding || true
+          card=$(netstat -rn -f inet | awk '$1 == "default" && $4 ~ /^en/ { print $4; exit }'); echo "card $card"
+          ifconfig "$card" | grep options
+          sudo pfctl -s info 2>/dev/null | head -2; sudo pfctl -s References; sudo pfctl -a com.apple -s Anchors
+          F='(tcp or udp) and not net 224.0.0.0/4 and not net ff00::/8'
+          sudo tcpdump -l -n -tt -k NP -i "$card" "$F" > /tmp/k.txt 2> /tmp/k.err &
+          sleep 3; curl -4 -s -o /dev/null https://www.apple.com; nscurl https://www.google.com > /dev/null 2>&1; sleep 2
+          sudo pkill tcpdump; sleep 1; echo "--- err"; cat /tmp/k.err; echo "--- lines"; grep -E 'curl' /tmp/k.txt | head -6; head -6 /tmp/k.txt
+          echo "--- flowsw"; sudo lsof -nP 2>/dev/null | grep flowsw | head -5; sudo skywalkctl flow -n 2>&1 | head -12
+          cat > /tmp/hold.pl <<'P'
+          $| = 1; my ($host, $port) = split /:/, $ARGV[0];
+          my $s = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port, Timeout => 8) or do { print "not opened: $!\n"; exit };
+          print time, " open from ", $s->sockhost, "\n";
+          for (1 .. 60) {
+            my $n = syswrite($s, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: $host\r\n\r\n");
+            if (!defined $n) { print time, " ended: $!\n"; exit }
+            sleep 1; my $r = ""; vec($r, fileno($s), 1) = 1;
+            next unless select($r, undef, undef, 0.3);
+            my $k = sysread($s, my $b, 65536);
+            if (!defined $k) { print time, " ended: $!\n"; exit }
+            if ($k == 0) { print time, " closed by the server\n"; exit }
+            print time, " ", ($b =~ m{^(HTTP/1\.1 \d+)}), "\n" if $_ % 20 == 1;
+          }
+          print time, " still open\n";
+          P
+          perl -MIO::Socket::INET /tmp/hold.pl www.cloudflare.com:80
+          curl -4 -s -m 8 https://www.cloudflare.com/cdn-cgi/trace | grep -c '^ip='

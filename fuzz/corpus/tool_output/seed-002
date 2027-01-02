@@ -1,0 +1,5 @@
+0:	from all lookup local
+5200:	from all fwmark 0xcabc lookup main
+31900:	from all lookup 51900
+32766:	from all lookup main
+32000:	from all blackhole
