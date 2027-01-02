@@ -250,6 +250,8 @@ stop_up
 disarm_watchdog
 cards_down
 sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
+# (what follows forwards again)
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
 
 card_up 5 || { fail "(setup) a played card"; finish; }
 card_up 3 || { fail "(setup) a second played card"; finish; }
