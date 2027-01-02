@@ -10,6 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, macos-26]
+        variant: [none, elsewhere, rules, routes, both]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -24,21 +25,5 @@ jobs:
           git checkout --detach FETCH_HEAD
       - name: Apple's own network code on this machine's own card
         run: |
-          sw_vers
           swiftc -O -o /tmp/nwprobe nwprobe.swift
-          card=$(netstat -rn -f inet | awk '$1 == "default" && $4 ~ /^en/ { print $4; exit }'); ifconfig "$card" | grep options
-          flows() { sudo skywalkctl flow -n 2>/dev/null | grep -i nwprobe; sudo lsof -nP -p "$P" 2>/dev/null | grep -c flowsw; }
-          for round in control rules; do
-            echo "##### $round"; /tmp/nwprobe > /tmp/nw.txt 2>&1 & P=$!
-            sleep 11; echo "--- before"; flows
-            if [ $round = rules ]; then
-              python3 -c 'import time; print("loading at %.3f" % time.time())'
-              # a card that is not there: no rule can match a packet
-              printf 'block return-rst out on feth99 proto tcp from any to any\n' | sudo pfctl -a com.apple/meshd-exit -f - 2>/dev/null
-              sudo pfctl -E 2>&1 | grep -i token
-              python3 -c 'import time; print("loaded at %.3f" % time.time())'
-            fi
-            sleep 6; echo "--- after"; flows; sudo sysctl net.filter_state
-            kill $P; echo "--- the program"; cat /tmp/nw.txt
-          done
-          echo "##### a new one with the rules in"; /tmp/nwprobe > /tmp/nw.txt 2>&1 & P=$!; sleep 6; flows; cat /tmp/nw.txt; kill $P
+          sudo ./probe.sh ${{ matrix.variant }}

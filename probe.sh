@@ -1,0 +1,49 @@
+#!/bin/bash
+# probe.sh VARIANT: none | elsewhere | rules | routes | both   (root, runner)
+V=$1; A=com.apple/meshd-exit
+now() { python3 -I -c 'import time; print("%.3f" % time.time())'; }
+card=$(netstat -rn -f inet | awk '$1 == "default" && $4 ~ /^en/ { print $4; exit }')
+gw=$(netstat -rn -f inet | awk '$1 == "default" && $4 ~ /^en/ { print $2; exit }')
+echo "#### $V on $card, $(sw_vers -productVersion)"
+text() { # card
+  cat <<R
+table <l> const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fe80::/10, fc00::/7 }
+block return-rst out on $1 proto tcp from any to any
+pass out on $1 proto tcp from any to any flags S/SA keep state
+pass out on $1 proto tcp from any to any flags SA/SA keep state
+pass out on $1 proto tcp from any to <l> no state
+block return out on $1 proto udp from any to any port = 443
+pass out on $1 proto udp from any to <l> port = 443 keep state
+R
+}
+/tmp/nwprobe > /tmp/nw.txt 2>&1 & P=$!
+tcpdump -l -n -tt -k NP -i "$card" 'tcp port 80' > /tmp/cap.txt 2>/dev/null & C=$!
+sleep 10
+flows() { echo "flowsw: $(lsof -nP -p $P 2>/dev/null | grep -c flowsw)"; skywalkctl flow -n 2>/dev/null | grep -i nwprobe | cut -c1-230; }
+echo "--- before"; flows
+case $V in routes | both)
+  python3 -I -c '
+import socket, time
+s = socket.socket(socket.PF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL)
+s.connect(("com.apple.net.utun_control", 0))
+print(s.getsockopt(socket.SYSPROTO_CONTROL, 2, 20).rstrip(b"\0").decode(), flush=True)
+time.sleep(40)' > /tmp/utun.txt & U=$!
+  sleep 1; T=$(cat /tmp/utun.txt); ifconfig "$T" 10.77.0.2 10.77.0.2 netmask 255.255.255.0 up
+  route -n add -ifscope "$card" default "$gw" > /dev/null 2>&1
+  (sleep 25; route -n delete -net 0.0.0.0/1; route -n delete -net 128.0.0.0/1) > /dev/null 2>&1 &
+  echo "routes at $(now)"
+  route -n add -net 0.0.0.0/1 -interface "$T" > /dev/null; route -n add -net 128.0.0.0/1 -interface "$T" > /dev/null ;;
+esac
+case $V in
+  elsewhere) text feth99 | pfctl -a $A -f - 2>/dev/null; TOK=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p'); echo "rules at $(now)" ;;
+  rules | both) text "$card" | pfctl -a $A -f - 2>/dev/null; TOK=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p'); echo "rules at $(now)" ;;
+esac
+L=$(now)
+sleep 18; echo "--- after"; flows; sysctl net.filter_state
+route -n delete -net 0.0.0.0/1 > /dev/null 2>&1; route -n delete -net 128.0.0.0/1 > /dev/null 2>&1
+pfctl -a $A -vs rules 2>/dev/null | head -14
+pfctl -a $A -F all 2>/dev/null; [ -z "$TOK" ] || pfctl -X "$TOK" 2>/dev/null
+kill $P $C $U 2>/dev/null; sleep 1
+echo "--- the program"; cat /tmp/nw.txt
+echo "--- its packets that left by the card: before and after the change"
+awk -v t="$L" '/nwprobe/ && / out/ { if ($1 < t) b++; else { a++; last = $1 } } END { printf "before %d, after %d, the last %.1f s after\n", b, a, a ? last - t : 0 }' /tmp/cap.txt
