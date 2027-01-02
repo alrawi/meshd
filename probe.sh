@@ -1,10 +1,10 @@
 #!/bin/bash
 # probe.sh VARIANT: none | elsewhere | rules | routes | both   (root, runner)
-V=$1; A=com.apple/meshd-exit
+V=both; W=$1; A=com.apple/meshd-exit
 now() { python3 -I -c 'import time; print("%.3f" % time.time())'; }
 card=$(netstat -rn -f inet | awk '$1 == "default" && $4 ~ /^en/ { print $4; exit }')
 gw=$(netstat -rn -f inet | awk '$1 == "default" && $4 ~ /^en/ { print $2; exit }')
-echo "#### $V on $card, $(sw_vers -productVersion)"
+echo "#### $W on $card, $(sw_vers -productVersion)"
 text() { # card
   cat <<R
 table <l> const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fe80::/10, fc00::/7 }
@@ -38,6 +38,19 @@ case $V in
   elsewhere) text feth99 | pfctl -a $A -f - 2>/dev/null; TOK=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p'); echo "rules at $(now)" ;;
   rules | both) text "$card" | pfctl -a $A -f - 2>/dev/null; TOK=$(pfctl -E 2>&1 | sed -n 's/^Token : *//p'); echo "rules at $(now)" ;;
 esac
+sleep 2; echo "answers so far at $(now): $(tail -1 /tmp/nw.txt)"
+dflt() { route -n "$1" default "$gw" > /dev/null 2>&1; }
+scoped() { route -n "$1" -ifscope "$card" default "$gw" > /dev/null 2>&1; }
+echo "$W at $(now)"
+case $W in
+  default) dflt delete; dflt add ;;
+  scoped) scoped delete; scoped add ;;
+  twice) dflt delete; scoped delete; sleep 0.3; dflt add; scoped add ;;
+  reject) for h in 0.0.0.0/1 128.0.0.0/1; do route -n add -ifscope "$card" -net $h 127.0.0.1 -reject; done; sleep 1
+    for h in 0.0.0.0/1 128.0.0.0/1; do route -n delete -ifscope "$card" -net $h 127.0.0.1; done ;;
+  downup) ifconfig "$card" down; sleep 0.3; ifconfig "$card" up; sleep 1; dflt add; scoped add ;;
+esac
+echo "done at $(now)"; netstat -rn -f inet | grep -e '^default' -e '^0/1' -e '^128'
 L=$(now); sleep 2; echo "a new connection's way now: $(route -n get 104.16.123.96 2>/dev/null | awk '/interface:/ { print $2 }')"
 sleep 18; echo "--- after"; flows; sysctl net.filter_state
 route -n delete -net 0.0.0.0/1 > /dev/null 2>&1; route -n delete -net 128.0.0.0/1 > /dev/null 2>&1
