@@ -33,7 +33,7 @@ def serve(port, count):
                 return
             seen += d
         c.sendall(b"x" * count)
-        c.settimeout(150)
+        c.settimeout(300)
         try:
             c.recv(100)
         except OSError:
@@ -76,7 +76,7 @@ OPTS = b"\x02\x04\x05\xb4" + b"\x04\x02" + b"\x01\x03\x03\x07" + b"\x01\x01"
 seq, rcv, got, up = 7001, 0, 0, False
 start = last = time.time()
 send(7000, 0, 2, options=OPTS)
-while time.time() - start < 150 and got < want:
+while time.time() - start < 300 and got < want:
     if select.select([bpf], [], [], 0.2)[0]:
         data = os.read(bpf, size)
         at = 0

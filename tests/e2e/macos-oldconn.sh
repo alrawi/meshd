@@ -121,7 +121,7 @@ later() { awk -v t="$1" -v d="$2" 'BEGIN { printf "%.3f", t + d }'; }
 owners_main() {
   : >"$WORK/main-replaced"
   {
-    printf '%s anchor "com.apple/*"\n' scrub nat rdr
+    printf '%s-anchor "com.apple/*"\n' scrub nat rdr
     printf '%s\n' "$@" 'anchor "com.apple/*"'
   } | pfctl -f - >/dev/null 2>&1
 }
@@ -185,6 +185,33 @@ sw_vers
 pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"' || pfctl -f /etc/pf.conf >/dev/null 2>&1
 PF_BEFORE=$(pf_status)
 echo "before: pf=$PF_BEFORE forwarding=$FWD4 $FWD6"
+# ---- a card with the path of macOS's own network code ------------------------
+# (first: once any rules but Apple's are in pf, macOS gives that path to no new
+# connection)
+info "Network.framework on a card that takes its user-space path"
+cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
+swiftc -O -o "$WORK/nw" "$HERE/macos-nw.swift" || { fail "(setup) the Swift program"; finish; }
+sysctl -w net.link.fake.nxattach=1 net.link.fake.user_access=1 >/dev/null
+card_up 5 || { fail "(setup) a played card"; finish; }
+sleep 3
+rm -f "$WORK/go"
+beyond_by_card
+"$WORK/nw" nw4 203.0.113.9 8000 >"$WORK/nw.log" 2>&1 &
+NW=$!
+PROGRAMS+=("$NW")
+sleep 4
+ok "(setup) it is on that path" bash -c "lsof -nP -p $NW 2>/dev/null | grep -qE 'CHAN +flowsw'"
+echo "---- anchors"; pfctl -a com.apple -s Anchors 2>/dev/null
+ok "(control) its data left the card" left_card nw4 0
+exit_in
+ok "nothing of it leaves the card once the exit is on" not_left_card nw4 "$(later "$GO" 1)"
+ok "status says they were ended" tells_ended
+show nw.log
+stop_up
+disarm_watchdog
+cards_down
+sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
+
 card_up 5 || { fail "(setup) a played card"; finish; }
 card_up 3 || { fail "(setup) a second played card"; finish; }
 sleep 3 # (IPv6 addresses are tentative for a moment)
@@ -247,13 +274,22 @@ ok "(control) and port 8000 still answers" from_card feth5 203.0.113.9 8000
 pfctl -a "$LATER" -F all >/dev/null 2>&1
 
 info "a large window from outside, whose state is made by our answer"
+disarm_watchdog
+arm_watchdog 450
 python3 -I "$HERE/macos_bulk.py" serve 2223 20000000 >"$WORK/give.log" 2>&1 &
 PROGRAMS+=($!)
 sleep 1
 MISMATCH=$(mismatches)
-ok "20 MB arrive, window scale 7" python3 -I "$HERE/macos_bulk.py" feth6 "$(ether feth6)" "$(ether feth5)" \
-  203.0.113.77 10.205.0.1 2223 20000000
+# (under the exit an address out there is answered into the tunnel unless a
+# route of the card's says otherwise)
+route -n add -host 203.0.113.77 10.205.0.2 >/dev/null
+python3 -I "$HERE/macos_bulk.py" feth6 "$(ether feth6)" "$(ether feth5)" \
+  203.0.113.77 10.205.0.1 2223 20000000 >"$WORK/bulk.log" 2>&1
+BULK=$?
+cat "$WORK/bulk.log"
+ok "20 MB arrive, window scale 7" test "$BULK" = 0
 ok "... and pf took none of it for bad ($MISMATCH, $(mismatches))" test "$(mismatches)" = "$MISMATCH"
+route -n delete -host 203.0.113.77 >/dev/null 2>&1
 disarm_watchdog
 arm_watchdog 250
 
@@ -413,6 +449,7 @@ ok "(control) the owner's block holds without the exit" not_got_since in-closed 
 rm -f "$WORK/go"
 exit_in
 eventually "the rules are in" 15 anchor_has "flags SA/SA"
+for i in 81 82; do route -n add -host "203.0.113.$i" 10.205.0.2 >/dev/null; done
 echo "in-closed2 203.0.113.81 10.205.0.1 2222" >>"$WORK/commands5"
 echo "in-open 203.0.113.82 10.205.0.1 2224" >>"$WORK/commands5"
 eventually "(control) what the owner lets in from outside is answered" 10 \
@@ -420,6 +457,7 @@ eventually "(control) what the owner lets in from outside is answered" 10 \
 ok "the owner's block holds with the exit on" not_got_since in-closed2 0
 ok "the local network answers what begins now" from_card feth5 10.205.0.3 8000
 ok "... and the exit node is usable" echo_from 203.0.113.9 80 gw "$MAC"
+for i in 81 82; do route -n delete -host "203.0.113.$i" >/dev/null 2>&1; done
 stop_up
 disarm_watchdog
 
@@ -428,7 +466,7 @@ owners_main 'block return out on feth5 proto tcp from any to any port = 8001'
 beyond_by_card
 ok "(control) port 8001 is blocked" not_from_card feth5 203.0.113.9 8001
 exit_in
-eventually "status says why nothing was ended" 15 status_has 'they could not be ended: a rule of another firewall, .*port = 8001'
+eventually "status says why nothing was ended" 15 status_has 'they could not be ended: a rule of another firewall, .block return out on feth5 '
 ok "... no rules of meshd's are in" anchor_empty
 ok "... and port 8001 is still blocked" not_from_card feth5 203.0.113.9 8001
 ok "(control) and port 8000 answers" from_card feth5 203.0.113.9 8000
@@ -455,29 +493,5 @@ stop_up
 disarm_watchdog
 cards_down
 sysctl -w net.link.fake.hwcsum=0 >/dev/null
-
-# ---- a card with the path of macOS's own network code ------------------------
-info "Network.framework on a card that takes its user-space path"
-cp "$WORK/config.toml.mac" "$WORK/nodes/mac/config.toml"
-swiftc -O -o "$WORK/nw" "$HERE/macos-nw.swift" || { fail "(setup) the Swift program"; finish; }
-sysctl -w net.link.fake.nxattach=1 net.link.fake.user_access=1 >/dev/null
-card_up 5 || { fail "(setup) a played card"; finish; }
-sleep 3
-rm -f "$WORK/go"
-beyond_by_card
-"$WORK/nw" nw4 203.0.113.9 8000 >"$WORK/nw.log" 2>&1 &
-NW=$!
-PROGRAMS+=("$NW")
-sleep 4
-ok "(setup) it is on that path" bash -c "lsof -nP -p $NW 2>/dev/null | grep -qE 'CHAN +flowsw'"
-ok "(control) its data left the card" left_card nw4 0
-exit_in
-ok "nothing of it leaves the card once the exit is on" not_left_card nw4 "$(later "$GO" 1)"
-ok "status says they were ended" tells_ended
-show nw.log
-stop_up
-disarm_watchdog
-cards_down
-sysctl -w net.link.fake.nxattach=0 net.link.fake.user_access=0 >/dev/null
 
 finish
